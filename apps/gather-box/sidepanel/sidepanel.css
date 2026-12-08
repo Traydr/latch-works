@@ -34,10 +34,6 @@ body {
     color 0.2s;
 }
 
-.download-action:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
-
 /* The page in the active tab is already queued or saved; clicking again is still allowed. */
 .download-action[data-page-status="queued"] {
   background: linear-gradient(180deg, #f59e0b, #b45309);
@@ -58,6 +54,10 @@ body {
 .download-action:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
+}
+
+.download-action:hover:not(:disabled) {
+  filter: brightness(1.1);
 }
 
 .download-action.download-complete-glow {
@@ -131,10 +131,6 @@ body {
     opacity 0.12s;
 }
 
-.profile-select:hover:not(:disabled) {
-  background-color: #2a2a31;
-}
-
 .profile-select:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -143,6 +139,10 @@ body {
 .profile-select:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
+}
+
+.profile-select:hover:not(:disabled) {
+  background-color: #2a2a31;
 }
 
 /* ===== Folder and save facts ===== */
@@ -242,10 +242,6 @@ body {
     opacity 0.12s;
 }
 
-.tool-btn:hover:not(:disabled) {
-  background: #2a2a31;
-}
-
 .tool-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -254,6 +250,10 @@ body {
 .tool-btn:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
+}
+
+.tool-btn:hover:not(:disabled) {
+  background: #2a2a31;
 }
 
 /* ===== Run history ===== */

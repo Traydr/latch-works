@@ -32,7 +32,7 @@ Pane View is the web viewer of the archive. It serves an authenticated gallery b
 
 ## Prerequisites
 
-- Node.js 24
+- Node.js 26
 - pnpm 12
 - PostgreSQL database
 - S3-compatible bucket and credentials

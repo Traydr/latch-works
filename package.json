@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.8.2",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
-    "node": "24.x"
+    "node": "26.x"
   },
   "scripts": {
     "build:all": "pnpm -r run build",
@@ -22,13 +22,13 @@
     "oriel:check": "pnpm --filter @latch-works/oriel check"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.15",
-    "@oxlint/plugins": "1.88.0",
-    "@types/node": "^26.6.5",
-    "knip": "^6.41.0",
-    "oxlint": "1.88.0",
-    "railway": "^3.16.0",
-    "sharp": "^0.35.5",
+    "@biomejs/biome": "^2.6.9",
+    "@oxlint/plugins": "1.96.0",
+    "@types/node": "^26.6.11",
+    "knip": "^6.49.0",
+    "oxlint": "1.96.0",
+    "railway": "^3.20.1",
+    "sharp": "^0.35.6",
     "typescript": "^7.0.2"
   }
 }

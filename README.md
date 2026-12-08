@@ -131,7 +131,7 @@ The scan, sort, and plan logic all live in `packages/`. The Lockstep CLI uses th
 
 ## Install
 
-Requires Node.js 24 and pnpm 12 (`corepack enable`). Oriel additionally needs Rust (rustup installs the pinned toolchain) and Xcode's command-line tools; its [runbook](docs/runbooks/oriel.md) has the rest. Pane View additionally needs PostgreSQL, S3-compatible storage, and Shutter access for signed renditions.
+Requires Node.js 26 and pnpm 12. Node 26 no longer ships Corepack, so install it first (`npm install -g corepack && corepack enable`). Oriel additionally needs Rust (rustup installs the pinned toolchain) and Xcode's command-line tools; its [runbook](docs/runbooks/oriel.md) has the rest. Pane View additionally needs PostgreSQL, S3-compatible storage, and Shutter access for signed renditions.
 
 ```bash
 pnpm install

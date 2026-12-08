@@ -19,6 +19,7 @@ export function getRouter() {
     // it starts at the top on every navigation that resets scroll, while
     // Back and Forward still restore their saved offset.
     scrollToTopSelectors: [`[data-scroll-restoration-id="${GALLERY_GRID_SCROLL_ID}"]`],
+    // biome-ignore lint/correctness/noComponentHookFactories: Wrap closes over this router's QueryClient, and getRouter runs once per router, not per render.
     Wrap: ({ children }) => (
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     ),

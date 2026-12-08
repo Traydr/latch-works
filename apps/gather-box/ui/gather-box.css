@@ -131,10 +131,6 @@ h1 {
     transform 0.08s;
 }
 
-.btn:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
 .btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -143,6 +139,10 @@ h1 {
 .btn:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .btn-primary {

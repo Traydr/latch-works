@@ -9,13 +9,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1151.0",
+    "@aws-sdk/client-s3": "^3.1182.0",
     "@latch-works/media-domain": "workspace:*",
     "@latch-works/sync-protocol": "workspace:*",
-    "@playwright/test": "^1.64.0",
+    "@playwright/test": "^1.65.1",
     "pdf-lib": "^1.17.1",
-    "postgres": "^3.4.9",
-    "sharp": "^0.35.5",
+    "postgres": "^4.2.0",
+    "sharp": "^0.35.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
