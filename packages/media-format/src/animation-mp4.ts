@@ -22,7 +22,7 @@ const MP4_VIDEO_QUALITY = new Quality(ANIMATION_MP4_SETTINGS.quality);
  * An MP4 muxer already wired to a canvas. Naming this seam keeps the GIF conversion loop free of
  * the muxer library and lets a test drive frame timing without a real video encoder.
  */
-export interface Mp4VideoSink {
+interface Mp4VideoSink {
   addFrame(
     timestampSeconds: number,
     durationSeconds: number,

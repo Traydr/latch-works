@@ -132,6 +132,7 @@ async function mountBrowse(source: GalleryPageSource) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let session: GalleryBrowseSession | null = null;
 
+  // biome-ignore lint/correctness/noComponentHookFactories: Probe closes over this mount's source and is rendered once per test.
   function Probe() {
     session = useGalleryBrowse({ hydrated: true, listingRequest, snapshotRequest, source });
 

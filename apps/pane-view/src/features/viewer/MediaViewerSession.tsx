@@ -103,7 +103,9 @@ export function MediaViewerSession({
 
   useViewerKeyboard({
     keys: {
+      // biome-ignore lint/correctness/noComponentHookFactories: a key name, not a component.
       ArrowLeft: () => onStep(-1),
+      // biome-ignore lint/correctness/noComponentHookFactories: a key name, not a component.
       ArrowRight: () => onStep(1),
       Escape: onClose,
       e: () => onStep(1),

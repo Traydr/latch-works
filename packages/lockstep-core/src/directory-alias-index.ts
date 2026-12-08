@@ -37,6 +37,7 @@ export function isListingReusable(
   listedAtNs: bigint,
   folder: { ctimeNs: bigint; mtimeNs: bigint },
 ): boolean {
+  // biome-ignore lint/complexity/useMathMinMax: Math.max does not take bigints.
   const lastChangeNs = folder.mtimeNs > folder.ctimeNs ? folder.mtimeNs : folder.ctimeNs;
 
   return listedAtNs - lastChangeNs > RACY_LISTING_WINDOW_NS;
