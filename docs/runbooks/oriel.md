@@ -42,7 +42,7 @@ To install it like any app, make the DMG ([Making the app](#making-the-app)).
 | --- | --- |
 | Rust | rustup; `apps/oriel/rust-toolchain.toml` pins the toolchain, and rustup installs it on the first `cargo` command |
 | Platform tools | Xcode, or its command-line tools (`xcode-select --install`) |
-| Node and pnpm | Node 24 and pnpm 12 (`pnpm install` at the root), for the conformance vectors |
+| Node and pnpm | Node 26 and pnpm 12 (`pnpm install` at the root), for the conformance vectors |
 | ffmpeg | The app's own pinned ffmpeg and ffprobe, fetched once (below); Homebrew's `ffmpeg` only for the fixture script, which needs its encoders |
 | meson, ninja, pkgconf | `brew install meson ninja pkgconf`, to build the LGPL libmpv (below); nothing else from Homebrew is installed or linked (libavif's bottles are fetched by URL and relocated, below) |
 
