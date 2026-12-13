@@ -13,6 +13,9 @@ const KEMONO_FILE_LINK_SELECTOR = "a.fileThumb.image-link[href]";
 
 const KEMONO_THUMBNAIL_IMAGE_SELECTOR = ".post__thumbnail img";
 
+/** The name the site gives a post's cover image, which heads the files section like any other file. */
+const KEMONO_COVER_FILE_NAME = /^cover\.(?:jpe?g|png|gif|webp)$/i;
+
 export function collect(document: Document, page: SourcePage): CollectorResult {
   const { service, postId } = page.address;
 
@@ -36,21 +39,26 @@ export function collect(document: Document, page: SourcePage): CollectorResult {
     return { ok: false, message: "Could not find the Kemono files section on this page." };
   }
 
-  const fileLinks = Array.from(
+  const allFileLinks = Array.from(
     filesContainer.querySelectorAll<HTMLAnchorElement>(KEMONO_FILE_LINK_SELECTOR),
   );
+
+  const fileLinks = allFileLinks.filter((link) => !isCoverLink(link));
 
   const thumbnailImages =
     fileLinks.length === 0
       ? Array.from(
           filesContainer.querySelectorAll<HTMLImageElement>(KEMONO_THUMBNAIL_IMAGE_SELECTOR),
-        )
+        ).filter((image) => !allFileLinks.some((link) => link.contains(image)))
       : [];
 
   if (fileLinks.length === 0 && thumbnailImages.length === 0) {
     return {
       ok: false,
-      message: "The Kemono files section was found, but no downloadable files were detected.",
+      message:
+        allFileLinks.length > 0
+          ? "This Kemono post only has a cover image, which is not saved."
+          : "The Kemono files section was found, but no downloadable files were detected.",
     };
   }
 
@@ -74,6 +82,10 @@ export function collect(document: Document, page: SourcePage): CollectorResult {
     folderSegments: [decodeURIComponent(service), getText(userNameElement), postTitle],
     images,
   };
+}
+
+function isCoverLink(link: HTMLAnchorElement): boolean {
+  return KEMONO_COVER_FILE_NAME.test(link.getAttribute("download") ?? "");
 }
 
 function buildFileEntry(link: HTMLAnchorElement, page: SourcePage): DownloadableFile | null {
