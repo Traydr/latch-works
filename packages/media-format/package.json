@@ -22,7 +22,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "mediabunny": "1.66.5"
+    "mediabunny": "1.66.7"
   },
   "devDependencies": {
     "@latch-works/conformance": "workspace:*",
