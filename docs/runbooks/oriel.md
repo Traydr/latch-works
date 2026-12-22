@@ -85,7 +85,8 @@ clean build takes longer, and the tests run several times faster.
 Debug builds carry line numbers for Oriel's own crates and no debug info for dependencies, which
 makes them smaller and quicker: a panic's backtrace still names files and lines, but a debugger
 cannot show variables. For a debugger session, `CARGO_PROFILE_DEV_DEBUG=full cargo build -p oriel`
-in `apps/oriel` builds Oriel's crates with everything.
+in `apps/oriel` builds Oriel's crates with everything. [oriel-builds.md](oriel-builds.md) has the
+measurements, and the optional build cache for working in several worktrees.
 
 `ORIEL_DATA_DIR=<absolute folder>` moves the data root, as `--user-data-dir` did for
 Electron Oriel. View opens a folder through its Open button, or at start with

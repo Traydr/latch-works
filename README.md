@@ -198,6 +198,7 @@ pnpm oriel:check # Oriel's Rust workspace: cargo fmt, clippy and tests
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture and the Shutter delivery model |
 | [`docs/runbooks/lockstep.md`](docs/runbooks/lockstep.md) | Lockstep operations runbook |
 | [`docs/runbooks/oriel.md`](docs/runbooks/oriel.md) | Oriel: building, running and packaging it; what each Tidy action does to the archive, holding, undo |
+| [`docs/runbooks/oriel-builds.md`](docs/runbooks/oriel-builds.md) | Oriel's build times and disk writes, and the optional Kache build cache |
 | [`docs/runbooks/oriel-windows.md`](docs/runbooks/oriel-windows.md) | Oriel on Windows |
 | [`docs/adr/`](docs/adr) | Architecture decision records |
 | [`docs/latch-works-brand-kit.md`](docs/latch-works-brand-kit.md) | Naming, tone, and product vocabulary |
