@@ -209,16 +209,12 @@ export function ManagementPage() {
               Back to gallery
             </Link>
             <h1 className="text-2xl font-semibold">Management</h1>
-            <p className="text-sm text-muted-foreground">
-              Maintenance tools for folders, source storage, and library reset.
-            </p>
           </div>
         </header>
 
         {blockReason ? (
           <section className="rounded-xl border border-warning/40 bg-warning/5 px-4 py-3 text-sm">
-            {blockReason} Destructive actions are disabled until running syncs are stopped or
-            finished. Use the cleanup control below or sync run history to stop stuck work.
+            {blockReason} Destructive actions are disabled until it finishes or you stop it below.
           </section>
         ) : null}
 
@@ -289,8 +285,7 @@ export function ManagementPage() {
             <div>
               <h2 className="text-sm font-semibold">Delete folders</h2>
               <p className="text-sm text-muted-foreground">
-                Soft-delete a folder subtree from the library index. Storage originals remain until
-                deleted items are purged or the library is wiped.
+                Their originals stay in storage until you purge deleted items.
               </p>
             </div>
             <Button onClick={() => void loadFolders()} type="button" variant="outline">
@@ -338,10 +333,8 @@ export function ManagementPage() {
         <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
           <h2 className="text-sm font-semibold">Purge deleted items</h2>
           <p className="text-sm text-muted-foreground">
-            Permanently remove all soft-deleted entries and their originals from Pane View storage
-            when no active entry references the same media. Shutter source IDs are retained for the
-            separate cleanup action below. Also removes stored originals no entry uses any more,
-            such as the old version of a replaced file.
+            Also removes originals no item uses any more, such as the old version of a replaced
+            file.
           </p>
           <Button
             disabled={maintenanceBlocked || purgeSoftDeletedMutation.isPending || !hasPurgeTarget}
@@ -362,13 +355,9 @@ export function ManagementPage() {
 
         <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
           <h2 className="text-sm font-semibold">Purge deleted Shutter sources</h2>
-          <p className="text-sm text-muted-foreground">
-            Delete Shutter sources associated only with soft-deleted items. This can run before or
-            after Pane View storage cleanup, and never targets media referenced by an active item.
-          </p>
           {shutterEnabled === false ? (
             <p className="text-sm text-muted-foreground">
-              Shutter is not configured on this server, so there is nothing to purge.
+              Shutter is not configured on this server.
             </p>
           ) : null}
           <Button
@@ -398,8 +387,7 @@ export function ManagementPage() {
         <section className="space-y-3 rounded-xl border border-destructive/40 p-4">
           <h2 className="text-sm font-semibold text-destructive">Danger zone</h2>
           <p className="text-sm text-muted-foreground">
-            Schedule a full library wipe. The gallery empties immediately; storage and database
-            cleanup continue in the background. Enter your Lockstep sync token to confirm.
+            The gallery empties at once. Its files and records are then deleted in the background.
           </p>
           <label className="grid gap-1 text-sm" htmlFor="wipe-library-sync-token">
             <span>Sync token</span>

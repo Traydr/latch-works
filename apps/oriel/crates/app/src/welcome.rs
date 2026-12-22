@@ -244,7 +244,7 @@ impl Welcome {
                 .px_4()
                 .py(px(10.))
         };
-        let text = |title: &'static str, caption: SharedString| {
+        let text = |title: &'static str, caption: Option<SharedString>| {
             div()
                 .flex()
                 .flex_col()
@@ -252,12 +252,12 @@ impl Welcome {
                 .min_w_0()
                 .text_body()
                 .child(title)
-                .child(
+                .children(caption.map(|caption| {
                     div()
                         .text_caption()
                         .text_color(theme.muted_foreground)
-                        .child(caption),
-                )
+                        .child(caption)
+                }))
         };
         let mut card = div()
             .mt_3()
@@ -333,11 +333,11 @@ impl Welcome {
             return card.into_any_element();
         };
         let admitted = self.admits(&folder);
-        let tidy_caption: SharedString = if admitted {
+        let tidy_caption = Some(if admitted {
             "Find duplicates, formats to convert and junk.".into()
         } else {
             oriel_mode_tidy::links::sandbox_rule(&self.data).into()
-        };
+        });
         card = card.child(
             row("welcome-tidy-row")
                 .border_t_1()
@@ -363,10 +363,7 @@ impl Welcome {
                     .border_color(theme.border)
                     .child(
                         row("welcome-sync-row")
-                            .child(text(
-                                "Sync it to Pane View",
-                                "Push it to your Pane View server.".into(),
-                            ))
+                            .child(text("Sync it to Pane View", None))
                             .child(
                                 oriel_ui::switch("welcome-sync-it")
                                     .accessibility_label("Sync it to Pane View")
@@ -465,10 +462,7 @@ impl Render for Welcome {
                                 .mt_0p5()
                                 .text_caption()
                                 .text_color(theme.muted_foreground)
-                                .child(
-                                    "View opens it now; Tidy and Sync can take it too. Nothing \
-                                     in it changes until you ask.",
-                                ),
+                                .child("Nothing in it changes until you ask."),
                         )
                         .child(folder),
                 )

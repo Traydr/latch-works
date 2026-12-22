@@ -450,9 +450,8 @@ impl SettingsSection {
         let mut group = SettingsGroup::new(format!("Folder priority · for {root_name}")).child(
             SettingsRow::new("Folders compared")
                 .description(
-                    "Learned from the duplicates you resolve, one to three folders deep. Move a \
-                     folder up to keep its copies first; your order goes before what Tidy \
-                     learned, and preferred folders before both.",
+                    "Learned from the duplicates you resolve. Move a folder up to keep its \
+                     copies first.",
                 )
                 .child(picker),
         );

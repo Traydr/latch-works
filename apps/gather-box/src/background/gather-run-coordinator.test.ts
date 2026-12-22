@@ -154,7 +154,7 @@ describe("Gather queue orchestration", () => {
     });
 
     expect(harness.getQueue().jobs[0]?.run.progress.message).toBe(
-      'Folder access for pixiv needs confirmation from a pixiv page with the "Default" profile.',
+      'Paused. Start a download on a pixiv page with the "Default" profile to confirm folder access.',
     );
   });
 
@@ -291,7 +291,7 @@ describe("Gather queue orchestration", () => {
       type: "GATHER_BOX_RUN_EVENT",
       target: "background",
       runId: "first",
-      event: { kind: "cancelled", message: "Gather Run cancelled." },
+      event: { kind: "cancelled", message: "Cancelled." },
     });
     expect(harness.getQueue().results).toMatchObject([{ id: "first", phase: "cancelled" }]);
     expect(harness.execute).toHaveBeenCalledWith(

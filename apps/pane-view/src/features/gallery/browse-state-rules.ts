@@ -20,7 +20,7 @@ import type { AppSettings } from "@/features/settings/types";
  * off. localStorage owns `sortMode`, `detailPanelOpen`, `randomSeed`, and the
  * remembered in-folder flags, which seed the URL in exactly two places: the
  * one-shot first-visit redirect and entering a folder from the archive root
- * (the "default recursive browsing" the settings drawer offers). Every rule
+ * (the "include subfolders by default" the settings drawer offers). Every rule
  * (`root ⇒ neither`, the toolbar coupling) is stated once in the functions
  * below; `comic ⇒ recursive` is the listing contract's. Intents write straight
  * to their owner — no override layer.

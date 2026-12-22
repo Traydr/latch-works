@@ -60,10 +60,10 @@ export const isWritingPhase = phaseGroup(WRITING_PHASES);
 
 export const isTerminalGatherRunPhase = phaseGroup(TERMINAL_PHASES);
 
-export const RUN_CANCELLED_MESSAGE = "Gather Run cancelled.";
+export const RUN_CANCELLED_MESSAGE = "Cancelled.";
 
 export function queueFullMessage(limit: number): string {
-  return `The Gather queue is full (${limit} items).`;
+  return `The queue is full (${limit} pages).`;
 }
 
 /**

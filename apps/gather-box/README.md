@@ -6,9 +6,9 @@ Gather Box is the **collection** step in [Latch Works](../../README.md): media e
 
 ## Profiles
 
-A profile is a named set of remembered destination folders. Switch profiles from the dropdown at
-the top of the side panel; **Manage** opens the settings page, where profiles can be added,
-renamed, and deleted. Each profile keeps its own global and per-site folders, so switching profiles
+A profile is a named set of remembered destination folders. Profiles are added, renamed, and
+deleted in Settings; once there is more than one, a dropdown in the side panel switches between
+them. Each profile keeps its own global and per-site folders, so switching profiles
 switches where downloads are saved. Folders remembered before profiles existed belong to the
 **Default** profile, which can be renamed but not deleted.
 
@@ -34,7 +34,7 @@ stories) are implemented per collector in `src/content/collectors/`.
 
 `src/shared/source-catalog.ts` is the authoritative list. Entries marked `unlisted: true` are fully
 supported at runtime but are deliberately kept out of enumerated surfaces — this README, the
-options page, the side panel's unsupported-page hint, and the showcase docs. A test checks that
+options page, the side panel's supported-sites tooltip, and the showcase docs. A test checks that
 this table and the showcase's site appendix list exactly the catalog's listed sources. Read the
 catalog directly for the complete set.
 
@@ -43,11 +43,11 @@ catalog directly for the complete set.
 1. Open a supported page in Chrome.
 2. Click the extension icon.
 3. Choose a writable destination folder (Chrome File System Access API).
-4. Click **Download Content**.
+4. Click **Download**.
 5. The side panel reports progress and any per-file failures while the Gather Run continues in the
    background.
 
-When another output is already running, **Download Content** becomes **Add to Queue**. Wait for the
+When another output is already running, **Download** becomes **Add to queue**. Wait for the
 side panel to confirm the page was queued, then navigate or close the source tab. Gather Box captures
 page metadata first and processes queued outputs one at a time in the background. The queue is
 persisted so fully captured jobs can resume safely after a browser restart.
@@ -65,7 +65,7 @@ Downloads send your browser session cookies to the sources that need them (AO3 a
 The always-on page script contains only the optional Right Shift shortcuts. When gathering starts,
 the service worker injects exactly one catalog-selected collector into the captured tab's main frame.
 
-The optional **Convert media for the AVIF archive** setting keeps Gather Box compatible with an
+The optional **Convert images to AVIF and GIFs to MP4** setting keeps Gather Box compatible with an
 archive normalized to AVIF and MP4. It converts JPEG, PNG, WebP, and BMP still images to AVIF at
 quality 70 / speed 6, converts downloaded GIFs to H.264 MP4, and leaves existing AVIF and MP4 media
 unchanged. Conversion runs locally in the extension. When the converted target filename already
@@ -84,7 +84,7 @@ gather-box/
 ├── rules/               # declarativeNetRequest rule files the catalog's sources declare
 ├── sidepanel/           # The sole Gather Box UI
 ├── offscreen/           # Persistent Gather Output execution document
-├── ui/                  # Shared extension-page styling
+├── ui/                  # Shared extension-page styling: Pane View's tokens, light and dark
 ├── src/                 # One folder per Chrome execution context
 │   ├── background/      # Service worker: commands, Gather Run coordination, media resolvers
 │   ├── content/         # Page-shortcut script and per-source collectors (collectors/<key>.ts)
@@ -186,7 +186,7 @@ are converted to underscores.
 - Retrying failed files confirms access to the folder of the run that failed, so it works from any
   tab rather than only from a tab on that run's site.
 - A queued page is written to the folder that was remembered when it was gathered. If you choose a
-  different folder before its turn, its files fail instead of moving to the new folder; Retry Failed
+  different folder before its turn, its files fail instead of moving to the new folder; Retry
   sends them to the current folder. Choosing the same folder again does not affect queued pages.
 - Gallery collectors target a specific grid selector per site and ignore ad blocks outside it.
 

@@ -74,8 +74,8 @@ async fn a_new_folder_is_scanned_and_overview_lists_what_to_do_with_it(cx: &mut 
         TidyPage::Overview
     );
 
-    let meta = label(cx, &session, "overview-meta").unwrap();
-    assert!(meta.starts_with("26 files · "), "{meta}");
+    let files = cx.read(|cx| session.state.read(cx).overview().map(|data| data.files));
+    assert_eq!(files, Some(26));
     // The copy of with-sound.mp4, left for review rather than Tidy up, and the similar pictures.
     let identical = label(cx, &session, "overview-identical").unwrap();
     assert!(

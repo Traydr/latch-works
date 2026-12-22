@@ -277,19 +277,14 @@ impl OverviewPage {
         let theme = cx.theme();
         let scanning = state.root_id().is_some_and(|id| state.is_scanning(id));
         let meta = state.overview().map(|data| {
-            let scanned = if scanning {
-                "scanning".to_string()
+            if scanning {
+                "Scanning".to_string()
             } else {
                 format!(
-                    "scanned {}",
+                    "Scanned {}",
                     format::relative(data.last_scan_at.map(|at| at as f64), format::now_ms())
                 )
-            };
-            format!(
-                "{} · {} · {scanned}",
-                format::plural(data.files, "file"),
-                format::bytes(data.bytes as f64)
-            )
+            }
         });
         let rescan = Button::new("overview-rescan")
             .bar_size()
@@ -409,31 +404,19 @@ impl OverviewPage {
     fn render_done(&self, data: &Tidy, cx: &mut Context<Self>) -> AnyElement {
         let success = cx.theme().success;
         let state = self.state.read(cx);
-        let root_name = state
-            .root()
-            .map(|root| root.name.clone())
-            .unwrap_or_default();
         let saved = state
             .tidied()
             .filter(|tidied| Some(tidied.root_id) == state.root_id())
             .map_or(0, |tidied| tidied.saved);
-        // What the page lists below still waits for the owner, so "nothing left" would not be
-        // true of it.
+        // What the page lists below still waits for the owner, so "all tidy" would not be true
+        // of it.
         let waiting = data.duplicates.similar.sets + data.duplicates.exact.sets > 0;
-        let heading = if saved > 0 || waiting {
-            "Tidy up is done"
-        } else {
-            "All tidy"
-        };
         let line = if saved > 0 {
-            format!(
-                "{} out of {root_name} · originals wait in holding until you empty it",
-                format::bytes(saved as f64)
-            )
+            format!("Tidied, {} saved", format::bytes(saved as f64))
         } else if waiting {
-            "What's below needs your eye".to_string()
+            "Tidy up is done".to_string()
         } else {
-            "Nothing left to tidy".to_string()
+            "All tidy".to_string()
         };
         widgets::card(cx)
             .id("overview-step-tidy")
@@ -447,16 +430,11 @@ impl OverviewPage {
             .child(Icon::new(IconName::Check).size(px(20.)).text_color(success))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_body()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(heading),
-                    )
-                    .child(widgets::caption(line, cx).truncate()),
+                    .truncate()
+                    .text_body()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(line),
             )
             .into_any_element()
     }
@@ -509,10 +487,6 @@ impl OverviewPage {
         } else {
             format!("{} to make", format::plural(files, "change"))
         };
-        let note = format!(
-            "{} · one Undo takes them all back",
-            format::plural(files, "change")
-        );
         // How much of the saving is on copies a duplicate set would remove, which Duplicates'
         // own totals count in full.
         let on_copies = (!tidying && saved > 0.)
@@ -529,7 +503,7 @@ impl OverviewPage {
             .any(|work| work.row == PlanRow::Videos && work.on && state.av1() && work.todo())
             .then(|| {
                 format!(
-                    "AV1 takes about {} · it runs in the background, and you can pause it",
+                    "AV1 takes about {}",
                     format::span(data.shrink.encode_ms as f64)
                 )
             });
@@ -640,7 +614,6 @@ impl OverviewPage {
                                 this.child(Spinner::new().small())
                             }),
                     )
-                    .child(widgets::caption(note, cx).mt(px(6.)))
                     .when_some(on_copies, |this, on_copies| {
                         this.child(
                             div()
@@ -688,18 +661,15 @@ impl OverviewPage {
             PlanRow::Videos => {
                 let caption = if state.av1() && work.files > 0 {
                     format!(
-                        "{} · {} encoded once to AV1, even from MOV",
+                        "{} · {} to AV1",
                         format::plural(work.files, "video"),
                         format::count(plan::video_split(state, data).to_av1)
                     )
                 } else if work.files > 0 {
-                    format!(
-                        "{} · tracks MP4 can hold are copied as they are",
-                        format::plural(work.files, "video")
-                    )
+                    format::plural(work.files, "video")
                 } else {
                     format!(
-                        "Already MP4 · AV1 would make {} about {} smaller",
+                        "AV1 would make {} about {} smaller",
                         format::plural(data.shrink.files, "video"),
                         format::bytes((data.shrink.bytes - data.shrink.estimated_bytes) as f64)
                     )
@@ -708,21 +678,15 @@ impl OverviewPage {
             }
             PlanRow::Pictures => (
                 "Pictures become AVIF",
-                format!("{} · quality 70", format::plural(work.files, "picture")),
+                format::plural(work.files, "picture"),
             ),
             PlanRow::Animations => (
                 "Animations become MP4",
-                format!(
-                    "{} · they loop as video",
-                    format::plural(work.files, "animation")
-                ),
+                format::plural(work.files, "animation"),
             ),
             PlanRow::SilentTracks => (
                 "Silent soundtracks removed",
-                format!(
-                    "{} · the picture is not re-encoded",
-                    format::plural(work.files, "video")
-                ),
+                format::plural(work.files, "video"),
             ),
             PlanRow::CleanUp => {
                 let cleanup = &data.cleanup;
@@ -1014,7 +978,7 @@ impl OverviewPage {
                 )]
             }
             PlanRow::SilentTracks => {
-                lines.push("Soundtracks measured as pure silence are taken out".into());
+                lines.push("The picture is not re-encoded".into());
                 let analysis = data.analysis;
                 if analysis.sound_measured < analysis.sound_measurable {
                     lines.push(format!(
@@ -1187,13 +1151,7 @@ impl OverviewPage {
                 Some(format!("{bytes_line} · still checking")),
             )
         } else if similar.sets > 0 {
-            (
-                sets_line,
-                Some(match unchecked {
-                    true => format!("{bytes_line} · some files are not checked yet"),
-                    false => bytes_line,
-                }),
-            )
+            (sets_line, Some(bytes_line))
         } else if looking {
             (
                 "Not checked for similar versions yet".into(),
@@ -1363,17 +1321,11 @@ impl OverviewPage {
                 .child(widgets::row_icon(IconName::Copy, cx))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_body()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(title),
-                        )
-                        .child(widgets::caption("Choose which folders keep each one", cx).mt_0p5()),
+                        .text_body()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
                 )
                 .child(
                     Button::new("overview-review-identical")
@@ -1453,7 +1405,14 @@ impl OverviewPage {
             .attention
             .iter()
             .filter(|finding| finding.count > 0)
-            .cloned()
+            .filter_map(|finding| {
+                let (label, flag) = broken(finding.kind, finding.count)?;
+                let preset = LibraryPreset {
+                    flags: vec![flag],
+                    ..LibraryPreset::default()
+                };
+                Some((finding.kind, label, preset))
+            })
             .collect();
         if findings.is_empty() {
             return None;
@@ -1468,63 +1427,40 @@ impl OverviewPage {
             .gap_1()
             .px_1()
             .text_body()
-            .text_color(theme.muted_foreground)
-            .child("Also found:");
-        for (index, finding) in findings.into_iter().enumerate() {
-            let (label, preset) = attention(finding.kind, finding.count);
+            .text_color(theme.muted_foreground);
+        for (index, (kind, label, preset)) in findings.into_iter().enumerate() {
             if index > 0 {
                 line = line.child("·");
             }
             line = line.child(
-                Button::new(SharedString::from(format!(
-                    "overview-finding-{}",
-                    finding.kind
-                )))
-                .text()
-                .row_size()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let preset = preset.clone();
-                    this.state
-                        .update(cx, |state, cx| state.open_library(preset, cx));
-                })),
+                Button::new(SharedString::from(format!("overview-finding-{kind}")))
+                    .text()
+                    .row_size()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let preset = preset.clone();
+                        this.state
+                            .update(cx, |state, cx| state.open_library(preset, cx));
+                    })),
             );
         }
         Some(line.into_any_element())
     }
 }
 
-/// What a scan finds that needs a look, and the Library filter that shows it.
-fn attention(kind: FindingKind, count: i64) -> (String, LibraryPreset) {
-    let flags = |flag| LibraryPreset {
-        flags: vec![flag],
-        ..LibraryPreset::default()
-    };
-    let formats = |formats: &[FileFormat]| LibraryPreset {
-        formats: formats.to_vec(),
-        ..LibraryPreset::default()
-    };
+/// A finding that says a file is broken, and the flag the Library filters it by. The rest (files
+/// no app shows, ones Pane View can't resize, video MP4 can't hold) is in the Library's filters
+/// and in the plan's files left as they are: the owner has nothing to do about them here.
+fn broken(kind: FindingKind, count: i64) -> Option<(String, FileFlag)> {
     match kind {
-        FindingKind::Undecodable => (
+        FindingKind::Undecodable => Some((
             format!("{} won't open", format::plural(count, "file")),
-            flags(FileFlag::Undecodable),
-        ),
-        FindingKind::ZeroByte => (
-            format::plural(count, "empty file"),
-            flags(FileFlag::ZeroByte),
-        ),
-        FindingKind::Unsupported => (
-            format!("{} no Latch Works app shows", format::plural(count, "file")),
-            flags(FileFlag::Unsupported),
-        ),
-        FindingKind::PresignedDelivery => (
-            format!("{} Pane View can't resize", format::plural(count, "file")),
-            formats(&[FileFormat::Matroska, FileFormat::Bmp]),
-        ),
-        FindingKind::UnconvertibleVideo => (
-            format!("{} can't become MP4", format::plural(count, "file")),
-            formats(&[FileFormat::Avi, FileFormat::Flv, FileFormat::Asf]),
-        ),
+            FileFlag::Undecodable,
+        )),
+        FindingKind::ZeroByte => Some((format::plural(count, "empty file"), FileFlag::ZeroByte)),
+        FindingKind::Unsupported
+        | FindingKind::PresignedDelivery
+        | FindingKind::UnconvertibleVideo => None,
     }
 }
 
@@ -1586,7 +1522,7 @@ impl Render for OverviewPage {
                             format::plural(files, "file"),
                             format::bytes(bytes)
                         ),
-                        "The space comes back when you empty it".into(),
+                        "Empty it to free the space".into(),
                         TidyPage::Holding,
                         cx,
                     )

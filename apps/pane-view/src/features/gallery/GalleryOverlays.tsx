@@ -21,7 +21,7 @@ export interface GalleryOverlaysProps {
   onSubmitSearch: (event: FormEvent<HTMLFormElement>) => void;
   onUpdateRecursiveDefault: (recursive: boolean) => void;
   onUpdateSettings: (patch: AppSettingsPatch) => void;
-  /** The settings drawer's "default recursive browsing". */
+  /** The settings drawer's "Include subfolders by default". */
   recursiveDefault: boolean;
   searchDraft: string;
   settings: AppSettings;

@@ -53,7 +53,7 @@ test.describe("viewer", () => {
     if (!last || !first || !sixtieth) throw new Error("fixture bulk folder too small");
 
     await openSettings(page);
-    await setSettingToggle(page, "Loop viewer navigation", false);
+    await setSettingToggle(page, "Step from the last item back to the first", false);
     await closeSettings(page);
 
     // Stepping forward from the last loaded item fetches the next page.
@@ -71,7 +71,7 @@ test.describe("viewer", () => {
     await page.keyboard.press("Escape");
 
     await openSettings(page);
-    await setSettingToggle(page, "Loop viewer navigation", true);
+    await setSettingToggle(page, "Step from the last item back to the first", true);
     await closeSettings(page);
     await openViewer(page, last);
     await page.keyboard.press("ArrowRight");

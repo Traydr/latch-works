@@ -436,7 +436,7 @@ export function recoverStoppedGatherQueue(
               progress: {
                 ...job.run.progress,
                 completed: 0,
-                message: "Recovered and queued after browser restart.",
+                message: "Queued again after a browser restart.",
               },
             }
           : job.run,
@@ -455,7 +455,7 @@ function interruptCollection(run: GatherRunState, error: string, now: number): G
     phase: "interrupted",
     updatedAt: now,
     error,
-    progress: { ...run.progress, message: "Collection was interrupted. Queue this page again." },
+    progress: { ...run.progress, message: "Interrupted. Start this page again." },
   };
 }
 

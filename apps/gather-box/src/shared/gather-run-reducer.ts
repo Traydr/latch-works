@@ -22,15 +22,8 @@ export function applyGatherRunEvent(
         error: null,
         progress: {
           ...run.progress,
-          message: `Folder access for ${label} needs confirmation from ${target}.`,
+          message: `Paused. Start a download on ${target} to confirm folder access.`,
         },
-        log: [
-          ...run.log,
-          {
-            message: `Queue paused. Start a gather on ${target} to confirm folder access.`,
-            tone: "error",
-          },
-        ],
       };
     }
 
@@ -41,7 +34,7 @@ export function applyGatherRunEvent(
         phase: "writing",
         destinationPreview: event.destinationPreview,
         folderSegments: event.folderSegments,
-        progress: { ...run.progress, total: event.total, message: "Writing Gather Output..." },
+        progress: { ...run.progress, total: event.total, message: "Downloading…" },
       };
     case "progress":
       return {
@@ -62,7 +55,7 @@ export function applyGatherRunEvent(
         updatedAt: now,
         phase: "failed",
         error: event.message,
-        progress: { ...run.progress, message: "Gather Run failed." },
+        progress: { ...run.progress, message: "Failed." },
         log: [...run.log, { message: event.message, tone: "error" }],
       };
     case "cancelled":
@@ -72,14 +65,13 @@ export function applyGatherRunEvent(
         phase: "cancelled",
         error: event.message ?? RUN_CANCELLED_MESSAGE,
         progress: { ...run.progress, message: RUN_CANCELLED_MESSAGE },
-        log: [...run.log, { message: event.message ?? RUN_CANCELLED_MESSAGE, tone: "error" }],
       };
     case "complete":
       return {
         ...run,
         updatedAt: now,
         phase: event.failed > 0 ? "failed" : "complete",
-        error: event.failed > 0 ? `${event.failed} item(s) failed.` : null,
+        error: event.failed > 0 ? `${event.failed} failed.` : null,
         failedItems: event.failedItems,
         retryImages: event.retryImages,
         progress: {
@@ -126,7 +118,7 @@ export function applyHandedBackFile(run: GatherRunState, file: HandedBackFile): 
   return {
     ...run,
     phase: counts.failed > 0 ? "failed" : "complete",
-    error: counts.failed > 0 ? `${counts.failed} item(s) failed.` : null,
+    error: counts.failed > 0 ? `${counts.failed} failed.` : null,
     failedItems,
     retryImages: run.retryImages.filter((image) => image.fileName !== file.fileName),
     progress: { ...run.progress, ...counts, message: describeCompletedRun(counts) },
@@ -138,5 +130,11 @@ export function applyHandedBackFile(run: GatherRunState, file: HandedBackFile): 
 }
 
 function describeCompletedRun(counts: { saved: number; skipped: number; failed: number }): string {
-  return `Complete. Saved ${counts.saved}, skipped ${counts.skipped}, failed ${counts.failed}.`;
+  const parts = [
+    ...(counts.saved > 0 ? [`${counts.saved} saved`] : []),
+    ...(counts.skipped > 0 ? [`${counts.skipped} already there`] : []),
+    ...(counts.failed > 0 ? [`${counts.failed} failed`] : []),
+  ];
+
+  return parts.length > 0 ? parts.join(", ") : "Nothing to save";
 }

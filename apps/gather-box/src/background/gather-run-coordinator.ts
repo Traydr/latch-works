@@ -132,7 +132,7 @@ export class GatherRunCoordinator {
     });
 
     if (!previous) {
-      return { outcome: "failed", message: "No retryable Gather Run was found." };
+      return { outcome: "failed", message: "There is nothing left to retry." };
     }
 
     // Retrying is the explicit way to send failed items to the folder remembered now, in the
@@ -177,7 +177,7 @@ export class GatherRunCoordinator {
         siteKey: previous.siteKey,
         phase: "queued",
         message: `Queued "${payload.title}".`,
-        log: [{ message: `Queued retry for ${previous.retryImages.length} failed item(s).` }],
+        log: [{ message: `Retrying ${previous.retryImages.length} failed.` }],
         now: this.dependencies.now(),
       });
 
@@ -227,7 +227,7 @@ export class GatherRunCoordinator {
           ...job.run,
           phase: "cancelling",
           updatedAt: this.dependencies.now(),
-          progress: { ...job.run.progress, message: "Cancelling Gather Run..." },
+          progress: { ...job.run.progress, message: "Cancelling…" },
         };
 
         queue = replaceJob(queue, { ...job, run });
@@ -431,8 +431,8 @@ export class GatherRunCoordinator {
           tabUrl: target.url,
           siteKey,
           phase: "collecting",
-          message: "Collecting content metadata...",
-          log: [{ message: "Collecting content metadata..." }],
+          message: "Reading the page…",
+          log: [{ message: "Reading the page…" }],
           now: this.dependencies.now(),
         });
 
@@ -502,10 +502,7 @@ export class GatherRunCoordinator {
           title: payload.title,
           folderSegments: payload.folderSegments,
           progress: { ...reservation.run.progress, total, message: `Queued "${payload.title}".` },
-          log: [
-            ...reservation.run.log,
-            { message: `Queued ${total} item(s) from "${payload.title}".`, tone: "success" },
-          ],
+          log: [...reservation.run.log, { message: `Queued "${payload.title}".` }],
         };
 
         const jobs = [...queue.jobs];
@@ -517,7 +514,7 @@ export class GatherRunCoordinator {
       });
 
       if (!completed) {
-        return { outcome: "failed", message: "The queued Gather Run was cancelled." };
+        return { outcome: "failed", message: "Cancelled while it was queued." };
       }
 
       await this.dispatchNext();
@@ -542,7 +539,7 @@ export class GatherRunCoordinator {
       });
       await this.dispatchNext();
 
-      return { outcome: "failed", message: failed.error ?? "Gather Run failed." };
+      return { outcome: "failed", message: failed.error ?? "Failed." };
     }
   }
 
@@ -566,7 +563,7 @@ export class GatherRunCoordinator {
           progress: {
             ...next.run.progress,
             completed: 0,
-            message: "Starting queued Gather Output...",
+            message: "Starting…",
           },
         };
 
@@ -610,7 +607,7 @@ export class GatherRunCoordinator {
         job.run,
         {
           kind: "failed",
-          message: `The Gather executor did not accept the queued output: ${response.message}`,
+          message: `Could not start: ${response.message}`,
         },
         this.dependencies.now(),
       );
@@ -639,7 +636,7 @@ export class GatherRunCoordinator {
     const restored = completed ?? job?.run;
 
     if (!restored) {
-      return { outcome: "failed", message: "The queued Gather Run could not be restored." };
+      return { outcome: "failed", message: "The queued page was lost. Start it again." };
     }
 
     const run = getGatherQueueDisplayRun(queue) ?? restored;
@@ -693,7 +690,7 @@ function resumePermissionJob(job: OutputGatherQueueJob, now: number): OutputGath
       phase: "queued",
       error: null,
       updatedAt: now,
-      progress: { ...job.run.progress, message: "Folder access confirmed. Queued." },
+      progress: { ...job.run.progress, message: "Queued." },
     },
   };
 }

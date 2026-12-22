@@ -79,12 +79,7 @@ export function SettingsDrawer({
       />
       <aside className="relative z-10 flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-popover text-popover-foreground shadow-float">
         <header className="flex items-center justify-between border-b border-border px-5 py-4">
-          <div>
-            <h2 className="text-balance text-lg font-semibold">Settings</h2>
-            <p className="text-pretty text-xs text-muted-foreground">
-              Usability, viewer, and diagnostics
-            </p>
-          </div>
+          <h2 className="text-balance text-lg font-semibold">Settings</h2>
           <Button type="button" variant="outline" onClick={onClose}>
             Close
           </Button>
@@ -92,10 +87,10 @@ export function SettingsDrawer({
 
         <div className="space-y-6 overflow-auto px-5 py-4">
           <section className="space-y-3">
-            <h3 className="text-balance text-sm font-semibold">Usability</h3>
+            <h3 className="text-balance text-sm font-semibold">Gallery</h3>
             <ToggleRow
               checked={recursiveDefault}
-              label="Default recursive browsing"
+              label="Include subfolders by default"
               onChange={onUpdateRecursiveDefault}
             />
             <label className="flex flex-col gap-1 text-sm">
@@ -160,7 +155,7 @@ export function SettingsDrawer({
             />
             <ToggleRow
               checked={settings.loopNavigation}
-              label="Loop viewer navigation"
+              label="Step from the last item back to the first"
               onChange={(checked) => onUpdate({ loopNavigation: checked })}
             />
           </section>

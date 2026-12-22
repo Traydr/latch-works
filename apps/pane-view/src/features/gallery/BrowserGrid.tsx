@@ -129,8 +129,7 @@ export function BrowserGrid({
         <div className="grid min-h-60 place-items-center rounded-lg border border-dashed border-border text-center">
           <div className="grid max-w-xs justify-items-center gap-2 text-sm text-muted-foreground">
             <Archive className="size-6" />
-            <strong className="text-foreground">No archive entries</strong>
-            <span>Sync media or choose another archive path.</span>
+            <span>Nothing here</span>
           </div>
         </div>
       ) : (

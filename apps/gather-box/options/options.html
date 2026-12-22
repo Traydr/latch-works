@@ -3,130 +3,103 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Gather Box Settings</title>
+    <title>Gather Box settings</title>
     <link rel="stylesheet" href="options.css">
   </head>
   <body>
     <main class="page">
-      <header class="header">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <div>
-            <h1>Gather Box Settings</h1>
-            <p class="lede">Power-user controls for downloads, folders, and UI behavior.</p>
-          </div>
-        </div>
-      </header>
+      <h1>Settings</h1>
 
-      <section id="profiles" class="surface">
-        <h2>Profiles</h2>
-        <p class="field-hint profiles-hint">
-          Each profile remembers its own destination folders, so switching profiles switches where
-          downloads are saved. Switch between them from the Gather Box side panel. Changes here
-          save immediately.
-        </p>
-        <div id="profileRows" class="profile-rows"></div>
-        <div class="actions">
-          <button id="addProfile" class="btn" type="button">Add profile</button>
-          <p id="profileStatus" class="save-status" role="status" aria-live="polite"></p>
+      <section id="profiles" class="group" aria-labelledby="profilesTitle">
+        <h2 id="profilesTitle">Profiles</h2>
+        <div class="surface rows">
+          <p class="row hint">Each profile remembers its own folders.</p>
+          <div id="profileRows" class="rows"></div>
+          <div class="row">
+            <span id="profileStatus" class="status status-error" role="status" aria-live="polite"></span>
+            <button id="addProfile" class="btn btn-small" type="button">Add profile</button>
+          </div>
         </div>
       </section>
 
       <form id="settingsForm" class="settings">
-        <section class="surface">
-          <h2>Downloads</h2>
-          <label class="field">
-            <span class="field-label">Download concurrency</span>
-            <input id="downloadConcurrency" name="downloadConcurrency" type="number" step="1">
-            <span id="downloadConcurrencyHint" class="field-hint"></span>
-          </label>
-
-          <label class="checkbox-row">
-            <input id="mediaCompatibilityMode" name="mediaCompatibilityMode" type="checkbox">
-            <span>
-              Convert media for the AVIF archive
-              <span class="field-hint checkbox-hint">
-                Saves still images as AVIF (quality 70, speed 6) and GIFs as H.264 MP4.
-                Existing AVIF and MP4 files pass through unchanged. Conversion happens locally and
-                can take longer than a direct download.
-              </span>
-            </span>
-          </label>
-
-          <label class="checkbox-row">
-            <input id="verboseLogging" name="verboseLogging" type="checkbox">
-            <span>Verbose logging (include fetch URLs in the results log)</span>
-          </label>
-        </section>
-
-        <section class="surface">
-          <h2>Folders</h2>
-          <fieldset class="radio-group">
-            <legend>Folder memory</legend>
-            <label class="radio-row">
-              <input type="radio" name="folderMode" value="perSite">
-              <span>Remember a separate folder for each site</span>
+        <section class="group" aria-labelledby="foldersTitle">
+          <h2 id="foldersTitle">Folders</h2>
+          <div class="surface rows">
+            <label class="row">
+              <span>Use one folder for all sites</span>
+              <input id="useGlobalFolder" type="checkbox">
             </label>
-            <label class="radio-row">
-              <input type="radio" name="folderMode" value="global">
-              <span>Use one global archive folder for all sites</span>
-            </label>
-          </fieldset>
-
-          <label class="checkbox-row">
-            <input id="xPostFolders" name="xPostFolders" type="checkbox">
-            <span>
-              Give each multi-image X post its own folder
-              <span class="field-hint checkbox-hint">
-                Saves the images under <code>user/post-id/</code> as <code>01_name.jpg</code>,
-                <code>02_name.jpg</code>, and so on, in the order they appear in the post.
-                Single-image posts stay in the user folder.
+            <label class="row">
+              <span>
+                Give each multi-image X post its own folder
+                <span class="hint">Files are numbered in the order of the post.</span>
               </span>
-            </span>
-          </label>
-        </section>
-
-        <section class="surface">
-          <h2>Credentials</h2>
-          <label class="field">
-            <span class="field-label">Cookie policy</span>
-            <select id="credentialsMode" name="credentialsMode">
-              <option value="auto">Auto (site defaults)</option>
-              <option value="always">Always include cookies</option>
-              <option value="never">Never include cookies</option>
-              <option value="perSite">Per-site overrides</option>
-            </select>
-          </label>
-
-          <div id="perSiteCredentials" class="per-site-grid" hidden>
-            <p class="field-hint">Override cookie behavior for individual sites.</p>
+              <input id="xPostFolders" type="checkbox">
+            </label>
           </div>
         </section>
 
-        <section class="surface">
-          <h2>Shortcuts</h2>
-          <label class="checkbox-row">
-            <input id="pageShortcutsEnabled" name="pageShortcutsEnabled" type="checkbox">
-            <span>Enable page shortcuts</span>
-          </label>
-          <p class="field-hint">
-            On a supported page, use <code>Right Shift + ]</code> to toggle Gather Box and
-            <code>Right Shift + [</code> to start downloading.
-          </p>
-          <p class="field-hint">
-            Native Chrome shortcuts work regardless of whether the page or Gather Box has focus:
-            toggle with <code id="toggleCommandShortcut">Not assigned</code> and download with
-            <code id="downloadCommandShortcut">Not assigned</code>.
-          </p>
-          <p class="field-hint">
-            Change native shortcuts in <code>chrome://extensions/shortcuts</code>.
-          </p>
+        <section class="group" aria-labelledby="downloadsTitle">
+          <h2 id="downloadsTitle">Downloads</h2>
+          <div class="surface rows">
+            <label class="row">
+              <span>
+                Convert images to AVIF and GIFs to MP4
+                <span class="hint">Slower. Matches an archive Oriel has tidied.</span>
+              </span>
+              <input id="mediaCompatibilityMode" type="checkbox">
+            </label>
+            <label class="row">
+              <span>Files downloaded at once</span>
+              <input id="downloadConcurrency" class="input input-number" type="number" step="1">
+            </label>
+            <label class="row">
+              <span>
+                Send cookies
+                <span class="hint">Some sites show a file only when you are signed in.</span>
+              </span>
+              <select id="credentialsMode" class="select">
+                <option value="auto">Where a site needs them</option>
+                <option value="always">Always</option>
+                <option value="never">Never</option>
+                <option value="perSite">Choose per site</option>
+              </select>
+            </label>
+            <div id="perSiteCredentials" class="rows" hidden></div>
+            <label class="row">
+              <span>List each file's address in the log</span>
+              <input id="verboseLogging" type="checkbox">
+            </label>
+          </div>
         </section>
 
-        <div class="actions">
-          <button id="saveSettings" class="btn btn-primary" type="submit">Save settings</button>
-          <p id="saveStatus" class="save-status" role="status" aria-live="polite"></p>
-        </div>
+        <section class="group" aria-labelledby="shortcutsTitle">
+          <h2 id="shortcutsTitle">Shortcuts</h2>
+          <div class="surface rows">
+            <div class="row">
+              <span>Open or close the side panel</span>
+              <kbd id="toggleCommandShortcut"></kbd>
+            </div>
+            <div class="row">
+              <span>Download this page</span>
+              <kbd id="downloadCommandShortcut"></kbd>
+            </div>
+            <label class="row">
+              <span>
+                Also use Right Shift + ] and Right Shift + [
+                <span class="hint">On supported pages only.</span>
+              </span>
+              <input id="pageShortcutsEnabled" type="checkbox">
+            </label>
+            <div class="row">
+              <span class="status"></span>
+              <button id="changeShortcuts" class="btn btn-small" type="button">Change in Chrome</button>
+            </div>
+          </div>
+        </section>
+
+        <p id="saveStatus" class="status status-error" role="status" aria-live="polite"></p>
       </form>
     </main>
 

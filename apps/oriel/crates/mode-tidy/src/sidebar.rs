@@ -104,7 +104,7 @@ fn root_switcher(state: &Entity<TidyState>, root: Option<&Root>, rail: bool) -> 
                 format::bytes(root.total_bytes as f64)
             ))
             .tooltip(root.path.clone()),
-        None => switcher.caption("Add one to tidy it"),
+        None => switcher,
     }
     .into_any_element()
 }

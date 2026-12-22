@@ -172,7 +172,7 @@ impl ViewMode {
                         .unwrap_or_default(),
                 )
                 .tooltip(opened.display().to_string()),
-            None => switcher.caption("Open one to see it"),
+            None => switcher,
         }
     }
 }
