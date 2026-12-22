@@ -63,12 +63,20 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
+# Debug builds, the tests' too, keep only line numbers for Oriel's code and no debug info for its
+# dependencies: a panic still names its file and line, but a debugger cannot show variables. A clean
+# build of the tests and Clippy writes 5.9 GB to disk rather than 9.3 and takes 78 s rather than
+# 101. `CARGO_PROFILE_DEV_DEBUG=full` brings Oriel's own debug info back for one command.
+[profile.dev]
+debug = "line-tables-only"
+
 # Debug builds, the tests' too, optimise every dependency a little: GPUI's layout and drawing, the
 # image crate and SQLite unoptimised took Tidy's UI tests 138 s rather than 87, and a UI test
 # draws hundreds of frames. A clean build takes 73 s rather than 45, once; an edit to Oriel's own
 # code rebuilds none of them. Level 2 ran the tests no faster.
 [profile.dev.package."*"]
 opt-level = 1
+debug = false
 
 # Tidy's engine and its libvips binding as well: the tests run their pixel work on every still
 # they scan, which took a damaged-AVIF case 15 s unoptimised and takes 2.5. An edit here rebuilds

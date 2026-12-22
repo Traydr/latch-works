@@ -82,6 +82,11 @@ Dependencies, and `oriel-core-tidy` and `oriel-vips`, whose pixel work runs on e
 scans, build at `opt-level = 1` even in debug builds (`[profile.dev.package]` in `apps/oriel/Cargo.toml`): a
 clean build takes longer, and the tests run several times faster.
 
+Debug builds carry line numbers for Oriel's own crates and no debug info for dependencies, which
+makes them smaller and quicker: a panic's backtrace still names files and lines, but a debugger
+cannot show variables. For a debugger session, `CARGO_PROFILE_DEV_DEBUG=full cargo build -p oriel`
+in `apps/oriel` builds Oriel's crates with everything.
+
 `ORIEL_DATA_DIR=<absolute folder>` moves the data root, as `--user-data-dir` did for
 Electron Oriel. View opens a folder through its Open button, or at start with
 `ORIEL_OPEN=<folder>`.

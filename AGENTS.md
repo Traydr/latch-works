@@ -56,6 +56,13 @@ It is not part of `pnpm test`; see `docs/runbooks/e2e.md` for prerequisites and 
 spec. The desktop app's end-to-end cases are GPUI headless tests in `apps/oriel`, run by
 `pnpm oriel:check`.
 
+While working on Oriel, build and test only the crate you are changing: in `apps/oriel`,
+`cargo test -p oriel-core-domain`, the package being `oriel-` and the folder's name under `crates/`
+(`oriel` for `app`, `xtask` for `xtask`). A test build of the whole workspace links every test
+program again and writes about 2 GB to disk after each edit, against about 0.1 GB for one small
+crate. Run `pnpm oriel:check` once, when the change is finished, since it also covers the crates
+that depend on yours; run it again only if it failed or you changed Rust code after it.
+
 ## Commit and pull request guidelines
 
 Recent commits use short, imperative subjects such as `Add anti-slop Oxlint plugin and config`.
