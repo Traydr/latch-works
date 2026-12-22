@@ -158,6 +158,39 @@ describe("Gather queue orchestration", () => {
     );
   });
 
+  it("reports a run completed only once it saved everything", async () => {
+    const harness = createHarness({
+      ...EMPTY_GATHER_QUEUE,
+      jobs: [outputJob("writing", "writing")],
+    });
+
+    await harness.coordinator.handleEvent({
+      type: "GATHER_BOX_RUN_EVENT",
+      target: "background",
+      runId: "writing",
+      event: {
+        kind: "complete",
+        saved: 1,
+        skipped: 0,
+        failed: 1,
+        failedItems: [{ fileName: "1.jpg", reason: "Blocked", kind: "site-check" }],
+        retryImages: [],
+      },
+    });
+
+    expect(harness.runCompleted).not.toHaveBeenCalled();
+
+    await harness.coordinator.recordHandedBackFile({
+      runId: "writing",
+      fileName: "1.jpg",
+      savedFileName: "1.jpg",
+    });
+
+    expect(harness.runCompleted).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: "writing", phase: "complete" }),
+    );
+  });
+
   it("persists executor events while another tab is still collecting", async () => {
     let finishCollection!: (value: DownloadablePayload) => void;
 
@@ -394,6 +427,8 @@ function createHarness(initial: GatherQueueState) {
     .fn<GatherRunCoordinatorDependencies["getTab"]>()
     .mockResolvedValue(tabAt({ id: 1, windowId: 1, url: "https://www.pixiv.net/artworks/1" }));
 
+  const runCompleted = vi.fn<GatherRunCoordinatorDependencies["runCompleted"]>();
+
   const dependencies: GatherRunCoordinatorDependencies = {
     // Read back through the storage schema, as chrome.storage.local does on every load.
     loadQueue: async () => GatherQueueStateSchema.parse(structuredClone(queue)),
@@ -408,6 +443,7 @@ function createHarness(initial: GatherQueueState) {
     getDestinationId: async () => "folder-a",
     execute,
     abort,
+    runCompleted,
     now: () => 1_000,
     randomUUID: () => "new-run",
   };
@@ -417,6 +453,7 @@ function createHarness(initial: GatherQueueState) {
     collect,
     execute,
     abort,
+    runCompleted,
     getTab,
     getQueue: () => queue,
     setProfiles: (next: GatherProfilesState) => {

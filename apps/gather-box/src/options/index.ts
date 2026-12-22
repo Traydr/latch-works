@@ -12,6 +12,7 @@ import {
   saveSettings,
 } from "../shared/settings";
 import { getGatherSource, LISTED_GATHER_SOURCES, type SiteKey } from "../shared/source-catalog";
+import { initPaneViewForm } from "./pane-view-form";
 import { initProfileEditor } from "./profile-editor";
 
 interface SettingsFormElements {
@@ -32,6 +33,7 @@ interface SettingsFormElements {
 document.addEventListener("DOMContentLoaded", () => {
   void init();
   void initProfileEditor(document);
+  void initPaneViewForm(document);
 });
 
 async function init(): Promise<void> {
@@ -133,7 +135,7 @@ function applySettingsToForm(elements: SettingsFormElements, settings: GatherBox
   elements.useGlobalFolder.checked = settings.useGlobalFolder;
 }
 
-/** The number to save, also put in the field: in range, or the last one if the field was cleared. */
+/** The number to save, also put in the field: in range, or the last one if it was cleared. */
 function settleConcurrency(field: HTMLInputElement, last: number): number {
   const typed = field.valueAsNumber;
 

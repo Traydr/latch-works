@@ -11,6 +11,7 @@ import {
   removeLink,
   requeueLink,
   restoreLink,
+  sendLink,
   setRecheck,
 } from "./archive-links";
 
@@ -204,5 +205,41 @@ describe("remove and undo", () => {
     await laterLink(first.id, testDatabase().db);
     await restoreLink(first, testDatabase().db);
     expect(await listToArchive(testDatabase().db).then((links) => links[0])).toEqual(first);
+  });
+});
+
+describe("sendLink", () => {
+  const url = "https://x.com/someone/status/77/photo/1";
+
+  it("archives a page that never waited, and one that did, under the same link", async () => {
+    const { db } = testDatabase();
+
+    expect((await sendLink({ action: "archive", url }, db))?.kind).toBe("archived");
+
+    await sendLink({ action: "queue", url: "https://www.patreon.com/inkwellmoth" }, db);
+    await sendLink({ action: "archive", url: "https://patreon.com/inkwellmoth/posts" }, db);
+
+    expect(await waitingKeys()).toEqual([]);
+    expect((await listArchived({}, db)).links.map((link) => link.canonicalUrl)).toEqual([
+      "patreon.com/inkwellmoth",
+      "x.com/someone/status/77",
+    ]);
+  });
+
+  it("queues an archived page again only when asked to", async () => {
+    const { db } = testDatabase();
+
+    await sendLink({ action: "archive", url }, db);
+
+    expect((await sendLink({ action: "queue", url }, db))?.kind).toBe("archived");
+    expect(await waitingKeys()).toEqual([]);
+    expect((await sendLink({ action: "requeue", url }, db))?.kind).toBe("added");
+    expect(await waitingKeys()).toEqual(["x.com/someone/status/77"]);
+  });
+
+  it("refuses what isn't a link", async () => {
+    expect(await sendLink({ action: "queue", url: "chrome://extensions" }, testDatabase().db)).toBe(
+      null,
+    );
   });
 });

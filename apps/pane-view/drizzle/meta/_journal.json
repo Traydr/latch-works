@@ -183,6 +183,13 @@
       "when": 1795722810415,
       "tag": "0025_archive_links",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797900898501,
+      "tag": "0026_gather_box_tokens",
+      "breakpoints": true
     }
   ]
 }

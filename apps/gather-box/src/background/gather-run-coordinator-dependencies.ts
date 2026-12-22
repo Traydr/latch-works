@@ -35,11 +35,15 @@ export interface GatherRunCoordinatorDependencies {
   ): Promise<ExecutorResponses[typeof EXECUTE_GATHER_RUN] | ChannelFailure>;
   /** Whether the executor took the abort; false when it is not running this run. */
   abort(runId: string): Promise<boolean>;
+  /** Told once per run that saved everything it had to; does not hold up the queue. */
+  runCompleted(run: GatherRunState): void;
   now(): number;
   randomUUID(): string;
 }
 
-export function createChromeCoordinatorDependencies(): GatherRunCoordinatorDependencies {
+export function createChromeCoordinatorDependencies(
+  runCompleted: GatherRunCoordinatorDependencies["runCompleted"],
+): GatherRunCoordinatorDependencies {
   const offscreenDocument = new OffscreenDocument();
 
   return {
@@ -81,6 +85,7 @@ export function createChromeCoordinatorDependencies(): GatherRunCoordinatorDepen
 
       return "aborted" in response && response.aborted;
     },
+    runCompleted,
     now: Date.now,
     randomUUID: () => crypto.randomUUID(),
   };

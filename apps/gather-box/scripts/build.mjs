@@ -524,7 +524,7 @@ function enforceBudgets(report, metafiles) {
     "media conversion assets": 3_900_000,
     "service worker JS": 150_000,
     "page shortcuts JS": 10_000,
-    "total JS": 1_800_000,
+    "total JS": 1_820_000,
     "total dist": 8_000_000,
   };
 

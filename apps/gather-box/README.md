@@ -6,9 +6,9 @@ Gather Box is the **collection** step in [Latch Works](../../README.md): media e
 
 ## Profiles
 
-A profile is a named set of remembered destination folders. Profiles are added, renamed, and
-deleted in Settings; once there is more than one, a dropdown in the side panel switches between
-them. Each profile keeps its own global and per-site folders, so switching profiles
+A profile is a named set of remembered destination folders. A dropdown in the side
+panel switches between them, and **Manage** beside it opens Settings, where profiles are added,
+renamed, and deleted. Each profile keeps its own global and per-site folders, so switching profiles
 switches where downloads are saved. Folders remembered before profiles existed belong to the
 **Default** profile, which can be renamed but not deleted.
 
@@ -17,6 +17,25 @@ the queue runs does not move it. A paused job waiting for folder access can only
 its own profile active; the side panel names that profile when more than one exists. Deleting a
 profile forgets its remembered folders and ends any pages still queued for it; files already saved
 stay on disk.
+
+## Pane View
+
+Settings → **Pane View** connects this browser to a [Pane View](../pane-view) server, by its address
+and a token created there under Management → **Gather Box tokens**. The token opens the To archive list
+and nothing else; deleting it in Management disconnects the browser. Once connected:
+
+- **Archive later**, in the side panel and in the right-click menu of any page or link, adds the page
+  to Pane View's To archive list. It works on every site, not only the ones Gather Box downloads
+  from. A page already archived is left alone; pressing the button again queues it again.
+- Every page Gather Box finishes downloading is marked archived there, and the log says so. A page
+  with failed files is marked once a retry, or a file you hand back, completes it. When Pane View
+  can't be reached, the page waits in the extension and is sent with the next download or browser
+  start.
+
+Connecting asks Chrome for access to that server and for tab addresses, so the button knows which
+page you are on. The connection is kept in `chrome.storage.local`, never in Chrome sync, and out of
+reach of content scripts. Nothing is sent until you press the button or a download finishes. The
+server side is `POST /api/to-archive`.
 
 ## Supported sites
 
@@ -86,7 +105,7 @@ gather-box/
 ├── offscreen/           # Persistent Gather Output execution document
 ├── ui/                  # Shared extension-page styling: Pane View's tokens, light and dark
 ├── src/                 # One folder per Chrome execution context
-│   ├── background/      # Service worker: commands, Gather Run coordination, media resolvers
+│   ├── background/      # Service worker: commands, Gather Run coordination, media resolvers, Pane View
 │   ├── content/         # Page-shortcut script and per-source collectors (collectors/<key>.ts)
 │   ├── offscreen/       # Gather Output executor: downloads and story PDFs
 │   ├── sidepanel/       # Side panel controller and DOM
@@ -194,6 +213,7 @@ are converted to underscores.
 
 - [ ] Toolbar action and toggle shortcut open/close the same side panel without console errors
 - [ ] Unsupported pages keep the download action disabled
+- [ ] Pane View: Archive later adds the page to To archive; a finished download is marked archived
 - [ ] Image files keep their site filenames (only Reddit galleries get `01_` order prefixes)
 - [ ] Story PDFs use `{author}-{story}.pdf` naming
 - [ ] fanfiction.net: chapter count matches selector; generated PDF has all chapters in order with basic bold/italic preserved

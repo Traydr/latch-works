@@ -52,6 +52,14 @@ export interface ArchivedPage {
 
 export const AddLinksInputSchema = z.object({ text: z.string().min(1).max(200_000) });
 
+/** One page sent by Gather Box over `/api/to-archive`. */
+export const SendLinkInputSchema = z.object({
+  action: z.enum(["queue", "requeue", "archive"]),
+  url: z.string().min(1).max(8_000),
+});
+
+export type SendLinkInput = z.infer<typeof SendLinkInputSchema>;
+
 export const LinkIdInputSchema = z.object({ id: z.uuid() });
 
 export const ListArchivedInputSchema = z.object({

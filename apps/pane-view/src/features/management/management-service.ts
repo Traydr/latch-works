@@ -3,6 +3,8 @@ import { z } from "zod";
 import { assertWebSessionAuthorized } from "../auth/assert-web-session";
 import type {
   CleanupJobStatus,
+  CreatedGatherBoxToken,
+  GatherBoxToken,
   ManagementOverview,
   SyncRunHistoryEntry,
 } from "./management-contract";
@@ -27,6 +29,14 @@ const cleanupJobSchema = z.object({
 
 const cancelSyncRunSchema = z.object({
   syncRunId: z.uuid(),
+});
+
+const createGatherBoxTokenSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+});
+
+const deleteGatherBoxTokenSchema = z.object({
+  id: z.uuid(),
 });
 
 export const getManagementOverview = createServerFn({ method: "GET" }).handler(
@@ -148,4 +158,34 @@ export const getCleanupJobStatus = createServerFn({ method: "GET" })
     }
 
     return status;
+  });
+
+export const getGatherBoxTokens = createServerFn({ method: "GET" }).handler(
+  async (): Promise<GatherBoxToken[]> => {
+    await assertWebSessionAuthorized();
+
+    const { listGatherBoxTokens } = await import("../../server/auth/gather-box-tokens");
+
+    return listGatherBoxTokens();
+  },
+);
+
+export const createGatherBoxToken = createServerFn({ method: "POST" })
+  .validator(createGatherBoxTokenSchema)
+  .handler(async ({ data }): Promise<CreatedGatherBoxToken> => {
+    await assertWebSessionAuthorized();
+
+    const tokens = await import("../../server/auth/gather-box-tokens");
+
+    return tokens.createGatherBoxToken(data.name);
+  });
+
+export const deleteGatherBoxToken = createServerFn({ method: "POST" })
+  .validator(deleteGatherBoxTokenSchema)
+  .handler(async ({ data }): Promise<void> => {
+    await assertWebSessionAuthorized();
+
+    const tokens = await import("../../server/auth/gather-box-tokens");
+
+    await tokens.deleteGatherBoxToken(data.id);
   });

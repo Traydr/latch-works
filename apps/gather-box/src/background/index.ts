@@ -1,4 +1,4 @@
-import { COMMANDS, PROFILES_KEY } from "../shared/constants";
+import { COMMANDS, PANE_VIEW_KEY, PROFILES_KEY } from "../shared/constants";
 import { clearProfileDirectories } from "../shared/directory-store";
 import { toError } from "../shared/errors";
 import { loadGatherQueue } from "../shared/gather-queue";
@@ -10,6 +10,7 @@ import {
   isExtensionPageSender,
   listenOnChannels,
 } from "../shared/messaging";
+import { loadPaneViewConnection, sendLink } from "../shared/pane-view";
 import { GatherProfilesStateSchema, getRemovedProfileIds } from "../shared/profiles";
 import {
   type CollectorRequest,
@@ -43,13 +44,36 @@ import {
 import { getPageMatches } from "../shared/source-catalog";
 import { GatherCommands, type ToggleGatherBoxOutcome } from "./gather-commands";
 import { GatherRunCoordinator } from "./gather-run-coordinator";
+import { createChromeCoordinatorDependencies } from "./gather-run-coordinator-dependencies";
 import { PageShortcutRequestSchema } from "./page-shortcut-requests";
 import { resolveRedgifsMedia } from "./redgifs-media-resolver";
+import { createChromeToArchiveDependencies, ToArchive } from "./to-archive";
 import { resolveXPostMedia } from "./x-media-resolver";
 
-const CONTEXT_MENU_ID = "gather-box-download";
+const DOWNLOAD_MENU_ID = "gather-box-download";
 
-const gatherRuns = new GatherRunCoordinator();
+const ARCHIVE_LATER_MENU_ID = "gather-box-archive-later";
+
+const WEB_PAGES = ["https://*/*", "http://*/*"];
+
+/** How long the toolbar button says what became of a page sent from the context menu. */
+const BADGE_MS = 3_000;
+
+const gatherRuns = new GatherRunCoordinator(
+  createChromeCoordinatorDependencies((run) =>
+    runInBackground("mark a page archived in Pane View", toArchive.markDownloaded(run)),
+  ),
+);
+
+const toArchive = new ToArchive(
+  createChromeToArchiveDependencies((runId, entry) => gatherRuns.logToResult(runId, entry)),
+);
+
+// Local storage holds the Pane View token, which no content script has a use for.
+runInBackground(
+  "keep local storage from pages",
+  chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }),
+);
 
 const gatherCommands = new GatherCommands(gatherRuns);
 
@@ -60,11 +84,13 @@ chrome.runtime.onInstalled.addListener(() => {
   runInBackground("set up the toolbar button", configureExtensionUi());
   runInBackground("set up the context menu", setupContextMenu());
   runInBackground("recover the Gather queue", gatherRuns.recover());
+  runInBackground("send pages to Pane View", flushToArchive());
 });
 
 chrome.runtime.onStartup.addListener(() => {
   runInBackground("set up the toolbar button", configureExtensionUi());
   runInBackground("recover the Gather queue", gatherRuns.recover());
+  runInBackground("send pages to Pane View", flushToArchive());
 });
 
 // Profiles are deleted from the settings page or on another synced device. Either way this
@@ -92,6 +118,21 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 });
 
+// The settings page connects and disconnects Pane View.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  const change = areaName === "local" ? changes[PANE_VIEW_KEY] : undefined;
+
+  if (!change) {
+    return;
+  }
+
+  runInBackground("set up the context menu", setupContextMenu());
+  runInBackground(
+    "send pages to Pane View",
+    change.newValue ? flushToArchive() : toArchive.forget(),
+  );
+});
+
 chrome.sidePanel.onOpened.addListener((info) => {
   gatherCommands.panelOpened(info.windowId);
 });
@@ -101,8 +142,14 @@ chrome.sidePanel.onClosed.addListener((info) => {
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === CONTEXT_MENU_ID && tab) {
+  if (info.menuItemId === DOWNLOAD_MENU_ID && tab) {
     void gatherCommands.gather(tab);
+  }
+
+  const url = info.linkUrl ?? info.pageUrl;
+
+  if (info.menuItemId === ARCHIVE_LATER_MENU_ID && url) {
+    runInBackground("send a page to Pane View", archiveLater(url));
   }
 });
 
@@ -183,11 +230,59 @@ async function configureExtensionUi(): Promise<void> {
 async function setupContextMenu(): Promise<void> {
   await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({
-    id: CONTEXT_MENU_ID,
+    id: DOWNLOAD_MENU_ID,
     title: "Download with Gather Box",
     contexts: ["page"],
     documentUrlPatterns: getPageMatches(),
   });
+
+  if (await loadPaneViewConnection()) {
+    chrome.contextMenus.create({
+      id: ARCHIVE_LATER_MENU_ID,
+      title: "Archive later",
+      contexts: ["page", "link"],
+      documentUrlPatterns: WEB_PAGES,
+      targetUrlPatterns: WEB_PAGES,
+    });
+  }
+}
+
+async function flushToArchive(): Promise<void> {
+  await toArchive.flush();
+}
+
+/** Sends a page from the context menu, which has only the toolbar button to answer on. */
+async function archiveLater(url: string): Promise<void> {
+  const connection = await loadPaneViewConnection();
+
+  if (!connection) {
+    return;
+  }
+
+  try {
+    const sent = await sendLink(connection, url, "queue");
+
+    await showBadge(
+      sent === "archived" ? "Old" : "✓",
+      sent === "archived" ? "Already archived in Pane View" : "In To archive",
+    );
+  } catch (error) {
+    await showBadge("!", toError(error).message);
+  }
+}
+
+async function showBadge(text: string, title: string): Promise<void> {
+  await Promise.all([
+    chrome.action.setBadgeText({ text }),
+    chrome.action.setBadgeBackgroundColor({ color: text === "!" ? "#dc2626" : "#7c3aed" }),
+    chrome.action.setBadgeTextColor({ color: "#ffffff" }),
+    chrome.action.setTitle({ title }),
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, BADGE_MS));
+  await Promise.all([
+    chrome.action.setBadgeText({ text: "" }),
+    chrome.action.setTitle({ title: "Gather Box" }),
+  ]);
 }
 
 /** Media resolution runs only for a page whose collector this service worker injected. */

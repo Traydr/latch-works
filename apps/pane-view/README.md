@@ -16,6 +16,8 @@ Pane View is the web viewer of the archive. It serves an authenticated gallery b
 - Search and detail panel
 - Resume where you left off in videos and PDFs (optional, per user)
 - Shutter-served thumbnails, previews, and originals; signed bucket URLs without Shutter
+- To archive: a list of links waiting to be archived, which [Gather Box](../gather-box) can add to
+  and mark archived (`/api/to-archive`), with a token created under Management
 - Sync API for Lockstep push/plan/verify workflows
 
 ## Tech stack

@@ -72,3 +72,15 @@ export interface ManagementOverview {
     reclaimableMediaObjectCount: number;
   };
 }
+
+/** A token Gather Box connects with. Its text is only ever in `CreatedGatherBoxToken`. */
+export interface GatherBoxToken {
+  createdAt: string;
+  id: string;
+  lastUsedAt: string | null;
+  name: string;
+}
+
+export interface CreatedGatherBoxToken extends GatherBoxToken {
+  token: string;
+}

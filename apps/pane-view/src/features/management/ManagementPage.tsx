@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { getLibrarySnapshot } from "../library/library-service";
 import { CleanupJobProgress } from "./CleanupJobProgress";
 import { FolderPicker } from "./FolderPicker";
+import { GatherBoxTokens } from "./GatherBoxTokens";
 import {
   useCancelAllRunningSyncRunsMutation,
   useCancelCleanupJobMutation,
@@ -279,6 +280,8 @@ export function ManagementPage() {
             </div>
           ) : null}
         </section>
+
+        <GatherBoxTokens />
 
         <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
           <div className="flex items-center justify-between gap-3">

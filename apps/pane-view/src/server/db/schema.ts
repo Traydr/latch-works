@@ -346,3 +346,22 @@ export const archiveLinks = pgTable(
     ),
   }),
 );
+
+/**
+ * What Gather Box signs in to `/api/to-archive` with. Management creates and deletes them; only a
+ * hash is kept, so a token can be read once, when it is made.
+ */
+export const gatherBoxTokens = pgTable(
+  "gather_box_tokens",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    name: text("name").notNull(),
+    /** SHA-256 in hex. The tokens are random, so they need no salt or slow hash. */
+    tokenHash: text("token_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  },
+  (table) => ({
+    tokenHashUnique: uniqueIndex("gather_box_tokens_token_hash_unique").on(table.tokenHash),
+  }),
+);

@@ -29,8 +29,9 @@ Pane View requires sign-in. Credentials are separate from your sync token:
 
 - **Sign-in** controls who can browse the web gallery.
 - **Sync token** authorizes Sync and the Lockstep CLI to register uploads with your library.
+- **Gather Box tokens** let Gather Box add to your To archive list and mark links archived, and nothing else. Create one per browser under **Management**, and delete it there to cut that browser off.
 
-Repeated failed sign-ins are throttled. Store sync tokens only in Oriel (encrypted in its data folder, with a key only your user account can read) or in an environment variable or secret store for CLI use. Do not share tokens in chat or email.
+Repeated failed sign-ins are throttled. Store sync tokens only in Oriel (encrypted in its data folder, with a key only your user account can read), or in an environment variable or secret store for CLI use. Gather Box keeps its own token in its settings on that computer, unencrypted, and Chrome never syncs it. Do not share tokens in chat or email.
 
 ## Signed delivery links
 
@@ -44,6 +45,8 @@ That means:
 ## Gather Box and site sessions
 
 Some downloads use your browser login. **Send cookies** in Gather Box's Settings is **Where a site needs them**, **Always**, **Never**, or **Choose per site**. Tighten it if you want less cookie use.
+
+If you connect Gather Box to Pane View, it sends the address of a page to your server when you press **Archive later** and when a download finishes. It never reports other browsing.
 
 Only collect from sites you are authorized to download from.
 

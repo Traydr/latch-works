@@ -8,6 +8,7 @@ import {
   type ArchivedPage,
   type ArchiveLink,
   type ListArchivedInput,
+  type SendLinkInput,
 } from "@/features/to-archive/to-archive-contract";
 import { type Database, db } from "../db";
 import { archiveLinks } from "../db/schema";
@@ -209,6 +210,47 @@ export async function archiveLink(id: string, database: Database = db): Promise<
     .returning();
 
   return requireRow(row);
+}
+
+/**
+ * What Gather Box asks for one page: `queue` adds it as a paste does, `requeue` sends an archived
+ * one back to the list, and `archive` marks it archived, adding it first if it never waited. Null
+ * when the URL isn't a link Pane View can store.
+ */
+export async function sendLink(
+  { action, url }: SendLinkInput,
+  database: Database = db,
+): Promise<AddLinkOutcome | null> {
+  const link = parseLink(url);
+
+  if (!link) return null;
+
+  if (action === "archive") {
+    const archived = {
+      archivedAt: sql`date_trunc('milliseconds', clock_timestamp())`,
+      status: "archived" as const,
+    };
+
+    const [row] = await database
+      .insert(archiveLinks)
+      .values({
+        ...archived,
+        canonicalUrl: link.canonicalUrl,
+        queuedAt: sql`clock_timestamp()`,
+        site: link.site,
+        url: link.url,
+      })
+      .onConflictDoUpdate({ set: archived, target: archiveLinks.canonicalUrl })
+      .returning();
+
+    return { kind: "archived", link: requireRow(row) };
+  }
+
+  const outcome = await addOne(link, database);
+
+  return action === "requeue" && outcome.kind === "archived"
+    ? { kind: "added", link: await requeueLink(outcome.link.id, database) }
+    : outcome;
 }
 
 /** Sends a waiting link to the back of To archive. */

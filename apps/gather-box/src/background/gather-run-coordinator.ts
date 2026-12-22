@@ -30,6 +30,7 @@ import {
   outputTotal,
   queueFullMessage,
   RUN_CANCELLED_MESSAGE,
+  type RunLogEntry,
 } from "../shared/gather-run";
 import { applyGatherRunEvent, type HandedBackFile } from "../shared/gather-run-reducer";
 import { failChannel } from "../shared/messaging";
@@ -44,10 +45,7 @@ import { createSerialQueue } from "../shared/serial-queue";
 import { type MatchedPage, matchGatherSource, type SiteKey } from "../shared/source-catalog";
 import { prepareGatherOutput } from "../shared/source-policies";
 import type { DownloadablePayload } from "../shared/types";
-import {
-  createChromeCoordinatorDependencies,
-  type GatherRunCoordinatorDependencies,
-} from "./gather-run-coordinator-dependencies";
+import type { GatherRunCoordinatorDependencies } from "./gather-run-coordinator-dependencies";
 
 const REQUESTED_PROFILE_DELETED_MESSAGE =
   "That profile was deleted. Check the folder for the profile shown and try again.";
@@ -76,9 +74,7 @@ export class GatherRunCoordinator {
   /** Every read-modify-write of the stored queue runs here, one at a time. */
   private readonly exclusive = createSerialQueue();
 
-  constructor(
-    private readonly dependencies: GatherRunCoordinatorDependencies = createChromeCoordinatorDependencies(),
-  ) {}
+  constructor(private readonly dependencies: GatherRunCoordinatorDependencies) {}
 
   /** `requestedProfileId` is the profile whose folder the side panel confirmed, if it sent one. */
   async startForTab(
@@ -272,22 +268,48 @@ export class GatherRunCoordinator {
 
   /** Records a blocked file the side panel saved for you; false when its run no longer lists it. */
   async recordHandedBackFile(file: HandedBackFile): Promise<boolean> {
-    return this.exclusive(async () => {
+    const run = await this.exclusive(async () => {
       const queue = recordHandedBackFile(await this.dependencies.loadQueue(), file);
 
       if (!queue) {
-        return false;
+        return null;
       }
 
       await this.dependencies.saveQueue(queue);
 
-      return true;
+      return queue.results.find((result) => result.id === file.runId) ?? null;
+    });
+
+    if (run?.phase === "complete") {
+      this.dependencies.runCompleted(run);
+    }
+
+    return run !== null;
+  }
+
+  /** Adds a line to a finished run's log, unless the queue no longer lists the run. */
+  async logToResult(runId: string, entry: RunLogEntry): Promise<void> {
+    await this.exclusive(async () => {
+      const queue = await this.dependencies.loadQueue();
+
+      if (!queue.results.some((result) => result.id === runId)) {
+        return;
+      }
+
+      await this.dependencies.saveQueue({
+        ...queue,
+        results: queue.results.map((result) =>
+          result.id === runId ? { ...result, log: [...result.log, entry] } : result,
+        ),
+      });
     });
   }
 
   async handleEvent(message: GatherRunEventMessage): Promise<void> {
     const profiles =
       message.event.kind === "permission-required" ? await this.dependencies.loadProfiles() : null;
+
+    const completed: GatherRunState[] = [];
 
     const shouldDispatch = await this.exclusive(async () => {
       let queue = await this.dependencies.loadQueue();
@@ -335,6 +357,10 @@ export class GatherRunCoordinator {
         queue = recordAndRemove(queue, updated);
         await this.dependencies.saveQueue(queue);
 
+        if (updated.phase === "complete") {
+          completed.push(updated);
+        }
+
         return true;
       }
 
@@ -345,6 +371,10 @@ export class GatherRunCoordinator {
 
       return false;
     });
+
+    for (const run of completed) {
+      this.dependencies.runCompleted(run);
+    }
 
     if (shouldDispatch) {
       await this.dispatchNext();
