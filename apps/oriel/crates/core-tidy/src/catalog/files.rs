@@ -54,7 +54,8 @@ impl SqlParams {
 /// Columns derived from a file's bytes, and the value each returns to when the bytes change: the
 /// walk's upsert resets them all whenever size, mtime or ctime moved, a conversion's result
 /// starts from them, and an undone conversion's original returns to them, so nothing stale (a
-/// hash, a probe, a fingerprint) outlives the content it describes.
+/// hash, a probe, a fingerprint) outlives the content it describes. The walk is more lenient with
+/// [`TIDY_MARKS`].
 const DERIVED_COLUMN_RESETS: [(&str, &str); 23] = [
     ("format", "NULL"),
     ("ext_mismatch", "0"),
@@ -85,11 +86,26 @@ const CHANGED: &str = "(files.size != excluded.size
   OR CAST(files.mtime_ms AS INTEGER) != CAST(excluded.mtime_ms AS INTEGER)
   OR CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER))";
 
+/// What Tidy's own changes found out about a file, which reading it again would not tell.
+const TIDY_MARKS: [&str; 3] = ["optimize_not_smaller", "shrink_not_smaller", "reencoded"];
+
+/// When the walk resets [`TIDY_MARKS`]. A sync client tags each file it sees arrive, which moves
+/// only the ctime; the marks outlast that, or a video AV1 could not shrink would be encoded again.
+const REPLACED: &str = "(files.size != excluded.size
+  OR CAST(files.mtime_ms AS INTEGER) != CAST(excluded.mtime_ms AS INTEGER)
+  OR (CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER)
+    AND (files.dev != excluded.dev OR files.ino != excluded.ino)))";
+
 fn upsert_walked_sql() -> String {
     let resets: Vec<String> = DERIVED_COLUMN_RESETS
         .iter()
         .map(|(column, reset)| {
-            format!("{column} = CASE WHEN {CHANGED} THEN {reset} ELSE files.{column} END")
+            let when = if TIDY_MARKS.contains(column) {
+                REPLACED
+            } else {
+                CHANGED
+            };
+            format!("{column} = CASE WHEN {when} THEN {reset} ELSE files.{column} END")
         })
         .collect();
     format!(

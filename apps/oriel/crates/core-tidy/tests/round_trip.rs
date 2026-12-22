@@ -1804,6 +1804,109 @@ fn tidy_up_with_av1_encodes_a_mov_once_straight_to_av1_mp4() {
     bench.undo_and_check(&tidied.undoable(), "Tidy up with AV1");
 }
 
+/// Changes the attributes of a folder's videos, and so their ctimes, as each phase starts and as
+/// each result is checked: what a sync client does to files it sees arrive, before a step takes
+/// one or halfway through it.
+struct Tagging {
+    token: CancelToken,
+    folder: PathBuf,
+}
+
+impl Tagging {
+    fn tag(&self) {
+        // Past the millisecond a file was last written in, or its ctime would read the same.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        for entry in fs::read_dir(&self.folder).unwrap() {
+            let path = entry.unwrap().path();
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+    }
+}
+
+impl Progress for Tagging {
+    fn phase(&self, _label: &str, _total: u64) {
+        self.tag();
+    }
+
+    fn done(&self, _done: u64) {}
+
+    fn stage(&self, stage: Option<(&str, Option<f32>)>) {
+        if stage.is_some_and(|(label, _)| label == "Checking the result") {
+            self.tag();
+        }
+    }
+
+    fn cancel_token(&self) -> Option<&CancelToken> {
+        Some(&self.token)
+    }
+}
+
+/// In a folder a sync client watches, one Tidy up takes the silent soundtrack out of a video and
+/// encodes it to AV1: the tags the client puts on the file it has just written, and on the one
+/// being encoded, do not leave it for a second Tidy up. A video AV1 cannot shrink is not offered
+/// again for its tag either.
+#[test]
+fn tidy_up_finishes_a_video_a_sync_client_tags_on_the_way() {
+    let (Some(media), Some(_), Some(ffmpeg)) = (
+        support::media(),
+        oriel_test_archive::media_tools(),
+        oriel_test_archive::ffmpeg(),
+    ) else {
+        return;
+    };
+    let scratch = Scratch::new("tidy-up-tagged");
+    let archive = scratch.0.join("shrink-archive");
+    assert!(oriel_test_archive::build_shrink_archive(&archive));
+    let clips = archive.join("clips");
+    let muted = std::process::Command::new(ffmpeg)
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(clips.join("busy.mp4"))
+        .args(["-c:v", "copy", "-af", "volume=0", "-c:a", "aac"])
+        .arg(clips.join("silent.mp4"))
+        .status()
+        .unwrap();
+    assert!(muted.success());
+    fs::rename(clips.join("silent.mp4"), clips.join("busy.mp4")).unwrap();
+    let bench = Bench::over(scratch, archive, media, true);
+    let tidied = bench
+        .engine
+        .tidy_up(
+            bench.root.id,
+            TidyUpChoices {
+                categories: CONVERT.to_vec(),
+                clean_up: false,
+                silent: true,
+                av1: true,
+            },
+        )
+        .run(&Tagging {
+            token: CancelToken::new(),
+            folder: bench.archive.join("clips"),
+        })
+        .unwrap();
+    assert!(tidied.notes.is_empty(), "{:?}", tidied.notes);
+    let kinds: Vec<PlanKind> = tidied.plans.iter().map(|plan| plan.kind).collect();
+    assert_eq!(kinds, [PlanKind::StripAudio, PlanKind::ShrinkVideos]);
+    let steps = bench.steps(tidied.plans[1].id);
+    let status = |name: &str| steps.iter().find(|step| step.from == name).unwrap().status;
+    assert_eq!(status("clips/busy.mp4"), StepStatus::Done, "{steps:?}");
+    assert_eq!(status("clips/tiny.mp4"), StepStatus::Skipped, "{steps:?}");
+    let probe = bench.probe("clips/busy.mp4");
+    assert_eq!(probe.video_codec.as_deref(), Some("av1"));
+    assert_eq!(probe.audio_streams, 0);
+    bench.follow_up(&tidied.follow_up);
+    bench
+        .engine
+        .scan(bench.root.id)
+        .run(&bench.quiet())
+        .unwrap();
+    let overview = block_on(bench.engine.overview(bench.root.id)).unwrap();
+    assert_eq!(overview.shrink.files, 0, "nothing is left for another run");
+
+    bench.undo_and_check(&tidied.undoable(), "Tidy up of a tagged video");
+}
+
 /// With AV1 on, an animation becomes MP4 after the AV1 step, so AV1 does not encode the MP4 that
 /// Tidy up has just made: the GIF is held once, and nothing in between.
 #[test]

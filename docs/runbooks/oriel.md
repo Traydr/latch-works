@@ -193,7 +193,10 @@ rescanning and never authoritative. Every change applies at once and ends with a
 **Undo**, duplicate decisions included; ⌘Z undoes the last change and History lists them all.
 Nothing asks first except forgetting a folder. Before each step Tidy re-reads the file and skips
 it if its size, mtime or ctime moved since the scan ("changed since the scan": rescan and apply
-again). Undo reverses a change's finished steps, newest first.
+again). A ctime that moved alone is what a sync client leaves when it tags a new file (Tresorit
+writes `tresorit.fileId` a few seconds after the file appears): the file is taken if it still
+hashes to the catalog's SHA-256 or, for a conversion of a file with no hash, if it is still the
+same inode. Undo reverses a change's finished steps, newest first.
 
 | Action | What happens on disk | Undo |
 | --- | --- | --- |
