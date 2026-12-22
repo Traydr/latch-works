@@ -5,7 +5,8 @@
 //!
 //! - each file is read again just before it is touched, and one that changed since the scan (its
 //!   size, its mtime, or its ctime unless its bytes still hash the same) is skipped, never acted
-//!   on from stale facts;
+//!   on from stale facts. A conversion, which keeps its original and checks its result, takes a
+//!   file the catalog has no hash of when only its ctime moved and it is still the same inode;
 //! - nothing is deleted: what a step takes out of a root goes to holding, outside the root, and
 //!   a conversion's original goes there only once the new file has been checked and is in place;
 //! - each step settles on its own, so one failure never stops the rest, and a stopped run leaves
@@ -240,14 +241,20 @@ fn locate(roots: &[Root], abs_path: &Path) -> Option<(RootId, String)> {
     ))
 }
 
-/// Whether `path` still has the size and dates it had when `before` and its change time were read.
-/// On Windows the change time is only read from the path, so it cannot come from `before` now.
-fn same_file_state(path: &Path, before: &fs::Metadata, change_time_before: i64) -> bool {
+/// Whether `path` is still the file it was when `before` and its inode were read, with the size
+/// and mtime it had. Its ctime may have moved: a sync client tags a file it sees arrive seconds
+/// later, which can be while the file is being encoded.
+fn same_file_state(path: &Path, before: &fs::Metadata, inode_before: (u64, u64)) -> bool {
     fs::metadata(path).is_ok_and(|now| {
         now.size() == before.size()
             && whole_mtime(&now) == whole_mtime(before)
-            && whole_ctime(path, &now) == change_time_before
+            && inode_of(path, &now) == inode_before
     })
+}
+
+fn inode_of(path: &Path, metadata: &fs::Metadata) -> (u64, u64) {
+    let identity = identity(path, metadata);
+    (identity.dev, identity.ino)
 }
 
 fn whole_mtime(metadata: &fs::Metadata) -> i64 {
@@ -263,8 +270,7 @@ fn whole_ctime(path: &Path, metadata: &fs::Metadata) -> i64 {
 
 /// Re-reads the source just before touching it. A file that changed since the scan (size, mtime
 /// or ctime) or vanished is skipped. When only the ctime moved, as when a sync client tags a file
-/// it sees arrive, the bytes decide: a file that still hashes to the catalog's SHA-256 is the
-/// file the plan was drafted for.
+/// it sees arrive, [`is_planned_file`] decides.
 fn check_source(deps: &ExecutorDeps<'_>, step: &StepRecord) -> anyhow::Result<fs::Metadata> {
     let source = step.source_path();
     let Ok(current) = fs::symlink_metadata(&source) else {
@@ -277,7 +283,7 @@ fn check_source(deps: &ExecutorDeps<'_>, step: &StepRecord) -> anyhow::Result<fs
         return Err(StepSkip::stale(CHANGED_SINCE_SCAN));
     }
     if whole_ctime(&source, &current) != step.expected_ctime_ms.trunc() as i64
-        && !holds_catalogued_bytes(deps, step, &current)?
+        && !is_planned_file(deps, step, &current)?
     {
         return Err(StepSkip::stale(CHANGED_SINCE_SCAN));
     }
@@ -308,14 +314,34 @@ fn check_keepers(deps: &ExecutorDeps<'_>, keepers: &[Keeper]) -> anyhow::Result<
     Ok(())
 }
 
-/// Whether the file still hashes to the SHA-256 the catalog has for it; false without one.
-fn holds_catalogued_bytes(
+/// Whether a file whose size and mtime stand, but whose ctime moved, is the one the plan was
+/// drafted for: it still hashes to the SHA-256 the catalog has for it. Most files have none, as
+/// only possible copies are hashed. A conversion then goes by the inode: writing to a file moves
+/// its mtime and replacing it changes its inode, so what moved was its attributes. Its original
+/// goes to holding and its result is checked, so nothing is lost if that is ever wrong. Any other
+/// step needs the hash.
+fn is_planned_file(
     deps: &ExecutorDeps<'_>,
     step: &StepRecord,
     current: &fs::Metadata,
 ) -> anyhow::Result<bool> {
-    let catalogued = catalogued_record(deps, step)?.and_then(|record| record.sha256);
-    hashes_to(deps, &step.source_path(), current, catalogued.as_deref())
+    let Some(record) = catalogued_record(deps, step)? else {
+        return Ok(false);
+    };
+    let source = step.source_path();
+    if record.sha256.is_some() {
+        return hashes_to(deps, &source, current, record.sha256.as_deref());
+    }
+    let (dev, ino) = inode_of(&source, current);
+    // Windows reads 0 for a file it could not open.
+    Ok(converts(&step.spec) && ino != 0 && record.inode() == format!("{dev}:{ino}"))
+}
+
+fn converts(spec: &StepSpec) -> bool {
+    matches!(
+        spec,
+        StepSpec::ConvertAvif | StepSpec::ConvertAnimation { .. } | StepSpec::ConvertVideo { .. }
+    )
 }
 
 /// Whether a file's bytes hash to `sha256`; false without one, or unread.
@@ -709,7 +735,7 @@ fn convert(
         return Ok(StepOutcome::Failed("The step has no target.".into()));
     };
     let source = step.source_path();
-    let source_change_time = whole_ctime(&source, context.source);
+    let source_inode = inode_of(&source, context.source);
     let same_path = std::path::absolute(&target)? == std::path::absolute(&source)?;
     if !same_path && path_exists(&target) {
         return Ok(StepOutcome::Skipped(format!(
@@ -770,7 +796,7 @@ fn convert(
     };
     // A source another program changed meanwhile: the result is not of the bytes that were read, so
     // it neither replaces them nor is offered to their other copies. A scan catches up.
-    if !same_file_state(&source, context.source, source_change_time) {
+    if !same_file_state(&source, context.source, source_inode) {
         return Err(StepSkip::stale(CHANGED_SINCE_SCAN));
     }
     let written = fs::metadata(&temp.0)?.size();
@@ -966,14 +992,7 @@ fn execute_step(
         return remove_folder(deps, step, batch);
     }
     let source = check_source(deps, step)?;
-    if cfg!(windows)
-        && matches!(
-            step.spec,
-            StepSpec::ConvertAvif
-                | StepSpec::ConvertAnimation { .. }
-                | StepSpec::ConvertVideo { .. }
-        )
-    {
+    if cfg!(windows) && converts(&step.spec) {
         // A file another program holds without sharing still answers `check_source`, which
         // reads only attributes; libvips and ffmpeg would then call it an unknown format. One
         // open here gives Windows' sharing violation, which `is_file_in_use` reads. Any other

@@ -22,7 +22,7 @@ Tidy does not delete. Every file a change removes or replaces moves to **Holding
 | Restore (Holding) | The held file moves back to its original path | — |
 | Empty to Trash (Holding) | Everything held for this folder goes to the system Trash | Only from the Trash |
 
-Before each step Tidy re-reads the file and skips it if its size or dates moved since the scan. The toast reports it as **changed since the scan**: rescan and apply again. Identical copies changed the same way share one encode, and each copy has its own Undo.
+Before each step Tidy re-reads the file and skips it if it changed since the scan. The toast reports it as **changed since the scan**: rescan and apply again. Identical copies changed the same way share one encode, and each copy has its own Undo.
 
 A converted file keeps the original's modification date but not its creation date or Finder tags. A change cut short by a crash or a forced quit is marked **Stopped** on the next launch and its temporary files are deleted; the steps that finished stay finished and can be undone.
 
