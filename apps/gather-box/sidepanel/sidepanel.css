@@ -80,7 +80,7 @@
 
 .fact-label {
   flex-shrink: 0;
-  width: 48px;
+  width: 56px;
   color: var(--muted-foreground);
 }
 
@@ -89,12 +89,19 @@
 }
 
 .facts > .hint {
-  padding-left: 56px;
+  padding-left: 64px;
+}
+
+.facts > .problem {
+  color: var(--destructive);
+}
+
+.fact-value {
+  flex: 1;
+  min-width: 0;
 }
 
 .save-path {
-  flex: 1;
-  min-width: 0;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
 }

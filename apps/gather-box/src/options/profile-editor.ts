@@ -22,7 +22,8 @@ interface ProfileEditorElements {
 }
 
 /**
- * Profile edits write straight to storage. The background forgets a deleted profile's folders, whichever page or device deleted it.
+ * Profile edits write straight to storage. The background forgets a deleted profile's folders,
+ * whichever page or device deleted it.
  */
 export async function initProfileEditor(document: Document): Promise<void> {
   const elements: ProfileEditorElements = {

@@ -44,11 +44,14 @@ async function init(): Promise<void> {
 
   elements.form.addEventListener("submit", (event) => event.preventDefault());
 
+  let { downloadConcurrency } = settings;
+
   // Every change saves itself, so only a failure has something to say.
   elements.form.addEventListener("change", () => {
+    downloadConcurrency = settleConcurrency(elements.downloadConcurrency, downloadConcurrency);
     elements.perSiteCredentials.hidden = elements.credentialsMode.value !== "perSite";
 
-    handleSave(elements).then(
+    handleSave(elements, downloadConcurrency).then(
       () => {
         elements.saveStatus.textContent = "";
       },
@@ -130,11 +133,25 @@ function applySettingsToForm(elements: SettingsFormElements, settings: GatherBox
   elements.useGlobalFolder.checked = settings.useGlobalFolder;
 }
 
-async function handleSave(elements: SettingsFormElements): Promise<void> {
+/** The number to save, also put in the field: in range, or the last one if the field was cleared. */
+function settleConcurrency(field: HTMLInputElement, last: number): number {
+  const typed = field.valueAsNumber;
+
+  const settled = Number.isNaN(typed)
+    ? last
+    : Math.min(DOWNLOAD_CONCURRENCY.max, Math.max(DOWNLOAD_CONCURRENCY.min, Math.round(typed)));
+
+  field.value = String(settled);
+
+  return settled;
+}
+
+async function handleSave(
+  elements: SettingsFormElements,
+  downloadConcurrency: number,
+): Promise<void> {
   const settings: GatherBoxSettings = {
-    // Cleared while typing: keep what was set rather than saving the lowest value.
-    downloadConcurrency:
-      elements.downloadConcurrency.valueAsNumber || DEFAULT_SETTINGS.downloadConcurrency,
+    downloadConcurrency,
     mediaCompatibilityMode: elements.mediaCompatibilityMode.checked,
     verboseLogging: elements.verboseLogging.checked,
     pageShortcutsEnabled: elements.pageShortcutsEnabled.checked,

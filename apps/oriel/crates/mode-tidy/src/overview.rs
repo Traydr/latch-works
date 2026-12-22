@@ -1151,7 +1151,13 @@ impl OverviewPage {
                 Some(format!("{bytes_line} · still checking")),
             )
         } else if similar.sets > 0 {
-            (sets_line, Some(bytes_line))
+            (
+                sets_line,
+                Some(match unchecked {
+                    true => format!("{bytes_line} · some files are not checked yet"),
+                    false => bytes_line,
+                }),
+            )
         } else if looking {
             (
                 "Not checked for similar versions yet".into(),

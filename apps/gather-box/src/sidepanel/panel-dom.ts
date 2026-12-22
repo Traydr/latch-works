@@ -31,7 +31,10 @@ const LOG_FOLLOW_SLACK_PX = 8;
 export interface PanelElements {
   profileLine: HTMLElement;
   profileSelect: HTMLSelectElement;
+  manageProfiles: HTMLButtonElement;
   folderLine: HTMLElement;
+  folderName: HTMLElement;
+  saveLine: HTMLElement;
   savePath: HTMLElement;
   folderNote: HTMLElement;
   chooseFolder: HTMLButtonElement;
@@ -59,7 +62,10 @@ export function getPanelElements(document: Document): PanelElements {
   return {
     profileLine: requireElement(document, "profileLine", HTMLElement),
     profileSelect: requireElement(document, "profileSelect", HTMLSelectElement),
+    manageProfiles: requireElement(document, "manageProfiles", HTMLButtonElement),
     folderLine: requireElement(document, "folderLine", HTMLElement),
+    folderName: requireElement(document, "folderName", HTMLElement),
+    saveLine: requireElement(document, "saveLine", HTMLElement),
     savePath: requireElement(document, "savePath", HTMLElement),
     folderNote: requireElement(document, "folderNote", HTMLElement),
     chooseFolder: requireElement(document, "chooseFolder", HTMLButtonElement),
@@ -84,15 +90,19 @@ export function getPanelElements(document: Document): PanelElements {
   };
 }
 
-/** Shows a run's progress; until there is one, the panel has no history to show. */
+/**
+ * Shows a run's progress; until there is one, the panel has no history to show. Screen readers hear
+ * where a run stopped, but not every file on the way.
+ */
 export function setRunStatus(elements: PanelElements, status: PanelStatus): void {
   elements.history.hidden = false;
   elements.runStatus.hidden = false;
   elements.runStatus.dataset.status = status;
+  elements.progressText.ariaLive = status === "complete" || status === "error" ? "polite" : "off";
 }
 
 /**
- * One option per profile, hidden while there is only one, with the active one selected. Options are updated in place while the
+ * One option per profile, with the active one selected. Options are updated in place while the
  * same profiles are listed, so an open or focused dropdown is left alone.
  */
 export function renderProfiles(
@@ -101,7 +111,6 @@ export function renderProfiles(
   disabled: boolean,
 ): void {
   const select = elements.profileSelect;
-  elements.profileLine.hidden = state.profiles.length < 2;
 
   const sameProfiles =
     select.options.length === state.profiles.length &&
@@ -142,8 +151,12 @@ export function setProgress(
 ): void {
   elements.progressBar.max = max || 1;
   elements.progressBar.value = value;
-  elements.progressText.textContent = text;
-  elements.progressText.title = text;
+
+  // Setting the same text again would have it read out again.
+  if (elements.progressText.textContent !== text) {
+    elements.progressText.textContent = text;
+    elements.progressText.title = text;
+  }
 }
 
 export function setQueuedCount(elements: PanelElements, count: number): void {
@@ -251,7 +264,7 @@ function createHandBackRow(item: HandBackItem, index: number): HTMLElement {
 function createHandBackButton(action: HandBackAction, label: string, title: string): HTMLElement {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "tool-btn";
+  button.className = "btn btn-small";
   button.dataset.action = action;
   button.textContent = label;
   button.title = title;
@@ -431,11 +444,14 @@ export interface FolderView {
 }
 
 /**
- * Where a gather from this page saves, written from the chosen folder down, plus a note when the
- * files are renamed on the way. Null hides it: the page has no folder to remember.
+ * The chosen folder, then where in it a gather from this page saves, plus a note when the files are
+ * renamed on the way. Null hides it: the page has no folder to remember.
  */
 export function renderFolder(elements: PanelElements, view: FolderView | null): void {
   elements.folderLine.hidden = view === null;
+  elements.saveLine.hidden = !(view?.folderName && view.behavior);
+  elements.folderNote.classList.toggle("problem", Boolean(view?.problem));
+  elements.folderNote.role = view?.problem ? "alert" : null;
 
   if (!view) {
     elements.folderNote.textContent = "";
@@ -447,13 +463,14 @@ export function renderFolder(elements: PanelElements, view: FolderView | null): 
   elements.chooseFolder.textContent = folderName === null ? "Choose" : "Change";
   elements.clearFolder.hidden = folderName === null;
 
-  if (folderName === null) {
-    elements.savePath.textContent = `None for ${scopeLabel}`;
-  } else {
+  elements.folderName.textContent = folderName ?? `None for ${scopeLabel}`;
+  elements.folderName.title = folderName ?? "";
+
+  if (folderName !== null && behavior) {
     const root = document.createElement("span");
     root.className = "save-root";
     root.textContent = folderName;
-    elements.savePath.replaceChildren(root, behavior?.pathTemplate.replace(/^<root>/, "") ?? "");
+    elements.savePath.replaceChildren(root, behavior.pathTemplate.replace(/^<root>/, ""));
   }
 
   elements.folderNote.textContent = problem ?? (folderName ? (behavior?.fileNote ?? "") : "");

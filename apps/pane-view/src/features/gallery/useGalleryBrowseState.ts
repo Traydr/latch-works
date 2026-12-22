@@ -35,8 +35,8 @@ import type {
 
 export interface GalleryBrowseState extends ResolvedBrowseState {
   /**
-   * The remembered in-folder recursive flag: the settings drawer's "default
-   * recursive browsing". Unlike `recursive`, it is not folded off at the root.
+   * The remembered in-folder recursive flag: the settings drawer's "Include
+   * subfolders by default". Unlike `recursive`, it is not folded off at the root.
    */
   rememberedRecursive: boolean;
   snapshotRequest: LibrarySnapshotRequest;

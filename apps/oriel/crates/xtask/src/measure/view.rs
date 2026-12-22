@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(1_800);
 /// When the warm start's CPU at rest is read, after the first thumbnails.
 const SETTLED: [(u64, &str); 3] = [(30, "idle-30s"), (60, "idle-60s"), (90, "idle-90s")];
 
-/// Turns on "Enable recursive mode by default" in View's settings under `data`, keeping what the
+/// Turns on "Include subfolders by default" in View's settings under `data`, keeping what the
 /// file already holds, so the fixture's subfolders are listed as `rs_run.py`'s runs listed them.
 fn recurse_by_default(data: &Path) -> Result<()> {
     let path = DataRoot::at(data.to_path_buf())?.view_settings();

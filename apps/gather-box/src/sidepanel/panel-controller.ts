@@ -1,4 +1,9 @@
-import { GATHER_QUEUE_STATE_KEY, PROFILES_KEY, SETTINGS_KEY } from "../shared/constants";
+import {
+  GATHER_QUEUE_STATE_KEY,
+  OPTIONS_PAGE_PATH,
+  PROFILES_KEY,
+  SETTINGS_KEY,
+} from "../shared/constants";
 import {
   clearDirectoryHandle,
   ensureDirectoryPermission,
@@ -168,6 +173,9 @@ export class PanelController {
     });
     this.elements.profileSelect.addEventListener("change", () => {
       void this.handleSelectProfile(this.elements.profileSelect.value);
+    });
+    this.elements.manageProfiles.addEventListener("click", () => {
+      void chrome.tabs.create({ url: chrome.runtime.getURL(`${OPTIONS_PAGE_PATH}#profiles`) });
     });
     this.elements.batchRuns.addEventListener("click", (event) => {
       const row = event.target instanceof Element ? event.target.closest("li") : null;
@@ -772,6 +780,8 @@ export class PanelController {
       delete this.elements.downloadButton.dataset.pageStatus;
     }
 
+    // A page with nothing to download has no use for a profile, unless there are some to switch.
+    this.elements.profileLine.hidden = !supported && this.state.profiles.profiles.length < 2;
     renderProfiles(this.elements, this.state.profiles, this.state.running);
     renderFolder(
       this.elements,

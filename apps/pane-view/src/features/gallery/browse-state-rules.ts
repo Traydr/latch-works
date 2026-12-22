@@ -178,8 +178,8 @@ export interface BrowseIntentResult {
 /**
  * What an intent does: URL-owned fields produce a navigation, local fields a
  * persisted patch. Navigating to any folder ends a search; entering a folder
- * from the root applies the remembered flags (the settings drawer's "default
- * recursive browsing"); at the root, where the URL cannot hold the flags, the
+ * from the root applies the remembered flags (the settings drawer's "Include
+ * subfolders by default"); at the root, where the URL cannot hold the flags, the
  * toggles write that remembered default instead.
  */
 export function applyBrowseIntent(

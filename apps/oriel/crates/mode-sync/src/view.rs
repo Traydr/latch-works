@@ -782,12 +782,22 @@ impl SyncMode {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(check.label.clone()),
                                     )
-                                    .children(check.detail.clone().map(|detail| {
-                                        div()
-                                            .text_caption()
-                                            .text_color(theme.muted_foreground)
-                                            .child(detail)
-                                    })),
+                                    // A pass is the green icon; a failure is also said in words.
+                                    .children(
+                                        match (check.ok, &check.detail) {
+                                            (true, detail) => detail.clone(),
+                                            (false, Some(detail)) => {
+                                                Some(format!("Failed · {detail}"))
+                                            }
+                                            (false, None) => Some("Failed".to_owned()),
+                                        }
+                                        .map(|detail| {
+                                            div()
+                                                .text_caption()
+                                                .text_color(theme.muted_foreground)
+                                                .child(detail)
+                                        }),
+                                    ),
                             )
                     })),
             )

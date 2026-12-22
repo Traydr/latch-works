@@ -16,13 +16,18 @@
         <div id="profileLine" class="fact" hidden>
           <label class="fact-label" for="profileSelect">Profile</label>
           <select id="profileSelect" class="select"></select>
+          <button id="manageProfiles" class="btn btn-small" type="button">Manage</button>
         </div>
 
         <div id="folderLine" class="fact" hidden>
           <span class="fact-label">Folder</span>
-          <span id="savePath" class="save-path"></span>
+          <span id="folderName" class="fact-value truncate"></span>
           <button id="clearFolder" class="btn btn-small btn-quiet" type="button">Clear</button>
           <button id="chooseFolder" class="btn btn-small" type="button">Choose</button>
+        </div>
+        <div id="saveLine" class="fact" hidden>
+          <span class="fact-label">Saves to</span>
+          <span id="savePath" class="fact-value save-path"></span>
         </div>
         <p id="folderNote" class="hint"></p>
       </div>
