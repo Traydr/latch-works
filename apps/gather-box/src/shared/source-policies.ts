@@ -1,6 +1,7 @@
 import type { GatherBoxSettings } from "./settings";
 import { getGatherSource, type SiteKey, type SourceSaveBehavior } from "./source-catalog";
 import { HENTAI_FOUNDRY_PICTURES_POLICY } from "./sources/hentaifoundry-pictures";
+import { REDDIT_POLICY } from "./sources/reddit";
 import { X_POLICY } from "./sources/x";
 import type { DownloadablePayload, GatherOutput } from "./types";
 
@@ -15,10 +16,13 @@ export interface GatherSourcePolicy {
    * instead when such a folder already exists, so an artist does not end up with two folders.
    */
   legacyFolderName?(folder: string): string | null;
+  /** The address of what a download from `tabUrl` saved, when that tab showed a part of it. */
+  downloadedPageUrl?(tabUrl: string): string;
 }
 
 const POLICIES: Partial<Record<SiteKey, GatherSourcePolicy>> = {
   x: X_POLICY,
+  reddit: REDDIT_POLICY,
   "hentaifoundry-pictures": HENTAI_FOUNDRY_PICTURES_POLICY,
 };
 

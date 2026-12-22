@@ -46,6 +46,8 @@
     "sidePanel",
     "offscreen"
   ],
+  "optional_permissions": ["tabs"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
   "icons": {
     "16": "assets/icons/icon16.png",
     "32": "assets/icons/icon32.png",

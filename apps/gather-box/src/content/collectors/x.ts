@@ -68,7 +68,7 @@ export async function collect(
     return { ok: false, message: "No downloadable media was found in this X post." };
   }
 
-  return {
+  const payload: CollectorResult = {
     ok: true,
     outputKind: "downloadable-files",
     title: getXPostTitle(document, post) || `@${post.username} post ${post.id}`,
@@ -76,6 +76,8 @@ export async function collect(
     folderSegments: [lowercaseFirstAscii(post.username)],
     images,
   };
+
+  return resolution.failure ? { ...payload, incomplete: resolution.failure } : payload;
 }
 
 async function resolvePostMedia(

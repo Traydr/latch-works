@@ -5,6 +5,7 @@ import {
   isWritingPhase,
   type RunLogEntry,
 } from "../shared/gather-run";
+import type { SentLink } from "../shared/pane-view";
 import type { GatherProfilesState } from "../shared/profiles";
 import { requireElement } from "../shared/require-element";
 import type { SourceSaveBehavior } from "../shared/source-catalog";
@@ -40,6 +41,7 @@ export interface PanelElements {
   chooseFolder: HTMLButtonElement;
   clearFolder: HTMLButtonElement;
   downloadButton: HTMLButtonElement;
+  archiveButton: HTMLButtonElement;
   history: HTMLElement;
   runStatus: HTMLElement;
   cancelButton: HTMLButtonElement;
@@ -71,6 +73,7 @@ export function getPanelElements(document: Document): PanelElements {
     chooseFolder: requireElement(document, "chooseFolder", HTMLButtonElement),
     clearFolder: requireElement(document, "clearFolder", HTMLButtonElement),
     downloadButton: requireElement(document, "downloadBtn", HTMLButtonElement),
+    archiveButton: requireElement(document, "archiveBtn", HTMLButtonElement),
     history: requireElement(document, "history", HTMLElement),
     runStatus: requireElement(document, "runStatus", HTMLElement),
     cancelButton: requireElement(document, "cancelBtn", HTMLButtonElement),
@@ -449,7 +452,7 @@ export interface FolderView {
  */
 export function renderFolder(elements: PanelElements, view: FolderView | null): void {
   elements.folderLine.hidden = view === null;
-  elements.saveLine.hidden = !(view?.folderName && view.behavior);
+  elements.saveLine.hidden = !view?.behavior;
   elements.folderNote.classList.toggle("problem", Boolean(view?.problem));
   elements.folderNote.role = view?.problem ? "alert" : null;
 
@@ -466,12 +469,33 @@ export function renderFolder(elements: PanelElements, view: FolderView | null): 
   elements.folderName.textContent = folderName ?? `None for ${scopeLabel}`;
   elements.folderName.title = folderName ?? "";
 
-  if (folderName !== null && behavior) {
+  if (behavior) {
     const root = document.createElement("span");
     root.className = "save-root";
-    root.textContent = folderName;
+    root.textContent = folderName ?? "<folder>";
     elements.savePath.replaceChildren(root, behavior.pathTemplate.replace(/^<root>/, ""));
   }
 
-  elements.folderNote.textContent = problem ?? (folderName ? (behavior?.fileNote ?? "") : "");
+  elements.folderNote.textContent = problem ?? behavior?.fileNote ?? "";
+}
+
+/** What the panel knows about sending the active page to Pane View. */
+export type ArchiveStatus = "idle" | "sending" | SentLink;
+
+const ARCHIVE_LABELS = {
+  idle: "Archive later",
+  sending: "Sending…",
+  added: "In To archive",
+  waiting: "In To archive",
+  archived: "Archived. Queue again",
+} as const satisfies Record<ArchiveStatus, string>;
+
+export function renderArchive(
+  elements: PanelElements,
+  view: { connected: boolean; canSend: boolean; status: ArchiveStatus },
+): void {
+  const { archiveButton } = elements;
+  archiveButton.hidden = !view.connected;
+  archiveButton.textContent = ARCHIVE_LABELS[view.status];
+  archiveButton.disabled = !view.canSend || (view.status !== "idle" && view.status !== "archived");
 }

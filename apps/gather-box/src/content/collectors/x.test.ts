@@ -64,6 +64,7 @@ describe("X collector", () => {
           originalUrl: "https://pbs.twimg.com/media/PHOTO?format=jpg&name=orig",
         },
       ],
+      incomplete: "Syndication unavailable.",
     });
   });
 });

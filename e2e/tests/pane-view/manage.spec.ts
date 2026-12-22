@@ -43,6 +43,55 @@ test.describe("sync guards", () => {
   });
 });
 
+test.describe("Gather Box tokens", () => {
+  test("a token made in Management reaches To archive only, until it is deleted", async ({
+    page,
+    playwright,
+    baseURL,
+  }) => {
+    const name = `Laptop ${Date.now()}`;
+    const link = `patreon.com/gatherbox${Date.now()}`;
+
+    await page.goto("/manage");
+    await page.getByLabel("Token name").fill(name);
+    await page.getByRole("button", { name: "Create token" }).click();
+    const token = await page.getByLabel(`Token for ${name}`).inputValue();
+
+    // Without the browser's session, as the extension calls.
+    const gatherBox = await playwright.request.newContext({
+      baseURL,
+      extraHTTPHeaders: { Authorization: `Bearer ${token}` },
+      storageState: { cookies: [], origins: [] },
+    });
+
+    const send = () =>
+      gatherBox.post("/api/to-archive", { data: { action: "queue", url: `https://${link}` } });
+
+    expect(await (await send()).json()).toEqual({ kind: "added" });
+
+    const sync = await gatherBox.post("/api/sync/runs", {
+      data: { counts: EMPTY_COUNTS, sourceRoot: "e2e" },
+    });
+
+    expect(sync.status()).toBe(401);
+
+    await page.goto("/to-archive");
+    await expect(page.getByRole("listitem").filter({ hasText: link })).toHaveCount(1);
+
+    await page.goto("/manage");
+    const row = page.getByRole("listitem").filter({ hasText: name });
+
+    await expect(row).toContainText("Last used");
+    await expect(page.getByLabel(`Token for ${name}`)).toHaveCount(0);
+    page.once("dialog", (dialog) => void dialog.accept());
+    await row.getByRole("button", { name: `Delete ${name}` }).click();
+    await expect(row).toHaveCount(0);
+
+    expect((await send()).status()).toBe(401);
+    await gatherBox.dispose();
+  });
+});
+
 test.describe("stats", () => {
   test("the stats page reports the active entry count", async ({ page }) => {
     await page.goto("/stats");

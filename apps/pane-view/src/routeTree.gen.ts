@@ -16,6 +16,7 @@ import { Route as AuthedManageRouteImport } from './routes/_authed/manage'
 import { Route as AuthedStatsRouteImport } from './routes/_authed/stats'
 import { Route as AuthedToArchiveRouteImport } from './routes/_authed/to-archive'
 import { Route as ApiHealthRouteImport } from './routes/api.health'
+import { Route as ApiToArchiveRouteImport } from './routes/api.to-archive'
 import { Route as AuthedGalleryIndexRouteImport } from './routes/_authed/_gallery/index'
 import { Route as ApiAuthLoginRouteImport } from './routes/api.auth.login'
 import { Route as ApiAuthLogoutRouteImport } from './routes/api.auth.logout'
@@ -58,6 +59,11 @@ const AuthedToArchiveRoute = AuthedToArchiveRouteImport.update({
 const ApiHealthRoute = ApiHealthRouteImport.update({
   id: '/api/health',
   path: '/api/health',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiToArchiveRoute = ApiToArchiveRouteImport.update({
+  id: '/api/to-archive',
+  path: '/api/to-archive',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AuthedGalleryIndexRoute = AuthedGalleryIndexRouteImport.update({
@@ -119,6 +125,7 @@ export interface FileRoutesByFullPath {
   '/stats': typeof AuthedStatsRoute
   '/to-archive': typeof AuthedToArchiveRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/to-archive': typeof ApiToArchiveRoute
   '/api/auth/login': typeof ApiAuthLoginRoute
   '/api/auth/logout': typeof ApiAuthLogoutRoute
   '/api/sync/complete-object': typeof ApiSyncCompleteObjectRoute
@@ -136,6 +143,7 @@ export interface FileRoutesByTo {
   '/stats': typeof AuthedStatsRoute
   '/to-archive': typeof AuthedToArchiveRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/to-archive': typeof ApiToArchiveRoute
   '/api/auth/login': typeof ApiAuthLoginRoute
   '/api/auth/logout': typeof ApiAuthLogoutRoute
   '/api/sync/complete-object': typeof ApiSyncCompleteObjectRoute
@@ -155,6 +163,7 @@ export interface FileRoutesById {
   '/_authed/stats': typeof AuthedStatsRoute
   '/_authed/to-archive': typeof AuthedToArchiveRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/to-archive': typeof ApiToArchiveRoute
   '/api/auth/login': typeof ApiAuthLoginRoute
   '/api/auth/logout': typeof ApiAuthLogoutRoute
   '/api/sync/complete-object': typeof ApiSyncCompleteObjectRoute
@@ -175,6 +184,7 @@ export interface FileRouteTypes {
     | '/stats'
     | '/to-archive'
     | '/api/health'
+    | '/api/to-archive'
     | '/api/auth/login'
     | '/api/auth/logout'
     | '/api/sync/complete-object'
@@ -192,6 +202,7 @@ export interface FileRouteTypes {
     | '/stats'
     | '/to-archive'
     | '/api/health'
+    | '/api/to-archive'
     | '/api/auth/login'
     | '/api/auth/logout'
     | '/api/sync/complete-object'
@@ -210,6 +221,7 @@ export interface FileRouteTypes {
     | '/_authed/stats'
     | '/_authed/to-archive'
     | '/api/health'
+    | '/api/to-archive'
     | '/api/auth/login'
     | '/api/auth/logout'
     | '/api/sync/complete-object'
@@ -226,6 +238,7 @@ export interface RootRouteChildren {
   AuthedRoute: typeof AuthedRouteWithChildren
   LoginRoute: typeof LoginRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  ApiToArchiveRoute: typeof ApiToArchiveRoute
   ApiAuthLoginRoute: typeof ApiAuthLoginRoute
   ApiAuthLogoutRoute: typeof ApiAuthLogoutRoute
   ApiSyncCompleteObjectRoute: typeof ApiSyncCompleteObjectRoute
@@ -285,6 +298,13 @@ declare module '@tanstack/react-router' {
       path: '/api/health'
       fullPath: '/api/health'
       preLoaderRoute: typeof ApiHealthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/to-archive': {
+      id: '/api/to-archive'
+      path: '/api/to-archive'
+      fullPath: '/api/to-archive'
+      preLoaderRoute: typeof ApiToArchiveRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_authed/_gallery/': {
@@ -405,6 +425,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthedRoute: AuthedRouteWithChildren,
   LoginRoute: LoginRoute,
   ApiHealthRoute: ApiHealthRoute,
+  ApiToArchiveRoute: ApiToArchiveRoute,
   ApiAuthLoginRoute: ApiAuthLoginRoute,
   ApiAuthLogoutRoute: ApiAuthLogoutRoute,
   ApiSyncCompleteObjectRoute: ApiSyncCompleteObjectRoute,

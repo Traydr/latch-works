@@ -10,6 +10,10 @@ export const PROFILES_KEY = "gather-box-profiles";
 
 export const GATHER_QUEUE_STATE_KEY = "gather-box-run-queue";
 
+export const PANE_VIEW_KEY = "gather-box-pane-view";
+
+export const PANE_VIEW_OUTBOX_KEY = "gather-box-pane-view-outbox";
+
 /** The `commands` keys declared in `manifest.base.json`; the build checks the two agree. */
 export const COMMANDS = {
   toggle: "toggle-gather-box",

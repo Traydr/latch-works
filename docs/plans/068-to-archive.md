@@ -10,6 +10,10 @@
 > to the library folder, notes or history on a link, a creator ledger, a board, a phone layout, or
 > any connection between Gather Box and Pane View. Do not re-ask any of those.
 >
+> **Update (2026-12-22)**: the owner has since asked for that connection. Gather Box sends pages to
+> the list and marks its downloads archived through `/api/to-archive`, with tokens created in
+> Management. See "Pane View" in `apps/gather-box/README.md`.
+>
 > **Drift check (run first)**: `git diff --stat ff01ebac..HEAD -- apps/pane-view/src/server/db
 > apps/pane-view/src/features/gallery/ArchiveSidebar.tsx apps/pane-view/src/routes/_authed
 > apps/gather-box/src/shared/source-catalog.ts`. If Gather Box gained a source, add its hosts to

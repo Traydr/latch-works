@@ -1,6 +1,7 @@
 import {
   GATHER_QUEUE_STATE_KEY,
   OPTIONS_PAGE_PATH,
+  PANE_VIEW_KEY,
   PROFILES_KEY,
   SETTINGS_KEY,
 } from "../shared/constants";
@@ -32,6 +33,12 @@ import {
   isTerminalGatherRunPhase,
 } from "../shared/gather-run";
 import {
+  ARCHIVED_LOG_MESSAGE,
+  loadPaneViewConnection,
+  type PaneViewConnection,
+  sendLink,
+} from "../shared/pane-view";
+import {
   DEFAULT_PROFILES,
   type GatherProfilesState,
   getDistinguishingProfileName,
@@ -57,6 +64,7 @@ import {
 import { describeSaveBehavior } from "../shared/source-policies";
 import { getExtension, saveHandedBackFile } from "./hand-back";
 import {
+  type ArchiveStatus,
   addLog,
   flashDownloadComplete,
   getPanelElements,
@@ -64,6 +72,7 @@ import {
   type LogTone,
   type PanelElements,
   type PanelStatus,
+  renderArchive,
   renderBatch,
   renderFolder,
   renderHandBack,
@@ -107,6 +116,9 @@ interface PanelState {
   profiles: GatherProfilesState;
   /** What went wrong with the remembered folder, if anything. */
   folderProblem: string | null;
+  paneView: PaneViewConnection | null;
+  /** The page last sent to Pane View from here, and what became of it. */
+  archive: { url: string | null; status: ArchiveStatus };
 }
 
 interface DirectoryPickerWindow extends Window {
@@ -133,6 +145,8 @@ export class PanelController {
     settings: { ...DEFAULT_SETTINGS },
     profiles: DEFAULT_PROFILES,
     folderProblem: null,
+    paneView: null,
+    archive: { url: null, status: "idle" },
   };
 
   private elements!: PanelElements;
@@ -141,6 +155,8 @@ export class PanelController {
   private queue: GatherQueueState = EMPTY_GATHER_QUEUE;
   /** The finished run whose log is shown; null follows the run in progress. */
   private viewedRunId: string | null = null;
+  /** Downloads that marked their page archived before it was queued again from here. */
+  private readonly requeuedRunIds = new Set<string>();
   private handBackItems: HandBackItem[] = [];
   /** The blocked file whose file picker is open. */
   private handBackTarget: HandBackItem | null = null;
@@ -161,6 +177,9 @@ export class PanelController {
     });
     this.elements.downloadButton.addEventListener("click", () => {
       void this.handleDownload();
+    });
+    this.elements.archiveButton.addEventListener("click", () => {
+      void this.handleArchive();
     });
     this.elements.cancelButton.addEventListener("click", () => {
       void this.handleCancel();
@@ -247,6 +266,10 @@ export class PanelController {
           GatherQueueStateSchema.parse(changes[GATHER_QUEUE_STATE_KEY].newValue),
         );
       }
+
+      if (areaName === "local" && changes[PANE_VIEW_KEY]) {
+        void this.refreshPaneView();
+      }
     });
 
     chrome.tabs.onActivated.addListener(() => {
@@ -261,6 +284,7 @@ export class PanelController {
 
     this.state.settings = await loadSettings();
     this.state.profiles = await loadProfiles();
+    this.state.paneView = await loadPaneViewConnection();
 
     await this.detectActiveTab();
     await this.restoreSavedDirectoryHandle();
@@ -274,6 +298,13 @@ export class PanelController {
     this.syncPanelActions();
   }
 
+  private async refreshPaneView(): Promise<void> {
+    this.state.paneView = await loadPaneViewConnection();
+    this.state.archive = { url: null, status: "idle" };
+    // Connecting can grant tab addresses, so a page that had none may have one now.
+    await this.detectActiveTab();
+  }
+
   private async refreshProfiles(): Promise<void> {
     await this.applyProfiles(await loadProfiles());
   }
@@ -285,6 +316,10 @@ export class PanelController {
 
       this.state.siteKey =
         tab?.id !== undefined && tab.url ? (matchGatherSource(tab.url)?.source.key ?? null) : null;
+
+      if (tab?.url !== this.state.archive.url && this.state.archive.status !== "sending") {
+        this.state.archive = { url: null, status: "idle" };
+      }
 
       await this.restoreSavedDirectoryHandle();
       this.syncPanelActions();
@@ -456,6 +491,61 @@ export class PanelController {
       this.state.running = false;
       this.syncPanelActions();
     }
+  }
+
+  /** Sends the active page to To archive, or back to it when Pane View already has it archived. */
+  private async handleArchive(): Promise<void> {
+    const url = this.state.activeTab?.url;
+    const { paneView } = this.state;
+    const before = this.getArchiveStatus();
+
+    if (!paneView || !url || before === "sending") {
+      return;
+    }
+
+    const again = before === "archived";
+    this.state.archive = { url, status: "sending" };
+    this.syncPanelActions();
+
+    try {
+      const downloaded = this.getArchivedRunId(url);
+      const status = await sendLink(paneView, url, again ? "requeue" : "queue");
+      this.state.archive = { url, status };
+
+      if (downloaded) {
+        this.requeuedRunIds.add(downloaded);
+      }
+    } catch (error) {
+      this.state.archive = { url: null, status: "idle" };
+      this.appendLog(`Not sent to Pane View: ${toError(error).message}`, "error");
+    }
+
+    // The answer is about the page it was asked for, which may no longer be the one shown.
+    if (this.state.activeTab?.url !== url) {
+      this.state.archive = { url: null, status: "idle" };
+    }
+
+    this.syncPanelActions();
+  }
+
+  /** The active page's, counting one this panel never sent but a download marked archived. */
+  private getArchiveStatus(): ArchiveStatus {
+    const { activeTab, archive } = this.state;
+
+    if (archive.status === "sending") {
+      return archive.status;
+    }
+
+    const downloaded = this.getArchivedRunId(activeTab?.url);
+
+    return downloaded && !this.requeuedRunIds.has(downloaded) ? "archived" : archive.status;
+  }
+
+  /** The page's latest download, if it marked the page archived. */
+  private getArchivedRunId(url: string | undefined): string | null {
+    const run = this.queue.results.findLast((result) => result.tabUrl === url);
+
+    return run?.log.some((entry) => entry.message === ARCHIVED_LOG_MESSAGE) ? run.id : null;
   }
 
   private async handleCancel(): Promise<void> {
@@ -794,6 +884,11 @@ export class PanelController {
           }
         : null,
     );
+    renderArchive(this.elements, {
+      connected: this.state.paneView !== null,
+      canSend: /^https?:/.test(this.state.activeTab?.url ?? ""),
+      status: this.getArchiveStatus(),
+    });
   }
 
   private applyGatherRun(run: GatherRunState): void {

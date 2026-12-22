@@ -4,8 +4,11 @@ import {
   cancelAllRunningSyncRuns,
   cancelCleanupJob,
   cancelSyncRun,
+  createGatherBoxToken,
   deleteFolders,
+  deleteGatherBoxToken,
   getCleanupJobStatus,
+  getGatherBoxTokens,
   getManagementOverview,
   getSyncRunHistory,
   purgeDeletedShutterSources,
@@ -16,6 +19,7 @@ import {
 const managementKeys = {
   all: ["management"] as const,
   cleanupJob: (jobId: string) => [...managementKeys.all, "cleanup-job", jobId] as const,
+  gatherBoxTokens: () => [...managementKeys.all, "gather-box-tokens"] as const,
   overview: () => [...managementKeys.all, "overview"] as const,
   syncHistory: () => [...managementKeys.all, "sync-history"] as const,
 };
@@ -156,6 +160,35 @@ export function usePurgeDeletedShutterSourcesMutation() {
 
   return useMutation({
     mutationFn: () => purgeDeletedShutterSources(),
+    onSuccess: () => {
+      void invalidate();
+    },
+  });
+}
+
+export function useGatherBoxTokensQuery() {
+  return useQuery({
+    queryKey: managementKeys.gatherBoxTokens(),
+    queryFn: () => getGatherBoxTokens(),
+  });
+}
+
+export function useCreateGatherBoxTokenMutation() {
+  const invalidate = useInvalidateManagement();
+
+  return useMutation({
+    mutationFn: (name: string) => createGatherBoxToken({ data: { name } }),
+    onSuccess: () => {
+      void invalidate();
+    },
+  });
+}
+
+export function useDeleteGatherBoxTokenMutation() {
+  const invalidate = useInvalidateManagement();
+
+  return useMutation({
+    mutationFn: (id: string) => deleteGatherBoxToken({ data: { id } }),
     onSuccess: () => {
       void invalidate();
     },

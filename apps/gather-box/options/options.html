@@ -10,6 +10,32 @@
     <main class="page">
       <h1>Settings</h1>
 
+      <section class="group" aria-labelledby="paneViewTitle">
+        <h2 id="paneViewTitle">Pane View</h2>
+        <form id="paneViewForm" class="surface rows">
+          <p class="row hint">
+            Adds an Archive later button, and marks every page you download as archived.
+          </p>
+          <label class="row">
+            <span>Address</span>
+            <input id="paneViewUrl" class="input" type="text" inputmode="url" autocomplete="off"
+              spellcheck="false" placeholder="https://" required>
+          </label>
+          <label class="row">
+            <span>
+              Token
+              <span class="hint">Create one in Pane View, under Management.</span>
+            </span>
+            <input id="paneViewToken" class="input" type="password" autocomplete="off" required>
+          </label>
+          <div class="row">
+            <span id="paneViewStatus" class="status" role="status" aria-live="polite"></span>
+            <button id="paneViewDisconnect" class="btn btn-small" type="button" hidden>Disconnect</button>
+            <button id="paneViewConnect" class="btn btn-small btn-primary" type="submit">Connect</button>
+          </div>
+        </form>
+      </section>
+
       <section id="profiles" class="group" aria-labelledby="profilesTitle">
         <h2 id="profilesTitle">Profiles</h2>
         <div class="surface rows">
