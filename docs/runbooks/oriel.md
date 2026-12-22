@@ -259,7 +259,7 @@ After every scan and change, background analysis fingerprints every still (a 64-
 hash) and every video and animation (frames at 10, 30, 50, 70 and 90% of its length), and
 measures each soundtrack's loudness: one whose loudest moment stays below −60 dBFS is silent.
 It waits behind anything the owner asks for; Settings › Background analysis turns it off, after
-which Overview offers **Check now**. Similar matches need the same aspect ratio (within 3%).
+which the Tidy page offers **Check now**. Similar matches need the same aspect ratio (within 3%).
 
 Tidy never talks to Pane View. To bring the web library in line afterwards, `lockstep plan`
 (converted files show as new paths, their originals as missing), `lockstep push`, then

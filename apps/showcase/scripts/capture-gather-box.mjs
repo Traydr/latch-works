@@ -31,18 +31,19 @@ const extensionDir = join(root, "../gather-box/dist");
 
 const outputDir = join(root, "public", "screenshots", "gather-box");
 
+/** `PANE_VIEW_KEY` in apps/gather-box/src/shared/constants.ts. */
+const paneViewKey = "gather-box-pane-view";
+
 const shots = [
   {
     outFile: "sidepanel.png",
     // The AO3 home page sits on a permitted host but is not a collectable page, so the panel
-    // renders its real "This isn't a supported page" idle state.
+    // renders its real "Not a supported page" state.
     contentUrl: mockHomeUrl,
     tabPattern: "https://archiveofourown.org/",
-    readyInPanel: () => {
-      const banner = document.getElementById("unsupportedBanner-mini");
-
-      return banner !== null && !banner.hidden && (banner.textContent ?? "").length > 0;
-    },
+    readyInPanel: () =>
+      document.getElementById("downloadBtn")?.textContent === "Not a supported page" &&
+      document.getElementById("archiveBtn")?.hidden === false,
   },
   {
     outFile: "sidepanel-active.png",
@@ -53,14 +54,14 @@ const shots = [
     seedFolderHandle: true,
     inBrowserOutFile: "sidepanel-in-browser.png",
     readyInPanel: () => {
-      const banner = document.getElementById("unsupportedBanner-mini");
-      const saveBlock = document.getElementById("saveBlock-mini");
-      const savePath = document.getElementById("savePath-mini");
+      const downloadButton = document.getElementById("downloadBtn");
+      const savePath = document.getElementById("savePath");
 
       return (
-        banner?.hidden === true &&
-        saveBlock?.hidden === false &&
-        (savePath?.textContent ?? "").length > 0
+        downloadButton?.disabled === false &&
+        document.getElementById("archiveBtn")?.hidden === false &&
+        document.getElementById("saveLine")?.hidden === false &&
+        (savePath?.textContent ?? "").startsWith("media/")
       );
     },
   },
@@ -97,6 +98,20 @@ async function seedDirectoryHandle(browser, panelUrl) {
   });
   await helper.close();
   console.log("Seeded a real OPFS directory handle for the folder restore path.");
+}
+
+/**
+ * Stores a Pane View connection where the settings page keeps it, so the panel offers Archive
+ * later. The capture never clicks it, so the address and token are never used.
+ */
+async function connectPaneView(browser, panelUrl) {
+  const helper = await browser.newPage();
+  await helper.goto(panelUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await helper.evaluate(async (key) => {
+    const connection = { url: "http://localhost:3000", token: "showcase" };
+    await chrome.storage.local.set({ [key]: connection });
+  }, paneViewKey);
+  await helper.close();
 }
 
 function sleep(ms) {
@@ -434,6 +449,8 @@ async function main() {
 
     browser = launched.browser;
     const panelUrl = `chrome-extension://${launched.extensionId}/sidepanel/sidepanel.html`;
+
+    await connectPaneView(browser, panelUrl);
 
     for (const shot of shots) {
       await captureShot(browser, panelUrl, shot);

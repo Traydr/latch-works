@@ -100,7 +100,7 @@ const products: Product[] = [
     repoPath: "apps/gather-box",
     heroScreenshot: {
       src: "/screenshots/gather-box/sidepanel-active.png",
-      alt: "Gather Box side panel on a supported page, with the profile picker, the chosen folder, and the save destination",
+      alt: "Gather Box side panel on a supported page, with Download and Archive later buttons, the profile, the chosen folder, and the save destination",
       caption: "Side panel with page detection, profile and folder selection, and save destination",
     },
     homeScreenshot: {
@@ -111,8 +111,8 @@ const products: Product[] = [
     gallery: [
       {
         src: "/screenshots/gather-box/sidepanel.png",
-        alt: "Gather Box side panel prompting to open a supported page and choose a writable folder",
-        caption: "The side panel flags unsupported pages and lists supported sites",
+        alt: "Gather Box side panel on a page it can't download, with Archive later still available",
+        caption: "A page Gather Box can't download can still go to Pane View's To archive list",
       },
     ],
     features: [
@@ -185,7 +185,7 @@ const products: Product[] = [
         src: "/screenshots/oriel/sync-push.png",
         alt: "Oriel in Sync mode after a push: every row ticked, with a run panel reading Push complete, 24 of 24 pushed, and a throughput chart",
         caption:
-          "A finished push: the run panel reports bytes, throughput, pushed and failed counts",
+          "A finished push: the run panel reports bytes, throughput, and how many files were pushed",
       },
     ],
     modes: [
@@ -213,7 +213,7 @@ const products: Product[] = [
         kicker: "Organize",
         tagline: "Find what to fix. Hold it, don't delete it.",
         description:
-          "Add a folder and Tidy scans it: identical copies and similar versions, files to convert to AVIF and MP4, junk, empty folders, wrong extensions, silent soundtracks, and videos AV1 would shrink. Tidy up runs the safe changes at once. Duplicates and Shrink wait for your eye.",
+          "Add a folder and Tidy scans it: identical copies and similar versions, files to convert to AVIF and MP4, junk, empty folders, wrong extensions, silent soundtracks, and videos AV1 would shrink. Tidy up makes the changes you leave switched on at once, with AV1 if you choose it. Duplicates wait for your eye.",
         points: [
           "Everything goes to Holding first and has an Undo; History lists every change",
           "Duplicates: Strict, Balanced, or Loose matching, with the reason each keeper wins",
@@ -222,9 +222,8 @@ const products: Product[] = [
         ],
         screenshot: {
           src: "/screenshots/oriel/tidy-overview.png",
-          alt: "Oriel in Tidy mode on its Overview page: a card saying tidying up saves about 690 KB with a Tidy up button, a Convert to AVIF and MP4 row, and a sidebar listing Duplicates, Convert, Clean up, Shrink, Library, History and Holding",
-          caption:
-            "Tidy's Overview: what tidying up saves, with Duplicates, Convert, Clean up, Shrink, Library, History, and Holding",
+          alt: "Oriel in Tidy mode: a card saying tidying up saves about 689 KB with a Tidy up 24 button and a Pictures become AVIF row, and a sidebar listing Tidy, Duplicates, Library, History and Holding",
+          caption: "The Tidy page: what tidying up saves, with a switch for each kind of change",
         },
       },
       {
@@ -266,9 +265,9 @@ const products: Product[] = [
         icon: "copy",
       },
       {
-        title: "Convert, clean up, shrink",
+        title: "One Tidy up",
         description:
-          "AVIF for stills, MP4 for animations and video, AV1 to shrink. Clean up moves junk to Holding, removes empty folders, and fixes wrong extensions.",
+          "AVIF for stills, MP4 for animations and video, and AV1 if you choose it. The same run moves junk to Holding, removes empty folders, and fixes wrong extensions.",
         icon: "wand",
       },
       {

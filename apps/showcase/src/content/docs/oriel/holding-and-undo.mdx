@@ -16,9 +16,9 @@ Tidy does not delete. Every file a change removes or replaces moves to **Holding
 | Action | What happens on disk | Undo |
 | --- | --- | --- |
 | Move to holding, resolving duplicates | The file moves into the folder's holding area, keeping its path inside it | Moved back, unless something now sits at the original path |
-| Clean up | Junk goes to Holding, empty folders are removed, wrong extensions are renamed | Each step is reversed |
+| Clean up junk, empty folders, and extensions | Junk goes to Holding, empty folders are removed, wrong extensions are renamed | Each step is reversed |
 | Move to…, Rename, Fix extension | Renamed in place, or moved to the chosen folder (copied then deleted across volumes, keeping the modification date) | Moved back |
-| Convert, Shrink, remove a silent track | The result is written beside the original, checked, given the original's modification date, and renamed into place; the original goes to Holding | The result goes to Holding and the original comes back |
+| Convert, re-encode, remove a silent track | The result is written beside the original, checked, given the original's modification date, and renamed into place; the original goes to Holding | The result goes to Holding and the original comes back |
 | Restore (Holding) | The held file moves back to its original path | — |
 | Empty to Trash (Holding) | Everything held for this folder goes to the system Trash | Only from the Trash |
 
@@ -32,7 +32,7 @@ Holding is outside every folder you tidy: `~/.latch-works/oriel/tidy/holding/` f
 
 ## The Holding page
 
-**Holding** at the bottom of the sidebar (`Opt+Cmd+7`) lists held files grouped by the change that held them, with the space they take as a badge.
+**Holding** at the bottom of the sidebar (`Opt+Cmd+5`) lists held files grouped by the change that held them, with the space they take as a badge.
 
 - **Restore** on a file, or **Restore N** (`Cmd+Delete`) with a selection, moves files back to their original paths. **Show in Finder** opens the held copy.
 - **Empty to Trash** (`Shift+Cmd+Delete`) moves everything held for this folder to the system Trash without asking: the Trash is the safety net. It is refused while a change is running or queued.
@@ -41,7 +41,7 @@ Forgetting a folder from the location switcher moves what it holds to the Trash 
 
 ## Undo and History
 
-`Cmd+Z` undoes the last change. **History** (`Opt+Cmd+6`) lists every change, newest first and grouped by day, with **Undo** or **Undo all N** on each and the status of anything still running, partly done, failed, or stopped. Consecutive duplicate decisions merge into one entry, **Resolved N duplicate sets**, that expands to each set with its own Undo. Expand an entry to see its steps.
+`Cmd+Z` undoes the last change. **History** (`Opt+Cmd+4`) lists every change, newest first and grouped by day, with **Undo** or **Undo all N** on each and the status of anything still running, partly done, failed, or stopped. Consecutive duplicate decisions merge into one entry, **Resolved N duplicate sets**, that expands to each set with its own Undo. Expand an entry to see its steps.
 
 Undo reverses a change's finished steps newest first. Once Holding is emptied to the Trash, the originals are only in the Trash, so Undo can no longer bring them back.
 
