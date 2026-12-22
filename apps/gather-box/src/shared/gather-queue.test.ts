@@ -302,7 +302,7 @@ describe("Gather queue state", () => {
           id: "run-1",
           phase: "queued",
           updatedAt: 500,
-          progress: { message: "Recovered and queued after browser restart." },
+          progress: { message: "Queued again after a browser restart." },
         },
       },
     ]);
@@ -453,7 +453,7 @@ describe("Gather queue state", () => {
     expect(handedBack?.results[0]).toMatchObject({
       phase: "failed",
       updatedAt: 200,
-      progress: { saved: 2, failed: 1, message: "Complete. Saved 2, skipped 1, failed 1." },
+      progress: { saved: 2, failed: 1, message: "2 saved, 1 already there, 1 failed" },
       failedItems: [{ fileName: "2.jpg", kind: "error" }],
       retryImages: [],
     });

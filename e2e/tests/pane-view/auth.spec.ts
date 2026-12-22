@@ -20,7 +20,7 @@ test.describe("auth", () => {
     await page.getByLabel("Password").fill("not-the-password");
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page).toHaveURL(/error=invalid/);
-    await expect(page.getByText("Those credentials did not match Pane View.")).toBeVisible();
+    await expect(page.getByText("Wrong username or password.")).toBeVisible();
 
     // Five failures within the window lock the account+ip bucket: even the right
     // password is refused afterwards. Use a throwaway username so the stored session

@@ -299,9 +299,6 @@ export function FocusRun({
         ) : (
           <div className="grid justify-items-center gap-3 text-center">
             <p className="text-lg font-semibold">Nothing left here</p>
-            <p className="text-sm text-muted-foreground">
-              {archivedCount > 0 ? `${archivedCount} archived this run.` : "The list is empty."}
-            </p>
             <Button onClick={onExit} variant="secondary">
               Back to the list
             </Button>

@@ -131,16 +131,16 @@ impl ViewMode {
         let gallery = vec![
             self.switch_row(
                 "remember-last-folder",
-                "Remember last folder",
-                Some("Open it again when Oriel starts."),
+                "Reopen the last folder at start",
+                None,
                 settings.remember_last_folder,
                 |settings, on| settings.remember_last_folder = on,
                 cx,
             ),
             self.switch_row(
                 "recursive-default",
-                "Enable recursive mode by default",
-                Some("Show the media in every subfolder too."),
+                "Include subfolders by default",
+                None,
                 settings.recursive_default,
                 |settings, on| settings.recursive_default = on,
                 cx,
@@ -222,8 +222,8 @@ impl ViewMode {
             ),
             self.switch_row(
                 "loop-viewer-navigation",
-                "Loop viewer navigation",
-                Some("Step from the last item back to the first."),
+                "Step from the last item back to the first",
+                None,
                 settings.loop_viewer_navigation,
                 |settings, on| settings.loop_viewer_navigation = on,
                 cx,
@@ -234,12 +234,13 @@ impl ViewMode {
         let storage = vec![
             row(
                 "Thumbnail cache",
-                Some("Kept so folders open quickly; made again as they are needed.".into()),
+                None,
                 Button::new("clear-thumbnail-cache")
                     .bar_size()
                     .outline()
                     .quiet_edge(cx)
-                    .label("Clear thumbnail cache")
+                    .label("Clear")
+                    .accessibility_label("Clear thumbnail cache")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.gallery.update(cx, |gallery, cx| {
                             gallery
@@ -272,7 +273,7 @@ impl ViewMode {
         // The keys are in View's shortcut sheet, so they are written once.
         let shortcuts = vec![row(
             "Keyboard shortcuts",
-            Some("Press ? anywhere in View".into()),
+            None,
             Button::new("view-shortcuts")
                 .row_size()
                 .outline()
@@ -443,8 +444,7 @@ impl ViewMode {
             .unwrap_or_else(|| {
                 "Worker, cache and runtime details, to paste into a bug report.".into()
             });
-        let mut rows =
-            vec![
+        let mut rows = vec![
             self.switch_row(
                 "debug-logging",
                 "Enable debug logging",
@@ -456,9 +456,7 @@ impl ViewMode {
             self.switch_row(
                 "performance-monitoring",
                 "Enable performance monitoring",
-                Some(
-                    "Kept across launches, so a packaged build can be profiled without a rebuild.",
-                ),
+                None,
                 settings.debug.enable_performance_monitoring,
                 |settings, on| settings.debug.enable_performance_monitoring = on,
                 cx,
@@ -473,7 +471,8 @@ impl ViewMode {
                     .child(
                         Button::new("diagnostics-show")
                             .bar_size()
-                            .outline().quiet_edge(cx)
+                            .outline()
+                            .quiet_edge(cx)
                             .label(if shown { "Hide" } else { "Show" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_panel.diagnostics_shown =
@@ -484,7 +483,8 @@ impl ViewMode {
                     .child(
                         Button::new("diagnostics-refresh")
                             .bar_size()
-                            .outline().quiet_edge(cx)
+                            .outline()
+                            .quiet_edge(cx)
                             .label("Refresh")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_panel.diagnostics_status =
@@ -495,7 +495,8 @@ impl ViewMode {
                     .child(
                         Button::new("diagnostics-copy")
                             .bar_size()
-                            .outline().quiet_edge(cx)
+                            .outline()
+                            .quiet_edge(cx)
                             .label("Copy diagnostics")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let report = this.diagnostics_report(cx);
@@ -504,7 +505,8 @@ impl ViewMode {
                                     Some("Copied to the clipboard".into());
                                 cx.notify();
                             })),
-                    )),
+                    ),
+            ),
         ];
         if shown {
             let diagnostics = self.diagnostics(cx);

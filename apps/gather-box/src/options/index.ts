@@ -1,5 +1,6 @@
 import * as z from "zod/mini";
 import { COMMANDS, DOWNLOAD_CONCURRENCY } from "../shared/constants";
+import { toError } from "../shared/errors";
 import { requireElement } from "../shared/require-element";
 import {
   type CredentialsChoice,
@@ -11,12 +12,12 @@ import {
   saveSettings,
 } from "../shared/settings";
 import { getGatherSource, LISTED_GATHER_SOURCES, type SiteKey } from "../shared/source-catalog";
-import { initProfileEditor, STATUS_MESSAGE_MS } from "./profile-editor";
+import { initProfileEditor } from "./profile-editor";
 
 interface SettingsFormElements {
   form: HTMLFormElement;
   downloadConcurrency: HTMLInputElement;
-  downloadConcurrencyHint: HTMLElement;
+  useGlobalFolder: HTMLInputElement;
   mediaCompatibilityMode: HTMLInputElement;
   xPostFolders: HTMLInputElement;
   verboseLogging: HTMLInputElement;
@@ -41,13 +42,28 @@ async function init(): Promise<void> {
   applySettingsToForm(elements, settings);
   await renderCommandShortcuts(elements);
 
-  elements.credentialsMode.addEventListener("change", () => {
+  elements.form.addEventListener("submit", (event) => event.preventDefault());
+
+  let { downloadConcurrency } = settings;
+
+  // Every change saves itself, so only a failure has something to say.
+  elements.form.addEventListener("change", () => {
+    downloadConcurrency = settleConcurrency(elements.downloadConcurrency, downloadConcurrency);
     elements.perSiteCredentials.hidden = elements.credentialsMode.value !== "perSite";
+
+    handleSave(elements, downloadConcurrency).then(
+      () => {
+        elements.saveStatus.textContent = "";
+      },
+      (error) => {
+        elements.saveStatus.textContent = `Could not save: ${toError(error).message}`;
+      },
+    );
   });
 
-  elements.form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void handleSave(elements);
+  // A page cannot link to Chrome's own pages, but an extension can open them.
+  requireElement(document, "changeShortcuts", HTMLButtonElement).addEventListener("click", () => {
+    void chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
   });
 }
 
@@ -55,7 +71,7 @@ function getFormElements(): SettingsFormElements {
   return {
     form: requireElement(document, "settingsForm", HTMLFormElement),
     downloadConcurrency: requireElement(document, "downloadConcurrency", HTMLInputElement),
-    downloadConcurrencyHint: requireElement(document, "downloadConcurrencyHint", HTMLElement),
+    useGlobalFolder: requireElement(document, "useGlobalFolder", HTMLInputElement),
     mediaCompatibilityMode: requireElement(document, "mediaCompatibilityMode", HTMLInputElement),
     xPostFolders: requireElement(document, "xPostFolders", HTMLInputElement),
     verboseLogging: requireElement(document, "verboseLogging", HTMLInputElement),
@@ -71,28 +87,29 @@ function getFormElements(): SettingsFormElements {
 async function renderCommandShortcuts(elements: SettingsFormElements): Promise<void> {
   const commands = await chrome.commands.getAll();
   const shortcuts = new Map(commands.map((command) => [command.name, command.shortcut]));
-  elements.toggleCommandShortcut.textContent = shortcuts.get(COMMANDS.toggle) || "Not assigned";
-  elements.downloadCommandShortcut.textContent = shortcuts.get(COMMANDS.download) || "Not assigned";
+  elements.toggleCommandShortcut.textContent = shortcuts.get(COMMANDS.toggle) || "Not set";
+  elements.downloadCommandShortcut.textContent = shortcuts.get(COMMANDS.download) || "Not set";
 }
 
 function renderPerSiteCredentials(container: HTMLElement, settings: GatherBoxSettings): void {
-  container.innerHTML = "";
+  container.replaceChildren();
 
   for (const site of LISTED_GATHER_SOURCES) {
     const row = document.createElement("div");
-    row.className = "per-site-row";
+    row.className = "row";
 
     const label = document.createElement("label");
     label.textContent = site.label;
     label.htmlFor = `credentials-${site.key}`;
 
     const select = document.createElement("select");
+    select.className = "select";
     select.id = `credentials-${site.key}`;
     select.dataset.siteKey = site.key;
     select.innerHTML = `
       <option value="default">Site default</option>
-      <option value="include">Include cookies</option>
-      <option value="omit">Omit cookies</option>
+      <option value="include">Always</option>
+      <option value="omit">Never</option>
     `;
 
     const current = settings.credentialsPerSite[site.key];
@@ -106,7 +123,6 @@ function renderPerSiteCredentials(container: HTMLElement, settings: GatherBoxSet
 function applySettingsToForm(elements: SettingsFormElements, settings: GatherBoxSettings): void {
   elements.downloadConcurrency.min = String(DOWNLOAD_CONCURRENCY.min);
   elements.downloadConcurrency.max = String(DOWNLOAD_CONCURRENCY.max);
-  elements.downloadConcurrencyHint.textContent = `Parallel file fetches per batch (${DOWNLOAD_CONCURRENCY.min}–${DOWNLOAD_CONCURRENCY.max}).`;
   elements.downloadConcurrency.value = String(settings.downloadConcurrency);
   elements.mediaCompatibilityMode.checked = settings.mediaCompatibilityMode;
   elements.xPostFolders.checked = settings.xPostFolders;
@@ -114,29 +130,32 @@ function applySettingsToForm(elements: SettingsFormElements, settings: GatherBox
   elements.pageShortcutsEnabled.checked = settings.pageShortcutsEnabled;
   elements.credentialsMode.value = settings.credentialsMode;
   elements.perSiteCredentials.hidden = settings.credentialsMode !== "perSite";
-
-  const folderMode = settings.useGlobalFolder ? "global" : "perSite";
-
-  const folderInput = elements.form.querySelector<HTMLInputElement>(
-    `input[name="folderMode"][value="${folderMode}"]`,
-  );
-
-  if (folderInput) {
-    folderInput.checked = true;
-  }
+  elements.useGlobalFolder.checked = settings.useGlobalFolder;
 }
 
-async function handleSave(elements: SettingsFormElements): Promise<void> {
-  const folderMode = elements.form.querySelector<HTMLInputElement>(
-    'input[name="folderMode"]:checked',
-  )?.value;
+/** The number to save, also put in the field: in range, or the last one if the field was cleared. */
+function settleConcurrency(field: HTMLInputElement, last: number): number {
+  const typed = field.valueAsNumber;
 
+  const settled = Number.isNaN(typed)
+    ? last
+    : Math.min(DOWNLOAD_CONCURRENCY.max, Math.max(DOWNLOAD_CONCURRENCY.min, Math.round(typed)));
+
+  field.value = String(settled);
+
+  return settled;
+}
+
+async function handleSave(
+  elements: SettingsFormElements,
+  downloadConcurrency: number,
+): Promise<void> {
   const settings: GatherBoxSettings = {
-    downloadConcurrency: Number(elements.downloadConcurrency.value),
+    downloadConcurrency,
     mediaCompatibilityMode: elements.mediaCompatibilityMode.checked,
     verboseLogging: elements.verboseLogging.checked,
     pageShortcutsEnabled: elements.pageShortcutsEnabled.checked,
-    useGlobalFolder: folderMode === "global",
+    useGlobalFolder: elements.useGlobalFolder.checked,
     xPostFolders: elements.xPostFolders.checked,
     credentialsMode: z
       .catch(CredentialsModeSchema, DEFAULT_SETTINGS.credentialsMode)
@@ -145,10 +164,6 @@ async function handleSave(elements: SettingsFormElements): Promise<void> {
   };
 
   await saveSettings(settings);
-  elements.saveStatus.textContent = "Settings saved.";
-  window.setTimeout(() => {
-    elements.saveStatus.textContent = "";
-  }, STATUS_MESSAGE_MS);
 }
 
 function readPerSiteCredentials(container: HTMLElement) {

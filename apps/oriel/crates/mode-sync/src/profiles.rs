@@ -328,7 +328,7 @@ impl ProfileStore {
         self.commit(state)
     }
 
-    /// Keeps a run's summary on its profile, as "Last push 18 ok, 0 failed · 5 min ago" shows.
+    /// Keeps a run's summary on its profile, as the switcher's "Pushed 18" shows.
     pub fn record_last_run(&mut self, id: &str, summary: &RunSummary) -> anyhow::Result<()> {
         if self.profile(id).is_none() {
             return Ok(());

@@ -15,9 +15,6 @@ import {
 } from "../shared/profiles";
 import { requireElement } from "../shared/require-element";
 
-/** How long a save confirmation stays on the settings page. */
-export const STATUS_MESSAGE_MS = 2500;
-
 interface ProfileEditorElements {
   rows: HTMLElement;
   addButton: HTMLButtonElement;
@@ -25,8 +22,8 @@ interface ProfileEditorElements {
 }
 
 /**
- * Profile edits write straight to storage; the settings form's Save button does not cover them.
- * The background forgets a deleted profile's folders, whichever page or device deleted it.
+ * Profile edits write straight to storage. The background forgets a deleted profile's folders,
+ * whichever page or device deleted it.
  */
 export async function initProfileEditor(document: Document): Promise<void> {
   const elements: ProfileEditorElements = {
@@ -35,7 +32,6 @@ export async function initProfileEditor(document: Document): Promise<void> {
     status: requireElement(document, "profileStatus", HTMLElement),
   };
 
-  let statusTimer: number | undefined;
   /** The state the rows show, so the echo of this page's own write does not redraw them. */
   let shownState = "";
 
@@ -44,33 +40,24 @@ export async function initProfileEditor(document: Document): Promise<void> {
     shownState = JSON.stringify(state);
   };
 
-  const report = (message: string) => {
-    elements.status.textContent = message;
-    window.clearTimeout(statusTimer);
-    statusTimer = window.setTimeout(() => {
-      elements.status.textContent = "";
-    }, STATUS_MESSAGE_MS);
-  };
-
   const apply = async (
     change: (state: GatherProfilesState) => GatherProfilesState,
-    message: string,
   ): Promise<GatherProfilesState | null> => {
     try {
       const next = await updateProfiles(change);
       render(next);
-      report(message);
+      elements.status.textContent = "";
 
       return next;
     } catch (error) {
-      report(`Could not save profiles: ${toError(error).message}`);
+      elements.status.textContent = `Could not save profiles: ${toError(error).message}`;
 
       return null;
     }
   };
 
   elements.addButton.addEventListener("click", () => {
-    void apply((state) => addProfile(state, crypto.randomUUID()), "Profile added.").then((next) => {
+    void apply((state) => addProfile(state, crypto.randomUUID())).then((next) => {
       // Select the new profile's placeholder name so it can be typed over straight away.
       if (next) {
         const inputs = elements.rows.querySelectorAll<HTMLInputElement>("input[data-profile-id]");
@@ -84,7 +71,7 @@ export async function initProfileEditor(document: Document): Promise<void> {
 
     if (input instanceof HTMLInputElement && input.dataset.profileId) {
       const profileId = input.dataset.profileId;
-      void apply((state) => renameProfile(state, profileId, input.value), "Profile renamed.");
+      void apply((state) => renameProfile(state, profileId, input.value));
     }
   });
 
@@ -107,7 +94,7 @@ export async function initProfileEditor(document: Document): Promise<void> {
     }
 
     if (button.dataset.action === "activate") {
-      void apply((state) => setActiveProfile(state, profileId), "Profile switched.");
+      void apply((state) => setActiveProfile(state, profileId));
 
       return;
     }
@@ -119,12 +106,11 @@ export async function initProfileEditor(document: Document): Promise<void> {
     const name = getProfileName(await loadProfiles(), profileId) ?? "this profile";
 
     const confirmed = window.confirm(
-      `Delete "${name}"? Gather Box forgets the folders it remembers and drops pages still ` +
-        "queued for them. Files already saved stay on disk.",
+      `Delete "${name}"? Its remembered folders and queued pages go too. Saved files stay.`,
     );
 
     if (confirmed) {
-      await apply((current) => removeProfile(current, profileId), "Profile deleted.");
+      await apply((current) => removeProfile(current, profileId));
     }
   };
 
@@ -151,10 +137,11 @@ export async function initProfileEditor(document: Document): Promise<void> {
 function renderRows(elements: ProfileEditorElements, state: GatherProfilesState): void {
   const rows = state.profiles.map((profile, index) => {
     const row = document.createElement("div");
-    row.className = "profile-row";
+    row.className = "row";
 
     const input = document.createElement("input");
     input.type = "text";
+    input.className = "input";
     input.value = profile.name;
     input.maxLength = MAX_PROFILE_NAME_LENGTH;
     input.dataset.profileId = profile.id;
@@ -165,7 +152,7 @@ function renderRows(elements: ProfileEditorElements, state: GatherProfilesState)
     if (profile.id === state.activeProfileId) {
       activeControl = document.createElement("span");
       activeControl.className = "profile-active";
-      activeControl.textContent = "Active";
+      activeControl.textContent = "In use";
     } else {
       activeControl = actionButton("Use", "activate", profile.id);
       activeControl.setAttribute("aria-label", `Use ${profile.name}`);
@@ -175,12 +162,7 @@ function renderRows(elements: ProfileEditorElements, state: GatherProfilesState)
     remove.setAttribute("aria-label", `Delete ${profile.name}`);
 
     // Folders remembered before profiles existed belong to the default profile, so it stays.
-    if (profile.id === DEFAULT_PROFILE_ID) {
-      remove.disabled = true;
-      remove.title = "The default profile keeps folders remembered before profiles existed.";
-    }
-
-    row.append(input, activeControl, remove);
+    row.append(input, activeControl, ...(profile.id === DEFAULT_PROFILE_ID ? [] : [remove]));
 
     return row;
   });
@@ -192,7 +174,7 @@ function renderRows(elements: ProfileEditorElements, state: GatherProfilesState)
 function actionButton(label: string, action: string, profileId: string): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "btn";
+  button.className = "btn btn-small";
   button.textContent = label;
   button.dataset.action = action;
   button.dataset.profileId = profileId;

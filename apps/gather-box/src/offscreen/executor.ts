@@ -64,7 +64,7 @@ export async function executeGatherOutput(input: {
   if (usedLegacyFolder) {
     await emit({
       kind: "log",
-      message: `Using existing legacy artist folder "${folderSegments[0]}".`,
+      message: `Using the older folder "${folderSegments[0]}".`,
     });
   }
 
@@ -92,8 +92,7 @@ async function executeFiles(
 
   await emit({
     kind: "log",
-    message: `Found ${payload.images.length} item(s) in "${payload.title}".`,
-    tone: "success",
+    message: `Found ${payload.images.length} in "${payload.title}".`,
   });
 
   const summary = await downloadImages(
@@ -105,14 +104,14 @@ async function executeFiles(
           kind: "progress",
           completed,
           total,
-          message: `Processed ${completed} of ${total}.`,
+          message: `${completed} of ${total}`,
         });
       },
       onSaved: (fileName) => {
         void emit({ kind: "log", message: `Saved ${fileName}`, tone: "success" });
       },
       onSkipped: (fileName) => {
-        void emit({ kind: "log", message: `Skipped existing ${fileName}`, tone: "success" });
+        void emit({ kind: "log", message: `Already there: ${fileName}` });
       },
       onKeptOriginal: (fileName, reason) => {
         void emit({
@@ -169,8 +168,7 @@ async function executeStory(
   const { saveGeneratedStoryPdf } = await import("./generated-story");
   await emit({
     kind: "log",
-    message: `Found ${payload.chapters.length} chapter(s) in "${payload.title}".`,
-    tone: "success",
+    message: `Found ${payload.chapters.length} chapters in "${payload.title}".`,
   });
   await saveGeneratedStoryPdf(
     payload,
@@ -182,7 +180,7 @@ async function executeStory(
           kind: "progress",
           completed,
           total,
-          message: `Fetched chapter ${completed} of ${total}.`,
+          message: `Chapter ${completed} of ${total}`,
         });
       },
       onGenerating: () => {
@@ -190,7 +188,7 @@ async function executeStory(
           kind: "progress",
           completed: payload.chapters.length,
           total: payload.chapters.length,
-          message: "Generating PDF...",
+          message: "Making the PDF…",
         });
       },
       onSaved: (fileName) => {

@@ -70,7 +70,6 @@ describe("Gather Run transitions", () => {
     );
 
     expect(siteScoped.progress.message).toContain("a pixiv page");
-    expect(siteScoped.log.at(-1)?.message).toContain("a pixiv page");
 
     const globalScoped = applyGatherRunEvent(
       run,
@@ -109,7 +108,7 @@ describe("Gather Run transitions", () => {
     expect(cancelled).toMatchObject({
       phase: "cancelled",
       error: "Stopped.",
-      progress: { message: "Gather Run cancelled." },
+      progress: { message: "Cancelled." },
     });
   });
 });

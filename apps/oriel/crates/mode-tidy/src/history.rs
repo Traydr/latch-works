@@ -1693,7 +1693,7 @@ impl Render for HistoryPage {
                     "history-empty",
                     Some(IconName::RotateCcw),
                     "No changes yet",
-                    Some("Every change you make shows up here with an Undo.".into_any_element()),
+                    None,
                     Vec::new(),
                     cx,
                 )

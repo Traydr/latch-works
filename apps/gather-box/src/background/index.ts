@@ -184,7 +184,7 @@ async function setupContextMenu(): Promise<void> {
   await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({
     id: CONTEXT_MENU_ID,
-    title: "Gather to archive",
+    title: "Download with Gather Box",
     contexts: ["page"],
     documentUrlPatterns: getPageMatches(),
   });

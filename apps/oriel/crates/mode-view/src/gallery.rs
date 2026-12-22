@@ -1449,10 +1449,7 @@ impl Render for Gallery {
                                 .aria_label(message.clone())
                                 .text_body()
                                 .text_center()
-                                .child(
-                                    "Drop one anywhere here, or choose it. Oriel never writes \
-                                        into the folder it shows.",
-                                ),
+                                .child("or drop one here"),
                         )
                         .child(
                             div().mt_4().child(

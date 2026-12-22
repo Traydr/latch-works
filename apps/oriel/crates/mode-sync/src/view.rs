@@ -139,24 +139,6 @@ fn profile_status(
     }
 }
 
-/// "Last push 18 ok, 0 failed · 5 min ago".
-fn describe_last_run(profile: &Profile) -> Option<String> {
-    let last = profile.last_run.as_ref()?;
-    let ago = format::parse_iso_timestamp(&last.completed_at)
-        .map(|at| format::relative(Some(at as f64), format::now_ms()))
-        .unwrap_or_default();
-    let detail = match last.action {
-        RunAction::Push | RunAction::Prune => format!(
-            "{} ok, {} failed",
-            format::count(last.applied),
-            format::count(last.failed)
-        ),
-        _ => last.status.as_str().to_owned(),
-    };
-    let name = action_name(last.action).to_lowercase();
-    Some(format!("Last {name} {detail} · {ago}"))
-}
-
 fn plan_action_label(action: SyncPlanAction) -> &'static str {
     match action {
         SyncPlanAction::Upload => "Upload",
@@ -292,8 +274,7 @@ impl SyncMode {
             .tooltip(format!("{} → {}", profile.source_root, profile.api_url)),
             None => LocationSwitcher::new("No profile yet", move |menu, _, cx| {
                 profile_menu(&sync, menu, cx)
-            })
-            .caption("Add one to sync"),
+            }),
         };
         switcher.rail(rail)
     }
@@ -359,11 +340,7 @@ impl SyncMode {
                                     .text_sm()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(
-                                        "A profile pairs a local archive folder with a Pane View \
-                                         server. Plan compares the two, and nothing changes on \
-                                         the server until you push.",
-                                    ),
+                                    .child("Nothing changes on the server until you push."),
                             )
                             .child(
                                 div().mt_4().child(
@@ -454,20 +431,18 @@ impl SyncMode {
                             .flex()
                             .flex_col()
                             .gap_4()
-                            .child(
-                                div()
-                                    .px_1()
-                                    .text_caption()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if editing.is_some() {
-                                        "Changing the source folder or the API URL clears this \
-                                         profile's plan and last run."
-                                    } else {
-                                        "A profile pairs a local archive folder with a Pane View \
-                                         server. Name one for each target, such as your own \
-                                         machine and production."
-                                    }),
-                            )
+                            .when(editing.is_some(), |this| {
+                                this.child(
+                                    div()
+                                        .px_1()
+                                        .text_caption()
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            "Changing the source folder or the API URL clears \
+                                             this profile's plan and last run.",
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -604,26 +579,22 @@ impl SyncMode {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let meta = match &self.plan {
-            Some(reviewed) => {
-                let planned = reviewed
-                    .planned_at
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_or(0, |since| since.as_millis() as i64);
-                format!(
-                    "Planned {} · {} files · {}",
-                    format::relative(Some(planned as f64), format::now_ms()),
-                    format::count(reviewed.plan.total_files),
-                    format::bytes(reviewed.plan.total_bytes)
-                )
-            }
-            None => describe_last_run(profile).unwrap_or_default(),
-        };
+        // How old the plan is, as the folder may have changed since.
+        let planned = self.plan.as_ref().map(|reviewed| {
+            let planned = reviewed
+                .planned_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            format!(
+                "Planned {}",
+                format::relative(Some(planned as f64), format::now_ms())
+            )
+        });
         let token_state = self.store.token_state(&profile.id);
         // A narrow window's bar keeps its room for the plan's commands.
         let narrow = f32::from(window.viewport_size().width) < oriel_ui::shell::NARROW_WINDOW;
         let bar = TopBar::new(&self.shell, profile.name.clone())
-            .when(!narrow, |bar| {
+            .when_some(planned.filter(|_| !narrow), |bar, planned| {
                 bar.quiet(
                     div()
                         .min_w_0()
@@ -631,7 +602,7 @@ impl SyncMode {
                         .truncate()
                         .text_caption()
                         .text_color(theme.muted_foreground)
-                        .child(meta),
+                        .child(planned),
                 )
             })
             .trailing(self.render_profile_menu(profile, cx));
@@ -648,8 +619,8 @@ impl SyncMode {
             .child(bar)
             .children(self.error_banner())
             .child(match &self.plan {
-                Some(_) => self.render_plan(profile, cx).into_any_element(),
-                None => self.render_no_plan(profile, cx).into_any_element(),
+                Some(_) => self.render_plan(cx).into_any_element(),
+                None => self.render_no_plan(cx).into_any_element(),
             })
             .when(
                 token_state != TokenState::Saved || self.doctor_result.is_some(),
@@ -706,15 +677,12 @@ impl SyncMode {
                                                 .bar_size()
                                                 .aria_label("Sync API token"),
                                         )
-                                        .child(
+                                        .children(token_hint(token_state).map(|hint| {
                                             div()
                                                 .text_caption()
                                                 .text_color(theme.muted_foreground)
-                                                .child(token_hint(token_state).unwrap_or(
-                                                    "Saved encrypted, with a key kept in this \
-                                                     app's data folder.",
-                                                )),
-                                        ),
+                                                .child(hint)
+                                        })),
                                 )
                             })
                             .children(
@@ -814,20 +782,21 @@ impl SyncMode {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(check.label.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_caption()
-                                            .text_color(theme.muted_foreground)
-                                            .child(match &check.detail {
-                                                Some(detail) => format!(
-                                                    "{} · {detail}",
-                                                    if check.ok { "Passed" } else { "Failed" }
-                                                ),
-                                                None => {
-                                                    (if check.ok { "Passed" } else { "Failed" })
-                                                        .to_owned()
-                                                }
-                                            }),
+                                    // A pass is the green icon; a failure is also said in words.
+                                    .children(
+                                        match (check.ok, &check.detail) {
+                                            (true, detail) => detail.clone(),
+                                            (false, Some(detail)) => {
+                                                Some(format!("Failed · {detail}"))
+                                            }
+                                            (false, None) => Some("Failed".to_owned()),
+                                        }
+                                        .map(|detail| {
+                                            div()
+                                                .text_caption()
+                                                .text_color(theme.muted_foreground)
+                                                .child(detail)
+                                        }),
                                     ),
                             )
                     })),
@@ -959,19 +928,17 @@ impl SyncMode {
                         ),
                 )
             })
-            .when(!pushed, |this| {
+            .when(!pushed && push_count + audio_count > 0, |this| {
                 this.child(
                     Button::new("sync-push")
                         .bar_size()
                         .primary()
                         .icon(IconName::ArrowUp)
-                        .label(if push_count == 0 && audio_count > 0 {
+                        .label(if push_count == 0 {
                             format!(
                                 "Report audio for {}",
                                 format::plural_as(audio_count, "video", "videos")
                             )
-                        } else if push_count == 0 {
-                            "Nothing to push".to_owned()
                         } else {
                             format!(
                                 "Push {} · {}",
@@ -979,70 +946,35 @@ impl SyncMode {
                                 format::bytes(push_bytes)
                             )
                         })
-                        .disabled(running || (push_count == 0 && audio_count == 0))
+                        .disabled(running)
                         .on_click(cx.listener(|this, _, window, cx| this.push_now(window, cx))),
                 )
             })
             .into_any_element()
     }
 
-    fn render_no_plan(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    /// Before a plan there is one thing to do. The sidebar already says which folder and server.
+    fn render_no_plan(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let planning = self.run.running && self.run.progress.kind == Some(RunAction::Plan);
         div()
             .flex()
-            .flex_col()
             .flex_1()
             .min_h_0()
             .items_center()
             .justify_center()
-            .gap_3()
             .p_10()
             .child(
-                div()
-                    .text_heading()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("No plan yet"),
-            )
-            .child(
-                div()
-                    .max_w(px(520.))
-                    .text_body()
-                    .text_center()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "Plan compares this folder with {}. Nothing changes on the server until \
-                         you push.",
-                        profile.api_url
-                    )),
-            )
-            .child(
-                div()
-                    .id("sync-source-root")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(profile.source_root.clone())
-                    .max_w(px(520.))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis_start()
-                    .text_sm()
-                    .child(profile.source_root.clone()),
-            )
-            .child(
-                div().mt_2().child(
-                    Button::new("sync-plan")
-                        .page_size()
-                        .primary()
-                        .label(if planning { "Planning…" } else { "Plan" })
-                        .loading(planning)
-                        .disabled(self.run.running)
-                        .on_click(cx.listener(|this, _, window, cx| this.plan_now(window, cx))),
-                ),
+                Button::new("sync-plan")
+                    .page_size()
+                    .primary()
+                    .label(if planning { "Planning…" } else { "Plan" })
+                    .loading(planning)
+                    .disabled(self.run.running)
+                    .on_click(cx.listener(|this, _, window, cx| this.plan_now(window, cx))),
             )
     }
 
-    fn render_plan(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_plan(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let Some(reviewed) = &self.plan else {
             return div().into_any_element();
@@ -1145,9 +1077,9 @@ impl SyncMode {
                 .into_any_element()
         };
         let empty_hint = if changes == 0 {
-            "Everything is in sync. Nothing to push or prune."
+            "In sync"
         } else {
-            "No changed items match this filter."
+            "No matches"
         };
         let rows = self.rows.len();
         div()
@@ -1165,17 +1097,6 @@ impl SyncMode {
                     .py(px(10.))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .truncate()
-                            .text_caption()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} \u{2192} {}",
-                                plan.source_root.display(),
-                                profile.api_url
-                            )),
-                    )
                     .child(
                         div()
                             .flex()
@@ -1574,13 +1495,6 @@ impl SyncMode {
                         ),
                 )
                 .child(Progress::new("run-preparing").value(100.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_caption()
-                        .text_color(theme.muted_foreground)
-                        .child(self.run.label.clone()),
-                )
                 .when(progress.scan_files_found > 0, |this| {
                     this.child(
                         div()
@@ -1866,11 +1780,13 @@ impl SyncMode {
                         ),
                         Some(theme.success),
                     ))
-                    .child(stat(
-                        "failed",
-                        format::count(progress.failed),
-                        (progress.failed > 0).then_some(theme.danger),
-                    ))
+                    .when(progress.failed > 0, |this| {
+                        this.child(stat(
+                            "failed",
+                            format::count(progress.failed),
+                            Some(theme.danger),
+                        ))
+                    })
                     .when(progress.skipped > 0, |this| {
                         this.child(stat("skipped", format::count(progress.skipped), None))
                     }),
@@ -1922,20 +1838,6 @@ impl SyncMode {
                             .child("Run log"),
                     )
                     .child(
-                        div()
-                            .text_caption()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} {}",
-                                format::count(self.run.logs.len()),
-                                if self.run.running {
-                                    "lines, live"
-                                } else {
-                                    "lines"
-                                }
-                            )),
-                    )
-                    .child(
                         div().ml_auto().child(
                             Button::new("run-log-close")
                                 .row_size()
@@ -1959,9 +1861,7 @@ impl SyncMode {
                     .text_color(theme.muted_foreground)
                     .map(|this| {
                         if self.run.logs.is_empty() {
-                            this.child(
-                                "Nothing logged yet. Plan, Push and Prune write here as they run.",
-                            )
+                            this.child("Nothing logged yet")
                         } else {
                             this.children(
                                 self.run.logs.iter().map(|line| div().child(line.clone())),
@@ -2034,9 +1934,6 @@ impl SyncMode {
                         } else {
                             "New profile"
                         })
-                        .description(
-                            "A profile pairs a local archive folder with a Pane View server.",
-                        )
                         .child(
                             Button::new("settings-add-profile")
                                 .bar_size()

@@ -50,22 +50,20 @@ export function CleanupJobProgress({
       ? "Shutter source cleanup"
       : "Deleted-item cleanup";
 
+  const advice = isActive
+    ? "Avoid starting a sync until this finishes."
+    : job.status === "failed"
+      ? "Run it again below to finish."
+      : job.status === "cancelled"
+        ? "What it already deleted stays deleted. Run it again below to finish."
+        : null;
+
   return (
     <section className="space-y-3 rounded-xl border border-warning/40 bg-warning/5 p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold">{jobTitle}</h3>
-          <p className="text-xs text-muted-foreground">
-            {isActive
-              ? isShutterPurge
-                ? "Shutter source cleanup is running in the background. Avoid starting a sync until this finishes."
-                : "Storage and database cleanup is running in the background. Avoid starting a sync until this finishes."
-              : job.status === "failed"
-                ? "Cleanup failed. Review the error and retry the matching action below if needed."
-                : job.status === "cancelled"
-                  ? "Cleanup was cancelled. What it already deleted stays deleted; run the matching action below again to finish the rest."
-                  : "Cleanup finished."}
-          </p>
+          {advice ? <p className="text-xs text-muted-foreground">{advice}</p> : null}
         </div>
         <div className="flex items-center gap-2">
           <span className="rounded-full border border-border px-2 py-0.5 text-xs capitalize">

@@ -8,52 +8,41 @@
   </head>
   <body>
     <main class="panel">
-      <button id="downloadBtn" class="download-action" type="button" disabled>Download Content</button>
-
-      <div id="unsupportedBanner" class="unsupported-note" hidden></div>
-
-      <div class="profile-line">
-        <label class="line-label" for="profileSelect">Profile</label>
-        <select id="profileSelect" class="profile-select"></select>
-        <button id="manageProfiles" class="tool-btn" type="button"
-          title="Add, rename, or delete profiles">Manage</button>
+      <div class="page-actions">
+        <button id="downloadBtn" class="btn btn-primary" type="button" disabled>Download</button>
       </div>
 
-      <div class="folder-line">
-        <span class="line-label">Folder</span>
-        <span id="folderName" class="line-value truncate">No folder selected</span>
-        <button id="chooseFolder" class="tool-btn" type="button">Choose</button>
-        <button id="clearFolder" class="tool-btn" type="button" disabled>Clear</button>
-      </div>
-      <p id="folderDetail" class="line-hint">Choose a writable folder for this run.</p>
-
-      <div id="saveBlock" class="save-row" hidden>
-        <span class="line-label">Saves to</span>
-        <div class="save-facts">
-          <code id="savePath" class="save-path"></code>
-          <p id="saveNote" class="line-hint" hidden></p>
+      <div class="facts">
+        <div id="profileLine" class="fact" hidden>
+          <label class="fact-label" for="profileSelect">Profile</label>
+          <select id="profileSelect" class="select"></select>
+          <button id="manageProfiles" class="btn btn-small" type="button">Manage</button>
         </div>
+
+        <div id="folderLine" class="fact" hidden>
+          <span class="fact-label">Folder</span>
+          <span id="folderName" class="fact-value truncate"></span>
+          <button id="clearFolder" class="btn btn-small btn-quiet" type="button">Clear</button>
+          <button id="chooseFolder" class="btn btn-small" type="button">Choose</button>
+        </div>
+        <div id="saveLine" class="fact" hidden>
+          <span class="fact-label">Saves to</span>
+          <span id="savePath" class="fact-value save-path"></span>
+        </div>
+        <p id="folderNote" class="hint"></p>
       </div>
 
-      <section class="history">
-        <header class="history-head">
-          <span class="line-label">Run log</span>
-          <div class="history-tools">
-            <button id="cancelBtn" class="tool-btn" type="button" disabled>Cancel</button>
-            <button id="retryBtn" class="tool-btn" type="button" disabled>Retry</button>
-            <button id="copyErrorsBtn" class="tool-btn" type="button" disabled>Copy errors</button>
-          </div>
-        </header>
-        <div class="history-progress">
-          <div class="progress-row">
-            <progress id="progressBar" class="run-progress" max="1" value="0"></progress>
+      <section id="history" class="surface history" aria-label="Downloads" hidden>
+        <div id="runStatus" class="run-status" hidden>
+          <div class="status-line">
+            <span id="progressText" class="status-text"></span>
             <span id="queueCount" class="queue-count" hidden></span>
+            <button id="cancelBtn" class="btn btn-small" type="button" hidden>Cancel</button>
+            <button id="copyErrorsBtn" class="btn btn-small" type="button" hidden>Copy errors</button>
+            <button id="retryBtn" class="btn btn-small" type="button" hidden>Retry</button>
           </div>
-          <p class="status-line">
-            <span id="badge" class="badge badge-idle">IDLE</span>
-            <span id="progressText" class="status-text">Waiting for a supported page and folder.</span>
-          </p>
-          <p id="destinationPreview" class="line-hint mono destination"><span></span></p>
+          <progress id="progressBar" class="run-progress" max="1" value="0"></progress>
+          <p id="destinationPreview" class="hint destination"><span></span></p>
         </div>
         <div id="batch" class="batch" hidden>
           <p id="batchSummary" class="batch-summary"></p>
@@ -61,18 +50,11 @@
         </div>
         <div id="handBack" class="hand-back" hidden>
           <p class="hand-back-title">Blocked by the site's bot check</p>
-          <p class="line-hint">
-            Open each file and download it yourself, then add it here to save it to your folder.
-          </p>
+          <p class="hint">Open each file, download it yourself, then add it here.</p>
           <ul id="handBackItems" class="hand-back-items" aria-label="Blocked files"></ul>
           <input id="handBackFile" type="file" hidden>
         </div>
-        <details id="logDetails" class="log-holder" open>
-          <summary>entries</summary>
-          <div id="resultLog" class="run-log" role="log" aria-live="polite">
-            <p class="log-empty">No activity yet.</p>
-          </div>
-        </details>
+        <div id="resultLog" class="run-log" role="log" aria-live="polite"></div>
       </section>
 
       <a class="settings-link" href="../options/options.html" target="_blank" rel="noreferrer">Settings</a>

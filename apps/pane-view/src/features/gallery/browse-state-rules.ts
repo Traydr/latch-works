@@ -20,7 +20,7 @@ import type { AppSettings } from "@/features/settings/types";
  * off. localStorage owns `sortMode`, `detailPanelOpen`, `randomSeed`, and the
  * remembered in-folder flags, which seed the URL in exactly two places: the
  * one-shot first-visit redirect and entering a folder from the archive root
- * (the "default recursive browsing" the settings drawer offers). Every rule
+ * (the "include subfolders by default" the settings drawer offers). Every rule
  * (`root ⇒ neither`, the toolbar coupling) is stated once in the functions
  * below; `comic ⇒ recursive` is the listing contract's. Intents write straight
  * to their owner — no override layer.
@@ -178,8 +178,8 @@ export interface BrowseIntentResult {
 /**
  * What an intent does: URL-owned fields produce a navigation, local fields a
  * persisted patch. Navigating to any folder ends a search; entering a folder
- * from the root applies the remembered flags (the settings drawer's "default
- * recursive browsing"); at the root, where the URL cannot hold the flags, the
+ * from the root applies the remembered flags (the settings drawer's "Include
+ * subfolders by default"); at the root, where the URL cannot hold the flags, the
  * toggles write that remembered default instead.
  */
 export function applyBrowseIntent(

@@ -11,7 +11,7 @@ navTitle: Troubleshooting
 
 ## Unsupported page
 
-**Symptom:** Download button disabled; side panel says the page is not supported.
+**Symptom:** The download button is disabled and reads **Not a supported page**.
 
 **Fix:**
 
@@ -35,7 +35,7 @@ navTitle: Troubleshooting
 
 **Fix:**
 
-- Read the **Run log** for per-file errors. Turn on **Verbose logging** in Settings to include fetch URLs.
+- Read the side panel's log for per-file errors. Turn on **List each file's address in the log** in Settings to include addresses.
 - Use **Retry** for transient network errors.
 - Ensure you are on the full post, not a preview or listing page.
 
@@ -43,7 +43,7 @@ navTitle: Troubleshooting
 
 **Symptom:** Images saved as `.avif` or GIFs saved as `.mp4`.
 
-**Fix:** **Convert media for the AVIF archive** is on in Settings. Turn it off to keep the source formats.
+**Fix:** **Convert images to AVIF and GIFs to MP4** is on in Settings. Turn it off to keep the source formats.
 
 ## Login or session issues
 
@@ -52,7 +52,7 @@ navTitle: Troubleshooting
 **Fix:**
 
 - Sign in on the site in the same browser profile as the extension.
-- In Gather Box Settings, set the cookie policy to **Per-site overrides** and include cookies for that site (or use **Always include cookies** temporarily).
+- In Gather Box Settings, set **Send cookies** to **Choose per site** and pick **Always** for that site.
 - Re-open the work page and download again.
 
 ## Side panel errors or stale state
@@ -62,7 +62,7 @@ navTitle: Troubleshooting
 - Close and reopen the side panel.
 - Reload the extension from `chrome://extensions`.
 - Try the download shortcut (Command/Ctrl+Shift+Comma) on the active tab.
-- Use the context menu **Gather to archive** on the page as a fallback.
+- Use the context menu **Download with Gather Box** on the page as a fallback.
 
 ## Related docs
 

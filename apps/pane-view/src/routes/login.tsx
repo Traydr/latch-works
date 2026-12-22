@@ -44,12 +44,7 @@ function LoginRoute() {
             src="/favicon.svg"
             width={36}
           />
-          <div>
-            <strong className="block text-sm font-semibold">Pane View</strong>
-            <span className="block text-pretty text-xs text-muted-foreground">
-              Private archive access
-            </span>
-          </div>
+          <strong className="text-sm font-semibold">Pane View</strong>
         </div>
 
         <label className="grid gap-1.5" htmlFor="username">
@@ -69,9 +64,7 @@ function LoginRoute() {
         </label>
 
         {search.error === "invalid" ? (
-          <p className="m-0 text-pretty text-sm text-destructive">
-            Those credentials did not match Pane View.
-          </p>
+          <p className="m-0 text-pretty text-sm text-destructive">Wrong username or password.</p>
         ) : null}
 
         <Button size="lg" type="submit">

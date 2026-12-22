@@ -37,19 +37,15 @@ impl RenderOnce for GeneralSettings {
             .flex()
             .flex_col()
             .child(
-                SettingsGroup::new("Appearance").child(
-                    SettingsRow::new("Theme")
-                        .description("View, Tidy and Sync all follow it.")
-                        .child(Segmented::new("theme", "Theme").items(ThemeChoice::ALL.map(
-                            |choice| {
-                                SegmentedItem::new(theme_button_id(choice), choice.label())
-                                    .selected(choice == current)
-                                    .on_click(move |_, window, cx| {
-                                        choice.choose(Some(window), cx);
-                                    })
-                            },
-                        ))),
-                ),
+                SettingsGroup::new("Appearance").child(SettingsRow::new("Theme").child(
+                    Segmented::new("theme", "Theme").items(ThemeChoice::ALL.map(|choice| {
+                        SegmentedItem::new(theme_button_id(choice), choice.label())
+                            .selected(choice == current)
+                            .on_click(move |_, window, cx| {
+                                choice.choose(Some(window), cx);
+                            })
+                    })),
+                )),
             )
             .child(
                 SettingsGroup::new("Data").child(

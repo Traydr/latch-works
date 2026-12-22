@@ -13,7 +13,6 @@ export type LogTone = NonNullable<RunLogEntry["tone"]>;
 
 const PANEL_STATUSES = [
   "idle",
-  "pickingFolder",
   "collecting",
   "queued",
   "downloading",
@@ -30,18 +29,19 @@ const COMPLETE_GLOW_MS = 2000;
 const LOG_FOLLOW_SLACK_PX = 8;
 
 export interface PanelElements {
-  badge: HTMLElement;
-  unsupportedBanner: HTMLElement;
+  profileLine: HTMLElement;
   profileSelect: HTMLSelectElement;
   manageProfiles: HTMLButtonElement;
+  folderLine: HTMLElement;
   folderName: HTMLElement;
-  folderDetail: HTMLElement;
-  saveBlock: HTMLElement;
+  saveLine: HTMLElement;
   savePath: HTMLElement;
-  saveNote: HTMLElement;
+  folderNote: HTMLElement;
   chooseFolder: HTMLButtonElement;
   clearFolder: HTMLButtonElement;
   downloadButton: HTMLButtonElement;
+  history: HTMLElement;
+  runStatus: HTMLElement;
   cancelButton: HTMLButtonElement;
   retryButton: HTMLButtonElement;
   copyErrorsButton: HTMLButtonElement;
@@ -56,23 +56,23 @@ export interface PanelElements {
   handBackItems: HTMLElement;
   handBackFile: HTMLInputElement;
   resultLog: HTMLElement;
-  logDetails: HTMLDetailsElement;
 }
 
 export function getPanelElements(document: Document): PanelElements {
   return {
-    badge: requireElement(document, "badge", HTMLElement),
-    unsupportedBanner: requireElement(document, "unsupportedBanner", HTMLElement),
+    profileLine: requireElement(document, "profileLine", HTMLElement),
     profileSelect: requireElement(document, "profileSelect", HTMLSelectElement),
     manageProfiles: requireElement(document, "manageProfiles", HTMLButtonElement),
+    folderLine: requireElement(document, "folderLine", HTMLElement),
     folderName: requireElement(document, "folderName", HTMLElement),
-    folderDetail: requireElement(document, "folderDetail", HTMLElement),
-    saveBlock: requireElement(document, "saveBlock", HTMLElement),
+    saveLine: requireElement(document, "saveLine", HTMLElement),
     savePath: requireElement(document, "savePath", HTMLElement),
-    saveNote: requireElement(document, "saveNote", HTMLElement),
+    folderNote: requireElement(document, "folderNote", HTMLElement),
     chooseFolder: requireElement(document, "chooseFolder", HTMLButtonElement),
     clearFolder: requireElement(document, "clearFolder", HTMLButtonElement),
     downloadButton: requireElement(document, "downloadBtn", HTMLButtonElement),
+    history: requireElement(document, "history", HTMLElement),
+    runStatus: requireElement(document, "runStatus", HTMLElement),
     cancelButton: requireElement(document, "cancelBtn", HTMLButtonElement),
     retryButton: requireElement(document, "retryBtn", HTMLButtonElement),
     copyErrorsButton: requireElement(document, "copyErrorsBtn", HTMLButtonElement),
@@ -87,22 +87,18 @@ export function getPanelElements(document: Document): PanelElements {
     handBackItems: requireElement(document, "handBackItems", HTMLElement),
     handBackFile: requireElement(document, "handBackFile", HTMLInputElement),
     resultLog: requireElement(document, "resultLog", HTMLElement),
-    logDetails: requireElement(document, "logDetails", HTMLDetailsElement),
   };
 }
 
-export function setBadge(elements: PanelElements, status: PanelStatus): void {
-  elements.badge.textContent = status === "pickingFolder" ? "PICKING FOLDER" : status.toUpperCase();
-  elements.badge.classList.remove(...PANEL_STATUSES.map((name) => `badge-${name}`));
-  elements.badge.classList.add(`badge-${status}`);
-}
-
-export function setPageState(elements: PanelElements, supported: boolean, message?: string): void {
-  elements.unsupportedBanner.hidden = supported;
-
-  if (!supported && message) {
-    elements.unsupportedBanner.textContent = message;
-  }
+/**
+ * Shows a run's progress; until there is one, the panel has no history to show. Screen readers hear
+ * where a run stopped, but not every file on the way.
+ */
+export function setRunStatus(elements: PanelElements, status: PanelStatus): void {
+  elements.history.hidden = false;
+  elements.runStatus.hidden = false;
+  elements.runStatus.dataset.status = status;
+  elements.progressText.ariaLive = status === "complete" || status === "error" ? "polite" : "off";
 }
 
 /**
@@ -137,11 +133,6 @@ export function renderProfiles(
   select.disabled = disabled;
 }
 
-export function setFolder(elements: PanelElements, name: string, detail: string): void {
-  elements.folderName.textContent = name;
-  elements.folderDetail.textContent = detail;
-}
-
 /**
  * The line keeps its height while empty, and long paths are cut from the front, so the status
  * area stays still as runs move through the queue.
@@ -160,8 +151,12 @@ export function setProgress(
 ): void {
   elements.progressBar.max = max || 1;
   elements.progressBar.value = value;
-  elements.progressText.textContent = text;
-  elements.progressText.title = text;
+
+  // Setting the same text again would have it read out again.
+  if (elements.progressText.textContent !== text) {
+    elements.progressText.textContent = text;
+    elements.progressText.title = text;
+  }
 }
 
 export function setQueuedCount(elements: PanelElements, count: number): void {
@@ -197,7 +192,7 @@ export function renderBatch(elements: PanelElements, view: BatchView | null): vo
   const summary = [
     `${view.pages} ${view.pages === 1 ? "page" : "pages"} done`,
     `${view.saved} saved`,
-    `${view.skipped} skipped`,
+    ...(view.skipped > 0 ? [`${view.skipped} already there`] : []),
     ...(view.failed > 0 ? [`${view.failed} failed`] : []),
   ].join(" · ");
 
@@ -269,7 +264,7 @@ function createHandBackRow(item: HandBackItem, index: number): HTMLElement {
 function createHandBackButton(action: HandBackAction, label: string, title: string): HTMLElement {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "tool-btn";
+  button.className = "btn btn-small";
   button.dataset.action = action;
   button.textContent = label;
   button.title = title;
@@ -338,8 +333,8 @@ function getRunResult(run: GatherRunState): string {
   }
 
   return [
-    `${saved} saved`,
-    ...(skipped > 0 ? [`${skipped} skipped`] : []),
+    ...(saved > 0 || skipped === 0 ? [`${saved} saved`] : []),
+    ...(skipped > 0 ? [`${skipped} already there`] : []),
     ...(failed > 0 ? [`${failed} failed`] : []),
   ].join(" · ");
 }
@@ -376,23 +371,13 @@ export function showRunLog(
   const shown = log.querySelectorAll(".log-entry").length;
 
   // The log remembers whose entries it holds, so a growing run appends instead of re-rendering.
-  const sameRun =
-    runId !== null &&
-    runId === log.dataset.runId &&
-    entries.length >= shown &&
-    !log.querySelector(".log-empty");
+  const sameRun = runId !== null && runId === log.dataset.runId && entries.length >= shown;
 
   if (!sameRun) {
-    clearLog(elements);
+    log.replaceChildren();
   }
 
   log.dataset.runId = runId ?? "";
-
-  if (entries.length === 0) {
-    log.innerHTML = '<p class="log-empty">No activity yet.</p>';
-
-    return;
-  }
 
   for (const entry of entries.slice(sameRun ? shown : 0)) {
     appendLogEntry(log, entry.message, entry.tone);
@@ -403,17 +388,10 @@ export function showRunLog(
   }
 }
 
-function clearLog(elements: PanelElements): void {
-  elements.resultLog.innerHTML = "";
-}
-
 /** Adds a message of the panel's own, which no run's log holds. */
 export function addLog(elements: PanelElements, message: string, tone?: LogTone): void {
   const log = elements.resultLog;
-
-  if (log.querySelector(".log-empty")) {
-    log.innerHTML = "";
-  }
+  elements.history.hidden = false;
 
   // The next run update re-renders, so its entries are not mistaken for ones already shown.
   delete log.dataset.runId;
@@ -428,29 +406,22 @@ function appendLogEntry(log: HTMLElement, message: string, tone?: LogTone): void
   log.appendChild(entry);
 }
 
-export function setLogExpanded(elements: PanelElements, expanded: boolean): void {
-  elements.logDetails.open = expanded;
+export interface PanelActions {
+  canDownload: boolean;
+  /** A start request is waiting for its answer. */
+  running: boolean;
+  canCancel: boolean;
+  canRetry: boolean;
+  hasErrors: boolean;
 }
 
-export function syncActions(
-  elements: PanelElements,
-  canDownload: boolean,
-  running: boolean,
-  hasDirectoryHandle: boolean,
-  canRetry: boolean,
-  hasErrors: boolean,
-  canCancel = false,
-): void {
-  elements.downloadButton.disabled = !canDownload;
-  elements.chooseFolder.disabled = running;
-  elements.clearFolder.disabled = running || !hasDirectoryHandle;
-  elements.cancelButton.disabled = !canCancel;
-  elements.retryButton.disabled = running || !canRetry;
-  elements.copyErrorsButton.disabled = running || !hasErrors;
-
-  if (!hasDirectoryHandle && !running) {
-    elements.folderName.textContent = "No folder selected";
-  }
+export function syncActions(elements: PanelElements, actions: PanelActions): void {
+  elements.downloadButton.disabled = !actions.canDownload;
+  elements.chooseFolder.disabled = actions.running;
+  elements.clearFolder.disabled = actions.running;
+  elements.cancelButton.hidden = !actions.canCancel;
+  elements.retryButton.hidden = actions.running || !actions.canRetry;
+  elements.copyErrorsButton.hidden = actions.running || !actions.hasErrors;
 }
 
 export function flashDownloadComplete(elements: PanelElements): void {
@@ -463,25 +434,44 @@ export function flashDownloadComplete(elements: PanelElements): void {
   }, COMPLETE_GLOW_MS);
 }
 
-/**
- * Where a gather from this site saves, written from the chosen folder down, plus a note when the
- * files are renamed on the way.
- */
-export function setSaveBehavior(
-  elements: PanelElements,
-  behavior: SourceSaveBehavior | null,
-  folderName: string | null,
-): void {
-  elements.saveBlock.hidden = behavior === null;
+export interface FolderView {
+  /** What the folder is remembered for, such as "this site". */
+  scopeLabel: string;
+  folderName: string | null;
+  behavior: SourceSaveBehavior | null;
+  /** What went wrong with the folder, shown in place of the note about file names. */
+  problem: string | null;
+}
 
-  if (!behavior) {
+/**
+ * The chosen folder, then where in it a gather from this page saves, plus a note when the files are
+ * renamed on the way. Null hides it: the page has no folder to remember.
+ */
+export function renderFolder(elements: PanelElements, view: FolderView | null): void {
+  elements.folderLine.hidden = view === null;
+  elements.saveLine.hidden = !(view?.folderName && view.behavior);
+  elements.folderNote.classList.toggle("problem", Boolean(view?.problem));
+  elements.folderNote.role = view?.problem ? "alert" : null;
+
+  if (!view) {
+    elements.folderNote.textContent = "";
+
     return;
   }
 
-  const root = document.createElement("span");
-  root.className = "save-root";
-  root.textContent = folderName ?? "<folder>";
-  elements.savePath.replaceChildren(root, behavior.pathTemplate.replace(/^<root>/, ""));
-  elements.saveNote.textContent = behavior.fileNote ?? "";
-  elements.saveNote.hidden = !behavior.fileNote;
+  const { behavior, folderName, problem, scopeLabel } = view;
+  elements.chooseFolder.textContent = folderName === null ? "Choose" : "Change";
+  elements.clearFolder.hidden = folderName === null;
+
+  elements.folderName.textContent = folderName ?? `None for ${scopeLabel}`;
+  elements.folderName.title = folderName ?? "";
+
+  if (folderName !== null && behavior) {
+    const root = document.createElement("span");
+    root.className = "save-root";
+    root.textContent = folderName;
+    elements.savePath.replaceChildren(root, behavior.pathTemplate.replace(/^<root>/, ""));
+  }
+
+  elements.folderNote.textContent = problem ?? (folderName ? (behavior?.fileNote ?? "") : "");
 }

@@ -30,7 +30,6 @@ import {
   type GatherRunPhase,
   type GatherRunState,
   isTerminalGatherRunPhase,
-  RUN_CANCELLED_MESSAGE,
 } from "../shared/gather-run";
 import {
   DEFAULT_PROFILES,
@@ -66,26 +65,23 @@ import {
   type PanelElements,
   type PanelStatus,
   renderBatch,
+  renderFolder,
   renderHandBack,
   renderProfiles,
-  setBadge,
   setDestinationPreview,
-  setFolder,
-  setLogExpanded,
-  setPageState,
   setProgress,
   setQueuedCount,
-  setSaveBehavior,
+  setRunStatus,
   showRunLog,
   syncActions,
 } from "./panel-dom";
 
 /** Names the catalog's listed sources, so the hint follows sources being listed or unlisted. */
-const LISTED_SOURCE_NAMES = new Intl.ListFormat("en", { type: "disjunction" }).format(
+const LISTED_SOURCE_NAMES = new Intl.ListFormat("en", { type: "conjunction" }).format(
   LISTED_GATHER_SOURCES.map((source) => source.label),
 );
 
-const UNSUPPORTED_PAGE_MESSAGE = `This isn't a supported page. Open a post or story page from ${LISTED_SOURCE_NAMES}.`;
+const SUPPORTED_PAGES_HINT = `Downloads posts and stories from ${LISTED_SOURCE_NAMES}.`;
 
 const PANEL_STATUS_BY_PHASE = {
   collecting: "collecting",
@@ -109,6 +105,8 @@ interface PanelState {
   activeRunId: string | null;
   settings: GatherBoxSettings;
   profiles: GatherProfilesState;
+  /** What went wrong with the remembered folder, if anything. */
+  folderProblem: string | null;
 }
 
 interface DirectoryPickerWindow extends Window {
@@ -134,6 +132,7 @@ export class PanelController {
     activeRunId: null,
     settings: { ...DEFAULT_SETTINGS },
     profiles: DEFAULT_PROFILES,
+    folderProblem: null,
   };
 
   private elements!: PanelElements;
@@ -211,7 +210,8 @@ export class PanelController {
         return;
       }
 
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+      // Enter on a control works that control; anywhere else it downloads.
+      if (event.target instanceof Element && event.target.closest("a, button, input, select")) {
         return;
       }
 
@@ -262,10 +262,6 @@ export class PanelController {
     this.state.settings = await loadSettings();
     this.state.profiles = await loadProfiles();
 
-    this.setStatus("idle");
-    resetProgress(this.elements);
-    showRunLog(this.elements, null, []);
-
     await this.detectActiveTab();
     await this.restoreSavedDirectoryHandle();
     this.applyGatherQueue(await loadGatherQueue());
@@ -287,24 +283,15 @@ export class PanelController {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       this.state.activeTab = tab ?? null;
 
-      if (!tab || tab.id === undefined || !tab.url) {
-        this.state.siteKey = null;
-        setPageState(
-          this.elements,
-          false,
-          "No active page detected. Open a supported post page, then reopen Gather Box.",
-        );
-      } else {
-        this.state.siteKey = matchGatherSource(tab.url)?.source.key ?? null;
-        setPageState(this.elements, this.state.siteKey !== null, UNSUPPORTED_PAGE_MESSAGE);
-      }
+      this.state.siteKey =
+        tab?.id !== undefined && tab.url ? (matchGatherSource(tab.url)?.source.key ?? null) : null;
 
       await this.restoreSavedDirectoryHandle();
       this.syncPanelActions();
     } catch (error) {
       this.state.siteKey = null;
       this.state.directoryHandle = null;
-      setPageState(this.elements, false, toError(error).message);
+      this.appendLog(`Could not read the active tab: ${toError(error).message}`, "error");
       this.syncPanelActions();
     }
   }
@@ -318,34 +305,20 @@ export class PanelController {
     const showDirectoryPicker = pickerWindow.showDirectoryPicker;
 
     if (!showDirectoryPicker) {
-      this.setStatus("error");
-      this.appendLog("Folder picking is unavailable in this context.", "error");
-      this.elements.folderDetail.textContent =
-        "This browser context does not support showDirectoryPicker().";
+      this.appendLog("This browser cannot choose folders.", "error");
 
       return;
     }
 
     try {
-      this.setStatus("pickingFolder");
-
       const directoryHandle = await showDirectoryPicker.call(pickerWindow, {
         mode: "readwrite",
       });
 
       await this.setDirectoryHandle(directoryHandle);
-      this.elements.folderDetail.textContent = this.state.siteKey
-        ? ""
-        : "Available for this session.";
-      this.appendLog(`Folder selected: ${directoryHandle.name}`, "success");
-      this.setStatus("idle");
     } catch (error) {
-      if (isAbortError(toError(error))) {
-        this.setStatus("idle");
-        this.appendLog("Folder selection canceled.", "error");
-      } else {
-        this.setStatus("error");
-        this.appendLog(`Failed to choose folder: ${toError(error).message}`, "error");
+      if (!isAbortError(toError(error))) {
+        this.appendLog(`Could not choose the folder: ${toError(error).message}`, "error");
       }
     } finally {
       this.syncPanelActions();
@@ -388,16 +361,9 @@ export class PanelController {
       }
 
       this.state.directoryHandle = null;
-      setFolder(
-        this.elements,
-        "No folder selected",
-        `Choose a writable folder for ${this.getScopeLabel()}.`,
-      );
-      this.appendLog("Cleared remembered folder.", "success");
-      this.setStatus("idle");
+      this.state.folderProblem = null;
     } catch (error) {
-      this.setStatus("error");
-      this.appendLog(`Failed to clear folder: ${toError(error).message}`, "error");
+      this.appendLog(`Could not clear the folder: ${toError(error).message}`, "error");
     } finally {
       this.syncPanelActions();
     }
@@ -411,7 +377,7 @@ export class PanelController {
     await this.detectActiveTab();
 
     if (!this.isSupportedTab()) {
-      this.appendLog("Active tab is not a supported content page.", "error");
+      this.appendLog("This is not a supported page.", "error");
       this.syncPanelActions();
 
       return;
@@ -432,7 +398,7 @@ export class PanelController {
     const permission = await ensureDirectoryPermission(directoryHandle, true);
 
     if (permission === "requires-user-activation") {
-      this.appendLog("Folder access needs confirmation. Click Download Content again.", "error");
+      this.appendLog("Folder access needs confirming. Click Download again.", "error");
       this.syncPanelActions();
 
       return;
@@ -448,13 +414,12 @@ export class PanelController {
     const tabId = this.state.activeTab?.id;
 
     if (tabId === undefined) {
-      this.appendLog("No active source tab is available.", "error");
+      this.appendLog("The page's tab is gone.", "error");
 
       return;
     }
 
     this.state.running = true;
-    this.setStatus("collecting");
     this.syncPanelActions();
 
     // Snapshot before the request: the queue update for a new job can land before the reply.
@@ -474,18 +439,18 @@ export class PanelController {
 
         if (response.outcome === "queued") {
           // A page already in the queue gets its existing job back, not a new place in line.
-          if (queuedBefore.has(response.queuedRunId)) {
-            this.appendLog(`Already in queue at position ${response.position}.`);
-          } else {
-            this.appendLog(`Added to queue at position ${response.position}.`, "success");
-          }
+          this.appendLog(
+            queuedBefore.has(response.queuedRunId)
+              ? `Already in the queue, at position ${response.position}.`
+              : `Added to the queue, at position ${response.position}.`,
+          );
         }
       } else if (response.outcome === "unsupported-source") {
-        this.appendLog("Active tab is not a supported Gather Source.", "error");
+        this.appendLog("This is not a supported page.", "error");
       } else if (response.outcome === "target-unavailable") {
-        this.appendLog("The source tab is no longer available.", "error");
+        this.appendLog("The page's tab is gone.", "error");
       } else {
-        this.appendLog(`Could not start Gather Run: ${response.message}`, "error");
+        this.appendLog(`Could not start: ${response.message}`, "error");
       }
     } finally {
       this.state.running = false;
@@ -508,9 +473,8 @@ export class PanelController {
 
     if (response.outcome === "cancelled") {
       this.applyGatherRun(response.run);
-      this.appendLog(RUN_CANCELLED_MESSAGE, "error");
     } else if (response.outcome === "failed") {
-      this.appendLog(`Could not cancel Gather Run: ${response.message}`, "error");
+      this.appendLog(`Could not cancel: ${response.message}`, "error");
     }
   }
 
@@ -522,7 +486,7 @@ export class PanelController {
     const target = this.retryTarget;
 
     if (!target) {
-      this.appendLog("No retryable Gather Run was found.", "error");
+      this.appendLog("There is nothing left to retry.", "error");
 
       return;
     }
@@ -546,7 +510,7 @@ export class PanelController {
     const permission = await ensureDirectoryPermission(directoryHandle, true);
 
     if (permission === "requires-user-activation") {
-      this.appendLog("Folder access needs confirmation. Click Retry Failed again.", "error");
+      this.appendLog("Folder access needs confirming. Click Retry again.", "error");
 
       return;
     }
@@ -583,10 +547,9 @@ export class PanelController {
 
     try {
       await navigator.clipboard.writeText(report);
-      this.appendLog("Copied error report to clipboard.", "success");
+      this.appendLog("Errors copied.");
     } catch (error) {
-      this.appendLog(`Could not copy error report: ${toError(error).message}`, "error");
-      setLogExpanded(this.elements, true);
+      this.appendLog(`Could not copy the errors: ${toError(error).message}`, "error");
     }
   }
 
@@ -661,7 +624,7 @@ export class PanelController {
       if (permission === "requires-user-activation") {
         this.pendingHandBack = { item, file, directory };
         this.appendLog(
-          `Folder access needs confirmation. Click Add file for ${item.fileName} again.`,
+          `Folder access needs confirming. Click Add file for ${item.fileName} again.`,
           "error",
         );
 
@@ -717,40 +680,25 @@ export class PanelController {
   }
 
   private async restoreSavedDirectoryHandle(): Promise<void> {
-    const scopeLabel = this.getScopeLabel();
     const token = ++this.folderRestoreToken;
     this.state.directoryHandle = null;
+    this.state.folderProblem = null;
 
     const scope = this.getFolderScope();
 
     if (!scope) {
-      setFolder(this.elements, "No folder selected", `Choose a writable folder for ${scopeLabel}.`);
-
       return;
     }
 
     try {
       const directoryHandle = await loadDirectoryHandle(scope, this.state.profiles.activeProfileId);
 
-      if (token !== this.folderRestoreToken) {
-        return;
+      if (token === this.folderRestoreToken) {
+        this.state.directoryHandle = directoryHandle;
       }
-
-      if (!directoryHandle) {
-        setFolder(
-          this.elements,
-          "No folder selected",
-          `Choose a writable folder for ${scopeLabel}.`,
-        );
-
-        return;
-      }
-
-      this.state.directoryHandle = directoryHandle;
-      setFolder(this.elements, directoryHandle.name, "");
     } catch (error) {
       if (token === this.folderRestoreToken) {
-        this.elements.folderDetail.textContent = `Could not restore folder: ${toError(error).message}`;
+        this.state.folderProblem = `Could not open the remembered folder: ${toError(error).message}`;
       }
     }
   }
@@ -771,7 +719,7 @@ export class PanelController {
 
   private async setDirectoryHandle(directoryHandle: FileSystemDirectoryHandle): Promise<void> {
     this.state.directoryHandle = directoryHandle;
-    this.elements.folderName.textContent = directoryHandle.name;
+    this.state.folderProblem = null;
 
     const scope = this.getFolderScope();
 
@@ -782,8 +730,7 @@ export class PanelController {
 
       await saveDirectoryHandle(scope, directoryHandle, this.state.profiles.activeProfileId);
     } catch (error) {
-      this.appendLog(`Folder could not be persisted: ${toError(error).message}`, "error");
-      this.elements.folderDetail.textContent = "Works for this session only.";
+      this.state.folderProblem = `Could not remember this folder: ${toError(error).message}`;
     }
   }
 
@@ -800,27 +747,32 @@ export class PanelController {
         this.state.status === "queued" ||
         this.state.status === "downloading");
 
-    syncActions(
-      this.elements,
-      this.isSupportedTab() && Boolean(this.state.directoryHandle) && !this.state.running,
-      this.state.running,
-      Boolean(this.state.directoryHandle),
-      this.retryTarget !== null,
-      this.getErrorReportRun() !== null,
-      hasActiveJob,
-    );
+    const supported = this.isSupportedTab();
+    const hasFolder = Boolean(this.state.directoryHandle);
+
+    syncActions(this.elements, {
+      canDownload: supported && hasFolder && !this.state.running,
+      running: this.state.running,
+      canCancel: hasActiveJob,
+      canRetry: this.retryTarget !== null,
+      hasErrors: this.getErrorReportRun() !== null,
+    });
     // A page that finished quickly leaves the queue count unchanged, so the button itself says
     // whether this page is already queued or saved.
     const pageStatus = getGatherQueuePageStatus(this.queue, this.state.activeTab?.url);
 
-    this.elements.downloadButton.textContent =
-      pageStatus === "queued"
-        ? "Already in Queue"
-        : pageStatus === "gathered"
-          ? "Already Downloaded"
-          : runInFlight
-            ? "Add to Queue"
-            : "Download Content";
+    this.elements.downloadButton.textContent = !supported
+      ? "Not a supported page"
+      : !hasFolder
+        ? "Choose a folder to download"
+        : pageStatus === "queued"
+          ? "Already in the queue"
+          : pageStatus === "gathered"
+            ? "Already downloaded"
+            : runInFlight
+              ? "Add to queue"
+              : "Download";
+    this.elements.downloadButton.title = supported ? "" : SUPPORTED_PAGES_HINT;
 
     if (pageStatus) {
       this.elements.downloadButton.dataset.pageStatus = pageStatus;
@@ -828,27 +780,28 @@ export class PanelController {
       delete this.elements.downloadButton.dataset.pageStatus;
     }
 
+    // A page with nothing to download has no use for a profile, unless there are some to switch.
+    this.elements.profileLine.hidden = !supported && this.state.profiles.profiles.length < 2;
     renderProfiles(this.elements, this.state.profiles, this.state.running);
-    setSaveBehavior(
+    renderFolder(
       this.elements,
-      describeSaveBehavior(this.state.siteKey, this.state.settings),
-      this.state.directoryHandle?.name ?? null,
+      this.getFolderScope()
+        ? {
+            scopeLabel: this.getScopeLabel(),
+            folderName: this.state.directoryHandle?.name ?? null,
+            behavior: describeSaveBehavior(this.state.siteKey, this.state.settings),
+            problem: this.state.folderProblem,
+          }
+        : null,
     );
   }
 
-  private setStatus(status: PanelStatus): void {
-    this.state.status = status;
-    setBadge(this.elements, status);
-
-    if (status === "error") {
-      setLogExpanded(this.elements, true);
-    }
-  }
-
   private applyGatherRun(run: GatherRunState): void {
+    const justCompleted = run.phase === "complete" && this.state.activeRunId === run.id;
     this.state.activeRunId = isTerminalGatherRunPhase(run.phase) ? null : run.id;
 
-    this.setStatus(PANEL_STATUS_BY_PHASE[run.phase]);
+    this.state.status = PANEL_STATUS_BY_PHASE[run.phase];
+    setRunStatus(this.elements, this.state.status);
     setProgress(
       this.elements,
       run.progress.completed,
@@ -856,15 +809,13 @@ export class PanelController {
       run.progress.message,
     );
 
-    if (run.destinationPreview) {
-      setDestinationPreview(this.elements, run.destinationPreview);
-    }
+    setDestinationPreview(this.elements, run.destinationPreview ?? "");
 
     if (this.viewedRunId === null) {
       showRunLog(this.elements, run.id, run.log);
     }
 
-    if (run.phase === "complete") {
+    if (justCompleted) {
       flashDownloadComplete(this.elements);
     }
 
@@ -953,13 +904,6 @@ export class PanelController {
 
 function isSameHandBackItem(left: HandBackItem, right: HandBackItem): boolean {
   return left.runId === right.runId && left.fileName === right.fileName;
-}
-
-function resetProgress(elements: PanelElements): void {
-  elements.progressBar.max = 1;
-  elements.progressBar.value = 0;
-  elements.progressText.textContent = "Waiting for a supported page and folder.";
-  setDestinationPreview(elements, "");
 }
 
 function buildErrorReport(run: GatherRunState): string {

@@ -1,219 +1,107 @@
 @import url("../ui/gather-box.css");
 
-html,
-body {
-  min-width: 0;
-}
-
-body {
-  padding: 12px 14px;
-}
-
 .panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  min-height: calc(100vh - 24px);
+  gap: 16px;
+  min-height: 100vh;
+  padding: 16px;
 }
 
-/* ===== Primary action ===== */
+/* ===== This page ===== */
 
-.download-action {
-  width: 100%;
-  min-height: 96px;
-  border: 0;
-  border-radius: 14px;
-  background: linear-gradient(180deg, #8b5cf6, #6d28d9);
-  color: #f5f3ff;
-  font: 700 19px / 1.15 var(--sans);
-  letter-spacing: -0.02em;
-  cursor: pointer;
-  transition:
-    filter 0.12s,
-    background 0.2s,
-    color 0.2s;
+.page-actions {
+  display: grid;
+  gap: 8px;
+}
+
+.page-actions .btn-primary {
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 600;
 }
 
 /* The page in the active tab is already queued or saved; clicking again is still allowed. */
-.download-action[data-page-status="queued"] {
-  background: linear-gradient(180deg, #f59e0b, #b45309);
-  color: #fffbeb;
+.btn-primary[data-page-status]:not(:disabled) {
+  background: var(--secondary);
 }
 
-.download-action[data-page-status="gathered"] {
-  background: linear-gradient(180deg, #10b981, #047857);
-  color: #ecfdf5;
+.btn-primary[data-page-status]:hover:not(:disabled) {
+  background: var(--secondary-hover);
 }
 
-.download-action:disabled {
-  background: #18181b;
-  color: #52525b;
-  cursor: not-allowed;
+.btn-primary[data-page-status="queued"] {
+  color: var(--warning);
 }
 
-.download-action:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
+.btn-primary[data-page-status="gathered"] {
+  color: var(--success);
 }
 
-.download-action:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
-
-.download-action.download-complete-glow {
+.btn-primary.download-complete-glow {
   animation: download-complete-glow 2s ease-out;
 }
 
+/* Ends on the button's own look, which differs once the page counts as already downloaded. */
 @keyframes download-complete-glow {
   0% {
-    background: #10b981;
-    color: #ecfdf5;
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.75);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 70%, transparent);
   }
 
-  30% {
-    background: #10b981;
-    color: #ecfdf5;
-    box-shadow: 0 0 18px 4px rgba(16, 185, 129, 0.45);
-  }
-
-  /* Ends on the button's own colours, which differ once the page counts as already downloaded. */
   100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+    box-shadow: 0 0 0 14px transparent;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .download-action.download-complete-glow {
+  .btn-primary.download-complete-glow {
     animation: none;
   }
 }
 
-/* ===== Notices ===== */
+/* ===== Profile and folder ===== */
 
-.unsupported-note {
-  padding: 9px 11px;
-  border-radius: 8px;
-  border: 1px solid rgba(251, 191, 36, 0.35);
-  background: rgba(251, 191, 36, 0.07);
-  color: #fcd34d;
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-/* ===== Profiles ===== */
-
-.profile-line {
-  display: flex;
-  align-items: center;
+.facts {
+  display: grid;
   gap: 8px;
-  min-width: 0;
-  padding: 0 2px;
 }
 
-.profile-select {
-  flex: 1;
-  min-width: 0;
-  appearance: none;
-  border: 1px solid var(--input-border);
-  border-radius: 6px;
-  background:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23a1a1aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
-    no-repeat right 9px center,
-    #1c1c21;
-  color: var(--foreground);
-  font: 500 13px var(--sans);
-  padding: 5px 26px 5px 9px;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  transition:
-    background-color 0.12s,
-    opacity 0.12s;
-}
-
-.profile-select:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.profile-select:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 1px;
-}
-
-.profile-select:hover:not(:disabled) {
-  background-color: #2a2a31;
-}
-
-/* ===== Folder and save facts ===== */
-
-.folder-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 0 2px;
-}
-
-.save-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  padding: 0 2px;
-}
-
-.save-row[hidden] {
+/* No profile, no folder and no note: the row takes no space. */
+.facts:not(:has(> .fact:not([hidden]))) {
   display: none;
 }
 
-.save-facts {
+.fact {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
-.line-label {
+.fact-label {
   flex-shrink: 0;
-  font: 600 10px var(--sans);
-  text-transform: uppercase;
-  letter-spacing: 0.09em;
-  color: var(--label);
-}
-
-.line-value {
-  font-size: 13px;
-  flex: 1;
-}
-
-.line-hint {
-  margin: 0;
-  padding: 0 2px;
-  font-size: 11px;
-  line-height: 1.45;
+  width: 56px;
   color: var(--muted-foreground);
 }
 
-.line-hint:empty {
-  display: none;
+.fact .select {
+  flex: 1;
 }
 
-.mono {
-  font-family: var(--mono);
+.facts > .hint {
+  padding-left: 64px;
 }
 
-.truncate {
+.facts > .problem {
+  color: var(--destructive);
+}
+
+.fact-value {
+  flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .save-path {
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.5;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
 }
@@ -222,143 +110,95 @@ body {
   color: var(--foreground);
 }
 
-.save-facts .line-hint {
-  padding: 0;
-}
-
-/* ===== Small tool buttons ===== */
-
-.tool-btn {
-  flex-shrink: 0;
-  border: 1px solid var(--input-border);
-  border-radius: 6px;
-  background: #1c1c21;
-  color: #d4d4d8;
-  font: 500 11px var(--sans);
-  padding: 5px 9px;
-  cursor: pointer;
-  transition:
-    background 0.12s,
-    opacity 0.12s;
-}
-
-.tool-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.tool-btn:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 1px;
-}
-
-.tool-btn:hover:not(:disabled) {
-  background: #2a2a31;
-}
-
-/* ===== Run history ===== */
+/* ===== Downloads ===== */
 
 .history {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  border: 1px solid var(--surface-border);
-  border-radius: 10px;
-  background: var(--surface);
-  padding: 10px;
+  overflow: hidden;
 }
 
-.history-head {
+.history > * {
+  padding: 12px;
+}
+
+.history > * + * {
+  border-top: 1px solid var(--border);
+}
+
+.run-status {
+  display: grid;
+  gap: 8px;
+}
+
+.status-line {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  min-height: 26px;
 }
 
-.history-tools {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
+.status-text {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
-.progress-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 12px;
+.run-status[data-status="complete"] .status-text {
+  color: var(--success);
+}
+
+.run-status[data-status="error"] .status-text {
+  color: var(--destructive);
 }
 
 .queue-count {
   flex-shrink: 0;
-  white-space: nowrap;
-  font: 600 10px var(--sans);
-  letter-spacing: 0.04em;
-  color: var(--accent-hover);
+  color: var(--muted-foreground);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-}
-
-.history-progress {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
 }
 
 .run-progress {
-  flex: 1;
-  min-width: 0;
-  height: 5px;
-  border: 0;
-  border-radius: 3px;
-  overflow: hidden;
-  background: rgba(63, 63, 70, 0.8);
   display: block;
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--muted);
 }
 
 .run-progress::-webkit-progress-bar {
-  background: rgba(63, 63, 70, 0.8);
+  background: var(--muted);
 }
 
 .run-progress::-webkit-progress-value {
-  background: var(--accent);
+  background: var(--primary);
   transition: width 0.15s ease;
 }
 
-.run-progress::-moz-progress-bar {
-  background: var(--accent);
-}
-
-/* Each status line holds one line of text, so changing messages never move what is below. */
-.status-line {
-  margin: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  line-height: 16px;
-}
-
-.status-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--muted-foreground);
-  font-variant-numeric: tabular-nums;
+/* A finished run has nothing left to measure. */
+.run-status:is([data-status="complete"], [data-status="error"]) .run-progress {
+  display: none;
 }
 
 /* Cut long paths from the front: the deepest folders say the most. */
 .destination {
-  height: 16px;
-  padding: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   direction: rtl;
   text-align: left;
-  line-height: 16px;
-  color: var(--accent-hover);
+}
+
+.destination:has(> span:empty) {
+  display: none;
 }
 
 .destination > span {
@@ -369,16 +209,8 @@ body {
 /* ===== Queue batch ===== */
 
 .batch {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 4px;
-  margin: 0 -10px;
-  padding: 8px 10px 0;
-  border-top: 1px solid var(--surface-border);
-}
-
-.batch[hidden] {
-  display: none;
 }
 
 .batch-summary {
@@ -386,14 +218,13 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  color: var(--foreground);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
 .batch-runs {
-  max-height: 122px;
-  margin: 0 -6px;
+  max-height: 140px;
+  margin: 0 -8px;
   padding: 0;
   overflow-y: auto;
   list-style: none;
@@ -405,26 +236,25 @@ body {
   gap: 10px;
   width: 100%;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
-  font: 11px / 1.5 var(--sans);
+  font: 12px / 1.5 var(--sans);
   text-align: left;
-  padding: 2px 6px;
+  padding: 3px 8px;
   cursor: pointer;
 }
 
 .batch-run:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--accent);
 }
 
 .batch-run[aria-pressed="true"] {
-  background: var(--accent-muted);
+  background: var(--selected);
   color: var(--foreground);
 }
 
 .batch-run:focus-visible {
-  outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
 
@@ -445,34 +275,21 @@ body {
   color: var(--destructive);
 }
 
-.batch-run[data-tone="active"] .batch-run-result {
-  color: var(--accent-hover);
-}
-
 /* ===== Blocked files handed back ===== */
 
 .hand-back {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 4px;
-  margin: 0 -10px;
-  padding: 8px 10px 0;
-  border-top: 1px solid var(--surface-border);
-}
-
-.hand-back[hidden] {
-  display: none;
 }
 
 .hand-back-title {
   margin: 0;
-  font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--destructive);
 }
 
 .hand-back-items {
-  max-height: 122px;
+  max-height: 140px;
   margin: 0;
   padding: 0;
   overflow-y: auto;
@@ -483,106 +300,46 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 0;
-  font-size: 11px;
-  color: var(--foreground);
+  padding: 3px 0;
+  font-size: 12px;
 }
 
 .hand-back-name {
   flex: 1;
-  min-width: 0;
-}
-
-/* Status badge: quiet colored text, no pill chrome. */
-.badge {
-  flex-shrink: 0;
-  min-width: 11.5ch;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  line-height: 1;
-  color: var(--muted-foreground);
-}
-
-.badge-idle {
-  color: var(--muted-foreground);
-}
-
-.badge-pickingFolder,
-.badge-collecting,
-.badge-queued,
-.badge-downloading {
-  color: var(--accent-hover);
-}
-
-.badge-complete {
-  color: var(--success);
-}
-
-.badge-error {
-  color: var(--destructive);
 }
 
 /* ===== Log ===== */
 
-.log-holder {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  margin: 0 -10px -10px;
-  border-top: 1px solid var(--surface-border);
-}
-
-.log-holder > summary {
-  display: none;
-}
-
 .run-log {
   flex: 1;
-  min-height: 110px;
+  min-height: 96px;
   overflow-y: auto;
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 12px;
 }
 
-.run-log .log-entry {
+.log-entry {
   margin: 0;
-  padding: 5px 10px;
+  padding: 2px 0;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
-.run-log .log-entry:nth-child(odd) {
-  background: rgba(255, 255, 255, 0.025);
-}
-
-.run-log .log-entry.error {
+.log-entry.error {
   color: var(--destructive);
-}
-
-.run-log .log-entry.success {
-  color: var(--success);
-}
-
-.run-log .log-empty {
-  margin: 0;
-  color: var(--label);
-  padding: 8px 10px;
 }
 
 /* ===== Footer ===== */
 
 .settings-link {
-  align-self: center;
-  color: var(--label);
-  font-size: 11px;
+  align-self: flex-start;
+  margin-top: auto;
+  border-radius: 4px;
+  color: var(--muted-foreground);
+  font-size: 12px;
   text-decoration: none;
-  padding: 2px 6px;
 }
 
 .settings-link:hover {
-  color: var(--muted-foreground);
-  text-decoration: underline;
+  color: var(--foreground);
 }

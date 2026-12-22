@@ -91,9 +91,8 @@ enum Item {
         first: bool,
         last: bool,
     },
-    /// The button that shows more, or the note under the last file.
+    /// The button that shows more.
     More,
-    Note,
 }
 
 /// What an item's height follows: every heading is as tall as the next, and so is every line
@@ -103,7 +102,6 @@ enum ItemKey {
     Title,
     Line { first: bool, last: bool },
     More,
-    Note,
 }
 
 fn group_items(items: &[HoldingItem]) -> Vec<Group> {
@@ -723,7 +721,9 @@ impl HoldingPage {
                 start = end;
             }
         }
-        items.push(if has_more { Item::More } else { Item::Note });
+        if has_more {
+            items.push(Item::More);
+        }
         let keys: Vec<ItemKey> = items
             .iter()
             .map(|item| match item {
@@ -733,7 +733,6 @@ impl HoldingPage {
                     last: *last,
                 },
                 Item::More => ItemKey::More,
-                Item::Note => ItemKey::Note,
             })
             .collect();
         // The line the cursor moved onto by key comes into view, as little as it takes.
@@ -768,7 +767,6 @@ impl HoldingPage {
             .map(|plans| plans.iter().map(|plan| (plan.id, plan)).collect())
             .unwrap_or_default();
         let now = format::now_ms();
-        let muted = cx.theme().muted_foreground;
         let mut children = Vec::new();
         for piece in pieces {
             match piece {
@@ -832,21 +830,6 @@ impl HoldingPage {
                             }))
                             .into_any_element(),
                     ),
-                    Item::Note => children.push(
-                        div()
-                            .mx_auto()
-                            .max_w(px(560.))
-                            .pt_4()
-                            .text_center()
-                            .text_caption()
-                            .text_color(muted)
-                            .child(
-                                "Files here stay recoverable until you empty them. To bring \
-                                 Pane View in line afterwards, run lockstep plan, then push \
-                                 and prune.",
-                            )
-                            .into_any_element(),
-                    ),
                 },
             }
         }
@@ -885,13 +868,12 @@ impl HoldingPage {
 const NEAR: f32 = 200.;
 
 /// An item's height until it has been drawn, on the short side, so the first frame draws at
-/// least a screen: a heading, a line of tiles, the button or the note.
+/// least a screen: a heading, a line of tiles or the button.
 fn guess(key: &ItemKey) -> f32 {
     match key {
         ItemKey::Title => 36.,
         ItemKey::Line { .. } => 150.,
         ItemKey::More => 28.,
-        ItemKey::Note => 32.,
     }
 }
 
@@ -957,11 +939,7 @@ impl Render for HoldingPage {
                 "holding-empty-state",
                 Some(IconName::Archive),
                 "Holding is empty",
-                Some(
-                    "Removed files and replaced originals wait here until you empty them to the \
-                     Trash."
-                        .into_any_element(),
-                ),
+                None,
                 Vec::new(),
                 cx,
             )

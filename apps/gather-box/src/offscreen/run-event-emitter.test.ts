@@ -13,7 +13,7 @@ const complete: GatherRunEvent = {
 
 const permissionRequired: GatherRunEvent = { kind: "permission-required", scope: "site" };
 
-const cancelled: GatherRunEvent = { kind: "cancelled", message: "Gather Run cancelled." };
+const cancelled: GatherRunEvent = { kind: "cancelled", message: "Cancelled." };
 
 describe("Gather Run event delivery", () => {
   it("redelivers a terminal report until the background accepts it", async () => {

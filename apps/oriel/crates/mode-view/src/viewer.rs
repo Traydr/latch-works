@@ -2,7 +2,7 @@
 //! arrows (or `e` and `q`), and closed with Escape. Its top
 //! bar has the name and the details (size, format, and a video's length, size and codec from
 //! ffprobe), then Copy path, Reveal in folder, Show in Tidy, Fullscreen and Close. Stepping wraps
-//! at the ends while "Loop viewer navigation" is on, and stops there otherwise.
+//! at the ends while "Step from the last item back to the first" is on, and stops there otherwise.
 //!
 //! The controls fade away after 2.5 s without the pointer moving or a key, and come back with
 //! either; a paused video keeps them. The pointer hides with them.

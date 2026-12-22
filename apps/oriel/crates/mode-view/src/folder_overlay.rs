@@ -175,10 +175,7 @@ impl FolderOverlay {
         let browse_path = path.clone();
         let browse_name = name.clone();
         let toggle_path = path.clone();
-        let hint = SharedString::from(format!(
-            "Click to browse into, double-click to open\n{}",
-            folder.path
-        ));
+        let hint = SharedString::from(folder.path.clone());
 
         div()
             .flex()
@@ -460,7 +457,7 @@ impl Render for FolderOverlay {
                             .border_color(theme.border)
                             .text_caption()
                             .text_color(theme.muted_foreground)
-                            .child("Click to browse into folder · Double-click to open and scan"),
+                            .child("Double-click to open"),
                     ),
             )
     }

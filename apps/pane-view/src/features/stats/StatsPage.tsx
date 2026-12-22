@@ -104,21 +104,10 @@ function StatCard({
   );
 }
 
-function ChartPanel({
-  title,
-  description,
-  children,
-}: {
-  children: ReactNode;
-  description: string;
-  title: string;
-}) {
+function ChartPanel({ title, children }: { children: ReactNode; title: string }) {
   return (
     <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
-      <div>
-        <h2 className="text-sm font-semibold">{title}</h2>
-        <p className="text-sm text-muted-foreground">{description}</p>
-      </div>
+      <h2 className="text-sm font-semibold">{title}</h2>
       <div className="h-64 w-full min-w-0">{children}</div>
     </section>
   );
@@ -178,14 +167,9 @@ export function StatsPage() {
             Back to gallery
           </Link>
           <h1 className="text-2xl font-semibold">Archive stats</h1>
-          <p className="text-sm text-muted-foreground">
-            Fun numbers about how big the archive is, how fast it grows, and what fills it.
-          </p>
         </header>
 
-        {statsQuery.isLoading ? (
-          <p className="text-sm text-muted-foreground">Crunching archive numbers…</p>
-        ) : null}
+        {statsQuery.isLoading ? <p className="text-sm text-muted-foreground">Loading…</p> : null}
 
         {statsQuery.error ? (
           <p className="text-sm text-destructive">
@@ -237,23 +221,24 @@ export function StatsPage() {
                 hint={
                   stats.totals.softDeletedEntries > 0
                     ? `${stats.totals.softDeletedEntries.toLocaleString()} soft-deleted`
-                    : "No soft-deleted entries"
+                    : undefined
                 }
                 label="Dedupe savings"
                 value={formatBytes(stats.funFacts.dedupeSavedBytes)}
               />
               <StatCard
-                hint={<ReclaimableHint objectCount={stats.reclaimable.objectCount} />}
+                hint={
+                  stats.reclaimable.objectCount > 0 ? (
+                    <ReclaimableHint objectCount={stats.reclaimable.objectCount} />
+                  ) : undefined
+                }
                 label="Reclaimable"
                 value={formatBytes(stats.reclaimable.bytes)}
               />
             </section>
 
             <div className="grid gap-4 lg:grid-cols-2">
-              <ChartPanel
-                description="Size of live files in MB at the end of each day, drops included (last 90 days)."
-                title="Size over time"
-              >
+              <ChartPanel title="Size in MB, last 90 days">
                 {stats.sizeOverTime.length > 1 ? (
                   <AreaChart bloom="aura" config={SIZE_CHART_CONFIG} data={sizeChartData}>
                     <Grid />
@@ -267,10 +252,7 @@ export function StatsPage() {
                 )}
               </ChartPanel>
 
-              <ChartPanel
-                description="Cumulative active library entries by first-seen date."
-                title="Entries over time"
-              >
+              <ChartPanel title="Entries over time">
                 {stats.entriesOverTime.length > 1 ? (
                   <AreaChart bloom="aura" config={ENTRY_CHART_CONFIG} data={stats.entriesOverTime}>
                     <Grid />
@@ -284,10 +266,7 @@ export function StatsPage() {
                 )}
               </ChartPanel>
 
-              <ChartPanel
-                description="Net MB added or removed each day over the last 30 days; re-encodes and deletes dip below zero."
-                title="Daily change"
-              >
+              <ChartPanel title="Daily change in MB, last 30 days">
                 {stats.recentGrowth.some((row) => row.netBytes !== 0) ? (
                   <LineChart bloom="aura" config={GROWTH_CHART_CONFIG} data={recentGrowthChartData}>
                     <Grid />
@@ -302,10 +281,7 @@ export function StatsPage() {
                 )}
               </ChartPanel>
 
-              <ChartPanel
-                description="Sync runs that completed or failed each day over the last 90 days."
-                title="Sync activity"
-              >
+              <ChartPanel title="Sync runs, last 90 days">
                 {stats.syncActivity.some((row) => row.completed > 0 || row.failed > 0) ? (
                   <LineChart bloom="aura" config={SYNC_CHART_CONFIG} data={stats.syncActivity}>
                     <Legend />
@@ -321,10 +297,7 @@ export function StatsPage() {
                 )}
               </ChartPanel>
 
-              <ChartPanel
-                description="Share of original storage in MB by media type."
-                title="Storage by type"
-              >
+              <ChartPanel title="Storage by type, in MB">
                 {mediaTypePieData.length > 0 ? (
                   <PieChart
                     bloom="aura"
@@ -343,10 +316,7 @@ export function StatsPage() {
                 )}
               </ChartPanel>
 
-              <ChartPanel
-                description="Top extensions by original storage in MB."
-                title="Top extensions"
-              >
+              <ChartPanel title="Largest extensions, in MB">
                 {extensionBarData.length > 0 ? (
                   <BarChart bloom="aura" config={EXTENSION_CHART_CONFIG} data={extensionBarData}>
                     <Grid />
@@ -373,12 +343,7 @@ function StatsHighlights({ stats }: { stats: ArchiveStats }) {
   return (
     <>
       <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
-        <div>
-          <h2 className="text-sm font-semibold">Fun facts</h2>
-          <p className="text-sm text-muted-foreground">
-            Odd corners of the archive that are still somehow useful.
-          </p>
-        </div>
+        <h2 className="text-sm font-semibold">Fun facts</h2>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <FunFact
             label="Largest object"
@@ -401,10 +366,7 @@ function StatsHighlights({ stats }: { stats: ArchiveStats }) {
       </section>
 
       <section className="space-y-3 rounded-xl bg-card p-4 shadow-surface">
-        <div>
-          <h2 className="text-sm font-semibold">Busiest folders</h2>
-          <p className="text-sm text-muted-foreground">Active folders ranked by entry count.</p>
-        </div>
+        <h2 className="text-sm font-semibold">Busiest folders</h2>
         {stats.topFolders.length === 0 ? (
           <p className="text-sm text-muted-foreground">No folders with entries yet.</p>
         ) : (
@@ -436,8 +398,6 @@ function StatsHighlights({ stats }: { stats: ArchiveStats }) {
 }
 
 function ReclaimableHint({ objectCount }: { objectCount: number }) {
-  if (objectCount === 0) return "Nothing unused is stored";
-
   return (
     <>
       {objectCount.toLocaleString()} unused {objectCount === 1 ? "copy" : "copies"} ·{" "}
