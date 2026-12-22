@@ -153,6 +153,8 @@ export interface GatherRunState {
   folderSegments: string[];
   failedItems: DownloadFailure[];
   retryImages: DownloadableFile[];
+  /** The page may hold files that were never found, so saving every one listed is not all of it. */
+  incomplete: boolean;
   error: string | null;
   queuedCount: number;
 }
@@ -200,6 +202,7 @@ export function createGatherRunState<Phase extends GatherRunPhase>(input: {
     folderSegments: [],
     failedItems: [],
     retryImages: [],
+    incomplete: false,
     error: null,
     queuedCount: 0,
   };
@@ -239,6 +242,7 @@ export const GatherRunStateSchema = z.object({
   folderSegments: lenientArrayOf(z.string()),
   failedItems: lenientArrayOf(DownloadFailureSchema),
   retryImages: lenientArrayOf(DownloadableFileSchema),
+  incomplete: z.catch(z.boolean(), false),
   error: z.catch(z.nullable(z.string()), null),
   queuedCount: z.pipe(
     z.catch(z.coerce.number(), 0),

@@ -12,8 +12,7 @@
 >
 > **Update (2026-12-22)**: the owner has since asked for that connection. Gather Box sends pages to
 > the list and marks its downloads archived through `/api/to-archive`, with tokens created in
-> Management. See
-> "Pane View" in `apps/gather-box/README.md`.
+> Management. See "Pane View" in `apps/gather-box/README.md`.
 >
 > **Drift check (run first)**: `git diff --stat ff01ebac..HEAD -- apps/pane-view/src/server/db
 > apps/pane-view/src/features/gallery/ArchiveSidebar.tsx apps/pane-view/src/routes/_authed

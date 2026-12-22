@@ -127,10 +127,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 
   runInBackground("set up the context menu", setupContextMenu());
-  runInBackground(
-    "send pages to Pane View",
-    change.newValue ? flushToArchive() : toArchive.forget(),
-  );
+  runInBackground("send pages to Pane View", flushToArchive());
 });
 
 chrome.sidePanel.onOpened.addListener((info) => {

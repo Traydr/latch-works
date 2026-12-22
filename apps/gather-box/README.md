@@ -28,9 +28,10 @@ and nothing else; deleting it in Management disconnects the browser. Once connec
   to Pane View's To archive list. It works on every site, not only the ones Gather Box downloads
   from. A page already archived is left alone; pressing the button again queues it again.
 - Every page Gather Box finishes downloading is marked archived there, and the log says so. A page
-  with failed files is marked once a retry, or a file you hand back, completes it. When Pane View
-  can't be reached, the page waits in the extension and is sent with the next download or browser
-  start.
+  with failed files is marked once a retry, or a file you hand back, completes it. An X post whose
+  media lookup failed is not marked, since only the photos on screen were saved. When Pane View
+  can't be reached or refuses the token, the page waits in the extension, across disconnecting too,
+  and is sent with the next download, connection or browser start.
 
 Connecting asks Chrome for access to that server and for tab addresses, so the button knows which
 page you are on. The connection is kept in `chrome.storage.local`, never in Chrome sync, and out of

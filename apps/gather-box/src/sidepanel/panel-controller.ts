@@ -155,6 +155,8 @@ export class PanelController {
   private queue: GatherQueueState = EMPTY_GATHER_QUEUE;
   /** The finished run whose log is shown; null follows the run in progress. */
   private viewedRunId: string | null = null;
+  /** Downloads that marked their page archived before it was queued again from here. */
+  private readonly requeuedRunIds = new Set<string>();
   private handBackItems: HandBackItem[] = [];
   /** The blocked file whose file picker is open. */
   private handBackTarget: HandBackItem | null = null;
@@ -506,8 +508,13 @@ export class PanelController {
     this.syncPanelActions();
 
     try {
+      const downloaded = this.getArchivedRunId(url);
       const status = await sendLink(paneView, url, again ? "requeue" : "queue");
       this.state.archive = { url, status };
+
+      if (downloaded) {
+        this.requeuedRunIds.add(downloaded);
+      }
     } catch (error) {
       this.state.archive = { url: null, status: "idle" };
       this.appendLog(`Not sent to Pane View: ${toError(error).message}`, "error");
@@ -525,13 +532,20 @@ export class PanelController {
   private getArchiveStatus(): ArchiveStatus {
     const { activeTab, archive } = this.state;
 
-    if (archive.status !== "idle") {
+    if (archive.status === "sending") {
       return archive.status;
     }
 
-    const run = this.queue.results.findLast((result) => result.tabUrl === activeTab?.url);
+    const downloaded = this.getArchivedRunId(activeTab?.url);
 
-    return run?.log.some((entry) => entry.message === ARCHIVED_LOG_MESSAGE) ? "archived" : "idle";
+    return downloaded && !this.requeuedRunIds.has(downloaded) ? "archived" : archive.status;
+  }
+
+  /** The page's latest download, if it marked the page archived. */
+  private getArchivedRunId(url: string | undefined): string | null {
+    const run = this.queue.results.findLast((result) => result.tabUrl === url);
+
+    return run?.log.some((entry) => entry.message === ARCHIVED_LOG_MESSAGE) ? run.id : null;
   }
 
   private async handleCancel(): Promise<void> {

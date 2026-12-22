@@ -52,7 +52,14 @@ export async function initPaneViewForm(document: Document): Promise<void> {
     }
 
     report("Connecting…");
-    await checkPaneView({ token, url });
+
+    try {
+      await checkPaneView({ token, url });
+    } catch (error) {
+      await releasePermissions(url);
+      throw error;
+    }
+
     await savePaneViewConnection({ token, url });
     urlInput.value = url;
     showConnected(true);
@@ -65,7 +72,7 @@ export async function initPaneViewForm(document: Document): Promise<void> {
     showConnected(false);
 
     if (connection) {
-      await chrome.permissions.remove(paneViewPermissions(connection.url));
+      await releasePermissions(connection.url);
     }
   };
 
@@ -91,4 +98,9 @@ export async function initPaneViewForm(document: Document): Promise<void> {
     tokenInput.value = connection.token;
     showConnected(true);
   }
+}
+
+/** Gives back what connecting asked for. Chrome refuses for a site Gather Box downloads from. */
+async function releasePermissions(url: string): Promise<void> {
+  await chrome.permissions.remove(paneViewPermissions(url)).catch(() => false);
 }

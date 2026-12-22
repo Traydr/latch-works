@@ -191,6 +191,41 @@ describe("Gather queue orchestration", () => {
     );
   });
 
+  it("remembers through a retry that a page may have more files", async () => {
+    const harness = createHarness(EMPTY_GATHER_QUEUE);
+    const tab = tabAt({ id: 2, windowId: 1, url: "https://x.com/a/status/1" });
+    const payload = { ...downloadablePayload(), incomplete: "Syndication unavailable." };
+    harness.getTab.mockResolvedValue(tab);
+    harness.collect.mockResolvedValue(payload);
+
+    const finish = async (failed: number) => {
+      const [job] = harness.getQueue().jobs;
+
+      await harness.coordinator.handleEvent({
+        type: "GATHER_BOX_RUN_EVENT",
+        target: "background",
+        runId: job?.run.id ?? "",
+        event: {
+          kind: "complete",
+          saved: 1 - failed,
+          skipped: 0,
+          failed,
+          failedItems: [],
+          retryImages: payload.images.slice(0, failed),
+        },
+      });
+    };
+
+    await harness.coordinator.startForTab(tab);
+    await finish(1);
+    await harness.coordinator.retry(harness.getQueue().results[0]?.id ?? "");
+    await finish(0);
+
+    expect(harness.runCompleted).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ incomplete: true, phase: "complete" }),
+    );
+  });
+
   it("persists executor events while another tab is still collecting", async () => {
     let finishCollection!: (value: DownloadablePayload) => void;
 

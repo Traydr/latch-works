@@ -181,6 +181,7 @@ export class GatherRunCoordinator {
         ...queued,
         title: previous.title,
         folderSegments: payload.folderSegments,
+        incomplete: previous.incomplete,
         progress: { ...queued.progress, total: payload.images.length },
       };
 
@@ -507,6 +508,7 @@ export class GatherRunCoordinator {
       );
 
       const payload = prepareGatherOutput(collected, settings);
+      const incomplete = "incomplete" in payload ? payload.incomplete : undefined;
       const total = outputTotal(payload);
 
       const completed = await this.exclusive(async () => {
@@ -531,8 +533,13 @@ export class GatherRunCoordinator {
           updatedAt: this.dependencies.now(),
           title: payload.title,
           folderSegments: payload.folderSegments,
+          incomplete: incomplete !== undefined,
           progress: { ...reservation.run.progress, total, message: `Queued "${payload.title}".` },
-          log: [...reservation.run.log, { message: `Queued "${payload.title}".` }],
+          log: [
+            ...reservation.run.log,
+            ...(incomplete === undefined ? [] : [incompleteLogEntry(incomplete)]),
+            { message: `Queued "${payload.title}".` },
+          ],
         };
 
         const jobs = [...queue.jobs];
@@ -710,6 +717,10 @@ export class GatherRunCoordinator {
 
     return queue;
   }
+}
+
+function incompleteLogEntry(reason: string): RunLogEntry {
+  return { message: `Only the files on screen were found: ${reason}`, tone: "error" };
 }
 
 function resumePermissionJob(job: OutputGatherQueueJob, now: number): OutputGatherQueueJob {

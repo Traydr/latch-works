@@ -19,6 +19,8 @@ const DownloadablePayloadSchema = z.object({
   galleryId: z.nullable(z.string()),
   folderSegments: z.array(z.string()),
   images: z.array(DownloadableFileSchema),
+  /** Set when the page may hold files the collector could not find: what went wrong. */
+  incomplete: z.optional(z.string()),
 });
 
 export type DownloadablePayload = z.infer<typeof DownloadablePayloadSchema>;

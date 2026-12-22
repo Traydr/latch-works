@@ -10,6 +10,7 @@ import {
   sendLink,
 } from "../shared/pane-view";
 import { createSerialQueue } from "../shared/serial-queue";
+import { getSourcePolicy } from "../shared/source-policies";
 
 /** A downloaded page Pane View has not been told about yet. */
 const OutboxEntrySchema = z.object({ runId: z.string(), url: z.string() });
@@ -32,24 +33,40 @@ export interface ToArchiveDependencies {
 
 /**
  * Marks each downloaded page archived in Pane View. A page is written down before it is sent, so
- * one that Pane View could not take, or that a stopped service worker cut off, goes out with the
- * next flush.
+ * one that Pane View could not take, or whose sending was cut off, goes out with the next flush.
+ * That holds across disconnecting, which is how a refused token or a wrong address is corrected.
  */
 export class ToArchive {
+  /** Every change to the stored outbox runs here. Never held while waiting for Pane View. */
   private readonly exclusive = createSerialQueue();
+  /** One flush at a time, so no page is sent twice. */
+  private readonly sending = createSerialQueue();
 
   constructor(private readonly dependencies: ToArchiveDependencies) {}
 
-  async markDownloaded(run: Pick<GatherRunState, "id" | "tabUrl">): Promise<void> {
+  async markDownloaded(
+    run: Pick<GatherRunState, "id" | "incomplete" | "siteKey" | "tabUrl">,
+  ): Promise<void> {
     if (!(await this.dependencies.loadConnection())) {
       return;
     }
+
+    if (run.incomplete) {
+      await this.dependencies.log(run.id, {
+        message: "Not marked archived: the page may have more files.",
+        tone: "error",
+      });
+
+      return;
+    }
+
+    const url = getSourcePolicy(run.siteKey).downloadedPageUrl?.(run.tabUrl) ?? run.tabUrl;
 
     await this.exclusive(async () => {
       const waiting = await this.dependencies.loadOutbox();
 
       await this.dependencies.saveOutbox(
-        [...waiting, { runId: run.id, url: run.tabUrl }].slice(-MAX_OUTBOX_LENGTH),
+        [...waiting, { runId: run.id, url }].slice(-MAX_OUTBOX_LENGTH),
       );
     });
 
@@ -65,11 +82,15 @@ export class ToArchive {
 
   /** Sends everything waiting, oldest first; stops at, and returns, the first failure to send. */
   flush(): Promise<Error | null> {
-    return this.exclusive(async () => {
-      const connection = await this.dependencies.loadConnection();
-      let waiting = connection ? await this.dependencies.loadOutbox() : [];
+    return this.sending(async () => {
+      while (true) {
+        const connection = await this.dependencies.loadConnection();
+        const [next] = connection ? await this.dependencies.loadOutbox() : [];
 
-      for (let next = waiting[0]; connection && next; next = waiting[0]) {
+        if (!connection || !next) {
+          return null;
+        }
+
         let entry: RunLogEntry = { message: ARCHIVED_LOG_MESSAGE, tone: "success" };
 
         try {
@@ -82,18 +103,13 @@ export class ToArchive {
           entry = { message: error.message, tone: "error" };
         }
 
-        waiting = waiting.slice(1);
-        await this.dependencies.saveOutbox(waiting);
+        await this.exclusive(async () => {
+          const waiting = await this.dependencies.loadOutbox();
+          await this.dependencies.saveOutbox(waiting.filter(({ runId }) => runId !== next.runId));
+        });
         await this.dependencies.log(next.runId, entry);
       }
-
-      return null;
     });
-  }
-
-  /** Drops what was waiting for a server you disconnected. */
-  forget(): Promise<void> {
-    return this.exclusive(() => this.dependencies.saveOutbox([]));
   }
 }
 

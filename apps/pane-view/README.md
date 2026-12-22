@@ -173,7 +173,7 @@ src/
 │   ├── stats/           # Archive statistics screen
 │   └── settings/        # Theme, hotkeys, preferences
 ├── server/              # Server-only modules, loaded lazily by server functions
-│   ├── auth/            # Better Auth, session, sync token, login throttle
+│   ├── auth/            # Better Auth, session, sync and Gather Box tokens, login throttle
 │   ├── db/              # Drizzle schema, coordination locks, and the sync/maintenance guards
 │   ├── library/         # Listing SQL (keyset paging, comic grouping)
 │   ├── media/           # Source Object storage, Shutter, delivery resolution
