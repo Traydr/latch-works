@@ -34,7 +34,7 @@ The top bar shows when the folder was last scanned, **Open in View**, **Sync thi
 - **Silent soundtracks removed.** A soundtrack whose peak is at or below −60 dBFS comes off its video; the picture is not re-encoded.
 - **Junk, empty folders and extensions.** Junk files (`._*` resource forks) go to Holding, empty folders (including folders holding only junk, `.DS_Store`, or `Thumbs.db`) are removed, and wrong extensions are put right, so an AVIF saved as `.jpg` becomes `.avif`.
 
-A picture, an animation, or a video going to AV1 is replaced only when the result is at least 5% smaller. Otherwise the original stays and is not offered again until its bytes change. **Left as they are** lists those files and why. Converted files keep the original's modification date, so date sorting in View and Pane View holds. If you stop, finished files stay done.
+A picture, an animation, or a video going to AV1 is replaced only when the result is at least 5% smaller. Otherwise the original stays and is not offered again until its bytes change; a video that is not an MP4 yet still becomes one with its codec kept where MP4 can hold it. **N files left as they are** says how many files the conversion skips, and why. Converted files keep the original's modification date, so date sorting in View and Pane View holds. If you stop, finished files stay done.
 
 Tidy up never resolves duplicates. Similar versions and identical copies have their own cards, each with **Review**. A line at the end counts files that will not open and empty files, when there are any, and opens the Library filtered to them. The Library's **Filter** also finds files no Latch Works app shows, files Pane View cannot resize (MKV and BMP), and files that cannot become MP4 (AVI, FLV, and ASF).
 

@@ -185,7 +185,7 @@ const products: Product[] = [
         src: "/screenshots/oriel/sync-push.png",
         alt: "Oriel in Sync mode after a push: every row ticked, with a run panel reading Push complete, 24 of 24 pushed, and a throughput chart",
         caption:
-          "A finished push: the run panel reports bytes, throughput, pushed and failed counts",
+          "A finished push: the run panel reports bytes, throughput, and how many files were pushed",
       },
     ],
     modes: [
@@ -213,7 +213,7 @@ const products: Product[] = [
         kicker: "Organize",
         tagline: "Find what to fix. Hold it, don't delete it.",
         description:
-          "Add a folder and Tidy scans it: identical copies and similar versions, files to convert to AVIF and MP4, junk, empty folders, wrong extensions, silent soundtracks, and videos AV1 would shrink. Tidy up makes those changes at once. Duplicates wait for your eye.",
+          "Add a folder and Tidy scans it: identical copies and similar versions, files to convert to AVIF and MP4, junk, empty folders, wrong extensions, silent soundtracks, and videos AV1 would shrink. Tidy up makes the changes you leave switched on at once, with AV1 if you choose it. Duplicates wait for your eye.",
         points: [
           "Everything goes to Holding first and has an Undo; History lists every change",
           "Duplicates: Strict, Balanced, or Loose matching, with the reason each keeper wins",
