@@ -81,15 +81,29 @@ Shell:
 
 - The menu bar has only what `ui` puts there: no File or Help menu, and no commands of the modes.
   About is in Settings › General instead.
+- No right-click menus anywhere: `ui` reports only the left button.
+- A second copy on the same data refuses to start and says so on stderr, so from Finder it looks as
+  if nothing happened. It does not pass the file it was asked to open to the first copy.
 - No progress on the Dock icon.
-- Nothing stops a second copy from opening on the same data.
 - No offer to move to Applications, no DMG, no Windows build.
+- Scroll bars show the place but cannot be dragged.
 - About names the licences but does not show their texts. The bundle has those of the libraries.
 
 View:
 
 - Folders cannot be dropped on the window.
+- Quick Look is a picture over the window, not the system's panel.
 
 Tidy:
 
--
+- Without ffmpeg, a scan finishes early and leaves videos and sound out without a word, as in the
+  Rust app. A binary run from outside `build/` or the bundle does not find ffmpeg.
+- Folders are checked for symlinks right before each change, not in the same step.
+
+Sync:
+
+- HTTPS works with TLS 1.3 servers only.
+- Tokens are not kept in the Keychain; see "Where data goes".
+
+Never tried: Tidy with the system Trash (only used when `ORIEL_DATA_DIR` is unset), a real Pane View
+server, VoiceOver, and a power cut during a change.

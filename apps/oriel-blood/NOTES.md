@@ -15,6 +15,9 @@ Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain i
 - `extern service`s can only be provided in `main` or a test, so everything between says
   `needs { … }`. `provide { std.Unsafe, X }` is refused with a misleading message; nest them.
 - A batch glob that matches no file is an error, and workspace members cannot be symlinks.
+- A file named `*_spec.blood` counts as a test: `check` passes and `build` drops it.
+- `package.lock` refuses capabilities a dependency's own dependency uses until `workspace.blood`
+  grants them, so `http` needs three grants.
 
 **Language**
 
@@ -27,6 +30,15 @@ Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain i
 - `try` cannot wrap a call with two failure types.
 - `priv fn T.method` is private to its file, a private free function to its package.
 - `blood fmt` does not exist yet.
+- `a ?? b is .Some(x)` parses as `a ?? (b is .Some(x))`. `assert x is .Y(v)` does not bind `v` after
+  it.
+- A failed assertion skips the `defer`s around it, and an error that escapes a test shows only a tag
+  number: catch it by type to see why.
+- `catch` arms need the type's full name (`oriel.paths.LockError.Taken`).
+- `errdefer f(move x)` counts as a move even if `x` is moved later. `for x in [a, b]` moves both.
+- A closure parameter of the wrong type is reported as "closure is second-class" at the call.
+- An `@c_fn` callback runs on a thread that is not Blood's and cannot need a service with `@indirect`
+  operations: put what it calls in a second `extern service`.
 
 **Standard library and packages**
 
@@ -40,6 +52,11 @@ Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain i
   arguments land where `va_arg` reads. Pass doubles with `.to_bits()`.
 - `dbg` disappears in release builds. Tests build unoptimised unless `--release`, 10 to 20 times
   slower for scans.
+- The system's environment may not be read from a worker: provide `std.sys.Env.Snapshot`.
+- `bsqlite` compares `IN (…)` lists one by one: use `json_each`.
+- `std.sys.Fs.lock` is `flock`, so two opens in one process also conflict. `std.os.args()` leaves out
+  the program's name.
+- macOS keeps large freed blocks: call `oriel.media.release_free_memory()` after a burst of decoding.
 
 **`ui`**
 
@@ -50,4 +67,26 @@ Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain i
 - `Effect.Animate` with `Prop.Scroll` does nothing: call `w.eph.scroll_by`.
 - `v.last_id()` is the last child; `v.scope_id().child(key)` names a node reliably.
 - Translucent colours blend in linear light: use `Color.over_srgb`.
+- A window has 256 image slots and 64 for external textures, so a gallery has to recycle them.
+- `image_styled` ignores `radius`: clip with a rounded parent. There are no scroll bars.
+- KeyUp goes only to the focused control. An overlay with `blocks_input` cuts off the window's keys.
+- Bare keys arrive as text without a key code, chords as key events.
+- Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
 - `WindowHost` cannot be shared with workers, so `kit.Waker` binds `blood_ui_post_event` itself.
+
+## Against the Rust app
+
+Full Tidy scan and analysis of the 21,136-file fixture, in a window, each run on a fresh copy, the
+apps alternating (2026-12-24). The first run of each session was slow for either app, so compare
+within a column.
+
+| | First run | Later runs | CPU, later runs | Peak memory |
+| --- | --- | --- | --- | --- |
+| Blood | 135 s | 83 s | 965 s | 2.0 to 2.4 GB |
+| Rust | 138 s | 86, 88 and 94 s | 945 to 1,059 s | 2.4 to 2.5 GB |
+
+The two catalogs were equal in every column but `ino`, `ctime_ms` and `last_seen_scan`. Most of the
+time goes to libvips, libaom and VideoToolbox, which both apps share, so this says little about the
+speed of Blood's own code. Leaving out hardware AVIF decoding doubled the CPU time.
+
+The binary is 12 MB against 28 MB, and a clean build took 10 s.

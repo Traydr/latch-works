@@ -12,6 +12,9 @@ native `ui` package. The Rust app stays the reference and is not changed. macOS 
 - Tests and checks change files only in temp folders. `~/.latch-works/oriel-fixtures` is read-only:
   copy from it with `cp -c`. No test talks to a real Pane View; use a loopback fake.
 - Blood's TLS and crypto are unaudited.
+- One process per data root: `main` takes `instance.lock` and the engine locks its catalog, since a
+  second one's crash recovery would undo the first one's running change. Keep both locks.
+- Temporary files are noted in the catalog before they are made, and only noted ones are deleted.
 
 ## Packages (`pkg/<dir>`, package and namespace `oriel.<dir>`)
 
@@ -29,6 +32,7 @@ native `ui` package. The Rust app stays the reference and is not changed. macOS 
 | `msg` | (none) | the one `Msg` enum the window uses |
 | `view`, `tidyui`, `syncui` | `mode-view`, `mode-tidy`, `mode-sync` | the three modes |
 | `app` | `app`, `launch` | main, the event loop, workers, shell, welcome, settings, scripts |
+| `bundle` | `xtask` | the program that makes `build/Oriel Blood.app` |
 
 Engines never depend on `ui`. Function names follow the Rust, so each can be found in both.
 
