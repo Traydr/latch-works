@@ -23,3 +23,43 @@ test "the window's place reads back as the Rust app writes it" {
     if s is .Some(w) { assert w.maximized && w.bounds.x == 96 && w.bounds.width == 1300 } else { assert false }
     assert oriel.app.WindowState.parse("{\"bounds\":3}") is .None
 }
+
+priv fn app_at(root: str) -> App fails { oriel.paths.RootError } {
+    let launch = Launch { data: oriel.paths.DataRoot.at(root)?, variables: Map.new<str, str>() }
+    let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
+    let a = App.new(move launch, move prefs, oriel.kit.open_book(1_000_000), 0)
+    a.todo.clear()
+    a
+}
+
+test "a cancel ends the work that was there, not the job asked for with it" {
+    let a = app_at("/tmp/oriel-app-order")?
+    a.take_view(oriel.view.Out { jobs: [oriel.view.Job.List { path: "/new" }], shell: [oriel.kit.Request.Copy { text: "x" }, oriel.kit.Request.Cancel { key: "k" }] })
+    assert a.todo.len() == 3
+    assert a.todo[0] is .Cancel { .. } && a.todo[1] is .Run { .. } && a.todo[2] is .Copy { .. }
+}
+
+test "a cancel reaches the jobs waiting under its key, and only those" {
+    let c = Crew {}
+    provide { oriel.runtime.Sys } {
+        for key in ["estimate", "other", ""] {
+            c.waiting.push(Waiting { mode: .Tidy, spec: oriel.kit.JobSpec { lane: .Decode, key: key.clone() }, job: .View { job: .List { path: "/a" } } })
+        }
+        c.cancel(.Tidy, "estimate")
+        c.cancel(.Tidy, "")
+        c.cancel(.View, "other")
+    }
+    assert c.waiting[0].cancelled && !c.waiting[1].cancelled && !c.waiting[2].cancelled
+}
+
+test "the activity indicator is drawn when its delay is over, and once" {
+    let a = app_at("/tmp/oriel-app-activity")?
+    let _ = a.jobs.set(.Sync, [oriel.kit.JobRow { id: "a", label: "Push" }], 1000)
+    a.dirty = false
+    a.now_ms = 1100
+    assert a.due() == .Some(1300u64) && !a.dirty
+    a.now_ms = 1304
+    assert a.due() is .None && a.dirty
+    a.dirty = false
+    assert a.due() is .None && !a.dirty
+}

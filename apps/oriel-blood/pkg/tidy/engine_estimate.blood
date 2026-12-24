@@ -1,0 +1,108 @@
+/// What converting a category would save, from a sample converted into a temp folder, never the
+/// archive.
+namespace oriel.tidy
+
+/// Samples per category an estimate converts; videos take longest, so fewer of them.
+priv const VIDEO_SAMPLES: u64 = 3
+priv const STILL_SAMPLES: u64 = 8
+
+/// What converting a category under a root would save. Kept while the category holds the same files
+/// and bytes at the same video quality, so asking each time Tidy opens does not encode the samples
+/// again; Overview's counts carry the one kept for them. It changes nothing, so it waits for no
+/// turn.
+pub fn TidyEngine.estimate_optimize(engine: TidyEngine, root_id: i64, category: OptimizeCategory) -> OptimizeEstimate needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    let scan = core.read { mut db, mut caches => try convert_candidates(mut db, mut caches, root_id) }?
+    let quality = core.catalog.ask { mut db => try read_settings(mut db) }?.reencode_quality
+    let none: [i64] = []
+    for count in summarize_candidates(scan, none).categories {
+        if count.category != category { continue }
+        let kept = core.caches.with_mutex { mut caches => caches.estimate_for(root_id, quality, count) }
+        if kept is .Some(estimate) { return estimate.clone() }
+        let pool: Vec<OptimizeCandidate> = [candidate.clone() for candidate in scan.candidates if candidate.change.category == category]
+        let estimate = sample_estimate(core, category, pool, quality)?
+        let entry = KeptEstimate { root_id, files: count.files, bytes: count.bytes, quality, estimate: estimate.clone() }
+        core.caches.with_mutex { mut caches => caches.keep_estimate(entry) }
+        return estimate
+    }
+    fail TidyError.Refused { reason: "Convert has no such category." }
+}
+
+fn EngineCaches.keep_estimate(mut caches: EngineCaches, entry: KeptEstimate) {
+    caches.estimates.retain { kept => kept.root_id != entry.root_id || kept.estimate.category != entry.estimate.category }
+    caches.estimates.push(entry.clone())
+}
+
+/// Converts an even spread of a category's files, smallest to largest, into a temp folder, and
+/// reads the size ratios. A sample that fails says nothing about size and is left out.
+priv fn sample_estimate(core: EngineCore, category: OptimizeCategory, move pool: Vec<OptimizeCandidate>, quality: VideoQuality) -> OptimizeEstimate needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    pool.sort_by { left, right => left.record.size.cmp(right.record.size) }
+    let wanted = if category is .VideoConvert | .VideoRemux { VIDEO_SAMPLES } else { STILL_SAMPLES }
+    let count = std.num.min(wanted, pool.len())
+    let sample: Vec<OptimizeCandidate> = []
+    for index in 0..count {
+        // The middle of each of `count` equal parts.
+        sample.push(pool[(2 * index + 1) * pool.len() / (2 * count)].clone())
+    }
+    let unchanged = OptimizeEstimate { category, sampled: sample.len().to_i64(), ratio: 1.0, ratio_low: 1.0, ratio_high: 1.0 }
+    if category is .RenameAvif | .RenameMp4 || sample.is_empty() { return unchanged }
+
+    // Several estimates run at once, one per category, so each has a folder of its own.
+    let folder = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "oriel-tidy-estimate-${category.as_str()}-${oriel.runtime.uptime_ns()}")
+    // Nothing can be measured without it, which says "unknown", not "no saving".
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() {
+        unchanged.sampled = 0
+        return unchanged
+    }
+    defer discard(folder)
+    let found: std.sync.Shared<std.sync.Mutex<Vec<f64>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move found)
+    // A still's encode runs on one thread, so the eight run at once, within the memory Convert's
+    // encodes may hold; ffmpeg's conversions use every core already, so they run one after another.
+    let lanes: u64 = if category == .StillToAvif { STILL_SAMPLES } else { 1 }
+    run_concurrently(sample.len(), lanes, 1) { index, _ => try {
+        let ratio = sample_ratio(core, sample[index], quality, std.path.join(folder, "$index"))
+        progress_check()?
+        if ratio is .Some(share) { add_ratio(found, share) }
+    } }?
+    let ratios = found.with_mutex { mut ratios => ratios.clone() }
+    ratios.sort_by { left, right => by_number(left, right) }
+    if ratios.is_empty() {
+        unchanged.sampled = 0
+        return unchanged
+    }
+    let last = ratios.len() - 1
+    OptimizeEstimate {
+        category, sampled: ratios.len().to_i64()
+        ratio: if ratios.len() % 2 == 0 { (ratios[last / 2] + ratios[last / 2 + 1]) / 2.0 } else { ratios[last / 2] }
+        ratio_low: ratios[last / 4]
+        ratio_high: ratios[(last * 3 + 3) / 4]
+    }
+}
+
+priv fn add_ratio(found: std.sync.Shared<std.sync.Mutex<Vec<f64>>>, share: f64) { found.with_mutex { mut ratios => ratios.push(share) } }
+
+/// One sample's converted size as a share of its size.
+priv fn sample_ratio(core: EngineCore, candidate: OptimizeCandidate, quality: VideoQuality, out: str) -> Option<f64> needs {
+    std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} {
+    let record = candidate.record.clone()
+    let conversion: Conversion = match candidate.change.category {
+        .StillToAvif => .Still
+        .AnimationToMp4 => .Transcode { job: .Animation }
+        _ => {
+            let .Some(tracks) = candidate.change.tracks else { return .None }
+            .Transcode { job: .Video { video: tracks.video, audio: tracks.audio, quality } }
+        }
+    }
+    defer discard(out)
+    let converted = try core.convert(conversion, encode_bytes(record.width, record.height), to_absolute_path(record.root_path, record.rel_path), out) { _ => () }
+    if converted.is_err() { return .None }
+    let written = try oriel.runtime.facts(out)
+    if written is .Ok(facts) { .Some(facts.size.to_f64() / std.num.max(record.size, 1).to_f64()) } else { .None }
+}

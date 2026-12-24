@@ -1,0 +1,104 @@
+/// The small parts Tidy's pages share: the card, the caption, a row's icon tile, a link, a page's
+/// main button and the floating selection bar.
+namespace oriel.tidyui
+
+/// The most a page's column of cards takes: it reads as one piece in a large window.
+pub const PAGE_COLUMN: f32 = 960.0
+
+/// Where a floating selection bar stands above the page's foot, and the room a page keeps over it.
+const BAR_BOTTOM: f32 = 20.0
+const BAR_CLEARANCE: f32 = 14.0
+const BAR_HEIGHT: f32 = 54.0
+
+/// The foot a selection bar takes.
+pub fn bar_foot() -> f32 { BAR_HEIGHT + BAR_BOTTOM + BAR_CLEARANCE }
+
+fn insets(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, right: x, bottom: y } }
+
+/// A surface lifted from the page.
+fn card_style(p: oriel.kit.Palette) -> ui.Style { ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border) } }
+
+fn caption(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str) { oriel.kit.text(mut v, key, words, oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted) }
+
+/// The 40 pt tile a row's icon sits on.
+fn row_tile(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, icon: oriel.kit.Icon, ink: ui.Color) {
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(cx.p.well) })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", icon, 20.0, ink) }
+}
+
+/// Words that lead somewhere, underlined under the pointer.
+fn link(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str, move msg: oriel.msg.Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, words)
+        let st = v.style(ui.Style { font: oriel.kit.medium(oriel.kit.SMALL), color: .Some(cx.p.foreground), hover_color: .Some(cx.p.primary), inherit_hover: true })
+        v.text("words", words, st)
+    }
+}
+
+/// A page's main button with its key. While the change it started runs it stands disabled with a
+/// spinner, and with "Queued" while that waits; how far it has got is in the activity panel.
+fn main_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, keys: str, size: oriel.kit.ButtonSize, disabled: bool, status: ChangeStatus, move msg: oriel.msg.Msg) {
+    let p = cx.p
+    let off = disabled || status != .Idle
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, bg: .Some(p.button), hover_bg: .Some(if off { p.button } else { p.button_hover })
+        pressed_bg: .Some(if off { p.button } else { p.button_active }), opacity: if off { 0.5 } else { 1.0 }
+    })
+    let words = if status is .Queued { "Queued" } else { label.clone() }
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: size.height() }, gap: 8.0, align: .Center, justify: .Center, pad: insets(if size is .Page { 20.0 } else { 14.0 }, 0.0) }) { mut v =>
+        if !off { v.on_click(move msg) }
+        v.describe(if off { ui.DISABLED } else { 0u8 }, words)
+        if status is .Running { oriel.kit.spinner(mut v, "running", 16.0, oriel.kit.white()) }
+        oriel.kit.text(mut v, "label", words, oriel.kit.regular(oriel.kit.LABEL), oriel.kit.white())
+        oriel.kit.text(mut v, "keys", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), oriel.kit.white().with_alpha(0.85))
+    }
+}
+
+/// A page's floating bar for the files selected, centred at its foot. Draw it from an overlay.
+@inline
+fn selection_bar(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, right: f32, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    let p = cx.p
+    let frame = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col(key, ui.Box {
+        style: frame, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: .End
+        pad: ui.Insets { left: cx.sidebar_w(), top: 0.0, right, bottom: BAR_BOTTOM }
+    }) { mut v =>
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: true, radius: oriel.kit.RADIUS_LG, bg: .Some(p.popover), border_w: 1.0, border: .Some(p.border)
+            shadow_blur: 18.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.16 }
+        })
+        v.row("bar", ui.Box { style: st, w: .Hug, h: .Fixed { pt: BAR_HEIGHT }, gap: 6.0, align: .Center, pad: insets(6.0, 6.0) }) { mut v => body(mut v) }
+    }
+}
+
+/// An upright line between groups in a bar.
+fn divider(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str) {
+    let st = v.style(ui.Style { bg: .Some(cx.p.border) })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 } })
+}
+
+/// One row's part of a card that many rows of a long list make up: rounded over the first and under
+/// the last, with a rule between rows.
+@inline
+fn card_piece(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, high: f32, first: bool, last: bool, ground: ui.Color, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    let r = oriel.kit.RADIUS_LG
+    let (top, foot): (f32, f32) = (if first { r } else { 0.0 }, if last { r } else { 0.0 })
+    let edge = v.style(ui.Style { bg: .Some(cx.p.border), radii: .Some(ui.CornerRadii.new(top, top, foot, foot)) })
+    v.col(key, ui.Box { style: edge, h: .Fixed { pt: high }, pad: ui.Insets { left: 1.0, top: 1.0, right: 1.0, bottom: if last { 1.0 } else { 0.0 } } }) { mut v =>
+        let (top, foot) = (ui.nonneg_f32(top - 1.0), ui.nonneg_f32(foot - 1.0))
+        let fill = v.style(ui.Style { bg: .Some(ground), radii: .Some(ui.CornerRadii.new(top, top, foot, foot)), clip_children: true })
+        v.col("fill", ui.Box { style: fill, h: .Fill }) { mut v => body(mut v) }
+    }
+}
+
+/// An "Undo" that turns into a spinner while it waits.
+fn busy_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, tip: str, busy: bool, move msg: oriel.msg.Msg) {
+    if !busy { oriel.kit.button(mut v, cx, key, oriel.kit.Button { label: label.clone(), size: .Row, tip: tip.clone() }, move msg); return }
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(cx.p.outline), opacity: cx.p.unusable() })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
+        v.describe(ui.DISABLED, label)
+        oriel.kit.spinner(mut v, "running", 14.0, cx.p.muted)
+        oriel.kit.text(mut v, "label", label, oriel.kit.medium(oriel.kit.SMALL), cx.p.foreground)
+    }
+}

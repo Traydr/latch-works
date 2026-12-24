@@ -1,0 +1,49 @@
+namespace oriel.view
+
+test "the grid at known widths, from the Rust app's own test" {
+    let grid = Grid.new(1080.0, 220.0, false)
+    assert grid == Grid { columns: 4, width: 1056.0, card_w: 256.0, card_h: 144.0 }
+    assert grid.stride() == 154.0
+    assert Grid.new(1040.0, 220.0, false) == Grid { columns: 4, width: 1016.0, card_w: 246.0, card_h: 138.0 }
+    let narrow = Grid.new(300.0, 220.0, false)
+    assert (narrow.columns, narrow.card_w, narrow.card_h) == (2, 133.0, 110.0)
+    assert Grid.new(4000.0, 220.0, false).columns == 6
+    assert Grid.new(1080.0, 220.0, true).card_h == 455.0
+}
+
+test "the rows in view, and those beside them" {
+    let grid = Grid.new(1080.0, 220.0, false)
+    assert grid.rows(10) == 3
+    // Scrolled 1000 into the grid, below its top inset: rows of 154, a list 600 high.
+    assert grid.in_view(1016.0, 600.0, 100) == (6, 11)
+    assert widened((6, 11), 4, 100) == (2, 15)
+    assert widened((0, 3), 4, 3) == (0, 3)
+    assert grid.in_view(0.0, 600.0, 0) == (0, 0)
+    assert grid.y_of(9) == 16.0 + 2.0 * 154.0
+}
+
+test "the selection goes around the ends" {
+    assert wrapped(0, -1, 10) == 9
+    assert wrapped(9, 1, 10) == 0
+    assert wrapped(1, -4, 10) == 7
+    assert wrapped(8, 4, 10) == 2
+    assert wrapped(0, 4, 1) == 0
+    assert wrapped(3, 1, 0) == 0
+}
+
+test "the viewer steps around, or stops at the ends" {
+    assert stepped(9, true, 10, true) == Option.Some(0)
+    assert stepped(0, false, 10, true) == Option.Some(9)
+    assert stepped(9, true, 10, false) == Option<u64>.None
+    assert stepped(0, false, 10, false) == Option<u64>.None
+    assert stepped(4, false, 10, false) == Option.Some(3)
+    assert stepped(0, true, 1, true) == Option<u64>.None
+}
+
+test "the viewer's neighbours are decoded once each" {
+    assert neighbours(0, 10, true) == [0, 1, 2, 9]
+    assert neighbours(0, 10, false) == [0, 1, 2]
+    assert neighbours(8, 10, false) == [8, 9, 7]
+    assert neighbours(1, 2, true) == [1, 0]
+    assert neighbours(0, 1, true) == [0]
+}

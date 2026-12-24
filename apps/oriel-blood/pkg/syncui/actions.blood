@@ -1,0 +1,266 @@
+/// What Sync does when something is pressed, handed over or answered.
+namespace oriel.syncui
+
+pub fn on(mut s: State, move m: oriel.msg.SyncMsg, mut out: Out) {
+    match move m {
+        .None => {}
+        .Menu { which } => { s.menu = match which { 1 => .Profiles, 2 => .Profile, _ => .None } }
+        .Choose { id } => s.choose(id, mut out)
+        .NewProfile => s.new_profile(mut out)
+        .EditProfile { id } => s.edit_profile(id, mut out)
+        .AskDelete { id } => { s.menu = .None; if !s.busy() && s.profile(id) is .Some(_) { s.question = .Delete { id } } }
+        .SyncFolder { path } => s.new_profile_for(path, mut out)
+        .FormText { field, text } => match field {
+            0 => { s.form.name = text }
+            1 => { s.form.api_url = text }
+            _ => { s.form.source_root = text }
+        }
+        .FormToken(e) => { let edit = field_change(e); s.form.token.apply(move edit) }
+        .ForgetToken { on } => { s.form.clear_token = on; if on { s.form.token.clear() } }
+        .ChooseFolder => out.shell.push(.PickFolder { ask: PICK_SOURCE, prompt: "Choose" })
+        .SaveProfile => s.save_profile(mut out)
+        .CloseForm => s.close_form()
+        .SessionToken(e) => { let edit = field_change(e); s.session_token.apply(move edit) }
+        .Check => { s.menu = .None; let _ = s.start(.Doctor, .None, mut out) }
+        .OpenIn { mode } => {
+            s.menu = .None
+            if s.active() is .Some(p) { out.shell.push(.HandOff { to: oriel.kit.ModeId.at(mode), what: .Folder { path: p.source_root } }) }
+        }
+        .Plan => { let _ = s.start(.Plan, .None, mut out) }
+        .Push => { let _ = s.start(.Push, .None, mut out) }
+        .AskPrune => s.ask_prune()
+        .Answer { yes } => s.answer(yes, mut out)
+        .Filter { text } => { s.filter = text; s.rebuild() }
+        .OnlyAction { which } => {
+            let at = which.to_u64()
+            if at < 3 { s.only[at] = !s.only[at]; s.rebuild() }
+        }
+        .OnlyRun { which } => { s.run_filter = match which { 1 => .Remaining, 2 => .Done, 3 => .Failed, _ => .All }; s.rebuild() }
+        .Folder { path, open } => { s.opened.insert(path, !open); s.rebuild() }
+        .ShowAll { path } => { let _ = s.whole.insert(path); s.rebuild() }
+        .Skipped => { s.show_skipped = !s.show_skipped }
+        .Stop => out.shell.push(.Cancel { key: RUN_JOB })
+        .CloseRun => { s.dismissed = s.run.progress.started_at; s.rebuild() }
+        .CloseDoctor => { s.doctor = .None }
+        .Log { open } => { s.menu = .None; s.log_open = open }
+    }
+}
+
+const PICK_SOURCE: u32 = 1
+
+priv fn field_change(move e: oriel.msg.TokenEdit) -> ui.FieldChange {
+    let oriel.msg.TokenEdit { op, anchor, caret, text, time_ns, basis } = move e
+    oriel.kit.field_change(op, anchor, caret, move text, time_ns, basis)
+}
+
+pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
+    match move n {
+        .Command { name } => {
+            if name == "sync::ToggleRunLog" { s.log_open = !s.log_open }
+            if name == "sync::FilterPlan" { out.shell.push(.Focus { name: FILTER_FIELD }) }
+        }
+        .Picked { paths, ask: _ } => if !paths.is_empty() { s.form.source_root = paths[0].clone() }
+        .Job { id, ask } => if id == RUN_JOB && ask is .Stop { out.shell.push(.Cancel { key: RUN_JOB }) }
+        .HandOff(what) => s.take_hand_off(what, mut out)
+        // A profile for the folder, named after it, when the welcome was given a server.
+        .SetUp(set) => if set.sync && set.api_url != "" {
+            s.store(.SetUp { name: oriel.kit.file_name(set.folder), api_url: set.api_url.clone(), source_root: set.folder.clone(), token: set.token.clone() }, mut out)
+        }
+        .Folders { folders } => { s.folders = move folders }
+        .ToastAction { .. } | .Woke { .. } | .Wanted { .. } | .Shown { .. } => {}
+    }
+}
+
+/// Shows what another mode handed Sync: the profile whose source holds it, or a new profile's form
+/// with the folder and its name filled in. A run holds the profile it started with, so a hand-off
+/// during one waits for it to end.
+fn State.take_hand_off(mut s: State, move what: oriel.kit.HandOff, mut out: Out) {
+    if s.busy() { s.pending = .Some(what); return }
+    let folder = what.folder()
+    let roots = [p.source_root.clone() for p in s.known.profiles]
+    match oriel.kit.closest_folder(roots, folder) {
+        .Some(at) => { let id = s.known.profiles[at].id.clone(); s.choose(id, mut out) }
+        .None => s.new_profile_for(folder, mut out)
+    }
+}
+
+// Profiles
+
+fn State.store(mut s: State, move edit: Edit, mut out: Out) {
+    s.storing += 1
+    out.jobs.push(.Store { data: s.data.clone(), edit })
+}
+
+/// Makes `id` the active profile, unless a run holds the current one.
+fn State.choose(mut s: State, id: str, mut out: Out) {
+    s.menu = .None
+    if s.busy() { return }
+    s.screen = .Workspace
+    if s.known.active != .Some(id.clone()) { s.store(.Activate { id: id.clone() }, mut out) }
+}
+
+/// Opens the form for a new profile, also from Settings, which it leaves. A half-typed new profile stays across visits; an edited
+/// profile's values never carry over.
+fn State.new_profile(mut s: State, mut out: Out) {
+    s.menu = .None
+    out.shell.push(.Go { mode: .Sync })
+    if s.screen is .Form { editing: .Some(_) } { s.form = Form {} }
+    s.screen = .Form { editing: .None }
+}
+
+fn State.new_profile_for(mut s: State, folder: str, mut out: Out) {
+    s.new_profile(mut out)
+    s.form.source_root = folder.clone()
+    s.form.name = oriel.kit.file_name(folder)
+}
+
+/// Opens the form on a profile, also from Settings, which it leaves.
+fn State.edit_profile(mut s: State, id: str, mut out: Out) {
+    s.menu = .None
+    if s.busy() { return }
+    let .Some(p) = s.profile(id) else { return }
+    s.error = .None
+    s.form = Form { name: p.name.clone(), api_url: p.api_url.clone(), source_root: p.source_root.clone() }
+    s.screen = .Form { editing: .Some(p.id.clone()) }
+    out.shell.push(.Go { mode: .Sync })
+}
+
+fn State.close_form(mut s: State) {
+    if s.screen is .Form { editing: .Some(_) } { s.form = Form {} }
+    s.screen = .Workspace
+}
+
+fn State.save_profile(mut s: State, mut out: Out) {
+    if s.busy() { return }
+    s.error = .None
+    let name = s.form.name.trim()
+    let api_url = s.form.api_url.trim()
+    let source_root = s.form.source_root.trim()
+    let token = s.form.token.reveal().trim()
+    let editing: Option<str> = match s.screen { .Form { editing } => editing.clone(), .Workspace => .None }
+    match move editing {
+        .Some(id) => s.store(.Update { id, name, api_url, source_root, token, clear_token: s.form.clear_token }, mut out)
+        .None => s.store(.Create { name, api_url, source_root, token }, mut out)
+    }
+}
+
+/// Drops the plan and the doctor's result, which describe one profile's folder and server.
+fn State.clear_plan(mut s: State) {
+    s.reviewed = .None
+    s.facts = PlanFacts {}
+    s.run.track(0)
+    s.doctor = .None
+    s.push_completed = false
+    s.show_skipped = false
+    s.fresh_view()
+}
+
+/// The filters and folders back as a new plan starts.
+fn State.fresh_view(mut s: State) {
+    s.only = [false, false, false]
+    s.run_filter = .All
+    s.opened.clear()
+    s.whole.clear()
+    s.rebuild()
+}
+
+/// Another profile is active: nothing on screen may describe the previous one.
+fn State.profile_changed(mut s: State) {
+    s.filter = ""
+    s.session_token.clear()
+    if !s.run.running { s.run = RunState {} }
+    s.clear_plan()
+}
+
+// Plan tree
+
+/// Puts a new plan on screen.
+fn State.show_plan(mut s: State, move reviewed: Reviewed, move facts: PlanFacts) {
+    s.run.track(facts.count)
+    s.facts = facts
+    s.reviewed = .Some(reviewed)
+    s.push_completed = false
+    s.fresh_view()
+}
+
+/// Works the list's rows out again from the plan, the filters and the folders opened.
+fn State.rebuild(mut s: State) {
+    let picks: Vec<u64> = []
+    let items: Vec<oriel.sync.SyncPlanItem> = []
+    let r = std.mem.take(mut s.reviewed)
+    if r is .Some(reviewed) {
+        let query = oriel.domain.lowercase(s.filter.trim())
+        let running = s.shows_run_state()
+        let all = !s.only[0] && !s.only[1] && !s.only[2]
+        for at in s.facts.changes {
+            if query != "" && !s.facts.lower_paths[at].contains(query) { continue }
+            let shown = if running {
+                match s.run_filter {
+                    .All => true
+                    .Done => s.run.code(at) is .Settled
+                    .Failed => s.run.code(at) is .Failed
+                    .Remaining => s.run.code(at) is .Remaining
+                }
+            } else {
+                all || (match reviewed.plan.items[at].action { .Upload => s.only[0], .Update => s.only[1], .Delete => s.only[2], .Keep => false })
+            }
+            if shown { picks.push(at) }
+        }
+        s.tree = PlanTree.of(reviewed.plan.items, picks, s.facts)
+    } else {
+        s.tree = PlanTree.of(items, picks, s.facts)
+    }
+    s.reviewed = move r
+    s.rows = s.tree.rows(s.opened, s.whole)
+    s.places = oriel.kit.Rows.grid(s.rows.len(), 1, ROW_HEIGHT, 0.0)
+}
+
+// Runs
+
+/// Asks for a run of the active profile, with its saved token or the one typed under the plan.
+/// Whether it was asked for: not while another run or an edit is under way, nor without a token.
+fn State.start(mut s: State, kind: oriel.sync.RunAction, move reviewed: Option<Reviewed>, mut out: Out) -> bool {
+    if s.busy() { return false }
+    let .Some(p) = s.active() else { return false }
+    if s.known.key_error is .Some(error) { s.error = .Some(error.clone()); return false }
+    let typed = if p.token is .Saved { "" } else { s.session_token.reveal().trim() }
+    if !(p.token is .Saved) && typed == "" { s.error = .Some(NEEDS_TOKEN); return false }
+    s.error = .None
+    s.starting = .Some(kind)
+    out.jobs.push(.Run { data: s.data.clone(), order: Order { kind, profile_id: p.id.clone(), typed, reviewed } })
+    true
+}
+
+fn State.ask_prune(mut s: State) {
+    if s.busy() || s.prune_refusal() is .Some(_) { return }
+    let .Some(p) = s.active() else { return }
+    let .Some(r) = s.reviewed else { return }
+    let entries = describe_remote_entries(r.plan.counts.delete)
+    s.question = .Prune { plan: r.id.clone(), title: "Delete $entries from ${p.api_url}?" }
+}
+
+/// Prune: the deletes of the plan that was asked about, once. A second Prune needs a new Plan.
+fn State.prune(mut s: State, plan: str, mut out: Out) {
+    if s.prune_refusal() is .Some(_) { return }
+    let .Some(p) = s.active() else { return }
+    let reviewed = s.reviewed.clone()
+    let .Some(r) = move reviewed else { return }
+    if r.id != plan { s.error = .Some(PLAN_GONE); return }
+    if r.api_url != p.api_url || r.source_root != p.source_root || r.profile_id != p.id {
+        s.pruned_plan = .Some(r.id.clone())
+        s.error = .Some(PLAN_MOVED)
+        return
+    }
+    // The plan is used for one Prune only, whatever the outcome.
+    if s.start(.Prune, .Some(r), mut out) { s.pruned_plan = .Some(plan.clone()) }
+}
+
+fn State.answer(mut s: State, yes: bool, mut out: Out) {
+    let q = std.mem.replace(mut s.question, Question.None)
+    if !yes { return }
+    match move q {
+        .None => {}
+        .Delete { id } => if !s.busy() { s.error = .None; s.store(.Delete { id }, mut out) }
+        .Prune { plan, title: _ } => s.prune(plan, mut out)
+    }
+}

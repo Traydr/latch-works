@@ -1,93 +1,149 @@
-/// View's work on the workers, and its answers. A placeholder, as `state.blood` says.
+/// View's work on the workers, and its answers.
 namespace oriel.view
 
-/// The key the demo job is stopped and paused by.
-pub const DEMO: str = "demo"
+/// The key a scan is cancelled by.
+pub const SCAN: str = "scan"
 
 /// Work for a worker. It owns everything it needs: a worker sees no state.
 pub enum Job {
-    Count { upto: u64 }
-    /// Makes the picture `key` names.
-    Picture { key: str }
+    /// Reads the settings file.
+    Load { file: str }
+    /// Finds libvips, libmpv and ffmpeg, and prunes the thumbnail folder.
+    Equip { thumbnails: str }
+    Save { file: str, text: str }
+    /// Finds out what a path is before it is opened. `top` says it was chosen as the top.
+    Resolve { ask: u32, path: str, top: Option<str> }
+    /// Lists what is in and beside the folder, then scans it.
+    Scan(ScanAsk)
+    Arrange { round: u32, items: Vec<MediaEntry>, root: str, comic: bool, sort: oriel.domain.GallerySortMode, seed: i64 }
+    /// The folders in `path`, for the browser.
+    List { path: str }
+    Picture { key: str, video: bool, thumbnails: str, kit: Kit }
+    /// Reads a file's size in pixels and, for a video, its length and codec.
+    Facts { id: str, video: bool, ffprobe: str }
+    Play { mpv: oriel.media.Libmpv, path: str, options: PlayOptions, link: u64 }
+    /// Wakes a player. `app` runs it where it stands.
+    Nudge { link: u64 }
+    ClearThumbnails { folder: str }
 }
+
+/// What is known of a file beside its name.
+@derive(Eq, Show, Default)
+pub struct Facts { pub w: u32 = 0, pub h: u32 = 0, pub duration_ms: Option<f64> = .None, pub codec: str = "" }
 
 /// What a worker answers. Pixels travel here, never in a message.
 pub enum Event {
-    Counted { done: u64 }
-    CountEnded { stopped: bool }
-    Made { key: str, pixels: oriel.kit.Pixels }
-    NotMade { key: str }
+    /// The settings, or none when there is no file yet. `broken` when it could not be read.
+    Loaded { settings: Option<Settings>, broken: bool }
+    Equipped { kit: Kit, cached: u64 }
+    NotSaved
+    /// `folder` is empty when the path is neither a folder nor a file.
+    Resolved { ask: u32, path: str, folder: str, file: str, top: Option<str> }
+    AroundIt { round: u32, around: Around }
+    Found { round: u32, items: Vec<MediaEntry> }
+    ScanProblem { round: u32, message: str }
+    Scanned { round: u32, listed: Listed }
+    Listing { path: str, folders: Option<Vec<oriel.domain.FolderNode>> }
+    Made { key: str, cached: bool, w: u32, h: u32, rgba: Vec<u8> }
+    NotMade { key: str, why: str }
+    Learned { id: str, facts: Facts }
+    /// A player's newest frame is waiting in its link.
+    Frame { link: u64 }
+    Playing { link: u64, state: oriel.media.VideoState }
+    Cleared { gone: u64 }
 }
 
 /// Where a job runs, and what it is called there.
 pub fn spec(j: Job) -> oriel.kit.JobSpec {
     match j {
-        .Count { .. } => oriel.kit.JobSpec { lane: .General, key: DEMO }
-        .Picture { key } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+        .Picture { key, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+        .List { .. } | .Facts { .. } | .Arrange { .. } | .Nudge { .. } => oriel.kit.JobSpec { lane: .Decode }
+        .Scan(ask) => oriel.kit.JobSpec { lane: .Scan, key: scan_key(ask.round) }
+        .Play { .. } => oriel.kit.JobSpec { lane: .Play }
+        .Load { .. } | .Equip { .. } | .Save { .. } | .Resolve { .. } | .ClearThumbnails { .. } => oriel.kit.JobSpec { lane: .General }
     }
 }
+
+/// Each scan has its own name, so that ending the last one can't end the one asked for with it.
+pub fn scan_key(round: u32) -> str { "$SCAN-$round" }
 
 /// Runs one job on a worker. `post` queues an event and wakes the window.
 pub fn run(
-    move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
-) needs { oriel.runtime.Sys, oriel.kit.Waker } {
+    move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken
+) needs {
+    oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, oriel.domain.Unicode, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
     match move j {
-        .Count { upto } => {
-            let ended = try { count(upto, post, cancel, pause)?; false } catch { oriel.runtime.Cancelled {} => true }
-            let _ = post.send(.CountEnded { stopped: ended })
+        .Load { file } => { let _ = post.send(load(file)) }
+        .Equip { thumbnails } => {
+            let _ = try std.sys.Fs.make_dir_all(thumbnails)
+            let (cached, _) = trim_cache(thumbnails, MAX_CACHED)
+            let _ = post.send(.Equipped { kit: find_kit(), cached })
         }
-        .Picture { key } => {
-            let made: Option<oriel.kit.Pixels> = try { Option.Some(tile_picture(key)?) } catch { oriel.kit.BadPicture {} => Option.None }
-            match move made {
-                .Some(pixels) => { let _ = post.send(.Made { key, pixels }) }
-                .None => { let _ = post.send(.NotMade { key }) }
-            }
+        .Save { file, text } => if try { oriel.kit.write_atomically(file, text)? } is .Err(_) { let _ = post.send(.NotSaved) }
+        .Resolve { ask, path, top } => { let _ = post.send(resolve(ask, move path, move top)) }
+        .Scan(ask) => {
+            let _ = post.send(.AroundIt { round: ask.round, around: look_around(ask.root) })
+            let done: Option<Listed> = try { Option.Some(scan(ask, post, cancel)?) } catch { oriel.runtime.Cancelled {} => Option.None }
+            if done is .Some(listed) { let _ = post.send(.Scanned { round: ask.round, listed }) }
         }
+        .Arrange { round, items, root, comic, sort, seed } => { let _ = post.send(.Scanned { round, listed: arrange(move items, root, comic, sort, seed) }) }
+        .List { path } => {
+            let folders: Option<Vec<oriel.domain.FolderNode>> = try { Option.Some(list_children(path)?) } catch { _ => Option.None }
+            let _ = post.send(.Listing { path, folders })
+        }
+        .Picture { key, video, thumbnails, kit } => make_picture(key, video, thumbnails, kit, post, cancel)
+        .Facts { id, video, ffprobe } => { let _ = post.send(.Learned { facts: learn(path_of_id(id), video, ffprobe, cancel), id }) }
+        .Play { mpv, path, options, link } => play(mpv, path, options, link, post, cancel)
+        .Nudge { link } => nudge(link)
+        .ClearThumbnails { folder } => { let (_, gone) = trim_cache(folder, 0); let _ = post.send(.Cleared { gone }) }
     }
 }
 
-priv fn count(
-    upto: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
-) needs { oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.runtime.Cancelled } {
-    for i in 1..upto + 1 {
-        pause.wait()?
-        let _ = cancel.sleep(50_000_000)
-        cancel.check()?
-        let _ = post.send(.Counted { done: i })
-    }
+priv fn load(file: str) -> Event needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(file) ?? false) { return .Loaded { settings: .None, broken: false } }
+    let text = std.sys.Fs.read_text(file) catch { _ => return .Loaded { settings: .None, broken: true } }
+    let settings = Settings.parse(text)
+    .Loaded { broken: settings is .None, settings }
 }
 
-/// A picture of its own for each tile: a gradient, written as a PNG and decoded again, so the
-/// workers do real decoding.
-priv fn tile_picture(key: str) -> oriel.kit.Pixels fails { oriel.kit.BadPicture } {
-    let n: u32 = (std.text.parse_u64(key[5..key.len()]) catch { _ => fail oriel.kit.BadPicture {} }).to_u32()
-    let w: u32 = 480
-    let h: u32 = 320
-    let pixels = Vec.with_capacity<u8>((w * h * 4).to_u64())
-    let hue = (n * 47) % 360
-    for y in 0..h {
-        for x in 0..w {
-            let t = x * 255 / w
-            let u = y * 255 / h
-            pixels.push(((t * (hue % 5 + 1) / 6 + hue / 2) % 256).to_u8())
-            pixels.push(((u * (hue % 3 + 1) / 4 + hue / 3) % 256).to_u8())
-            pixels.push((200 - (t + u) / 4).to_u8())
-            pixels.push(255)
-        }
+priv fn find_kit() -> Kit needs { oriel.media.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let kit = Kit {}
+    match move try { oriel.media.open_libvips()? } { .Ok(vips) => { kit.vips = .Some(vips) }, .Err(e) => kit.problems.push("libvips: ${e.message}") }
+    match move try { oriel.media.open_libmpv()? } { .Ok(mpv) => { kit.mpv = .Some(mpv) }, .Err(e) => kit.problems.push("libmpv: ${e.message}") }
+    match move try { oriel.tools.MediaTools.locate()? } {
+        .Ok(found) => { kit.ffmpeg = found.ffmpeg.clone(); kit.ffprobe = found.ffprobe.clone(); kit.source = "${found.source}" }
+        .Err(e) => kit.problems.push("ffmpeg: $e")
     }
-    let png = oriel.kit.encode_picture(oriel.kit.Pixels { w, h, rgba: pixels })?
-    oriel.kit.decode_picture(png, 480)?
+    kit
 }
 
-/// Takes a worker's answer in, on the window's thread, which alone may touch the textures.
-pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
-    match move e {
-        .Counted { done } => if s.demo is .Some(d) { s.demo = .Some(Demo { done, ..d }) }
-        .CountEnded { stopped } => {
-            s.demo = .None
-            out.shell.push(.Toast(if stopped { oriel.kit.Toast.info("Demo job stopped") } else { oriel.kit.Toast.done("Demo job finished") }))
-        }
-        .Made { key, pixels } => tex.put(mut sh, key, pixels.rgba, pixels.w, pixels.h)
-        .NotMade { key } => tex.fail(key)
+/// The canonical folder a path stands for, and the file when it is one.
+priv fn resolve(ask: u32, move path: str, move top: Option<str>) -> Event needs { std.sys.Fs, oriel.runtime.Sys } {
+    let nothing = Event.Resolved { ask, path: path.clone(), folder: "", file: "", top: .None }
+    let real = std.sys.Fs.resolve(path) catch { _ => return nothing }
+    let facts = oriel.runtime.facts(real) catch { _ => return nothing }
+    let top: Option<str> = if top is .Some(t) { .Some(std.sys.Fs.resolve(t) catch { _ => t }) } else { .None }
+    if facts.is_folder() { return .Resolved { ask, path, folder: real, file: "", top } }
+    if !facts.is_file() { return nothing }
+    let folder = std.path.parent(real) catch { _ => return nothing }
+    .Resolved { ask, path, folder, file: real, top }
+}
+
+priv fn learn(path: str, video: bool, ffprobe: str, cancel: oriel.runtime.CancelToken) -> Facts needs { oriel.media.Native, oriel.runtime.Sys, std.sys.Process } {
+    let f = Facts {}
+    if !video {
+        let info: Option<oriel.media.StillInfo> = try { Option.Some(oriel.media.probe(path)?) } catch { _ => Option.None }
+        if info is .Some(i) { f.w = i.width; f.h = i.height }
+        return f
     }
+    if ffprobe == "" { return f }
+    let probe: Option<oriel.tools.VideoProbe> = try { Option.Some(oriel.tools.probe_video(ffprobe, path, .Some(cancel))?) } catch { _ => Option.None }
+    if probe is .Some(p) {
+        f.w = std.num.max<i64>(p.width ?? 0, 0).to_u32()
+        f.h = std.num.max<i64>(p.height ?? 0, 0).to_u32()
+        f.duration_ms = p.duration_ms
+        f.codec = p.video_codec ?? ""
+    }
+    f
 }

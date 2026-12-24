@@ -1,0 +1,54 @@
+/// Sync's screens: the plan or the form as the page, and over it the run, the log and the menus.
+namespace oriel.syncui
+
+pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    // The profiles take a moment to be read; "Add a profile" must not flash up before them.
+    if !s.loaded { oriel.kit.top_bar(mut v, cx, "", "", .Shell(.ToggleRail)) { mut _v => }; return }
+    match s.screen {
+        .Form { editing } => draw_form(s, cx, mut v, editing)
+        .Workspace => match s.active() {
+            .Some(profile) => draw_workspace(s, cx, mut v, profile)
+            .None => draw_welcome(s, cx, mut v)
+        }
+    }
+}
+
+pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    draw_floating(s, cx, mut v)
+    match s.menu {
+        .None => {}
+        .Profiles => draw_profiles_menu(s, cx, mut v)
+        .Profile => draw_profile_menu(s, cx, mut v)
+    }
+    match s.question {
+        .None => {}
+        .Delete { id } => {
+            let name = match s.profile(id) { .Some(p) => p.name, .None => "" }
+            oriel.kit.confirm(mut v, cx, "ask-delete", oriel.kit.Question {
+                title: "Delete the profile “$name”?", act: "Delete profile", danger: true
+                words: "Its saved sync token is removed from this computer. Files in the source folder and on Pane View are not touched."
+            }, .Sync(.Answer { yes: true }), .Sync(.Answer { yes: false }))
+        }
+        .Prune { title, plan: _ } => oriel.kit.confirm(mut v, cx, "ask-prune", oriel.kit.Question {
+            title: title.clone(), act: "Delete", danger: true
+            words: "These are the deletes in the plan you reviewed; any whose file is back in the source folder is skipped. This cannot be undone from Oriel."
+        }, .Sync(.Answer { yes: true }), .Sync(.Answer { yes: false }))
+    }
+}
+
+/// The profile's own actions.
+fn draw_profile_menu(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let .Some(p) = s.active() else { return }
+    let busy = s.busy()
+    let edge = cx.p.popover_border
+    oriel.kit.hanging(mut v, cx, "profile-menu", PROFILE_MENU, 240.0, true, 4.0, .Sync(.Menu { which: 0 })) { mut v =>
+        oriel.kit.menu_item(mut v, cx, "edit", oriel.kit.MenuItem { label: "Edit profile…", disabled: busy }, .Sync(.EditProfile { id: p.id.clone() }))
+        oriel.kit.menu_item(mut v, cx, "check", oriel.kit.MenuItem { label: "Check connection", disabled: busy }, .Sync(.Check))
+        oriel.kit.menu_item(mut v, cx, "log", oriel.kit.MenuItem { label: "Run log", note: oriel.kit.display(RUN_LOG_KEYS) }, .Sync(.Log { open: !s.log_open }))
+        oriel.kit.line(mut v, "line-1", 0.0, edge, 4.0)
+        oriel.kit.menu_item(mut v, cx, "view", oriel.kit.MenuItem { label: "Open in View" }, .Sync(.OpenIn { mode: 0 }))
+        oriel.kit.menu_item(mut v, cx, "tidy", oriel.kit.MenuItem { label: "Tidy this folder" }, .Sync(.OpenIn { mode: 1 }))
+        oriel.kit.line(mut v, "line-2", 0.0, edge, 4.0)
+        oriel.kit.menu_item(mut v, cx, "delete", oriel.kit.MenuItem { label: "Delete profile…", danger: true, disabled: busy }, .Sync(.AskDelete { id: p.id.clone() }))
+    }
+}

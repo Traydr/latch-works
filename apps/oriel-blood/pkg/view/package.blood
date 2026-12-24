@@ -13,4 +13,9 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/view/*_tests.blood"] }
+        Batch { name: "view", include: ["pkg/view/*.blood"] }
+    ]
 }

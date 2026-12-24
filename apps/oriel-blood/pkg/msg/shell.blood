@@ -25,7 +25,7 @@ pub enum ShellMsg {
     WelcomeTidy { on: bool }
     WelcomeSync { on: bool }
     WelcomeUrl { text: str }
-    WelcomeToken { text: str }
+    WelcomeToken(TokenEdit)
     WelcomeSkip
     WelcomeStart
     /// A list was scrolled or a control was pressed that needs a new draw and nothing else.

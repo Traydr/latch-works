@@ -1,0 +1,147 @@
+/// A row of the Tidy page: its switch, what it does, the saving, and the details it opens to.
+namespace oriel.tidyui
+
+/// A row's name and what it would do.
+priv fn row_words(input: PlanInput, work: RowWork) -> (str, str) {
+    let tidy = input.tidy
+    match work.row {
+        .Videos => {
+            let videos = oriel.domain.format.plural(work.files, "video")
+            let note = if input.switches.av1 && work.files > 0 { "$videos · ${oriel.domain.format.count(video_split(input).to_av1)} to AV1" }
+                else if work.files > 0 { videos }
+                else { "AV1 would make ${oriel.domain.format.plural(tidy.shrink.files, "video")} about ${size_label(tidy.shrink.bytes - tidy.shrink.estimated_bytes)} smaller" }
+            ("Videos become MP4", note)
+        }
+        .Pictures => ("Pictures become AVIF", oriel.domain.format.plural(work.files, "picture"))
+        .Animations => ("Animations become MP4", oriel.domain.format.plural(work.files, "animation"))
+        .SilentTracks => ("Silent soundtracks removed", oriel.domain.format.plural(work.files, "video"))
+        .CleanUp => {
+            let parts: Vec<str> = []
+            if tidy.cleanup.junk > 0 { parts.push(oriel.domain.format.plural(tidy.cleanup.junk, "junk file")) }
+            if tidy.cleanup.empty_folders > 0 { parts.push(oriel.domain.format.plural(tidy.cleanup.empty_folders, "empty folder")) }
+            if tidy.cleanup.extensions > 0 { parts.push(oriel.domain.format.plural(tidy.cleanup.extensions, "wrong extension")) }
+            ("Junk, empty folders and extensions", std.text.join(parts, " · "))
+        }
+    }
+}
+
+/// `busy` while Tidy up runs, when the switches stay as they are. The row's ground reaches 8 pt
+/// past the card's text on both sides, so it is drawn wider than its place.
+fn plan_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: PlanInput, work: RowWork, state: RowState, busy: bool, w: f32) {
+    let p = cx.p
+    let row = work.row
+    let (title, words) = row_words(input, work)
+    let note = if state is .Done { "Done" } else { words }
+    let open = s.expanded.contains(row)
+    let focused = s.plan_cursor == .Some(row)
+    let dim: f32 = if state is .Off { 0.5 } else { 1.0 }
+    let toggle = oriel.msg.TidyPlanMsg.Expand { row: row.index(), open: !open }
+    let done = state is .Done
+    v.col(row.key(), ui.Box {}) { mut v =>
+        let st = v.style(ui.Style {
+            radius: oriel.kit.RADIUS, bg: .Some(if focused { p.hover } else { ui.Color.clear() })
+            border_w: if focused { 1.0 } else { 0.0 }, border: if focused { .Some(p.ring) } else { .None }
+        })
+        v.row("row", ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center }) { mut v =>
+            let faded = v.style(ui.Style { opacity: if busy { 0.5 } else { 1.0 } })
+            v.row("switch-place", ui.Box { style: faded, w: .Hug }) { mut v => oriel.kit.switch(mut v, cx, "switch", title, work.on, plan_msg(.Switch { row: row.index(), on: !work.on })) }
+            let opener = v.style(ui.Style { opacity: dim })
+            v.row("open", ui.Box { style: opener, w: .Fill, h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center }) { mut v =>
+                v.on_click(plan_msg(toggle))
+                v.describe(0u8, title)
+                row_tile(mut v, cx, "tile", if done { .Check } else { row.icon() }, if done { p.success } else { p.foreground })
+                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    let taken = if row is .Videos { 420.0 } else { 260.0 }
+                    let room = std.num.max<f32>(w - 108.0 - taken, 80.0)
+                    oriel.kit.text(mut v, "title", oriel.kit.fit(mut v, title, oriel.kit.medium(oriel.kit.BODY), room, .End), oriel.kit.medium(oriel.kit.BODY), if done { p.muted } else { p.foreground })
+                    caption(mut v, cx, "note", oriel.kit.fit(mut v, note, oriel.kit.regular(oriel.kit.CAPTION), room, .End))
+                }
+            }
+            if row is .Videos {
+                let choices = [
+                    oriel.kit.Segment { label: "Keep codec", tip: "Copy the tracks MP4 can hold as they are" }
+                    oriel.kit.Segment { label: "AV1", tip: "Re-encode to AV1: much smaller, and slow" }
+                ]
+                oriel.kit.segmented(mut v, cx, "codec", choices, if s.switches.av1 { 1 } else { 0 }, false) { i => plan_msg(.Av1 { on: i == 1 }) }
+            }
+            if !done && work.saving != .None { row_saving(mut v, cx, work.saving, dim) }
+            if state is .Running {
+                v.row("running", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 16.0, p.muted) }
+            } else {
+                oriel.kit.button(mut v, cx, "more", oriel.kit.Button { icon: .Some(if open { .ChevronDown } else { .ChevronRight }), kind: .Ghost, tip: if open { "Less" } else { "More" } }, plan_msg(.Expand { row: row.index(), open: !open }))
+            }
+        }
+        if open { row_details(mut v, s, cx, input, work, w) }
+    }
+}
+
+priv fn row_saving(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, saving: Saving, dim: f32) {
+    let st = v.style(ui.Style { opacity: dim })
+    v.col("saving", ui.Box { style: st, w: .Hug, gap: 3.0, align: .End }) { mut v =>
+        match saving {
+            .None => {}
+            .Pending => oriel.kit.spinner(mut v, "pending", 16.0, cx.p.muted)
+            .Unknown => caption(mut v, cx, "unknown", "Saving unknown")
+            .Known { before, after } => if before > after {
+                oriel.kit.text(mut v, "saved", "−${oriel.domain.format.bytes(before - after)}", oriel.kit.semibold(oriel.kit.BODY), cx.p.success)
+                caption(mut v, cx, "sizes", "${oriel.domain.format.bytes(before)} → ${oriel.domain.format.bytes(after)}")
+            } else { caption(mut v, cx, "same", "No smaller") }
+        }
+    }
+}
+
+/// What happens to a row's files.
+priv fn detail_lines(input: PlanInput, row: PlanRow) -> Vec<str> {
+    let tidy = input.tidy
+    let shrink = tidy.shrink
+    let out: Vec<str> = []
+    match row {
+        .Videos => {
+            let split = video_split(input)
+            if split.to_av1 > 0 {
+                let videos = oriel.domain.format.plural(split.to_av1, "video")
+                out.push(if split.to_av1_from_convert == 0 { "$videos encoded once to AV1 MP4" } else { "$videos encoded once to AV1 MP4, ${oriel.domain.format.count(split.to_av1_from_convert)} of them straight from MOV, MKV or another container" })
+                out.push("About ${oriel.domain.format.span(shrink.encode_ms.to_f64())} of encoding · finished videos stay done if you stop")
+            }
+            if split.remux > 0 { out.push("${oriel.domain.format.plural(split.remux, "video")} copied into MP4, their tracks kept as they are") }
+            if split.reencode > 0 { out.push("${oriel.domain.format.plural(split.reencode, "video")} re-encoded into MP4, as MP4 can't hold their tracks") }
+            if !input.switches.av1 && shrink.files > 0 {
+                out.push("AV1 would make ${oriel.domain.format.plural(shrink.files, "video")} about ${size_label(shrink.bytes - shrink.estimated_bytes)} smaller, but takes about ${oriel.domain.format.span(shrink.encode_ms.to_f64())}")
+            }
+        }
+        .Pictures => out.push("AVIF at quality 70 · HEIC and TIFF stay as they are")
+        .Animations => out.push("GIFs and animated WebP become MP4 that loop")
+        .SilentTracks => {
+            out.push("The picture is not re-encoded")
+            let a = tidy.analysis
+            if a.sound_measured < a.sound_measurable { out.push("Still measuring soundtracks · ${oriel.domain.format.count(a.sound_measured)} of ${oriel.domain.format.count(a.sound_measurable)}") }
+        }
+        .CleanUp => {
+            let c = tidy.cleanup
+            if c.junk > 0 { out.push("${oriel.domain.format.plural(c.junk, "junk file")} to holding: .DS_Store, Thumbs.db, ._ files") }
+            if c.empty_folders > 0 { out.push("${oriel.domain.format.plural(c.empty_folders, "empty folder")} removed, with folders that held only junk") }
+            if c.extensions > 0 { out.push("${oriel.domain.format.plural(c.extensions, "wrong extension")} renamed to match what the file is") }
+        }
+    }
+    out
+}
+
+priv fn row_details(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: PlanInput, work: RowWork, w: f32) {
+    let row = work.row
+    let font = oriel.kit.regular(oriel.kit.CAPTION)
+    let lines = detail_lines(input, row)
+    // Under the row's name: past the switch and the icon.
+    v.col("details", ui.Box { gap: 4.0, pad: ui.Insets { left: 108.0, top: 0.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+        for i in 0..lines.len() { oriel.kit.paragraph(mut v, "line-$i", lines[i], font, cx.p.muted, w - 116.0) }
+        // Oriel encodes video only through ffmpeg.
+        if row is .Videos && s.capabilities is .Some(found) && !found.video.avc && !found.ffmpeg {
+            oriel.kit.text(mut v, "warning", "No H.264 encoder on this machine", font, cx.p.warning)
+        }
+        v.row("links", ui.Box { gap: 12.0 }) { mut v =>
+            if row is .CleanUp {
+                if input.tidy.cleanup.junk > 0 { link(mut v, cx, "junk", "Show junk", plan_msg(.Show { what: 4 })) }
+                if input.tidy.cleanup.extensions > 0 { link(mut v, cx, "extensions", "Show wrong extensions", plan_msg(.Show { what: 5 })) }
+            } else { link(mut v, cx, "library", "Show in Library", plan_msg(.Show { what: row.index() })) }
+        }
+    }
+}

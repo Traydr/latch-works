@@ -1,0 +1,243 @@
+/// The engine's changes to the archive, with the turn held: drafting and applying plans, undoing
+/// them, Tidy up, and holding.
+///
+/// What a change leaves to do (a scan when files changed under a plan or came back with an undo,
+/// the analysis new files need) comes back as a `FollowUp` for the caller to ask for, so the change
+/// ends when the change does. A sandboxed run holds here too: a plan with a step in a root outside
+/// the sandbox is refused before anything is touched.
+namespace oriel.tidy
+
+/// Drafts a request, so it sees what the changes before it did, and applies it at once. Its
+/// warnings say what the change left out, for the result to report, and never hold it back, since
+/// it can be undone.
+priv fn perform_locked(core: EngineCore, request: PlanRequest) -> Performed needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    let preview = core.draft(request)?
+    let subject = core.catalog.ask { mut db => try plan_subject(mut db, preview.plan_id) }?
+    if subject is .Some(about) { Progress.phase(apply_label(about), 0) }
+    let applied = try apply_locked(core, preview.plan_id)
+    match applied {
+        .Ok(done) => Performed { preview, applied: done.clone() }
+        .Err(error) => {
+            // Some of its steps may have run, which Undo takes back.
+            let plan = try core.plan_summary(preview.plan_id)
+            if plan is .Ok(summary) { fail TidyError.PlanFailed { plan: summary.clone(), reason: "$error" } }
+            fail error.clone()
+        }
+    }
+}
+
+/// The roots a plan has steps in, each of which this run may work in.
+priv fn check_plan_roots(core: EngineCore, plan_id: i64) -> Vec<i64> needs { std.sys.Env, std.sys.Fs } fails { TidyError } {
+    let root_ids = core.catalog.ask { mut db => try plan_root_ids(mut db, plan_id) }?
+    for root_id in root_ids { let _ = admit_root(core.catalog, core.data, root_id)? }
+    root_ids
+}
+
+priv fn apply_locked(core: EngineCore, plan_id: i64) -> Applied needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let root_ids = check_plan_roots(core, plan_id)?
+    let outcome = try apply_plan(core, plan_id)
+    // Files that changed or left since the scan were skipped; a scan catches the catalog up, so the
+    // next try acts on what is there now. A stopped apply does not count what it skipped, so it
+    // rescans too.
+    let rescan = match outcome {
+        .Ok(stale) => stale > 0
+        .Err(error) => if is_stopped() { true } else { fail error.clone() }
+    }
+    Applied {
+        plan: core.plan_summary(plan_id)?
+        // Conversions write files that need fingerprints and, without copied audio, loudness.
+        follow_up: FollowUp { rescan: if rescan { root_ids.clone() } else { [] }, analyze: root_ids.clone() }
+    }
+}
+
+/// Undoes plans newest (last) first, stopping at the first that does not finish.
+priv fn undo_locked(core: EngineCore, plan_ids: [i64]) -> Undone needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} fails { TidyError } {
+    let undone = Undone {}
+    let left = plan_ids.len()
+    while left > 0 {
+        left -= 1
+        let plan_id = plan_ids[left]
+        let subject = core.catalog.ask { mut db => try plan_subject(mut db, plan_id) }?
+        let .Some(about) = subject else { fail TidyError.Refused { reason: NO_PLAN } }
+        Progress.phase(undo_label(about), 0)
+        let root_ids = check_plan_roots(core, plan_id)?
+        let outcome = try undo_plan(core, plan_id)
+        // Rescanned even when a file in use stopped part of it, for the steps that came back.
+        undone.follow_up.merge(FollowUp { rescan: root_ids.clone() })
+        undone.plans.push(core.plan_summary(plan_id)?)
+        if outcome is .Err(error) {
+            undone.complete = false
+            // Stopped, what came back stays back, and its scan is still to come.
+            undone.message = .Some(if is_stopped() { "Stopped. What came back stays back; Undo again to finish." } else { "$error" })
+            break
+        }
+    }
+    undone
+}
+
+/// Tidy up's steps for `tidy`: Clean up, then the silent soundtracks, then Convert in the choices'
+/// categories. With AV1 on, pictures go first, then the AV1 re-encode, the longest step, and then
+/// animations and the video categories for the videos it left: a MOV it shrinks is encoded once,
+/// straight to AV1 MP4, and an animation becomes MP4 after it, so AV1 does not encode that MP4
+/// again. Duplicates are not a step: which copy to keep depends on where each one is, so the owner
+/// decides every set.
+priv fn tidy_up_steps(root_id: i64, tidy: Tidy, choices: TidyUpChoices) -> Vec<TidyStep> {
+    let steps: Vec<TidyStep> = []
+    let pictures: Vec<OptimizeCategory> = []
+    let after_av1: Vec<OptimizeCategory> = []
+    for category in choices.categories {
+        if category is .VideoRemux | .VideoConvert | .AnimationToMp4 { after_av1.push(category) } else { pictures.push(category) }
+    }
+    if choices.clean_up && tidy.cleanup.count() > 0 { steps.push(.Plan { request: .Cleanup { root_id } }) }
+    if choices.silent && tidy.silent_tracks.files > 0 { steps.push(.SilentVideos { root_id }) }
+    if choices.av1 && tidy.shrink.files > 0 {
+        push_convert(mut steps, root_id, pictures)
+        steps.push(.Plan { request: .ShrinkVideos { root_id, limit_bytes: .None } })
+        push_convert(mut steps, root_id, after_av1)
+    } else {
+        for category in after_av1 { pictures.push(category) }
+        push_convert(mut steps, root_id, pictures)
+    }
+    steps
+}
+
+priv fn push_convert(mut steps: Vec<TidyStep>, root_id: i64, categories: [OptimizeCategory]) {
+    if !categories.is_empty() { steps.push(.Plan { request: .Optimize { root_id, categories: categories.to_vec(), file_ids: .None } }) }
+}
+
+/// Several plans as one change, each drafted once the one before has finished. A step with nothing
+/// left to do (its files went in an earlier step) is skipped; one that fails is noted and the rest
+/// go on; a stop ends it, keeping what ran. One Undo takes it all back.
+priv fn perform_steps_locked(core: EngineCore, steps: [TidyStep]) -> TidiedUp needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} {
+    let tidied = TidiedUp {}
+    for step in steps {
+        // Paused between steps, it waits here; stopped, what ran stays, with its one Undo.
+        if (try progress_checkpoint()).is_err() {
+            tidied.notes.push("Stopped")
+            break
+        }
+        let drafted = try step_request(core, step)
+        let request: PlanRequest = match drafted {
+            .Ok(.Some(found)) => found.clone()
+            .Ok(.None) => continue
+            .Err(error) => {
+                tidied.notes.push("$error")
+                continue
+            }
+        }
+        Progress.phase(doing_label(request.kind()), 0)
+        let performed = try perform_locked(core, request)
+        match performed {
+            .Ok(done) => {
+                let plan = done.applied.plan.clone()
+                tidied.follow_up.merge(done.applied.follow_up)
+                if plan.steps > 0 { tidied.plans.push(plan.clone()) }
+                if plan.status == .Cancelled {
+                    tidied.notes.push("Stopped during “${plan.title}”")
+                    break
+                }
+                if plan.status == .Failed || plan.failed > 0 { tidied.notes.push("${plan.title}: ${plan.failed} failed") }
+            }
+            .Err(.NothingToDo) => {}
+            .Err(error) => {
+                // A step that failed part way counts with the rest, so the one Undo takes back what
+                // it did.
+                if error is .PlanFailed { plan, .. } { if plan.steps > 0 { tidied.plans.push(plan.clone()) } }
+                tidied.notes.push("$error")
+            }
+        }
+    }
+    tidied
+}
+
+/// What a step asks of the planner now, or `.None` when there is nothing for it.
+priv fn step_request(core: EngineCore, step: TidyStep) -> Option<PlanRequest> needs { std.sys.Fs } fails { TidyError } {
+    match step {
+        .Plan { request } => .Some(request.clone())
+        .SilentVideos { root_id } => {
+            let silent = FileFilter { root_id: .Some(root_id), kinds: [.Video], audio_states: [.Silent] }
+            let ids = core.catalog.ask { mut db => try list_file_ids(mut db, silent) }?.ids.clone()
+            if ids.is_empty() { .None } else { .Some(.StripAudio { file_ids: ids }) }
+        }
+    }
+}
+
+/// Moves held files back where they came from. One that cannot come back (something sits at its
+/// place) is reported and stays held.
+priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} fails { TidyError } {
+    let places = HoldingPlaces { data: core.data.clone() }
+    let restored = Restored {}
+    Progress.phase("Restoring held files", ids.len())
+    for index in 0..ids.len() {
+        Progress.done(index)
+        // Stopped, what came back stays back.
+        if (try progress_checkpoint()).is_err() { break }
+        let came_back = try {
+            let held = core.catalog.ask { mut db => try holding_record_by_id(mut db, ids[index]) }?
+            if held is .Some(record) { let _ = admit_root(core.catalog, core.data, record.root_id)? }
+            restore_held(core.catalog, places, ids[index])?.root_id
+        } catch {
+            std.sys.IoError { kind, path } => {
+                restored.failed.push(io_words(kind, path))
+                continue
+            }
+            error => {
+                restored.failed.push("$error")
+                continue
+            }
+        }
+        restored.restored += 1
+        restored.follow_up.merge(FollowUp { rescan: [came_back] })
+    }
+    restored
+}
+
+/// Empties a root's holding into the Trash, batch by batch. A batch the Trash refuses stays held
+/// and is reported. Only folders inside Tidy's own holding are ever trashed.
+priv fn empty_locked(core: EngineCore, root_id: i64) -> EmptyHoldingResult needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} fails { TidyError } {
+    let _ = admit_root(core.catalog, core.data, root_id)?
+    let places = HoldingPlaces { data: core.data.clone() }
+    let batches = core.catalog.ask { mut db => try held_batch_paths(mut db, root_id) }?
+    let result = EmptyHoldingResult {}
+    Progress.phase("Emptying holding", batches.len())
+    for index in 0..batches.len() {
+        Progress.done(index)
+        if (try progress_checkpoint()).is_err() { break }
+        let batch = batches[index].clone()
+        // A batch in the data folder's holding, or at the top of the root's own volume; never a
+        // folder anywhere else.
+        if !places.holds(batch) {
+            result.failed.push("$batch: not one of Tidy's holding folders, or its volume is not connected")
+            continue
+        }
+        if core.catalog.ask({ mut db => try batch_is_unsettled(mut db, batch) })? {
+            result.failed.push("$batch: a file was left halfway into it or out of it, so it stays")
+            continue
+        }
+        // A batch whose folder is gone from its holding place (held files taken out by hand) has
+        // nothing to trash; it empties all the same, rather than staying in holding for good.
+        if path_exists(batch) {
+            let trashed = try places.trash(batch)
+            if trashed is .Err(error) {
+                result.failed.push("$batch: $error")
+                continue
+            }
+        }
+        result.emptied += mark_batch_emptied(core.catalog, places, root_id, batch)?
+    }
+    result
+}

@@ -1,11 +1,17 @@
 /// Oriel in Blood. See `AGENTS.md` for how the app fits together and `script.blood` for driving it.
 namespace oriel.app
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots
+} {
     let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
     try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
     let launch = Launch.read(move data)
-    provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks } { start(move launch) }
+    provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks, oriel.domain.Unicode.Live, std.Unsafe } {
+        // The environment as it is now: the system's own may not be read from a worker.
+        provide { oriel.media.Native, ObjC, std.sys.Env.Snapshot } { start(move launch) }
+    }
 }
 
 /// The size `ORIEL_WINDOW=<w>x<h>` asks for.
@@ -17,6 +23,7 @@ priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {
 
 priv fn start(move launch: Launch) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.kit.Waker
+    oriel.media.Native, ObjC, oriel.domain.Unicode, oriel.syncui.Needs
 } {
     let prefs = oriel.kit.Prefs.open(launch.data.local_storage())
     let book = oriel.kit.open_book(oriel.kit.PICTURE_BUDGET)
@@ -38,6 +45,9 @@ priv fn start(move launch: Launch) -> u8 needs {
     let tidy = std.sync.Channel.unbounded<Task>()
     let sync = std.sync.Channel.unbounded<Task>()
     let general = std.sync.Channel.unbounded<Task>()
+    let scan = std.sync.Channel.unbounded<Task>()
+    let play = std.sync.Channel.unbounded<Task>()
+    let tidy_play = std.sync.Channel.unbounded<Task>()
     let from_view = std.sync.Channel.unbounded<oriel.view.Event>()
     let from_tidy = std.sync.Channel.unbounded<oriel.tidyui.Event>()
     let from_sync = std.sync.Channel.unbounded<oriel.syncui.Event>()
@@ -52,7 +62,10 @@ priv fn start(move launch: Launch) -> u8 needs {
         let tidier = fork { work(tidy, from_view, from_tidy, from_sync, ended, host) }
         let syncer = fork { work(sync, from_view, from_tidy, from_sync, ended, host) }
         let other = fork { work(general, from_view, from_tidy, from_sync, ended, host) }
-        let lanes = Lanes.into(decode, tidy, sync, general)
+        let scanner = fork { work(scan, from_view, from_tidy, from_sync, ended, host) }
+        let player = fork { work(play, from_view, from_tidy, from_sync, ended, host) }
+        let tidy_player = fork { work(tidy_play, from_view, from_tidy, from_sync, ended, host) }
+        let lanes = Lanes.into(decode, tidy, sync, general, scan, play, tidy_play)
         run_loop(mut sh, mut a, lanes, from_view, from_tidy, from_sync, ended)
         lanes.release()
         // Each worker ends after the job it is on, which the loop has cancelled.
@@ -60,6 +73,9 @@ priv fn start(move launch: Launch) -> u8 needs {
         std.sync.Channel.close(tidy)
         std.sync.Channel.close(sync)
         std.sync.Channel.close(general)
+        std.sync.Channel.close(scan)
+        std.sync.Channel.close(play)
+        std.sync.Channel.close(tidy_play)
         decoder_1.join_ok()
         decoder_2.join_ok()
         decoder_3.join_ok()
@@ -67,15 +83,22 @@ priv fn start(move launch: Launch) -> u8 needs {
         tidier.join_ok()
         syncer.join_ok()
         other.join_ok()
+        scanner.join_ok()
+        player.join_ok()
+        tidy_player.join_ok()
     }
     std.sync.Channel.release(move decode)
     std.sync.Channel.release(move tidy)
     std.sync.Channel.release(move sync)
     std.sync.Channel.release(move general)
+    std.sync.Channel.release(move scan)
+    std.sync.Channel.release(move play)
+    std.sync.Channel.release(move tidy_play)
     std.sync.Channel.release(move from_view)
     std.sync.Channel.release(move from_tidy)
     std.sync.Channel.release(move from_sync)
     std.sync.Channel.release(move ended)
+    oriel.tidyui.close(a.tidy)
     let t = a.look().take_textures()
     t.release_all(mut sh)
     sh.close()

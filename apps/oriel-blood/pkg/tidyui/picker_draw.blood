@@ -1,0 +1,135 @@
+/// The folder picker as a dialog: places on the left, the path and its folders on the right.
+namespace oriel.tidyui
+
+const PLACES_WIDTH: f32 = 248.0
+const PICKER_ROW: f32 = 44.0
+
+fn picker_msg(move m: oriel.msg.TidyPickerMsg) -> oriel.msg.Msg { .Tidy(.Picker(move m)) }
+
+fn draw_picker(p: Picker, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let adding = p.purpose is .Add
+    let width = std.num.min<f32>(if adding { cx.task_width() } else { oriel.kit.READ_WIDTH }, cx.w - 32.0)
+    let title = match p.purpose { .Add => "Choose a folder to tidy", .Move { ids, .. } => "Move ${oriel.domain.format.plural(ids.len(), "file")} to", .Prefer { .. } => "Prefer a folder" }
+    let room = cx.dialog_room() - 60.0
+    let close = picker_msg(.Close)
+    oriel.kit.dialog(mut v, cx, "tidy-picker", title, width, .Some(close.clone())) { mut v =>
+        v.key(.Enter, ui.Mods {}, picker_msg(.Return))
+        v.key(.Enter, ui.Mods { cmd: true }, picker_msg(.Choose))
+        v.key(.Up, ui.Mods {}, picker_msg(.Step { step: -1 }))
+        v.key(.Down, ui.Mods {}, picker_msg(.Step { step: 1 }))
+        v.key(.Up, ui.Mods { cmd: true }, picker_msg(.Up))
+        v.row("body", ui.Box { h: .Fixed { pt: room }, gap: 20.0 }) { mut v =>
+            if adding { places_column(mut v, cx, p, room) }
+            folder_column(mut v, cx, p, width - 48.0 - (if adding { PLACES_WIDTH + 20.0 } else { 0.0 }), room)
+        }
+        let chosen = p.chosen()
+        oriel.kit.dialog_foot(mut v) { mut v =>
+            if chosen is .Some(f) {
+                let font = oriel.kit.regular(oriel.kit.CAPTION)
+                oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, f.path, font, width - 460.0, .Middle), font, cx.p.muted)
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.button(mut v, cx, "cancel", oriel.kit.Button { label: "Cancel", min_w: 100.0 }, close.clone())
+            let may = if chosen is .Some(f) { f.admitted } else { false }
+            let name = if chosen is .Some(f) { oriel.kit.fit(mut v, f.name, oriel.kit.regular(oriel.kit.LABEL), 180.0, .End) } else { "" }
+            let (bare, before) = match p.purpose { .Add => ("Choose", "Choose"), .Move { .. } => ("Move", "Move to"), .Prefer { .. } => ("Prefer", "Prefer") }
+            let label = if name == "" { bare } else { "$before “$name”" }
+            main_button(mut v, cx, "choose", label, "cmd-enter", .Bar, !may, .Idle, picker_msg(.Choose))
+        }
+    }
+}
+
+priv fn places_column(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, p: Picker, h: f32) {
+    let c = cx.p
+    v.scroll("places", ui.Box { w: .Fixed { pt: PLACES_WIDTH }, h: .Fixed { pt: h } }) { mut v =>
+        let at: u64 = 0
+        let ruled = false
+        for g in p.places {
+            oriel.kit.menu_heading(mut v, cx, "group-$at", g.label)
+            let blocked = false
+            for place in g.places {
+                let current = place.path == p.path
+                let st = v.style(ui.Style {
+                    radius: oriel.kit.RADIUS, bg: .Some(if current { c.active } else { ui.Color.clear() }), opacity: if place.admitted { 1.0 } else { 0.5 }
+                    hover_bg: .Some(if current { c.active } else if place.admitted { c.popover_hover } else { ui.Color.clear() })
+                })
+                let index = at
+                v.row_ix(index, ui.Box { style: st, h: .Fixed { pt: PICKER_ROW }, gap: 10.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
+                    if place.admitted { v.on_click(picker_msg(.Place { at: index })) } else { blocked = true }
+                    v.describe(if current { ui.SELECTED } else { 0u8 }, place.label)
+                    oriel.kit.icon(mut v, "icon", place.icon, 16.0, c.muted)
+                    let font = oriel.kit.regular(oriel.kit.BODY)
+                    oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, place.label, font, PLACES_WIDTH - 80.0, .End), font, c.foreground)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    if !place.admitted { oriel.kit.icon(mut v, "lock", .Lock, 12.0, c.muted) }
+                }
+                cx.tip(v.scope_id().index(index), place.path)
+                at += 1
+            }
+            // Why the group is out of reach, said once.
+            if blocked && !ruled && p.rule != "" {
+                ruled = true
+                v.row("rule-place", ui.Box { pad: insets(10.0, 4.0) }) { mut v =>
+                    oriel.kit.paragraph(mut v, "rule", p.rule, oriel.kit.regular(oriel.kit.CAPTION), c.muted, PLACES_WIDTH - 28.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn folder_column(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, p: Picker, w: f32, h: f32) {
+    let c = cx.p
+    let note = if p.is_outside() { "Choose a folder inside ${p.root_name()}." }
+        else if p.chosen() is .Some(f) && !f.admitted { p.rule.clone() } else { "" }
+    let taken = 52.0 + (if note == "" { 0.0 } else { 44.0 })
+    v.col("folders", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 12.0 }) { mut v =>
+        v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            oriel.kit.button(mut v, cx, "up", oriel.kit.Button { icon: .Some(.ArrowUp), disabled: p.at_top(), tip: oriel.kit.labelled("Enclosing folder", "cmd-up") }, picker_msg(.Up))
+            v.col("field-place", ui.Box { w: .Fixed { pt: w - 48.0 } }) { mut v =>
+                oriel.kit.field(mut v, cx, "field", "Folder path", p.text, "Folder path") { move text => picker_msg(.Text { text }) }
+                cx.mark(PICKER_FIELD, v.scope_id().child("field"))
+            }
+        }
+        if note != "" { oriel.kit.paragraph(mut v, "note", note, oriel.kit.regular(oriel.kit.CAPTION), c.warning, w) }
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(c.background), border_w: 1.0, border: .Some(c.border), clip_children: true })
+        let high = h - taken
+        v.col("list", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v => folder_rows(mut v, cx, p, w - 2.0, high - 2.0) }
+    }
+}
+
+priv fn folder_rows(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, p: Picker, w: f32, h: f32) {
+    let c = cx.p
+    let found = p.matches()
+    let .Some(l) = p.listing else { folders_empty(mut v, cx, p.error); return }
+    if found.is_empty() {
+        let q = p.query()
+        folders_empty(mut v, cx, if q == "" { "No folders inside" } else { "No folder named “$q”" })
+        return
+    }
+    let marked = p.active()
+    even_list(mut v, cx, PICKER_LIST, EvenList { lines: found.len(), line: PICKER_ROW, width: w, height: h, pad_x: 4.0, top: 4.0, bottom: 4.0 }) { mut v, at =>
+        let f = l.folders[found[at]]
+        let on = marked == .Some(at)
+        let st = v.style(ui.Style {
+            radius: oriel.kit.RADIUS, bg: .Some(if on { c.active } else { ui.Color.clear() }), hover_bg: .Some(if on { c.active } else { c.hover })
+            opacity: if f.admitted { 1.0 } else { 0.7 }
+        })
+        v.row("folder", ui.Box { style: st, h: .Fixed { pt: PICKER_ROW }, gap: 10.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
+            v.describe(if on { ui.SELECTED } else { 0u8 }, f.name)
+            oriel.kit.icon(mut v, "icon", .Folder, 16.0, c.muted)
+            let font = oriel.kit.regular(oriel.kit.BODY)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, f.name, font, w - 80.0, .End), font, c.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if on { oriel.kit.icon(mut v, "enter", .ChevronRight, 14.0, c.muted) }
+        }
+        // One press marks a folder, two go into it.
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, clicks } => .Send(picker_msg(if clicks >= 2 { .Enter { at } } else { .Mark { at } }))
+            _ => .Pass
+        } }
+    }
+}
+
+priv fn folders_empty(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, words: str) {
+    v.row("empty", ui.Box { h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center }) { mut v => caption(mut v, cx, "words", words) }
+}

@@ -1,0 +1,236 @@
+/// Putting right what a crash, a kill or a power cut left halfway. The catalog says what a change is
+/// about to do before the disk changes: a holding row is `moving` or `restoring` while its file
+/// goes, a step has `started_at` until its outcome is recorded, `undo_started_at` until its undo is,
+/// and a conversion names the file it wrote before that goes in place. So for each one left over,
+/// what is on the disk says how far it got, and it is finished or taken back.
+///
+/// Two rules hold throughout. A file is removed only when it is one Tidy wrote (told by its inode,
+/// size and date, or by being inside holding) and the original is in place. And what cannot be told
+/// is left where it is, for a later run or the owner: a root or a holding that is not there now,
+/// or a place where someone put another file.
+namespace oriel.tidy
+
+/// Settles everything a crash left halfway. Changes call it too, holding the turn, for what a full
+/// disk or a drive unplugged mid-step left; nothing of the engine's may be running.
+priv fn recover_interrupted_plans(catalog: Catalog, data: oriel.paths.DataRoot) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys
+} fails { TidyError } {
+    let places = HoldingPlaces { data: data.clone() }
+    let unsettled = catalog.ask { mut db => try holding_records(mut db, "h.state IN ('moving', 'restoring') ORDER BY h.id", []) }?
+    for record in unsettled {
+        if can_settle(data, record.root_path) && places.holds(record.hold_path) { settle_holding_row(catalog, record)? }
+    }
+    let roots = catalog.ask { mut db => try list_roots(mut db) }?
+    let touched: Vec<i64> = []
+    let interrupted = catalog.ask { mut db => try interrupted_steps(mut db) }?
+    for left in interrupted {
+        let step = left.step.clone()
+        if !can_settle(data, step.root_path) || is_unsettled(catalog, step)? { continue }
+        let run = ChangeRun { places: HoldingPlaces { data: data.clone() }, roots: roots.clone(), kind: .None, batch: holding_batch_name(.Some(step.plan_id)), svt_av1: false }
+        // One that cannot be settled now stays as it is, and the rest go on.
+        try {
+            if step.status == .Pending { settle_step(catalog, run, left)? } else { settle_undo(catalog, run, step)? }
+        } catch {
+            TidyError.Catalog { error } => fail TidyError.Catalog { error }
+            _ => {}
+        }
+        push_unique(mut touched, [step.plan_id])
+    }
+    catalog.ask { mut db => try settle_plans(mut db, touched) }?
+}
+
+/// Whether a root's files may be looked at and moved now: its folder is there, and the sandbox, if
+/// any, admits it.
+priv fn can_settle(data: oriel.paths.DataRoot, root_path: str) -> bool needs { std.sys.Env, std.sys.Fs, oriel.runtime.Sys } {
+    is_folder_at(root_path) && data.admits_tidy_root(root_path)
+}
+
+/// A step a crash left, with the file its conversion said it wrote.
+struct InterruptedStep { step: StepRecord, output_mtime_ms: Option<f64>, output_inode: Option<str> }
+
+priv fn interrupted_steps(mut db: bsqlite.Database) -> Vec<InterruptedStep> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT $STEP_COLUMNS, s.output_mtime_ms, s.output_inode FROM plan_steps s JOIN roots r ON r.id = s.root_id
+      WHERE (s.status = 'pending' AND s.started_at IS NOT NULL) OR (s.status = 'done' AND s.undo_started_at IS NOT NULL) ORDER BY s.id DESC")?
+    let steps: Vec<InterruptedStep> = []
+    for row in rows.rows {
+        // A step no version of Tidy wrote must not keep the catalog from opening.
+        let read = try step_record(row)
+        if read is .Ok(step) { steps.push(InterruptedStep { step: step.clone(), output_mtime_ms: cell_opt_real(row, 18)?, output_inode: cell_opt_text(row, 19)? }) }
+    }
+    steps
+}
+
+/// Whether the step's held file is still between places.
+priv fn is_unsettled(catalog: Catalog, step: StepRecord) -> bool needs { std.sys.Fs } fails { TidyError } {
+    let .Some(id) = step.holding_id else { return false }
+    let state = holding_state(catalog, id)?
+    state == "moving" || state == "restoring"
+}
+
+/// Decides where a held file is from what is on the disk. A move is one rename, or, across volumes,
+/// a copy that is whole before it gets its name, so either end is always whole.
+priv fn settle_holding_row(catalog: Catalog, record: HoldingRecord) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let original = record.original_path()
+    let (held, there) = (path_exists(record.hold_path), path_exists(original))
+    if !held && !there { return }
+    let going = record.state == "moving"
+    discard(temp_path_of(if going { record.hold_path.clone() } else { original.clone() }))
+    let state: str = "held"
+    if held && there {
+        // Copied, with the first one still to go. Told apart by its bytes: the owner may have put
+        // another file at the original path since.
+        if same_bytes(record.hold_path, original) {
+            discard(record.hold_path)
+            state = if going { "" } else { "restored" }
+        }
+    } else if there {
+        state = if going { "" } else { "restored" }
+    }
+    // The empty state is a file that never left, whose row goes.
+    if state.is_empty() { forget_hold(catalog, record.id)? } else { catalog.ask { mut db => try set_holding_state(mut db, record.id, state) }? }
+}
+
+/// Finishes or takes back a step that had begun.
+priv fn settle_step(catalog: Catalog, run: ChangeRun, left: InterruptedStep) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let step = left.step.clone()
+    let outcome: Option<StepOutcome> = match step.action {
+        .Hold => settle_hold(catalog, step)?
+        .Move | .Rename => settle_move(catalog, run, step)?
+        .ConvertAvif | .ConvertAnimation | .ConvertVideo => take_back_conversion(catalog, run, left)?
+        .RemoveFolder => settle_folder(catalog, run, step)?
+    }
+    if outcome is .Some(ended) { catalog.ask { mut db => try record_step_outcome(mut db, step.id, ended) }? }
+    // Without one nothing is changed, and the step is as if it had never begun.
+    let _ = catalog.ask { mut db => try db.exec_params("UPDATE plan_steps SET started_at = NULL WHERE id = ?1 AND status = 'pending'", [.Int(step.id)]) }?
+}
+
+priv fn settle_hold(catalog: Catalog, step: StepRecord) -> Option<StepOutcome> needs { std.sys.Fs } fails { TidyError } {
+    let .Some(id) = step.holding_id else { return .None }
+    if holding_state(catalog, id)? != "held" { return .None }
+    catalog.ask { mut db => try forget_file(mut db, step.root_id, step.from_rel) }?
+    .Some(done_with(0))
+}
+
+/// A move that got there is finished. With both files there nothing is removed: a copy that had not
+/// yet replaced its original looks just like a file that was there before, so both stay.
+priv fn settle_move(catalog: Catalog, run: ChangeRun, step: StepRecord) -> Option<StepOutcome> needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let .Some(target) = step.to_abs else { return .None }
+    if path_exists(step.source_path()) {
+        discard(temp_path_of(target))
+        return .None
+    }
+    let moved = try oriel.runtime.facts(target)
+    if !(moved is .Ok(facts) && facts.size.to_i64() == step.expected_size && whole_ms(facts.mtime_ns) == step.expected_mtime_ms.to_i64()) { return .None }
+    relocate_row(catalog, run.roots, step.root_id, step.from_rel, target)?
+    .Some(done_with(step.expected_size))
+}
+
+/// A folder that went is finished; one that stayed gets its system files back.
+priv fn settle_folder(catalog: Catalog, run: ChangeRun, step: StepRecord) -> Option<StepOutcome> needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    if is_folder_at(step.source_path()) {
+        bring_back(catalog, run.places, held_with_folder(catalog, step)?)
+        return .None
+    }
+    catalog.ask { mut db => try forget_empty_folder(mut db, step.root_id, step.from_rel) }?
+    .Some(done_with(0))
+}
+
+/// Takes a half-done conversion back: the original returns to its place first, then the result
+/// goes, or, where both have one path, the result just before.
+priv fn take_back_conversion(catalog: Catalog, run: ChangeRun, left: InterruptedStep) -> Option<StepOutcome> needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let step = left.step.clone()
+    let .Some(target) = step.to_abs else { return .None }
+    let source = step.source_path()
+    let same_path = resolved_by_name(target) == resolved_by_name(source)
+    discard(temp_path_of(target))
+    let held: Option<i64> = .None
+    if step.holding_id is .Some(id) { if holding_state(catalog, id)? == "held" { held = .Some(id) } }
+    if held is .Some(id) {
+        if same_path && left.is_output(source) {
+            // The original is known to be there before what replaced it goes.
+            let there = restorable_now(catalog, run.places, id)
+            if there { discard(source) }
+        }
+        if !put_back(catalog, run.places, id) {
+            return .Some(.Failed { message: "Tidy was stopped during this step. The original is in holding." })
+        }
+    }
+    if !same_path && path_exists(source) && left.is_output(target) { discard(target) }
+    // The row may already say what the result was.
+    let located = locate(run.roots, target)
+    if located is .Some(place) {
+        let record = catalog.ask { mut db => try file_record_at(mut db, step.root_id, place.1) }?
+        if record is .Some(row) && step.bytes_after == .Some(row.size) && row.size != step.expected_size { point_row_at_original(catalog, run.roots, step)? }
+    }
+    let _ = catalog.ask { mut db => try db.exec_params("UPDATE plan_steps SET holding_id = NULL, bytes_after = NULL, output_mtime_ms = NULL, output_inode = NULL, output_sha256 = NULL WHERE id = ?1", [.Int(step.id)]) }?
+    .None
+}
+
+priv fn restorable_now(catalog: Catalog, places: HoldingPlaces, id: i64) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    (try restorable(catalog, places, id)).is_ok()
+}
+
+/// Whether the file at `path` is the one this step's conversion wrote.
+fn InterruptedStep.is_output(left: InterruptedStep, path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts(path)
+    let .Ok(facts) = found else { return false }
+    left.output_inode == .Some(inode_text(facts)) && left.step.bytes_after == .Some(facts.size.to_i64()) && left.output_mtime_ms == .Some(whole_ms(facts.mtime_ns).to_f64())
+}
+
+/// Finishes an undo that had begun to change the disk, and forgets one that had not.
+priv fn settle_undo(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let undone = match step.action {
+        .Hold => already_restored(catalog, step)?
+        .Move | .Rename => settle_move_back(catalog, run, step)?
+        .ConvertAvif | .ConvertAnimation | .ConvertVideo => settle_conversion_undo(catalog, run, step)?
+        .RemoveFolder => {
+            undo_step(catalog, run, step)?
+            true
+        }
+    }
+    if undone { catalog.ask { mut db => try mark_step_undone(mut db, step.id) }? }
+    catalog.ask { mut db => try clear_undo_start(mut db, step.id) }?
+}
+
+priv fn settle_move_back(catalog: Catalog, run: ChangeRun, step: StepRecord) -> bool needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let .Some(target) = step.to_abs else { return true }
+    if path_exists(target) {
+        discard(temp_path_of(step.source_path()))
+        return false
+    }
+    let back = try oriel.runtime.facts(step.source_path())
+    if !(back is .Ok(facts) && facts.size.to_i64() == step.expected_size) { return false }
+    row_follows_back(catalog, run, step, target)?
+    true
+}
+
+/// The converted file had gone to holding, so the original comes back now; or it had, and only the
+/// record was missing.
+priv fn settle_conversion_undo(catalog: Catalog, run: ChangeRun, step: StepRecord) -> bool needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let .Some(id) = step.holding_id else { return false }
+    let state = holding_state(catalog, id)?
+    if state == "held" {
+        if path_exists(step.to_abs ?? "") || !put_back(catalog, run.places, id) { return false }
+    } else if state != "restored" { return false }
+    point_row_at_original(catalog, run.roots, step)?
+    true
+}
+
+/// Gives the plans a crash left `applying`, and those whose steps were just settled, the status
+/// their steps now say.
+priv fn settle_plans(mut db: bsqlite.Database, touched: [i64]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        let plans = ids_of(db.query("SELECT id FROM plans WHERE status = 'applying'")?)?
+        push_unique(mut plans, touched)
+        for plan_id in plans {
+            let rows = db.query_params("SELECT SUM(status = 'pending'), SUM(status = 'done'), SUM(status = 'undone') FROM plan_steps WHERE plan_id = ?1", [.Int(plan_id)])?
+            let (pending, done, undone) = (cell_sum(rows.rows[0], 0)?, cell_sum(rows.rows[0], 1)?, cell_sum(rows.rows[0], 2)?)
+            if done == 0 && undone > 0 {
+                let _ = db.exec_params("DELETE FROM duplicate_dismissals WHERE plan_id = ?1", [.Int(plan_id)])?
+                set_plan_status(mut db, plan_id, .Undone)?
+                continue
+            }
+            settle_plan(mut db, plan_id, pending > 0)?
+        }
+    }?
+}

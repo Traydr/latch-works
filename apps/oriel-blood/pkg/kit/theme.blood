@@ -105,6 +105,9 @@ pub fn Palette.tint(p: Palette, ground: ui.Color, alpha: f32) -> ui.Color {
     ui.Color.over_srgb(ground, tint_ink(p.dark), alpha)
 }
 
+/// The opacity of what can't be used now: GPUI's half, for `ui`, which fades in linear light.
+pub fn Palette.unusable(p: Palette) -> f32 { if p.dark { 0.24 } else { 0.76 } }
+
 pub fn Palette.dark() -> Palette {
     let ink = tint_ink(true)
     let background = rgb(0x09090bu32)

@@ -1,0 +1,371 @@
+/// Changes as the owner makes them: each is one piece of work in the queue, reported in a toast
+/// that offers Undo, and goes on ⌘Z's history. Several plans run as one change (Tidy up) with one
+/// Undo.
+namespace oriel.tidyui
+
+/// The most entries ⌘Z remembers.
+const UNDO_LIMIT: u64 = 50
+
+/// The numbers Tidy's timers and toasts are asked with. A toast's Undo is `ASK_UNDO` and up.
+pub const ASK_READ_AGAIN: u32 = 1
+pub const ASK_SEARCH: u32 = 2
+pub const ASK_SUMMARY: u32 = 3
+pub const ASK_PROGRESS: u32 = 4
+pub const ASK_DUE: u32 = 5
+pub const ASK_OVERVIEW: u32 = 6
+pub const ASK_ARM: u32 = 7
+pub const ASK_UNDO: u32 = 1000
+
+/// Something the owner did that ⌘Z can take back, oldest plan first.
+pub enum UndoAct {
+    Plans { plans: Vec<oriel.tidy.PlanSummary> }
+    /// The settings as they were, for a preferred folder.
+    Settings { before: oriel.tidy.Settings }
+    /// "Keep all" in Duplicates.
+    Dismissal { id: i64 }
+}
+
+pub struct UndoEntry { act: UndoAct, title: str, quiet: bool = false }
+
+pub struct Undo {
+    entries: Vec<UndoEntry> = []
+    /// How many changes have landed, so a waiting ⌘Z can tell if one has.
+    pushed: u64 = 0
+    /// How many Undos have stopped or not finished, their entries back in the list.
+    returned: u64 = 0
+    /// What the last toast that offers Undo takes back.
+    offered: Option<(u32, UndoEntry)> = .None
+    next_ask: u32 = 1000
+}
+
+/// What the last Tidy up did, as its own plans measured it.
+pub struct Tidied { root: i64, saved: i64, plans: Vec<i64> }
+
+/// How a piece of work ended.
+pub enum Outcome {
+    /// The owner stopped it; what it finished stays done.
+    Stopped
+    /// `refused` is the engine's own reason not to begin; `plan` a change that failed part way.
+    Failed { why: str, refused: bool, plan: Option<oriel.tidy.PlanSummary> }
+    Performed { plan: oriel.tidy.PlanSummary, warnings: Vec<str>, follow: oriel.tidy.FollowUp }
+    TidiedUp { plans: Vec<oriel.tidy.PlanSummary>, notes: Vec<str>, follow: oriel.tidy.FollowUp }
+    Undone { complete: bool, why: str, follow: oriel.tidy.FollowUp }
+    /// What the Trash or the disk refused, in words.
+    Emptied { files: i64, refused: Vec<str> }
+    /// A folder forgotten, unless some of what was held for it was refused.
+    Forgot { refused: Vec<str> }
+    Restored { files: i64, refused: Vec<str>, follow: oriel.tidy.FollowUp }
+    Scanned { analysis_due: bool }
+    Analysed
+}
+
+pub fn Undo.keep(mut u: Undo, move entry: UndoEntry) {
+    if u.entries.len() >= UNDO_LIMIT { let _ = u.entries.remove(0) catch { _ => return } }
+    u.entries.push(move entry)
+}
+
+/// Adds a change the owner made to ⌘Z's history.
+pub fn Undo.push(mut u: Undo, move entry: UndoEntry) { u.pushed += 1; u.keep(move entry) }
+
+/// Has a toast offer to take `entry` back.
+pub fn State.offer_undo(mut s: State, move t: oriel.kit.Toast, entry: UndoEntry) -> oriel.kit.Toast {
+    s.undo.next_ask += 1
+    let ask = s.undo.next_ask
+    s.undo.offered = .Some((ask, entry.clone()))
+    t.with_undo(ask)
+}
+
+priv fn last_of(mut entries: Vec<UndoEntry>) -> Option<UndoEntry> {
+    let entry = entries.pop() catch { _ => return .None }
+    .Some(entry)
+}
+
+priv fn plan_ids(entry: UndoEntry) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    if entry.act is .Plans { plans } { for p in plans { ids.push(p.id) } }
+    ids
+}
+
+/// Drops the entries that would take back these dismissals, which are being taken back.
+fn State.forget_dismissals(mut s: State, ids: [i64]) {
+    let kept: Vec<UndoEntry> = []
+    for e in move std.mem.take(mut s.undo.entries) {
+        let mine: Vec<i64> = if e.act is .Dismissal { id } { [id] } else { [] }
+        if !shares(mine, ids) { kept.push(e) }
+    }
+    s.undo.entries = move kept
+}
+
+/// Drops the entries that would undo any of these plans, which are being taken back.
+priv fn State.forget_plans(mut s: State, ids: [i64]) {
+    let kept: Vec<UndoEntry> = []
+    for e in move std.mem.take(mut s.undo.entries) {
+        let mine = plan_ids(e)
+        if !shares(mine, ids) { kept.push(e) }
+    }
+    s.undo.entries = move kept
+    if s.tidied is .Some(t) && shares(t.plans, ids) { s.tidied = .None }
+}
+
+priv fn shares(a: [i64], b: [i64]) -> bool {
+    for x in a { for y in b { if x == y { return true } } }
+    false
+}
+
+/// Drafts and applies a plan once its turn comes, and reports it with a toast that offers Undo.
+pub fn State.perform(mut s: State, move request: oriel.tidy.PlanRequest, move options: Options, mut out: Out) {
+    if !s.is_ready() { out.shell.push(.Toast(oriel.kit.Toast.fault("Tidy's catalog is not open", ""))); return }
+    let label = request.kind().label()
+    s.enqueue(.Change, label, s.root ?? 0, .Perform { request }, move options, false, mut out)
+}
+
+/// Tidy up: the work the switches have on, as one change with one Undo.
+pub fn State.tidy_up(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let .Some(input) = s.plan() else { return }
+    if !todo_any(plan_rows(input)) || s.queue.status("tidy-up") != .Idle { return }
+    for w in plan_rows(input) { if w.on && w.todo() && !s.started.contains(w.row) { s.started.push(w.row) } }
+    let name = s.root_name()
+    s.enqueue(.Change, "Tidy up", root, .TidyUp { root, choices: s.switches.choices() }, Options { source: "tidy-up", title: "Tidied up $name" }, false, mut out)
+}
+
+/// The numbers under a plan's title: what it saved or held, and what it left out.
+pub fn describe_plan(plan: oriel.tidy.PlanSummary) -> str {
+    let conversion = plan.kind is .Optimize | .Reencode | .StripAudio
+    let parts: Vec<str> = []
+    if conversion && plan.bytes_before > 0 {
+        parts.push("${size_label(plan.bytes_before)} → ${size_label(plan.bytes_after)}")
+    } else if plan.held.files > 0 {
+        parts.push("${oriel.domain.format.plural(plan.held.files, "file")} to holding · ${size_label(plan.held.bytes)}")
+    }
+    if plan.skipped > 0 { parts.push(if conversion { "${plan.skipped} kept as is" } else { "${plan.skipped} skipped" }) }
+    if plan.failed > 0 { parts.push("${plan.failed} failed") }
+    if plan.undone > 0 { parts.push(if plan.status is .Undone { "undone" } else { "${plan.undone} undone" }) }
+    std.text.join(parts, " · ")
+}
+
+/// Says how a piece of work went.
+pub fn State.report(mut s: State, move item: Item, move outcome: Outcome, mut out: Out) {
+    if item.what is .Undo { entry } { s.report_undo(entry.clone(), move outcome, mut out); return }
+    if item.what is .Forget { root: _, name } { s.report_forget(name, move outcome, mut out); return }
+    if item.what is .Restore { .. } | .Empty { .. } { holding_reported(mut s, item, move outcome, mut out); return }
+    if outcome is .Stopped | .Failed { .. } { s.not_resolved(item.options, mut out) }
+    match move outcome {
+        .Stopped | .Analysed | .Undone { .. } | .Forgot { .. } | .Emptied { .. } | .Restored { .. } => {}
+        .Scanned { analysis_due } => if analysis_due { s.start_analysis(item.root, .CatchingUp, mut out) }
+        .Performed { plan, warnings, follow } => {
+            s.follow_up(follow, mut out)
+            if !s.resolved(plan, item.options, mut out) { s.announce(plan, warnings, item.options, mut out) }
+        }
+        .TidiedUp { plans, notes, follow } => { s.follow_up(follow, mut out); s.announce_all(plans, notes, item, mut out) }
+        .Failed { why, refused, plan } => {
+            if !(item.kind is .Change) {
+                let name = item.label
+                out.shell.push(.Toast(oriel.kit.Toast.fault("$name failed", why)))
+                return
+            }
+            if plan is .Some(p) {
+                // A change that failed part way did some of its steps, which its Undo takes back.
+                let title = p.title
+                let t = oriel.kit.Toast.fault("$title, with errors", why)
+                if p.can_undo() {
+                    let entry = UndoEntry { act: .Plans { plans: [p.clone()] }, title: title.clone() }
+                    s.undo.push(entry.clone())
+                    t = s.offer_undo(move t, entry)
+                }
+                out.shell.push(.Toast(move t))
+            } else {
+                out.shell.push(.Toast(if refused { oriel.kit.Toast.fault(why, "") } else { oriel.kit.Toast.fault("That didn't work", why) }))
+            }
+        }
+    }
+}
+
+priv fn State.announce(mut s: State, plan: oriel.tidy.PlanSummary, warnings: [str], options: Options, mut out: Out) {
+    let title = if options.title == "" { plan.title.clone() } else { options.title.clone() }
+    let entry = UndoEntry { act: .Plans { plans: [plan.clone()] }, title, quiet: options.quiet }
+    // ⌘Z says what it undid, even where the toast's own Undo needs no words.
+    if plan.can_undo() { s.undo.push(UndoEntry { quiet: false, ..entry.clone() }) }
+    if options.quiet && plan.failed == 0 { return }
+    let detail: Vec<str> = []
+    let described = describe_plan(plan)
+    if described != "" { detail.push(described) }
+    for w in warnings { if w != "" { detail.push(w.clone()) } }
+    // A stopped change says how far it got; its finished steps stay done and can be undone.
+    let words = if plan.status is .Cancelled { "Stopped after ${oriel.domain.format.count(plan.done)} of ${oriel.domain.format.count(plan.steps)}" } else { plan.title.clone() }
+    // A check mark would say it worked.
+    let t = oriel.kit.Toast { tone: if plan.failed > 0 { .Fault } else if plan.done == 0 { .Info } else { .Done }, text: words, detail: std.text.join(detail, " · ") }
+    if plan.can_undo() { t = s.offer_undo(move t, entry) }
+    out.shell.push(.Toast(move t))
+}
+
+priv fn State.announce_all(mut s: State, plans: [oriel.tidy.PlanSummary], notes: [str], item: Item, mut out: Out) {
+    let undoable: Vec<oriel.tidy.PlanSummary> = []
+    let ids: Vec<i64> = []
+    let held: i64 = 0
+    let before: i64 = 0
+    let after: i64 = 0
+    for p in plans {
+        if p.can_undo() { undoable.push(p.clone()) }
+        ids.push(p.id)
+        held += p.held.bytes
+        before += p.bytes_before
+        after += p.bytes_after
+    }
+    let title = item.options.title
+    let saved = std.num.max<i64>(before - after, 0)
+    let summary: Vec<str> = []
+    if saved > 0 { summary.push("${size_label(saved)} out") }
+    if held > 0 { summary.push("${size_label(held)} in holding") }
+    for n in notes { summary.push(n.clone()) }
+    if item.what is .TidyUp { root, .. } { s.tidied = .Some(Tidied { root, saved, plans: move ids }) }
+    let words = if plans.len == 0 { if notes.len == 0 { "Nothing to tidy" } else { "That didn't work" } } else if saved > 0 { "$title · ${size_label(saved)}" } else { title.clone() }
+    let t = oriel.kit.Toast { tone: if notes.len > 0 { .Fault } else if plans.len == 0 { .Info } else { .Done }, text: words, detail: std.text.join(summary, " · ") }
+    if !undoable.is_empty() {
+        let entry = UndoEntry { act: .Plans { plans: move undoable }, title: title.clone() }
+        s.undo.push(entry.clone())
+        t = s.offer_undo(move t, entry)
+    }
+    out.shell.push(.Toast(move t))
+}
+
+/// Takes `entry` back, once its turn comes.
+pub fn State.run_undo(mut s: State, move entry: UndoEntry, mut out: Out) {
+    match entry.act {
+        .Plans { .. } => {
+            s.forget_plans(plan_ids(entry))
+            let title = entry.title.clone()
+            s.enqueue(.Change, "Undo “$title”", s.root ?? 0, .Undo { entry: move entry }, Options {}, false, mut out)
+        }
+        .Settings { before } => {
+            s.update_settings(before.clone(), mut out)
+            out.shell.push(.Toast(oriel.kit.Toast.info("Undid the preferred folder")))
+        }
+        .Dismissal { id } => duplicates_restore_dismissal(mut s, id, entry.quiet, mut out)
+    }
+}
+
+/// Says how an Undo went. What did not finish is still the next Undo, not the change before it.
+priv fn State.report_undo(mut s: State, move entry: UndoEntry, move outcome: Outcome, mut out: Out) {
+    match move outcome {
+        .Undone { complete, why, follow } => {
+            s.follow_up(follow, mut out)
+            if complete { s.sets_undone(plan_ids(entry), mut out) }
+            if !complete {
+                s.undo.returned += 1
+                s.undo.keep(move entry)
+                out.shell.push(.Toast(oriel.kit.Toast.fault("Undo did not finish", why)))
+            } else if !entry.quiet {
+                let title = entry.title
+                out.shell.push(.Toast(oriel.kit.Toast.info("Undid “$title”")))
+            }
+        }
+        .Failed { why, .. } => {
+            s.undo.returned += 1
+            s.undo.keep(move entry)
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Undo failed", why)))
+        }
+        _ => { s.undo.returned += 1; s.undo.keep(move entry) }
+    }
+}
+
+/// ⌘Z: the newest change of this session, else the newest undoable plan in the journal.
+///
+/// While a change runs or waits, the newest change is that one, which is not on the list yet:
+/// answering now would undo something older than the owner meant. So it waits its turn behind it.
+pub fn State.undo_last(mut s: State, mut out: Out) {
+    if s.duplicates.ledger.dismissing > 0 { s.duplicates.ledger.undo_next = true; return }
+    if s.queue.is_changing() {
+        let behind = false
+        for i in s.queue.items { if i.what is .Perform { .. } | .TidyUp { .. } { behind = true } }
+        s.enqueue(.Change, "Undo the last change", s.root ?? 0, .UndoLast { pushed: s.undo.pushed, returned: s.undo.returned, behind_a_change: behind }, Options {}, false, mut out)
+        return
+    }
+    if last_of(mut s.undo.entries) is .Some(entry) { s.run_undo(entry.clone(), mut out); return }
+    if s.root is .Some(root) { s.ask(mut out, .LastPlan { root }) }
+}
+
+/// Lets a waiting ⌘Z choose what it takes back now that its turn has come. False when that is
+/// nothing: an Undo before it that stopped has said so and is still the next, and nothing older
+/// than what the owner saw is reached for.
+pub fn State.choose_undo(mut s: State, at: u64, pushed: u64, returned: u64, behind_a_change: bool, mut out: Out) -> bool {
+    let landed = s.undo.pushed != pushed
+    let came_back = s.undo.returned != returned
+    if !came_back && (landed || !behind_a_change) && last_of(mut s.undo.entries) is .Some(entry) {
+        if entry.act is .Plans { .. } {
+            let title = entry.title
+            s.forget_plans(plan_ids(entry))
+            s.queue.items[at].label = "Undo “$title”"
+            s.queue.items[at].what = .Undo { entry: entry.clone() }
+            return true
+        }
+        s.run_undo(entry.clone(), mut out)
+        return false
+    }
+    if landed || !came_back { out.shell.push(.Toast(oriel.kit.Toast.info("Nothing to undo"))) }
+    false
+}
+
+/// The journal's newest undoable plan, asked for by a ⌘Z with nothing of this session to undo.
+pub fn State.undo_from_journal(mut s: State, plan: Option<oriel.tidy.PlanSummary>, mut out: Out) {
+    // A change begun meanwhile is now the newest.
+    if s.queue.is_changing() { s.undo_last(mut out); return }
+    match plan {
+        .Some(p) => s.run_undo(UndoEntry { act: .Plans { plans: [p.clone()] }, title: p.title.clone() }, mut out)
+        .None => out.shell.push(.Toast(oriel.kit.Toast.info("Nothing to undo")))
+    }
+}
+
+// Folders and settings.
+
+/// Forgets a folder: what is held for it goes to the Trash first, in its turn behind the changes
+/// asked for before, and the folder stays with Tidy if any of it can't.
+pub fn State.forget_root(mut s: State, root: i64, name: str, mut out: Out) {
+    s.enqueue(.Change, "Forget “$name”", root, .Forget { root, name: name.clone() }, Options {}, false, mut out)
+}
+
+priv fn State.report_forget(mut s: State, name: str, move outcome: Outcome, mut out: Out) {
+    match move outcome {
+        .Forgot { refused } => if !refused.is_empty() {
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not go to the Trash.", "")))
+        }
+        .Failed { why, refused, .. } => {
+            if refused { out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't forget the folder", why))) }
+            else { out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not go to the Trash.", why))) }
+        }
+        _ => {}
+    }
+}
+
+/// Stores new settings; the pages read again, and an analysis starts when they need one. Shown at
+/// once, so a switch does not spring back while the engine stores it.
+pub fn State.update_settings(mut s: State, move settings: oriel.tidy.Settings, mut out: Out) {
+    s.settings = .Some(settings.clone())
+    s.ask(mut out, .SaveSettings { settings })
+}
+
+/// Makes a folder preferred for duplicate review, with a toast and ⌘Z to take it back.
+pub fn State.prefer_folder(mut s: State, dir: str, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let .Some(before) = s.settings.clone() else { return }
+    let label = folder_label(dir)
+    for each in before.preferred_folders {
+        if each.root_id == root && each.dir == dir { out.shell.push(.Toast(oriel.kit.Toast.info("$label is already preferred"))); return }
+    }
+    let next = before.clone()
+    next.preferred_folders.push(oriel.tidy.PreferredFolder { root_id: root, dir: dir.clone() })
+    s.update_settings(move next, mut out)
+    let entry = UndoEntry { act: .Settings { before }, title: "the preferred folder" }
+    s.undo.push(entry.clone())
+    out.shell.push(.Toast(s.offer_undo(oriel.kit.Toast { text: "Preferring $label", detail: "Duplicate sets keep their copy there first." }, entry)))
+}
+
+/// A toast's Undo was pressed.
+pub fn State.undo_offered(mut s: State, ask: u32, mut out: Out) {
+    let .Some(offer) = std.mem.take(mut s.undo.offered) else { return }
+    if offer.0 != ask { return }
+    // It is the newest entry of the history too, unless another change has landed since.
+    if offer.1.act is .Plans { .. } { s.run_undo(offer.1.clone(), mut out); return }
+    let _ = last_of(mut s.undo.entries)
+    s.run_undo(offer.1.clone(), mut out)
+}

@@ -1,0 +1,235 @@
+/// Opening, scanning and listing folders.
+namespace oriel.view
+
+/// Opens a path someone chose: a folder, or a file, whose folder opens with it in the viewer.
+/// Its answer is `Event.Resolved`.
+pub fn State.open_path(mut s: State, path: str, mut out: Out) {
+    s.resolving = s.next_ask()
+    out.jobs.push(.Resolve { ask: s.resolving, path: path.clone(), top: .None })
+}
+
+/// Goes back to the last folder, with the one the owner opened still the top.
+pub fn State.restore(mut s: State, mut out: Out) {
+    if !s.settings.remember_last_folder { return }
+    let .Some(last) = s.settings.last_folder else { return }
+    s.resolving = s.next_ask()
+    out.jobs.push(.Resolve { ask: s.resolving, path: last.clone(), top: .Some((s.settings.last_opened ?? last).clone()) })
+}
+
+pub fn State.resolved(mut s: State, move folder: str, move file: str, path: str, top: Option<str>, mut out: Out) {
+    if folder == "" {
+        // A last folder that is gone leaves View empty, without a word.
+        if top is .Some(_) { return }
+        s.problem = "Invalid folder path: $path"
+        if s.folder != "" { out.shell.push(.Toast(oriel.kit.Toast.fault("Invalid folder path", path))) }
+        return
+    }
+    s.close_all(mut out)
+    s.pending_file = file
+    s.prefer = ""
+    if top is .Some(opened) {
+        s.top = if is_inside(opened, folder) { opened.clone() } else { folder.clone() }
+        s.recursive = s.settings.recursive_default || s.settings.of_root(folder).comic_mode
+    } else {
+        s.top = folder.clone()
+        if s.settings.remember_last_folder {
+            s.settings.last_opened = .Some(folder.clone())
+            s.settings.last_folder = .Some(folder.clone())
+            s.save(mut out)
+        }
+    }
+    s.show(folder, mut out)
+}
+
+/// Another folder inside the opened one.
+pub fn State.browse(mut s: State, folder: str, select: str, mut out: Out) {
+    s.prefer = select.clone()
+    s.pending_file = ""
+    s.show(folder, mut out)
+}
+
+/// Lists `folder` as its own preferences and the session's switch say.
+priv fn State.show(mut s: State, folder: str, mut out: Out) {
+    let recursive = s.recursive || s.settings.of_root(folder).comic_mode
+    if s.settings.remember_last_folder && s.settings.last_folder != .Some(folder.clone()) {
+        s.settings.last_folder = .Some(folder.clone())
+        s.save(mut out)
+    }
+    if folder != s.folder {
+        s.stop_preview(mut out)
+        s.hovered = .None
+        s.children = []
+        s.ordered = []
+        s.siblings = []
+        s.looked = false
+        s.selected = 0
+        s.waiting = []
+        s.facts = Map.new<str, Facts>()
+        out.shell.push(.ScrollTo { list: GALLERY, y: 0.0 })
+    } else if s.prefer == "" { s.prefer = s.key_of(s.selected) }
+    s.folder = folder.clone()
+    s.start_scan(recursive, mut out)
+}
+
+priv fn State.start_scan(mut s: State, recursive: bool, mut out: Out) {
+    let prefs = s.prefs()
+    out.shell.push(.Cancel { key: scan_key(s.round) })
+    s.round += 1
+    let ask = ScanAsk {
+        round: s.round, root: s.folder.clone(), recursive, comic: prefs.comic_mode, filters: s.settings.filters.clone()
+        excluded: prefs.excluded.clone(), sort: s.settings.sort_mode, seed: s.settings.random_seed
+    }
+    s.scan = .Some(ask.clone())
+    s.phase = .Loading
+    s.problem = ""
+    s.items = []
+    s.comics = []
+    out.jobs.push(.Scan(ask))
+}
+
+/// Scans the folder on screen again, as it was scanned.
+pub fn State.rescan(mut s: State, mut out: Out) {
+    if s.folder == "" { return }
+    if s.prefer == "" { s.prefer = s.key_of(s.selected) }
+    let recursive = if s.scan is .Some(was) { was.recursive } else { s.lists_all() }
+    s.start_scan(recursive, mut out)
+}
+
+/// The scan's items as they come, in the order they are found.
+pub fn State.found(mut s: State, round: u32, move items: Vec<MediaEntry>) {
+    if round != s.round { return }
+    for each in move items { s.items.push(move each) }
+}
+
+/// The whole listing, sorted: after a scan, or in a new order.
+pub fn State.listed(mut s: State, round: u32, move listed: Listed, mut out: Out) {
+    if round != s.round { return }
+    // The first tile while they still came in was whichever was found first, not the owner's choice.
+    let key = if s.prefer != "" { std.mem.take(mut s.prefer) } else if s.phase is .Loading && s.selected == 0 { "" } else { s.key_of(s.selected) }
+    let hovered = if s.hovered is .Some(at) { s.key_of(at) } else { "" }
+    let Listed { items, comics } = move listed
+    s.items = move items
+    s.comics = move comics
+    s.phase = .Listed
+    s.select_key(key, mut out)
+    let over = s.place_of(hovered)
+    if s.preview is .Some(p) { if over is .Some(at) { s.preview = .Some(Preview { at, ..p }) } else { s.stop_preview(mut out) } }
+    s.hovered = over
+    if s.pending_file != "" {
+        let file = std.mem.take(mut s.pending_file)
+        for i in 0..s.items.len() {
+            if s.items[i].path() == file { s.select(s.folder_tiles() + i, mut out); s.open_viewer(i, mut out); return }
+        }
+    }
+}
+
+/// Selects what `key` names if it is listed, else keeps to the first tile.
+priv fn State.select_key(mut s: State, key: str, mut out: Out) {
+    let at = s.place_of(key) ?? 0
+    let moved = at != s.selected
+    s.selected = at
+    if moved { s.reveal(mut out) }
+}
+
+pub fn State.around(mut s: State, round: u32, move around: Around, mut out: Out) {
+    if round != s.round { return }
+    let key = if s.prefer != "" { s.prefer.clone() } else { s.key_of(s.selected) }
+    let had = s.tiles()
+    s.children = move around.children
+    s.siblings = move around.siblings
+    s.looked = true
+    if around.problem != "" { s.problem = around.problem }
+    s.ordered = move around.ordered
+    if had > 0 || s.prefer != "" {
+        if s.place_of(key) is .Some(_) && key == s.prefer { s.prefer = "" }
+        s.select_key(key, mut out)
+    }
+}
+
+pub fn State.set_recursive(mut s: State, on: bool, mut out: Out) {
+    if s.folder == "" { return }
+    s.recursive = on
+    if !on && s.comic() { s.change_root(mut out) { mut p => p.comic_mode = false } }
+    s.close_reader(mut out)
+    s.keep_and_scan(on, mut out)
+}
+
+/// Comic mode lists recursively, and leaving it stops that.
+pub fn State.set_comic(mut s: State, on: bool, mut out: Out) {
+    if s.folder == "" { return }
+    s.change_root(mut out) { mut p => p.comic_mode = on }
+    s.recursive = on
+    if !on { s.close_reader(mut out) }
+    s.keep_and_scan(on, mut out)
+}
+
+priv fn State.keep_and_scan(mut s: State, recursive: bool, mut out: Out) {
+    s.stop_preview(mut out)
+    s.selected = 0
+    out.shell.push(.ScrollTo { list: GALLERY, y: 0.0 })
+    s.start_scan(recursive, mut out)
+}
+
+/// Leaves a child out of recursive listings, or takes it back in.
+pub fn State.exclude(mut s: State, child: str, mut out: Out) {
+    if s.folder == "" { return }
+    s.change_root(mut out) { mut p => p.toggle_excluded(child) }
+    let again = if s.scan is .Some(was) { was.recursive && was.root == s.folder } else { false }
+    if again { s.start_scan(true, mut out) }
+}
+
+@inline
+priv fn State.change_root(mut s: State, mut out: Out, change: |mut RootPreferences| -> ()) {
+    let p = s.prefs()
+    change(mut p)
+    s.settings.set_root(move p)
+    s.save(mut out)
+}
+
+/// Puts what is listed in the order the settings say.
+pub fn State.sort_again(mut s: State, mut out: Out) {
+    s.save(mut out)
+    if s.phase is .Loading { s.rescan(mut out); return }
+    if !(s.phase is .Listed) { return }
+    s.round += 1
+    let items: Vec<MediaEntry> = Vec.with_capacity(s.items.len())
+    for each in s.items { items.push(each.clone()) }
+    out.jobs.push(.Arrange { round: s.round, items, root: s.folder.clone(), comic: s.comic(), sort: s.settings.sort_mode, seed: s.settings.random_seed })
+}
+
+pub fn State.save(s: State, mut out: Out) {
+    out.jobs.push(.Save { file: s.data.view_settings(), text: s.settings.text() })
+}
+
+/// Selects a tile and brings its row into view.
+pub fn State.select(mut s: State, at: u64, mut out: Out) {
+    if at >= s.tiles() { return }
+    s.selected = at
+    s.reveal(mut out)
+}
+
+pub fn State.reveal(s: State, mut out: Out) {
+    if s.tiles() == 0 { return }
+    let g = s.grid()
+    out.shell.push(.Reveal { list: GALLERY, y: g.y_of(s.selected), h: g.card_h })
+}
+
+pub fn State.move_selection(mut s: State, by: i64, mut out: Out) {
+    if s.tiles() > 0 { s.select(wrapped(s.selected, by, s.tiles()), mut out) }
+}
+
+/// The browser's folders.
+pub fn State.browse_folders(mut s: State, path: str, mut out: Out) {
+    s.browser = .Some(Browser { path: path.clone() })
+    out.jobs.push(.List { path: path.clone() })
+}
+
+/// Closes everything over the gallery, for a folder opened over it.
+pub fn State.close_all(mut s: State, mut out: Out) {
+    s.locations = false
+    s.sort_menu = false
+    s.browser = .None
+    s.stop_preview(mut out)
+    s.close_viewer(mut out)
+    s.close_reader(mut out)
+}

@@ -1,0 +1,198 @@
+/// The log on screen: a day's heading, its entries in one card, and what an open one lists.
+namespace oriel.tidyui
+
+/// Where the words of a row under an entry start.
+const UNDER: f32 = 60.0
+
+pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let h = s.history
+    oriel.kit.top_bar(mut v, cx, Page.label(.History), "", .Shell(.ToggleRail)) { mut _v => }
+    let .Some(log) = h.log.data else {
+        if h.log.error != "" { oriel.kit.notice(mut v, cx, "error", .RotateCcw, "History could not be read", h.log.error) { mut _v => } }
+        return
+    }
+    if log.entries.is_empty() { oriel.kit.notice(mut v, cx, "empty", .RotateCcw, "No changes yet", "") { mut _v => }; return }
+    let w = cx.page_w()
+    let column = std.num.min<f32>(PAGE_COLUMN, w) - 48.0
+    let root = s.root_path()
+    let name = s.root_name()
+    oriel.kit.long_list(mut v, cx, HISTORY_LIST, h.rows, w, cx.h - oriel.kit.TOP_BAR, (w - column) / 2.0, 16.0) { mut v, move row =>
+        let kind = row.kind & 15
+        let last = row.kind >= ROW_LAST
+        if kind == ROW_EARLIER {
+            v.row("earlier", ui.Box { pad: insets(0.0, 8.0) }) { mut v =>
+                oriel.kit.button(mut v, cx, "more", oriel.kit.Button { label: "Show earlier changes", size: .Row }, history_msg(.Earlier))
+            }
+            return
+        }
+        let i = row.first.to_u64()
+        // The entry a row was laid out for is still there: both change together.
+        if i >= log.entries.len() { return }
+        let e = log.entries[i]
+        let j = row.count.to_u64()
+        let quiet = ui.Color.over_srgb(cx.p.card, cx.p.well, 0.3)
+        match kind {
+            ROW_DAY => v.row("day", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "words", e.heading, oriel.kit.medium(oriel.kit.CAPTION), cx.p.muted)
+            }
+            ROW_ENTRY => card_piece(mut v, cx, "entry", row.h, e.heading != "", last, cx.p.card) { mut v => entry_row(mut v, h, cx, log, i, column - 2.0) }
+            _ => card_piece(mut v, cx, "under", row.h, false, last, quiet) { mut v =>
+                match kind {
+                    ROW_SET => set_row(mut v, h, cx, e, i, j, column - 2.0, root, name)
+                    ROW_KEPT => if e.only_dismissal() is .Some(d) && j < d.files.len() {
+                        listed_row(mut v, cx, "Kept", d.files[j].rel_path, "", "", "", false, column - 2.0)
+                    }
+                    ROW_STEP => step_row(mut v, h, cx, e, j, root, column - 2.0)
+                    ROW_MORE_STEPS => more_steps(mut v, h, cx, e, i)
+                    _ => v.row("wait", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER, 0.0) }) { mut v => oriel.kit.spinner(mut v, "reading", 16.0, cx.p.muted) }
+                }
+            }
+        }
+    }
+}
+
+priv fn entry_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.Look, log: HistoryLog, at: u64, width: f32) {
+    let p = cx.p
+    let e = log.entries[at]
+    let open = h.open.contains(e.key.clone())
+    let focused = h.focused == e.key
+    let lit = p.tint(p.card, if p.dark { 0.04 } else { 0.03 })
+    let st = v.style(ui.Style {
+        bg: .Some(if focused { lit } else { ui.Color.clear() }), hover_bg: .Some(lit), border_w: if focused { 1.0 } else { 0.0 }, border: if focused { .Some(p.ring) } else { .None }
+    })
+    let undoable = e.undoable()
+    let label = if undoable > 1 { "Undo all $undoable" } else { "Undo" }
+    let small = oriel.kit.regular(oriel.kit.CAPTION)
+    let title = e.title()
+    let when_w = v.measure_text(e.when, small)
+    let undo_w = if undoable > 0 { v.measure_text(label, oriel.kit.medium(oriel.kit.SMALL)) + 22.0 + 12.0 } else { 0.0 }
+    let room = width - 32.0 - 16.0 - 32.0 - 36.0 - when_w - undo_w - 4.0
+    v.row("row", ui.Box { style: st, h: .Fill, gap: 12.0, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+        v.on_click(history_msg(.Open { at }))
+        v.describe(if open { ui.CHECKED } else { 0u8 }, title)
+        oriel.kit.icon(mut v, "arrow", if open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted)
+        if e.only_dismissal() is .Some(d) && !d.files.is_empty() { thumb(mut v, cx, "picture", d.files[0], STACK_THUMB, 32.0, 32.0, oriel.kit.RADIUS) }
+        else {
+            let tile = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.well) })
+            v.row("tile", ui.Box { style: tile, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.icon(mut v, "icon", plan_icon(if e.decisions[0] is .Plan(p) { p.kind } else { .ResolveDuplicates }), 20.0, p.muted)
+            }
+        }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            let font = oriel.kit.medium(oriel.kit.BODY)
+            oriel.kit.text(mut v, "title", oriel.kit.fit(mut v, title, font, room, .End), font, p.foreground)
+            let parts: Vec<str> = []
+            for each in [e.status(), e.detail()] { if each != "" { parts.push(each.clone()) } }
+            // A title alone sits level with its icon.
+            if !parts.is_empty() { caption(mut v, cx, "detail", oriel.kit.fit(mut v, std.text.join(parts, " · "), small, room, .End)) }
+        }
+        caption(mut v, cx, "when", e.when)
+        cx.tip(v.scope_id().child("when"), e.at)
+        if undoable > 0 {
+            // ⌘Z undoes the newest change from anywhere; U undoes the row the arrows are on.
+            busy_button(mut v, cx, "undo", label, oriel.kit.labelled("Undo", if log.newest == e.key { "cmd-z" } else { "u" }), h.is_undoing(e.key), history_msg(.Undo { at }))
+        }
+    }
+}
+
+/// A file under an entry: what was done, its path inside the folder, and where it went.
+priv fn listed_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, act: str, path: str, target: str, status: str, why: str, warn: bool, width: f32) {
+    let p = cx.p
+    let small = oriel.kit.regular(oriel.kit.CAPTION)
+    v.row("row", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        v.row("act", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v => caption(mut v, cx, "words", act) }
+        let room = width - UNDER - 16.0 - 96.0 - 12.0
+        let status_w = if status == "" { 0.0 } else { v.measure_text(status, small) + 12.0 }
+        let to = if target == "" { "" } else { oriel.kit.fit(mut v, "→ ${oriel.kit.file_name(target)}", small, room * 0.35, .End) }
+        let to_w = if to == "" { 0.0 } else { v.measure_text(to, small) + 12.0 }
+        let font = oriel.kit.regular(oriel.kit.BODY)
+        oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, path, font, room - status_w - to_w - 4.0, .Start), font, p.foreground)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if to != "" { caption(mut v, cx, "to", to); cx.tip(v.scope_id().child("to"), target) }
+        if status != "" {
+            oriel.kit.text(mut v, "status", status, small, if warn { p.warning } else { p.muted })
+            cx.tip(v.scope_id().child("status"), why)
+        }
+    }
+}
+
+priv fn step_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.Look, e: HistoryEntry, at: u64, root: str, width: f32) {
+    let .Some(p) = e.only_plan() else { return }
+    let .Some(list) = h.steps.get_view(p.id) else { return }
+    if at >= list.steps.len() { return }
+    let step = list.steps[at].clone()
+    let target = if step.action is .Hold { "" } else { (step.to_path ?? "").clone() }
+    listed_row(mut v, cx, step_action(p.kind, step.action), inside(root, step.from_path), target, step_status(step.status), step.message ?? "", step.status is .Failed | .Skipped, width)
+}
+
+/// A path as it reads inside the folder on screen.
+fn inside(root: str, path: str) -> str { oriel.tidy.relative_within(path, root) ?? path.clone() }
+
+priv fn more_steps(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.Look, e: HistoryEntry, at: u64) {
+    let .Some(p) = e.only_plan() else { return }
+    let .Some(list) = h.steps.get_view(p.id) else { return }
+    v.row("row", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER - 8.0, 0.0) }) { mut v =>
+        let label = if h.showing.contains(p.id) { "Show more" } else { "Show all ${oriel.domain.format.count(list.total)}" }
+        oriel.kit.button(mut v, cx, "more", oriel.kit.Button { label, kind: .Ghost, size: .Row }, history_msg(.MoreSteps { at }))
+    }
+}
+
+/// What a row for one set of a run says.
+struct SetLine { picture: str, name: str, full: str, detail: str, undone: bool = false }
+
+/// Each set is its own plan; what stayed comes from the hold reason of the copies it held.
+priv fn set_line(h: HistoryPage, d: Decision, root: str, root_name: str) -> SetLine {
+    match d {
+        .Dismissal(x) => {
+            let paths: Vec<str> = []
+            for f in x.files { paths.push(f.rel_path.clone()) }
+            let first = if x.files.is_empty() { "" } else { "${x.files[0].name} · " }
+            SetLine {
+                picture: if x.files.is_empty() { "" } else { x.files[0].abs_path.clone() }, name: dismissal_title(x)
+                full: std.text.join(paths, " · "), detail: "$first${dismissal_detail(x)}"
+            }
+        }
+        .Plan(p) => {
+            let held = h.held.lookup(p.id)
+            let kept = if held is .Some(item) { item.kept_rel_path() ?? "" } else { "" }
+            let removed = if h.steps.get_view(p.id) is .Some(list) && !list.steps.is_empty() { list.steps[0].from_path.clone() } else { "" }
+            // The copy that stayed is on disk; the held one, or a removed one, stands in.
+            let picture = if kept != "" { "$root/$kept" } else if held is .Some(item) { item.hold_path.clone() } else { removed.clone() }
+            let name = if kept != "" { oriel.kit.file_name(kept) } else if removed != "" { oriel.kit.file_name(removed) } else { p.title.clone() }
+            let parts: Vec<str> = []
+            if p.count > 1 { parts.push(oriel.domain.format.plural(p.count, "set")) }
+            if kept != "" {
+                let dir = oriel.tidy.dir_of(kept)
+                parts.push("kept ${if dir == "" { root_name.clone() } else { dir }}")
+            }
+            if p.held.files > 0 { parts.push("removed ${oriel.domain.format.count(p.held.files)}") }
+            if p.status is .Undone { parts.push("undone") }
+            SetLine { picture, name, full: if kept != "" { kept } else { removed }, detail: std.text.join(parts, " · "), undone: p.status is .Undone }
+        }
+    }
+}
+
+priv fn set_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.Look, e: HistoryEntry, at: u64, set: u64, width: f32, root: str, root_name: str) {
+    if set >= e.decisions.len() { return }
+    let d = e.decisions[set]
+    let line = set_line(h, d, root, root_name)
+    let busy = h.is_undoing(d.key())
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
+    v.row("row", ui.Box { style: st, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        path_thumb(mut v, cx, "picture", line.picture, STACK_THUMB, 32.0, 32.0, 6.0)
+        let room = width - UNDER - 16.0 - 32.0 - 24.0 - 64.0
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            let font = oriel.kit.regular(oriel.kit.BODY)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, line.name, font, room, .Middle), font, if line.undone { cx.p.muted } else { cx.p.foreground })
+            cx.tip(v.scope_id().child("name"), line.full)
+            caption(mut v, cx, "detail", oriel.kit.fit(mut v, line.detail, oriel.kit.regular(oriel.kit.CAPTION), room, .End))
+        }
+        if d.undoable() {
+            // Shows under the pointer, so a run of sets reads as a list and not as a column of buttons.
+            let shade = v.style(ui.Style { opacity: if busy { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+            v.row("undo-place", ui.Box { style: shade, w: .Hug }) { mut v => busy_button(mut v, cx, "undo", "Undo", "", busy, history_msg(.UndoSet { at, set })) }
+        }
+    }
+    // The row has no press of its own, but `ui` only knows the pointer is over what takes input.
+    v.on_input { move _e => .Pass }
+}

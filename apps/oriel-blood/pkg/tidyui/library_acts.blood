@@ -1,0 +1,265 @@
+/// What the Library's controls and keys do.
+namespace oriel.tidyui
+
+/// The commands of the menu, the selection bar and the inspector, on the files at hand.
+@derive(Copy, Eq, Show)
+pub enum Act { Look, Open, OpenInView, Reveal, Convert, ReencodeHevc, ReencodeAv1, ReencodeAvc, Reencode, StripAudio, FixExtension, Rename, Prefer, ShowOnly, Move, Hold }
+
+pub fn Act.all() -> [Act; 16] {
+    [Act.Look, Act.Open, Act.OpenInView, Act.Reveal, Act.Convert, Act.ReencodeHevc, Act.ReencodeAv1, Act.ReencodeAvc
+        Act.Reencode, Act.StripAudio, Act.FixExtension, Act.Rename, Act.Prefer, Act.ShowOnly, Act.Move, Act.Hold]
+}
+
+pub fn Act.index(a: Act) -> u8 {
+    for i in 0..16 { if Act.all()[i] == a { return i.to_u8() } }
+    0
+}
+
+/// `Msg` for an act, for the draw.
+pub fn act_msg(a: Act) -> oriel.msg.Msg { library_msg(.Act { act: a.index() }) }
+pub fn library_msg(move m: oriel.msg.TidyLibraryMsg) -> oriel.msg.Msg { .Tidy(.Library(move m)) }
+
+pub fn State.on_library(mut s: State, move m: oriel.msg.TidyLibraryMsg, mut out: Out) {
+    match move m {
+        .Search { text } => {
+            s.library.search = text
+            s.library.typing = true
+            s.library.search_wakes += 1
+            out.shell.push(.Wake { ask: ASK_SEARCH, ms: 200 })
+        }
+        .Grid { on } => {
+            if s.library.grid == on { return }
+            s.library.grid = on
+            out.shell.push(.Prefer { key: GRID_KEY, value: if on { "grid" } else { "list" } })
+            out.shell.push(.ScrollTo { list: LIBRARY_LIST, y: 0.0 })
+        }
+        .Inspector { open } => {
+            s.library.inspector = .Some(open)
+            out.shell.push(.Prefer { key: INSPECTOR_KEY, value: if open { "open" } else { "closed" } })
+        }
+        .Sort { column } => s.sort_by(column, mut out)
+        .Filter { open } => { s.library.filter_open = open; s.library.find_folder = "" }
+        .Facet { kind, at } => { s.library.filters.flip(kind, at.to_u64()); s.read_library(true, mut out) }
+        .Folder { all, dir } => {
+            let next: Option<str> = if all || s.library.filters.dir == .Some(dir.clone()) { .None } else { .Some(dir) }
+            s.library.filter_open = false
+            s.library.more_open = false
+            if s.library.filters.dir != next { s.library.filters.dir = next; s.read_library(true, mut out) }
+        }
+        .FindFolder { text } => { s.library.find_folder = text }
+        .ClearFilters { search } => {
+            s.library.filters = Filters {}
+            if search { s.library.search = ""; s.library.applied = "" }
+            s.read_library(true, mut out)
+        }
+        .Press { at, command, shift, twice } => s.press_file(at, command, shift, twice, mut out)
+        .Tick { at } => {
+            s.leave_search(mut out)
+            if s.library.id_at(at) is .Some(id) { s.library.selection.toggle(at, id) }
+            s.targets_changed(mut out)
+        }
+        .TickAll => if s.library.selection.is_empty() { s.select_all(mut out) } else { s.library.selection.clear(); s.targets_changed(mut out) }
+        .ClearSelection => { s.library.selection.clear(); s.library.more_open = false; s.rest_cursor(mut out) }
+        .More { open } => { s.library.more_open = open; s.library.reencode_open = false; if open { s.want_capabilities(mut out) } }
+        .Act { act } => if act < 16 { s.act(Act.all()[act.to_u64()], mut out) }
+        .Rename { text } => { if s.library.renaming is .Some(r) { s.library.renaming = .Some(Renaming { text, ..r.clone() }) } }
+        .RenameDone { keep } => s.finish_rename(keep, mut out)
+        .Look { open } => { s.library.look = open }
+        .LookStep { step } => s.move_cursor(step.to_i64(), false, mut out)
+    }
+}
+
+/// Turns one value of a group on or off, by its place in the engine's own list of them.
+priv fn Filters.flip(mut f: Filters, kind: u8, at: u64) {
+    match kind {
+        0 => { let all = oriel.tidy.FileKind.all(); if at < all.len() { flip(mut f.kinds, all[at]) } }
+        1 => { let all = oriel.tidy.FileFormat.all(); if at < all.len() { flip(mut f.formats, all[at]) } }
+        2 => { let all = oriel.tidy.AudioState.all(); if at < all.len() { flip(mut f.audio_states, all[at]) } }
+        _ => { let all = oriel.tidy.FileFlag.all(); if at < all.len() { flip(mut f.flags, all[at]) } }
+    }
+}
+
+priv fn flip<T: std.Eq>(mut values: Vec<T>, move value: T) {
+    for i in 0..values.len() { if values[i] == value { let _ = values.remove(i) catch { _ => return }; return } }
+    values.push(move value)
+}
+
+/// The columns' sorts, in the header's order: name, format, dimensions, size, modified.
+pub fn column_sort(column: u8) -> oriel.tidy.FileSortColumn {
+    match column { 0 => .Name, 1 => .Kind, 2 => .Duration, 3 => .Size, _ => .Mtime }
+}
+
+/// The biggest and the newest are what one looks for, so those come first.
+priv fn State.sort_by(mut s: State, column: u8, mut out: Out) {
+    let sort = column_sort(column)
+    s.library.descending = if s.library.sort == sort { !s.library.descending } else { column >= 2 }
+    s.library.sort = sort
+    s.read_library(true, mut out)
+}
+
+priv fn State.leave_search(mut s: State, mut out: Out) {
+    if s.library.typing { out.shell.push(.Focus { name: "" }) }
+    s.library.typing = false
+}
+
+priv fn State.press_file(mut s: State, at: u64, command: bool, shift: bool, twice: bool, mut out: Out) {
+    s.leave_search(mut out)
+    if s.library.renaming is .Some(_) { s.finish_rename(false, mut out) }
+    if twice && !command && !shift { s.act(.Open, mut out); return }
+    let picked = std.mem.take(mut s.library.selection)
+    picked.press(at, command, shift) { i => s.library.id_at(i) }
+    s.library.selection = move picked
+    s.library.cursor = .Some(at)
+    s.library.resting = false
+    s.targets_changed(mut out)
+}
+
+/// The arrows: the cursor `by` files on and the selection with it, or ⇧ extending it.
+pub fn State.move_cursor(mut s: State, by: i64, extend: bool, mut out: Out) {
+    let total = (s.library.total ?? 0).to_i64()
+    if total == 0 { return }
+    s.leave_search(mut out)
+    let next = if s.library.cursor is .Some(at) { std.num.clamp<i64>(at.to_i64() + by, 0, total - 1).to_u64() } else { 0u64 }
+    let picked = std.mem.take(mut s.library.selection)
+    if extend {
+        if picked.anchor is .None { picked.anchor = s.library.cursor }
+        picked.press(next, false, true) { i => s.library.id_at(i) }
+    } else {
+        picked.press(next, false, false) { i => s.library.id_at(i) }
+    }
+    s.library.selection = move picked
+    s.library.cursor = .Some(next)
+    s.library.resting = false
+    s.reveal(next, mut out)
+    s.targets_changed(mut out)
+}
+
+/// How the files stand, as the last draw laid them out.
+pub fn State.across(s: State) -> i64 { std.hot.with_box<Layout, u64>(s.layout) { l => l.across }.to_i64() }
+
+priv fn State.reveal(s: State, at: u64, mut out: Out) {
+    let l = std.hot.with_box<Layout, Layout>(s.layout) { l => l }
+    let line = at / std.num.max<u64>(l.across, 1)
+    out.shell.push(.Reveal { list: LIBRARY_LIST, y: l.top + line.to_f32() * l.line, h: l.line })
+}
+
+/// Turns the inspector over from how the last draw showed it: its first state follows the width.
+pub fn State.toggle_inspector(mut s: State, mut out: Out) {
+    let shown = std.hot.with_box<Layout, bool>(s.layout) { l => l.inspector }
+    s.on_library(.Inspector { open: !shown }, mut out)
+}
+
+/// Escape: out of the search, whose finds stay, then out of the selection.
+pub fn State.escape_library(mut s: State, mut out: Out) {
+    if s.library.typing { s.leave_search(mut out); return }
+    s.rest_cursor(mut out)
+}
+
+/// ⌘A: every file that matches, up to what a change takes.
+pub fn State.select_all(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    s.ask(mut out, .AllIds { stamp: s.library.stamp, filter: s.library_filter(root) })
+}
+
+pub fn State.take_all_ids(mut s: State, stamp: u64, move answer: Answer<oriel.tidy.FileIdList>, mut out: Out) {
+    if stamp != s.library.stamp { return }
+    match move answer {
+        .Failed { why } => out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't select every file", why)))
+        .Got { value } => {
+            s.library.selection.replace(value.ids)
+            s.library.resting = false
+            if value.truncated {
+                let n = oriel.domain.format.count(oriel.tidy.MAX_BULK_FILES)
+                out.shell.push(.Toast(oriel.kit.Toast { tone: .Info, text: "Selected the first $n files", detail: "Narrow the filter to act on the rest." }))
+            }
+            s.targets_changed(mut out)
+        }
+    }
+}
+
+/// Nothing is chosen after a command: the selection goes and the cursor keeps its place, hidden.
+priv fn State.rest_cursor(mut s: State, mut out: Out) {
+    s.library.selection.clear()
+    s.library.resting = true
+    s.targets_changed(mut out)
+}
+
+/// Runs a command on the files at hand.
+pub fn State.act(mut s: State, a: Act, mut out: Out) {
+    if a is .Reencode { s.library.reencode_open = !s.library.reencode_open; return }
+    s.library.more_open = false
+    let ids = s.library.at_hand()
+    if ids.is_empty() { return }
+    let one = s.library.first()
+    match a {
+        .Look => { if s.library.cursor_row() is .Some(_) || s.library.single() is .Some(_) { s.library.look = !s.library.look } }
+        .Open => if one is .Some(row) { out.shell.push(.OpenUrl { url: file_url(row.abs_path) }) }
+        .OpenInView => if one is .Some(row) { out.shell.push(.HandOff { to: .View, what: .File { path: row.abs_path.clone() } }) }
+        .Reveal => if one is .Some(row) { out.shell.push(.ShowInFinder { path: row.abs_path.clone() }) }
+        .Convert => if s.root is .Some(root) { s.act_on(.Optimize { root_id: root, categories: oriel.tidy.OptimizeCategory.all(), file_ids: .Some(ids) }, mut out) }
+        .ReencodeHevc => s.reencode(ids, .Hevc, mut out)
+        .ReencodeAv1 => s.reencode(ids, .Av1, mut out)
+        .ReencodeAvc => s.reencode(ids, .Avc, mut out)
+        .StripAudio => s.act_on(.StripAudio { file_ids: ids }, mut out)
+        .FixExtension => s.act_on(.FixExtension { file_ids: ids }, mut out)
+        .Rename => s.start_rename(mut out)
+        .Prefer => if one is .Some(row) { s.prefer_folder(row.dir, mut out) }
+        .ShowOnly => if one is .Some(row) {
+            s.library.filters.dir = .Some(row.dir.clone())
+            s.read_library(true, mut out)
+        }
+        .Move => s.open_move_picker(ids, mut out)
+        .Hold => s.act_on(.Hold { file_ids: ids }, mut out)
+        .Reencode => {}
+    }
+}
+
+/// Whatever takes the files' places is not chosen by the command.
+pub fn State.act_on(mut s: State, move request: oriel.tidy.PlanRequest, mut out: Out) {
+    s.library.look = false
+    s.perform(move request, Options { source: "library" }, mut out)
+    s.rest_cursor(mut out)
+}
+
+priv fn State.reencode(mut s: State, move ids: Vec<i64>, codec: oriel.tidy.VideoCodecChoice, mut out: Out) {
+    let quality = if s.settings is .Some(settings) { settings.reencode_quality } else { oriel.tidy.VideoQuality.High }
+    s.act_on(.Reencode { file_ids: ids, codec, quality }, mut out)
+}
+
+priv fn State.start_rename(mut s: State, mut out: Out) {
+    let .Some(row) = s.library.single() else { return }
+    let at = s.library.cursor ?? 0
+    // The name may be the inspector's while its row is off screen.
+    if s.library.id_at(at) != .Some(row.id) { return }
+    s.library.renaming = .Some(Renaming { id: row.id, at, text: row.name.clone(), before: row.name.clone() })
+    out.shell.push(.Focus { name: RENAME_FIELD })
+}
+
+/// Ends the rename. A new name, trimmed, renames the file; Escape and a press elsewhere keep it.
+pub fn State.finish_rename(mut s: State, keep: bool, mut out: Out) {
+    let .Some(r) = std.mem.take(mut s.library.renaming) else { return }
+    out.shell.push(.Focus { name: "" })
+    let name = r.text.trim().clone()
+    if !keep || name == "" || name == r.before { return }
+    s.perform(.Rename { renames: [oriel.tidy.Rename { file_id: r.id, name }] }, Options { source: "library" }, mut out)
+}
+
+pub fn State.want_capabilities(mut s: State, mut out: Out) {
+    if s.capabilities_asked || !s.is_ready() { return }
+    s.capabilities_asked = true
+    s.ask(mut out, .Capabilities)
+}
+
+/// A path as the system opens it.
+pub fn file_url(path: str) -> str {
+    let out = "file://"
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b); continue }
+        out.push_byte('%')
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out
+}

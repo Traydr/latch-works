@@ -1,0 +1,296 @@
+/// What a press, the shell or a worker brings, taken into the state.
+namespace oriel.view
+
+/// The lists' names for `Request.ScrollTo`, and the viewer's for `Request.Focus`.
+pub const GALLERY: str = "gallery"
+pub const PAGES: str = "comic-pages"
+pub const STAGE: str = "viewer-stage"
+
+priv const PICK: u32 = 1
+/// Two presses this close are a double click.
+priv const DOUBLE_NS: u64 = 400_000_000
+
+pub fn on(mut s: State, move m: oriel.msg.ViewMsg, mut out: Out) {
+    match move m {
+        .Select { at } => s.select(at, mut out)
+        .Activate { at } => s.activate(at, mut out)
+        .Hover { at, on } => s.hover(at, on, mut out)
+        .ChooseFolder => {
+            s.locations = false
+            out.shell.push(.PickFolder { ask: PICK, prompt: "Open" })
+        }
+        .Open { path } => { s.locations = false; s.open_path(path, mut out) }
+        .Browse { path } => { s.locations = false; s.browse(path, "", mut out) }
+        .Parent => if s.parent() is .Some(parent) { let from = s.folder.clone(); s.browse(parent, from, mut out) }
+        .Sibling { next } => if s.sibling(next) is .Some(path) { s.browse(path, "", mut out) }
+        .Locations { open } => { s.locations = open; s.sort_menu = false }
+        .Recursive => s.set_recursive(!s.lists_all(), mut out)
+        .Comic => s.set_comic(!s.comic(), mut out)
+        .SortMenu { open } => { s.sort_menu = open; s.locations = false }
+        .Sort { at } => {
+            s.sort_menu = false
+            s.settings.sort_mode = SORTS[at.to_u64()].0
+            s.sort_again(mut out)
+        }
+        .Shuffle => {
+            s.settings.random_seed = reshuffled(s.settings.random_seed)
+            s.sort_again(mut out)
+        }
+        .Refresh => s.rescan(mut out)
+        .Browser(m) => on_browser(mut s, move m, mut out)
+        .Viewer(m) => on_viewer(mut s, m, mut out)
+        .Player(m) => { s.stir(0, mut out); s.on_player(m, mut out); s.stir(0, mut out) }
+        .ReaderTop => out.shell.push(.ScrollTo { list: PAGES, y: 0.0 })
+        .Switch(which) => on_switch(mut s, which, mut out)
+        .ThumbnailSize { ratio } => {
+            let size = 140 + std.f32.round(ui.clamp01(ratio) * 20.0).to_u32() * 10
+            if size != s.settings.thumbnail_size { s.settings.thumbnail_size = size; s.save(mut out) }
+        }
+        .ClearThumbnails => out.jobs.push(.ClearThumbnails { folder: s.data.view_thumbnails() })
+        .Diagnostics { open } => { s.diagnostics = open; s.report = if open { write_report(s) } else { "" } }
+        .DiagnosticsRefresh => { s.report = write_report(s) }
+        .DiagnosticsCopy => {
+            out.shell.push(.Copy { text: write_report(s) })
+            out.shell.push(.Toast(oriel.kit.Toast.done("Diagnostics copied")))
+        }
+    }
+}
+
+/// Another order than `seed` gives: a step of a generator over 32 bits, so it never repeats at
+/// once.
+pub fn reshuffled(seed: i64) -> i64 {
+    let mask: u64 = 0xffff_ffff
+    let x = seed.to_u64() & mask
+    ((x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)) & mask).to_i64()
+}
+
+priv fn State.activate(mut s: State, at: u64, mut out: Out) {
+    let .Some(tile) = s.tile(at) else { return }
+    s.selected = at
+    match tile {
+        .Folder { at } => { let path = s.children[at].path.clone(); s.browse(path, "", mut out) }
+        .Media { at } => s.open_viewer(at, mut out)
+        .Comic { at } => s.open_comic(at, mut out)
+    }
+}
+
+/// A video tile under the pointer plays once the pointer has rested there.
+priv fn State.hover(mut s: State, at: u64, on: bool, mut out: Out) {
+    if !on {
+        if s.hovered == .Some(at) { s.hovered = .None; s.stop_preview(mut out) }
+        return
+    }
+    if s.hovered == .Some(at) { return }
+    s.stop_preview(mut out)
+    s.hovered = .Some(at)
+    let .Some(.Media { at: place }) = s.tile(at) else { return }
+    let item = s.items[place]
+    if !s.facts.contains(item.id) { out.jobs.push(.Facts { id: item.id.clone(), video: item.is_video(), ffprobe: s.kit.ffprobe.clone() }) }
+    if item.is_video() && s.settings.autoplay_on_hover {
+        s.hover_ask = s.next_ask()
+        out.shell.push(.Wake { ask: s.hover_ask, ms: HOVER_DELAY_MS })
+    }
+}
+
+priv fn on_browser(mut s: State, move m: oriel.msg.BrowserMsg, mut out: Out) {
+    match move m {
+        .Open => if s.folder != "" { s.stop_preview(mut out); s.sort_menu = false; let at = s.folder.clone(); s.browse_folders(at, mut out) }
+        .Close => { s.browser = .None }
+        .Into { path } => s.browse_folders(path, mut out)
+        .Tap { path, ns } => {
+            let was = std.mem.replace(mut s.tapped, path.clone())
+            let at = std.mem.replace(mut s.tapped_ns, ns)
+            if was != "" && ns - std.num.min<u64>(at, ns) < DOUBLE_NS { on_browser(mut s, .Show { path: was }, mut out) }
+            else if path != "" { s.browse_folders(path, mut out) }
+        }
+        .Back => {
+            let .Some(b) = s.browser else { return }
+            let up = std.path.parent(b.path) catch { _ => return }
+            if b.path != s.folder && is_inside(s.folder, up) { s.browse_folders(up, mut out) }
+        }
+        .Show { path } => { s.browser = .None; if path != s.folder { s.browse(path, "", mut out) } }
+        .Exclude { path } => s.exclude(path, mut out)
+    }
+}
+
+/// The file on screen: the viewer's, or the comic's first page.
+priv fn State.file_shown(s: State) -> str {
+    if s.viewer.open { return s.viewer.items[s.viewer.at].path().to_owned() }
+    if s.reader.open && !s.reader.pages.is_empty() { return path_of_id(s.reader.pages[0].id) }
+    ""
+}
+
+priv fn on_viewer(mut s: State, m: oriel.msg.ViewerMsg, mut out: Out) {
+    match m {
+        .Step { next } => { if s.reader.open { s.turn_page(next, mut out) } else { s.step(next, mut out) }; s.stir(0, mut out) }
+        .Close => { s.close_viewer(mut out); s.close_reader(mut out) }
+        .CopyPath => {
+            out.shell.push(.Copy { text: s.file_shown() })
+            out.shell.push(.Toast(oriel.kit.Toast.done("Path copied")))
+        }
+        .Reveal => out.shell.push(.ShowInFinder { path: s.file_shown() })
+        .ShowInTidy => out.shell.push(.HandOff { to: .Tidy, what: .File { path: s.file_shown() } })
+        .FullScreen => out.shell.push(.FullScreen)
+        .Stir { ns } => s.stir(ns, mut out)
+    }
+}
+
+priv fn on_switch(mut s: State, which: oriel.msg.ViewSwitch, mut out: Out) {
+    let was = s.settings.filters.clone()
+    let t = s.settings.clone()
+    match which {
+        .ReopenLast => {
+            t.remember_last_folder = !t.remember_last_folder
+            t.last_folder = if t.remember_last_folder && s.folder != "" { .Some(s.folder.clone()) } else { .None }
+            t.last_opened = if t.remember_last_folder && s.top != "" { .Some(s.top.clone()) } else { .None }
+        }
+        .Recursive => { t.recursive_default = !t.recursive_default }
+        .Images => { t.filters.show_images = !t.filters.show_images }
+        .Videos => { t.filters.show_videos = !t.filters.show_videos }
+        .HoverPlay => { t.autoplay_on_hover = !t.autoplay_on_hover }
+        .HoverSound => { t.preview_audio_enabled = !t.preview_audio_enabled }
+        .Autoplay => { t.autoplay_videos = !t.autoplay_videos }
+        .LoopVideos => { t.loop_videos = !t.loop_videos }
+        .LoopViewer => { t.loop_viewer_navigation = !t.loop_viewer_navigation }
+        .Logging => { t.debug_logging = !t.debug_logging }
+        .Monitoring => { t.performance_monitoring = !t.performance_monitoring }
+    }
+    s.settings = move t
+    s.save(mut out)
+    if s.settings.filters != was { s.rescan(mut out) }
+}
+
+/// What the shell has to say: a command, a picked folder, pictures the draw is missing.
+pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
+    match move n {
+        .Command { name } => on_command(mut s, name, mut out)
+        .Picked { paths, ask: _ } => if !paths.is_empty() { s.open_path(paths[0], mut out) }
+        // A scan's row offers nothing to press.
+        .Job { .. } => {}
+        .Wanted { keys } => want_pictures(mut s, keys, mut out)
+        .HandOff(what) => { let path = what.path(); s.open_path(path, mut out); out.shell.push(.Go { mode: .View }) }
+        .Folders { folders } => { s.known = move folders }
+        .Woke { ask, now_ms: _ } => {
+            if ask == s.fade.ask && ask != 0 && !s.pinned() && s.on_screen { s.fade.shown = false }
+            if ask == s.hover_ask && s.hovered is .Some(at) { s.start_preview(at, mut out) }
+        }
+        .SetUp(set_up) => { let folder = set_up.folder.clone(); s.open_path(folder, mut out) }
+        .Shown { on } => {
+            s.on_screen = on
+            if on { s.stir(0, mut out) } else { s.pause_all(mut out); s.fade.ask = 0; s.fade.shown = true }
+        }
+        .ToastAction { .. } => {}
+    }
+}
+
+priv fn on_command(mut s: State, name: str, mut out: Out) {
+    let row = s.grid().columns.to_i64()
+    match name {
+        "view::OpenFolder" => on(mut s, .ChooseFolder, mut out)
+        "view::Refresh" => s.rescan(mut out)
+        "view::CloseMenu" => { s.sort_menu = false; s.locations = false }
+        "view::ToggleRecursive" => on(mut s, .Recursive, mut out)
+        "view::ToggleComicMode" => on(mut s, .Comic, mut out)
+        "view::BrowseFolders" => on_browser(mut s, .Open, mut out)
+        "view::Shuffle" => on(mut s, .Shuffle, mut out)
+        "gallery::SelectLeft" => s.move_selection(-1, mut out)
+        "gallery::SelectRight" => s.move_selection(1, mut out)
+        "gallery::SelectUp" => s.move_selection(-row, mut out)
+        "gallery::SelectDown" => s.move_selection(row, mut out)
+        "gallery::ActivateSelected" => { let at = s.selected; s.activate(at, mut out) }
+        "gallery::OpenSelectedFolder" => {
+            if s.folder_tiles() > 0 { let at = if s.selected < s.folder_tiles() { s.selected } else { 0 }; s.activate(at, mut out) }
+        }
+        "gallery::OpenParentFolder" => on(mut s, .Parent, mut out)
+        "gallery::OpenPreviousFolder" => on(mut s, .Sibling { next: false }, mut out)
+        "gallery::OpenNextFolder" => on(mut s, .Sibling { next: true }, mut out)
+        "view_overlay::Previous" => on_viewer(mut s, .Step { next: false }, mut out)
+        "view_overlay::Next" => on_viewer(mut s, .Step { next: true }, mut out)
+        "view_overlay::Close" => on_viewer(mut s, .Close, mut out)
+        "folder_overlay::Close" => on_browser(mut s, .Close, mut out)
+        "capsule_player::TogglePlayback" => on(mut s, .Player(.Toggle), mut out)
+        "capsule_player::SkipBack" => on(mut s, .Player(.Skip { seconds: -SKIP_SECONDS }), mut out)
+        "capsule_player::SkipForward" => on(mut s, .Player(.Skip { seconds: SKIP_SECONDS }), mut out)
+        "capsule_player::ToggleMute" => on(mut s, .Player(.Mute), mut out)
+        "capsule_player::HoldSpeed" => on(mut s, .Player(.Hold { on: true }), mut out)
+        _ => {}
+    }
+}
+
+/// Asks the decoders for pictures. A video's wait until it is known where ffmpeg is.
+priv fn want_pictures(mut s: State, keys: Vec<str>, mut out: Out) {
+    let thumbnails = s.data.view_thumbnails()
+    for key in keys {
+        let .Some((_, _, id)) = parse_picture_key(key) else { continue }
+        let video = s.settings.filters.video_extensions.contains(oriel.domain.get_extension(path_of_id(id)))
+        if video && !s.equipped { s.waiting.push(key.clone()); continue }
+        out.jobs.push(.Picture { key: key.clone(), video, thumbnails: thumbnails.clone(), kit: s.kit.clone() })
+    }
+}
+
+/// Takes a worker's answer in, on the window's thread, which alone may touch the textures.
+pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
+    match move e {
+        .Loaded { settings, broken } => {
+            if broken { out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be read", "It starts with the defaults."))) }
+            if settings is .Some(read) { s.settings = read }
+            s.recursive = s.settings.recursive_default
+            let asked = std.mem.take(mut s.asked)
+            if asked != "" { s.open_path(asked, mut out) } else { s.restore(mut out) }
+        }
+        .Equipped { kit, cached } => {
+            s.kit = move kit
+            s.equipped = true
+            s.cached = cached
+            let waiting = std.mem.take(mut s.waiting)
+            want_pictures(mut s, waiting, mut out)
+            if s.viewer.open && s.viewer.video.link == 0 { s.start_video(mut out) }
+        }
+        .NotSaved => out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be saved", s.data.view_settings())))
+        .Resolved { ask, path, folder, file, top } => if ask == s.resolving { s.resolved(move folder, move file, path, top, mut out) }
+        .AroundIt { round, around } => s.around(round, move around, mut out)
+        .Found { round, items } => s.found(round, move items)
+        .ScanProblem { round, message } => if round == s.round { s.problem = message }
+        .Scanned { round, listed } => s.listed(round, move listed, mut out)
+        .Listing { path, folders } => if s.browser is .Some(b) && b.path == path { s.browser = .Some(Browser { path, folders: .Some(folders ?? []) }) }
+        .Made { key, cached, w, h, rgba } => {
+            if cached { s.stats.from_disk += 1 } else { s.stats.made += 1 }
+            if key.starts_with("vp|") && w > 0 {
+                if parse_picture_key(key) is .Some((_, _, id)) { s.sized(id, h.to_f32() / w.to_f32(), false, mut out) }
+            }
+            tex.put(mut sh, key, rgba, w, h)
+        }
+        .NotMade { key, why } => {
+            s.stats.failed += 1
+            if parse_picture_key(key) is .Some((kind, _, id)) {
+                if kind is .Page { s.sized(id, FAILED_ASPECT, true, mut out) }
+                if s.stats.failures.len() >= 10 { let _ = try s.stats.failures.remove(0) }
+                s.stats.failures.push("${oriel.kit.file_name(path_of_id(id))}: $why")
+            }
+            tex.fail(key)
+        }
+        .Learned { id, facts } => s.facts.insert(id, facts)
+        .Frame { link } => s.show_frame(link, mut sh)
+        .Playing { link, state } => s.playing(link, move state, mut out)
+        .Cleared { gone } => {
+            s.cached = 0
+            out.shell.push(.Toast(oriel.kit.Toast { detail: oriel.domain.format.plural(gone, "file"), ..oriel.kit.Toast.done("Thumbnail cache cleared") }))
+        }
+    }
+}
+
+/// Uploads a player's newest frame to the texture that is not on screen, and shows that one.
+priv fn State.show_frame(mut s: State, link: u64, mut sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(frame) = take_frame(link) else { return }
+    let in_viewer = s.viewer.video.link == link
+    let in_tile = if s.preview is .Some(p) { p.link == link } else { false }
+    let was: u8 = if in_viewer { s.viewer.video.slot } else if s.preview is .Some(p) { p.slot } else { 0 }
+    if in_viewer || in_tile {
+        let slot = next_slot(was)
+        if sh.upload_external(ui.ExternalSlot { raw: slot.to_u32() }, frame.bgra, frame.width.to_u64(), frame.height.to_u64(), .Bgra8) {
+            if in_viewer { s.viewer.video.slot = slot }
+            else if s.preview is .Some(p) { s.preview = .Some(Preview { slot, w: frame.width, h: frame.height, ..p }) }
+        }
+    }
+    give_back(link, move frame)
+}

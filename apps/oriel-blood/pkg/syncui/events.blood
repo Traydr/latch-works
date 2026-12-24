@@ -1,0 +1,113 @@
+/// What Sync makes of a worker's answers.
+namespace oriel.syncui
+
+pub fn on_event(mut s: State, move e: Event, mut out: Out, mut _tex: oriel.kit.Textures, mut _sh: ui.Window) needs { ui.WindowHost } { s.heard(move e, mut out) }
+
+fn State.heard(mut s: State, move e: Event, mut out: Out) {
+    match move e {
+        .Known { known, at, wall_ms } => { s.known = known; s.clock = Clock { at, wall_ms } }
+        .Stored { what } => {
+            if s.storing > 0 { s.storing -= 1 }
+            s.stored(move what, mut out)
+        }
+        .Began { kind, at } => {
+            s.starting = .None
+            s.session_token.clear()
+            if kind is .Doctor { s.doctor = .None }
+            s.dismissed = .None
+            s.run.begin(kind, match kind {
+                .Plan => "Planning sync...", .Push => PUSHING, .Prune => "Applying remote deletes...", .Doctor => "Checking connection..."
+            }, at)
+            s.rebuild()
+        }
+        .Refused { kind, error, moved } => {
+            s.starting = .None
+            // Nothing was sent, so the plan's deletes may be tried again, unless they are for another place.
+            if kind is .Prune && !moved { s.pruned_plan = .None }
+            s.error = .Some(error)
+        }
+        .Run { event, at } => {
+            let queued = event is .ItemsQueued { .. }
+            s.run.apply(s.facts, move event, at)
+            if queued { s.rebuild() }
+        }
+        .Planned { reviewed, facts, at } => {
+            s.run.finish(.Done, .None, at)
+            s.show_plan(reviewed, facts)
+        }
+        .Pushed { summary, at } => {
+            if summary.status is .Completed { s.push_completed = true }
+            let audio = if summary.media_facts_reported == 0 { "" } else { " Reported the audio of ${summary.media_facts_reported} synced video(s)." }
+            s.run.finish(.Done, .Some("Push ${summary.status.as_str()}: ${summary.applied} item(s).$audio"), at)
+            s.rebuild()
+        }
+        .Pruned { summary, at } => {
+            let skipped = summary.skipped ?? 0
+            let back = if skipped == 0 { "" } else { ", $skipped skipped (back in the source folder)" }
+            s.run.finish(.Done, .Some("Prune ${summary.status.as_str()}: ${summary.applied} deleted$back."), at)
+            s.rebuild()
+        }
+        .Checked { result, at } => {
+            s.run.finish(.Done, .Some(if result.ok { "Connection check passed." } else { "Connection check found issues." }), at)
+            s.doctor = .Some(result)
+            s.rebuild()
+        }
+        .Cancelled { at } => { s.run.finish(.Cancelled, .Some(CANCELLED_LABEL), at); s.rebuild() }
+        .Failed { error, at } => {
+            s.run.finish(.Error, .Some(error.clone()), at)
+            s.error = .Some(error)
+            s.rebuild()
+        }
+    }
+    if s.pending is .Some(_) && !s.busy() {
+        if s.pending.take() is .Some(what) { s.take_hand_off(what, mut out) }
+    }
+}
+
+fn State.stored(mut s: State, move what: Stored, mut out: Out) {
+    match move what {
+        .Opened { error } => {
+            s.loaded = true
+            if error is .Some(words) { s.error = .Some(words.clone()) }
+            if s.plan_at_start { let _ = s.start(.Plan, .None, mut out) }
+            match s.check {
+                .None => {}
+                .Form => { s.screen = .Form { editing: .None } }
+                _ => s.store(.Pretend, mut out)
+            }
+        }
+        .Created => { s.form = Form {}; s.screen = .Workspace }
+        .SetUp => {}
+        .Updated { id, moved, token } => {
+            if s.known.active == .Some(id) {
+                if moved { s.clear_plan() }
+                if token { s.session_token.clear() }
+            }
+            s.form = Form {}
+            s.screen = .Workspace
+        }
+        .Deleted { id, was_active } => {
+            if was_active { s.profile_changed() }
+            if s.screen == (Screen.Form { editing: .Some(id) }) { s.form = Form {}; s.screen = .Workspace }
+        }
+        .Activated { changed } => if changed { s.profile_changed() }
+        .Pretended { reviewed, facts } => s.pretended(reviewed, facts)
+        .Failed { error } => { s.error = .Some(error) }
+        .NotSetUp { error } => {
+            s.error = .Some(error.clone())
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Sync could not be set up", error)))
+        }
+    }
+}
+
+/// Shows the pretend plan, and the pretend push the launch asked for.
+fn State.pretended(mut s: State, move reviewed: Reviewed, move facts: PlanFacts) {
+    s.show_plan(reviewed, facts)
+    let finished = !(s.check is .Run)
+    if !(s.check is .Plan) && s.reviewed is .Some(r) {
+        s.push_completed = s.check is .Clean
+        pretend_push(mut s.run, r.plan, s.facts, r.planned_at, finished, !(s.check is .Clean))
+    }
+    s.log_open = s.check is .Log
+    s.rebuild()
+}

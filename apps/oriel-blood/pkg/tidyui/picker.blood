@@ -1,0 +1,264 @@
+/// Tidy's own folder picker, for the folder to tidy and for where files move to. The system's
+/// picker could not say which folders Tidy may take.
+///
+/// The field holds a path that filters the list as it is typed: what stands after the last `/`
+/// narrows the folders, and a path that names another folder lists that one.
+namespace oriel.tidyui
+
+pub const PICKER_FIELD: str = "tidy-picker-path"
+pub const PICKER_LIST: str = "tidy-picker-folders"
+
+/// What a folder is chosen for.
+pub enum Purpose {
+    /// A folder for Tidy to look after.
+    Add
+    /// Where these files go, inside the root at `path`, called `name`.
+    Move { ids: Vec<i64>, path: str, name: str }
+    /// One whose copies duplicate review keeps first, inside the same root.
+    Prefer { path: str, name: str }
+}
+
+pub struct Place { label: str, path: str, icon: oriel.kit.Icon, admitted: bool }
+pub struct PlaceGroup { label: str, places: Vec<Place> }
+
+/// A folder in the list; `admitted` when Tidy may take it.
+pub struct ListedFolder { name: str, path: str, admitted: bool = true }
+
+/// What is in a folder.
+pub struct Listing { folders: Vec<ListedFolder>, admitted: bool = true }
+
+pub struct Picker {
+    purpose: Purpose
+    /// The rule Tidy's folders are held to, in words; none once it may take any.
+    rule: str = ""
+    text: str = ""
+    path: str = ""
+    listing: Option<Listing> = .None
+    /// Why the folder could not be listed.
+    error: str = ""
+    marked: Option<u64> = .None
+    /// The folder to mark in the listing on its way, and whether that writes its path in the field.
+    mark: str = ""
+    retype: bool = true
+    /// The folder the field names while it is not listed yet.
+    pending: str = ""
+    places: Vec<PlaceGroup> = []
+    stamp: u64 = 0
+}
+
+pub fn Picker.root(p: Picker) -> Option<str> { match p.purpose { .Move { path, .. } | .Prefer { path, .. } => .Some(path.clone()), .Add => .None } }
+
+/// The name that root goes by.
+pub fn Picker.root_name(p: Picker) -> str { match p.purpose { .Move { name, .. } | .Prefer { name, .. } => name.clone(), .Add => "" } }
+
+/// What follows the field's last `/`.
+pub fn Picker.query(p: Picker) -> str {
+    let i = p.text.len()
+    while i > 0 && p.text.byte(i - 1) != '/' { i -= 1 }
+    p.text[i..p.text.len()].clone()
+}
+
+/// The places in the listing of the folders that match, those that start with the query first.
+pub fn matching(folders: [ListedFolder], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wanted = oriel.domain.lowercase(query)
+    for i in 0..folders.len { if oriel.domain.lowercase(folders[i].name).starts_with(wanted) { out.push(i) } }
+    for i in 0..folders.len {
+        let name = oriel.domain.lowercase(folders[i].name)
+        if !name.starts_with(wanted) && name.contains(wanted) { out.push(i) }
+    }
+    out
+}
+
+pub fn Picker.matches(p: Picker) -> Vec<u64> { if p.listing is .Some(l) { matching(l.folders, p.query()) } else { [] } }
+
+/// The folder the list has marked: by hand, or the best match for what is typed.
+pub fn Picker.active(p: Picker) -> Option<u64> {
+    let n = p.matches().len()
+    if p.marked is .Some(at) && at < n { return .Some(at) }
+    if p.query() != "" && n > 0 { .Some(0) } else { .None }
+}
+
+pub fn Picker.target(p: Picker) -> Option<ListedFolder> {
+    let at = p.active()?
+    let .Some(l) = p.listing else { return .None }
+    let found = p.matches()
+    .Some(l.folders[found[at]].clone())
+}
+
+/// The folder the button would choose, and whether it may.
+pub fn Picker.chosen(p: Picker) -> Option<ListedFolder> {
+    if p.target() is .Some(f) { return .Some(f.clone()) }
+    if p.pending != "" || p.error != "" { return .None }
+    let .Some(l) = p.listing else { return .None }
+    .Some(ListedFolder { name: p.name_of(p.path), path: p.path.clone(), admitted: l.admitted })
+}
+
+priv fn Picker.name_of(p: Picker, path: str) -> str {
+    if p.root() == .Some(path.clone()) { return p.root_name() }
+    oriel.kit.file_name(path)
+}
+
+/// Whether the folder listed has no folder above it to go to.
+pub fn Picker.at_top(p: Picker) -> bool { p.path == "/" || p.path == "" || p.root() == .Some(p.path.clone()) }
+
+/// The field's text for a folder, under the root's name when files move inside one.
+priv fn Picker.shown(p: Picker, path: str) -> str {
+    let text = path.clone()
+    if p.root() is .Some(root) && oriel.kit.relative_inside(root, path) is .Some(rest) {
+        let name = p.root_name()
+        text = if rest == "" { name.clone() } else { "$name/$rest" }
+    }
+    if text.ends_with("/") { text } else { "$text/" }
+}
+
+/// The folder a typed path names.
+priv fn Picker.expanded(p: Picker, text: str) -> str {
+    if p.root() is .Some(root) {
+        let name = p.root_name()
+        if text == name { return root.clone() }
+        if text.starts_with("$name/") { return std.path.join(root, text[name.len() + 1..text.len()].clone()) }
+    }
+    text.clone()
+}
+
+/// Whether the field names a folder outside the root files move within.
+pub fn Picker.is_outside(p: Picker) -> bool {
+    let .Some(root) = p.root() else { return false }
+    p.pending != "" && oriel.kit.relative_inside(root, p.pending) is .None
+}
+
+// Opening and answering.
+
+pub fn State.open_add_picker(mut s: State, mut out: Out) {
+    if s.picker is .Some(_) || !s.is_ready() { return }
+    s.locations = false
+    s.picker = .Some(Picker { purpose: .Add, rule: if s.data.is_sandboxed() { oriel.tidy.sandbox_rule(s.data) } else { "" } })
+    s.ask(mut out, .Places { data: s.data.clone() })
+    out.shell.push(.Focus { name: PICKER_FIELD })
+}
+
+pub fn State.open_move_picker(mut s: State, move ids: Vec<i64>, mut out: Out) {
+    let root = s.root_path()
+    if root == "" || ids.is_empty() || s.picker is .Some(_) { return }
+    s.picker = .Some(Picker { purpose: .Move { ids, path: root.clone(), name: s.root_name() } })
+    s.list_in_picker(root, true, "", mut out)
+    out.shell.push(.Focus { name: PICKER_FIELD })
+}
+
+pub fn State.open_prefer_picker(mut s: State, mut out: Out) {
+    let root = s.root_path()
+    if root == "" || s.picker is .Some(_) { return }
+    s.picker = .Some(Picker { purpose: .Prefer { path: root.clone(), name: s.root_name() } })
+    s.list_in_picker(root, true, "", mut out)
+    out.shell.push(.Focus { name: PICKER_FIELD })
+}
+
+/// Lists `path`; `retype` writes it in the field, as going into a folder does and typing does not.
+priv fn State.list_in_picker(mut s: State, path: str, retype: bool, mark: str, mut out: Out) {
+    let .Some(p) = std.mem.take(mut s.picker) else { return }
+    p.stamp += 1
+    p.retype = retype
+    p.mark = mark.clone()
+    p.pending = path.clone()
+    let data: Option<oriel.paths.DataRoot> = if p.purpose is .Add { .Some(s.data.clone()) } else { .None }
+    s.ask(mut out, .ListFolder { stamp: p.stamp, path: path.clone(), data })
+    s.picker = .Some(move p)
+}
+
+pub fn State.take_places(mut s: State, move groups: Vec<PlaceGroup>, mut out: Out) {
+    let .Some(p) = std.mem.take(mut s.picker) else { return }
+    let first: Option<str> = .None
+    for g in groups { for place in g.places { if place.admitted && first is .None { first = .Some(place.path.clone()) } } }
+    p.places = move groups
+    s.picker = .Some(move p)
+    s.list_in_picker(first ?? "/", true, "", mut out)
+}
+
+pub fn State.take_listing(mut s: State, stamp: u64, path: str, move answer: Answer<Listing>) {
+    let .Some(p) = std.mem.take(mut s.picker) else { return }
+    if stamp != p.stamp { s.picker = .Some(move p); return }
+    p.path = path.clone()
+    p.pending = ""
+    p.marked = .None
+    if p.retype { p.text = p.shown(path) }
+    match move answer {
+        .Got { value } => {
+            for i in 0..value.folders.len() { if value.folders[i].path == p.mark { p.marked = .Some(i) } }
+            p.listing = .Some(move value)
+            p.error = ""
+        }
+        .Failed { why } => { p.listing = .None; p.error = why }
+    }
+    s.picker = .Some(move p)
+}
+
+pub fn State.on_picker(mut s: State, move m: oriel.msg.TidyPickerMsg, mut out: Out) {
+    let .Some(p) = s.picker.clone() else { return }
+    match move m {
+        .Close => { s.picker = .None }
+        .Text { text } => s.type_in_picker(text, mut out)
+        .Mark { at } => { p.marked = .Some(at); s.picker = .Some(p) }
+        .Enter { at } => {
+            let found = p.matches()
+            if p.listing is .Some(l) && at < found.len() { s.list_in_picker(l.folders[found[at]].path, true, "", mut out) }
+        }
+        .Place { at } => {
+            let i: u64 = 0
+            for g in p.places {
+                for place in g.places {
+                    if i == at && place.admitted { s.list_in_picker(place.path, true, "", mut out) }
+                    i += 1
+                }
+            }
+        }
+        .Up => if !p.at_top() {
+            let above = std.path.parent(p.path) catch { _ => return }
+            s.list_in_picker(above, true, p.path, mut out)
+        }
+        .Step { step } => {
+            let n = p.matches().len().to_i64()
+            if n == 0 { return }
+            let from = if p.active() is .Some(at) { at.to_i64() } else { -1i64 }
+            let next = std.num.clamp<i64>(from + step.to_i64(), 0, n - 1)
+            p.marked = .Some(next.to_u64())
+            s.picker = .Some(p)
+            out.shell.push(.Reveal { list: PICKER_LIST, y: next.to_f32() * 44.0, h: 52.0 })
+        }
+        .Return => if p.target() is .Some(f) { s.list_in_picker(f.path, true, "", mut out) } else { s.choose_folder(mut out) }
+        .Choose => s.choose_folder(mut out)
+    }
+}
+
+priv fn State.type_in_picker(mut s: State, move text: str, mut out: Out) {
+    let .Some(p) = std.mem.take(mut s.picker) else { return }
+    p.text = move text
+    p.marked = .None
+    let cut = p.text.len() - p.query().len()
+    let wanted = p.path.clone()
+    if cut > 0 {
+        let end = cut
+        while end > 1 && p.text.byte(end - 1) == '/' { end -= 1 }
+        wanted = p.expanded(p.text[0..end].clone())
+    }
+    let inside = if p.root() is .Some(root) { oriel.kit.relative_inside(root, wanted) is .Some(_) } else { true }
+    let moved = wanted != p.path
+    p.pending = if moved { wanted.clone() } else { "" }
+    s.picker = .Some(move p)
+    if moved && inside { s.list_in_picker(wanted, false, "", mut out) }
+}
+
+priv fn State.choose_folder(mut s: State, mut out: Out) {
+    let .Some(p) = s.picker.clone() else { return }
+    let .Some(f) = p.chosen() else { return }
+    if !f.admitted { return }
+    s.picker = .None
+    match p.purpose {
+        .Add => s.add_folder(f.path, mut out)
+        .Move { ids, .. } => s.act_on(.Move { file_ids: ids.clone(), target_dir: f.path.clone() }, mut out)
+        .Prefer { path, name } => match oriel.tidy.relative_within(f.path, path) {
+            .Some(dir) => s.prefer_folder(dir, mut out)
+            .None => out.shell.push(.Toast(oriel.kit.Toast.fault("That folder is outside $name", "Preferred folders have to be inside the folder being tidied.")))
+        }
+    }
+}

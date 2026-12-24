@@ -1,0 +1,88 @@
+/// The messages of Tidy's Duplicates, History, Holding and Settings, one enum each. Rows are their
+/// places in the lists `oriel.tidyui` keeps.
+namespace oriel.msg
+
+pub enum TidyDuplicatesMsg {
+    /// Similar versions, variants or identical copies, by place.
+    Tab { tab: u8 }
+    /// Brings a set of the queue on the stage.
+    Set { at: u64 }
+    /// A press on a version: keeps only that one.
+    Tile { at: u64 }
+    /// Adds a version to those kept, or takes it out.
+    Tick { at: u64 }
+    /// The pointer is over a version, and over its picture, or left it.
+    Over { at: u64, on: bool, picture: bool }
+    /// Keeps the copies of one folder, by its place in the folders list.
+    Folder { at: u64 }
+    /// Keeps what is chosen, and goes on to the next set.
+    Keep
+    KeepAll
+    Skip
+    /// Shows the versions out of sight, down or up.
+    Page { down: bool }
+    /// A version's menu, and what it asks for: `VERSION_ACTS` in `duplicates_keys.blood`.
+    Menu { at: u64, open: bool }
+    Act { at: u64, act: u8 }
+    /// The Matching popover and its choices.
+    Matching { open: bool }
+    Level { level: u8 }
+    Variants { on: bool }
+    CheckNow
+    Again
+    /// Closes the loupe, or the large picture of an identical copy.
+    Close
+    /// Another version in the loupe.
+    Flip { by: i8 }
+    /// Actual size at this share of the picture, or fitted again.
+    Zoom { x: f32, y: f32 }
+    /// Moves the picture at its actual size, in points.
+    Pan { dx: f32, dy: f32 }
+    /// Plays or stops a version's video.
+    Play { at: u64 }
+    Mute
+    Seek { ratio: f32, held: bool }
+}
+
+pub enum TidyHistoryMsg {
+    /// Opens an entry, or closes it.
+    Open { at: u64 }
+    /// Takes back every change of an entry, or one set of it.
+    Undo { at: u64 }
+    UndoSet { at: u64, set: u64 }
+    /// Lists more of an entry's steps.
+    MoreSteps { at: u64 }
+    Earlier
+}
+
+pub enum TidyHoldingMsg {
+    /// A press on a file, with the keys held.
+    Press { at: u64, command: bool, shift: bool, twice: bool }
+    Restore { at: u64 }
+    RestoreSelected
+    Reveal
+    ClearSelection
+    /// Asks for everything held to go to the Trash.
+    Empty
+    More
+    Look { open: bool }
+}
+
+pub enum TidySettingsMsg {
+    Similarity { level: u8 }
+    Variants { on: bool }
+    AddPreferred
+    /// Takes a folder off the preferred ones.
+    RemovePreferred { at: u64 }
+    /// The depth folders are compared at, from 1.
+    Level { level: u8 }
+    /// Opens a group of compared folders, or closes it.
+    Group { at: u64 }
+    /// Moves a folder of a group up or down.
+    Move { group: u64, at: u64, up: bool }
+    /// Goes back to the order learned.
+    Learned { group: u64 }
+    Quality { quality: u8 }
+    Encoders
+    AutoAnalyze { on: bool }
+}

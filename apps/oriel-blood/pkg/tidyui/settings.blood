@@ -1,0 +1,167 @@
+/// Tidy's section of Settings: how duplicates are chosen (preferred folders, folder priority,
+/// similar versions, Spot variants) and converted (video quality, the tools found), and background
+/// analysis. The settings themselves are `State.settings`, and `State.update_settings` stores them.
+/// `settings_draw.blood` draws the section.
+namespace oriel.tidyui
+
+/// What the section keeps between draws. It is `State.settings_page`.
+pub struct SettingsPage {
+    /// Folder priority's groups, and what they were read for: `order_key`.
+    groups: Option<Vec<oriel.tidy.FolderGroup>> = .None
+    read_for: str = ""
+    /// The levels below the root that folders are compared at, from 1.
+    level: u64 = 2
+    /// The group open at a level with several, by its key.
+    open: str = ""
+    /// Whether the encoders are listed; until the owner says, only when one is missing.
+    encoders: Option<bool> = .None
+    /// Whether libvips loads, which reads pictures; the engine's capabilities are for writing them.
+    vips: Option<bool> = .None
+}
+
+pub enum SettingsWork { Order { key: str, root: i64 }, Vips }
+pub enum SettingsEvent { Order { key: str, groups: Vec<oriel.tidy.FolderGroup> }, Vips { found: bool } }
+
+pub fn settings_msg(move m: oriel.msg.TidySettingsMsg) -> oriel.msg.Msg { .Tidy(.Settings(move m)) }
+
+/// What the draw asks Folder priority's groups by, as it asks for pictures: Settings may open from
+/// any mode, and Tidy hears nothing of it.
+pub fn State.order_key(s: State) -> str { "order:${s.root ?? 0}:${s.version}" }
+
+/// A draw wanted what `key` names. False when it is not the section's.
+pub fn State.settings_wanted(mut s: State, key: str, mut out: Out) -> bool {
+    if !key.starts_with("order:") { return false }
+    if key == s.order_key() && s.root is .Some(root) {
+        s.ask(mut out, .Settings(.Order { key: key.clone(), root }))
+        if s.settings_page.vips is .None { s.ask(mut out, .Settings(.Vips)) }
+        s.want_capabilities(mut out)
+    }
+    true
+}
+
+/// A group's key, which stays as its order changes: its depth and its first folder by name.
+pub fn group_key(g: oriel.tidy.FolderGroup) -> str {
+    let first: Option<str> = .None
+    for f in g.folders { if first is .None || f.dir < (first ?? "") { first = .Some(f.dir.clone()) } }
+    "${g.depth}:${first ?? ""}"
+}
+
+/// The owner's orders with `group`'s replaced by `folders`, or dropped for `None`: an order of the
+/// same root and depth that names any of the group's folders is the group's.
+pub fn with_group_order(orders: [oriel.tidy.FolderOrder], root: i64, group: oriel.tidy.FolderGroup, folders: Option<Vec<str>>) -> Vec<oriel.tidy.FolderOrder> {
+    let out: Vec<oriel.tidy.FolderOrder> = []
+    for o in orders {
+        let mine = false
+        if o.root_id == root && o.depth == group.depth { for dir in o.folders { for f in group.folders { if f.dir == dir { mine = true } } } }
+        if !mine { out.push(o.clone()) }
+    }
+    if folders is .Some(list) { out.push(oriel.tidy.FolderOrder { root_id: root, depth: group.depth, folders: list.clone() }) }
+    out
+}
+
+/// The preferred folders of the root on screen, by their places among all of them.
+fn preferred_here(settings: oriel.tidy.Settings, root: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..settings.preferred_folders.len() { if settings.preferred_folders[i].root_id == root { out.push(i) } }
+    out
+}
+
+pub fn level_at(n: u8) -> oriel.tidy.SimilarityLevel { match n { 0 => .Strict, 2 => .Loose, _ => .Balanced } }
+pub fn level_index(l: oriel.tidy.SimilarityLevel) -> u64 { match l { .Strict => 0, .Balanced => 1, .Loose => 2 } }
+pub fn level_label(l: oriel.tidy.SimilarityLevel) -> str { match l { .Strict => "Strict", .Balanced => "Balanced", .Loose => "Loose" } }
+
+pub fn State.set_similarity(mut s: State, level: u8, mut out: Out) {
+    let .Some(now) = s.settings.clone() else { return }
+    if now.similarity == level_at(level) { return }
+    now.similarity = level_at(level)
+    s.update_settings(move now, mut out)
+}
+
+pub fn State.set_variants(mut s: State, on: bool, mut out: Out) {
+    let .Some(now) = s.settings.clone() else { return }
+    now.spot_variants = on
+    s.update_settings(move now, mut out)
+}
+
+pub fn State.on_settings(mut s: State, m: oriel.msg.TidySettingsMsg, mut out: Out) {
+    let .Some(now) = s.settings.clone() else { return }
+    match m {
+        .Similarity { level } => s.set_similarity(level, mut out)
+        .Variants { on } => s.set_variants(on, mut out)
+        .AddPreferred => s.open_prefer_picker(mut out)
+        .RemovePreferred { at } => if at < now.preferred_folders.len() {
+            let _ = now.preferred_folders.remove(at) catch { _ => return }
+            s.update_settings(move now, mut out)
+        }
+        .Level { level } => { s.settings_page.level = level.to_u64(); s.settings_page.open = "" }
+        .Group { at } => if s.settings_page.groups is .Some(groups) && at < groups.len() {
+            let key = group_key(groups[at])
+            s.settings_page.open = if s.settings_page.open == key { "" } else { key }
+        }
+        .Move { group, at, up } => s.move_folder(group, at, up, mut out)
+        .Learned { group } => if s.root is .Some(root) && s.settings_page.groups is .Some(groups) && group < groups.len() {
+            now.folder_orders = with_group_order(now.folder_orders, root, groups[group], .None)
+            s.update_settings(move now, mut out)
+        }
+        .Quality { quality } => {
+            now.reencode_quality = match quality { 0 => .Medium, 2 => .VeryHigh, _ => .High }
+            s.update_settings(move now, mut out)
+        }
+        .Encoders => { s.settings_page.encoders = .Some(!s.encoders_open()) }
+        .AutoAnalyze { on } => { now.auto_analyze = on; s.update_settings(move now, mut out) }
+    }
+}
+
+/// Moves a folder one place, in the list at once and then in the stored order.
+priv fn State.move_folder(mut s: State, group: u64, at: u64, up: bool, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let .Some(now) = s.settings.clone() else { return }
+    let .Some(groups) = s.settings_page.groups.clone() else { return }
+    if group >= groups.len() { return }
+    let n = groups[group].folders.len()
+    if at >= n || (up && at == 0) || (!up && at + 1 >= n) { return }
+    let to = if up { at - 1 } else { at + 1 }
+    let moved = groups[group].folders[at].clone()
+    groups[group].folders[at] = groups[group].folders[to].clone()
+    groups[group].folders[to] = moved
+    groups[group].ordered = true
+    let names: Vec<str> = []
+    for f in groups[group].folders { names.push(f.dir.clone()) }
+    now.folder_orders = with_group_order(now.folder_orders, root, groups[group], .Some(names))
+    s.settings_page.groups = .Some(move groups)
+    s.update_settings(move now, mut out)
+}
+
+/// The tools Tidy converts with, and whether each was found; none while they are looked for.
+pub fn State.encoder_rows(s: State) -> Vec<(str, bool)> {
+    let .Some(c) = s.capabilities else { return [] }
+    let .Some(vips) = s.settings_page.vips else { return [] }
+    [
+        ("H.264 video", c.video.avc), ("HEVC video", c.video.hevc), ("AV1 video", c.video.av1 || c.svt_av1), ("AAC audio", c.aac)
+        ("AVIF pictures", c.avif), ("ffmpeg", c.ffmpeg), ("ffprobe", c.ffprobe), ("libvips", vips)
+    ]
+}
+
+/// They open by themselves only when one is missing, since a full set is nothing to act on.
+fn State.encoders_open(s: State) -> bool {
+    if s.settings_page.encoders is .Some(open) { return open }
+    for each in s.encoder_rows() { if !each.1 { return true } }
+    false
+}
+
+pub fn State.take_settings(mut s: State, move e: SettingsEvent, mut _out: Out) {
+    match move e {
+        .Order { key, groups } => if key == s.order_key() { s.settings_page.groups = .Some(move groups); s.settings_page.read_for = key }
+        .Vips { found } => { s.settings_page.vips = .Some(found) }
+    }
+}
+
+priv fn run_settings(e: oriel.tidy.TidyEngine, move w: SettingsWork, post: oriel.kit.Post<Event>) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, oriel.kit.Waker, oriel.media.Native
+} {
+    let event: SettingsEvent = match move w {
+        .Order { key, root } => .Order { key, groups: try { e.folder_priority(root)? } catch { _ => [] } }
+        .Vips => .Vips { found: try { oriel.media.open_libvips()? } is .Ok(_) }
+    }
+    let _ = post.send(.Settings(move event))
+}

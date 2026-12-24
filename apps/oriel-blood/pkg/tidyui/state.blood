@@ -1,12 +1,124 @@
-/// Tidy, as a placeholder that follows the contract in `AGENTS.md`. `pkg/view` shows every part of
-/// it at work; the Tidy agent replaces the insides and keeps the `pub` names, which `app` calls.
+/// What every Tidy page shares: the folders, settings and page on screen, Overview's numbers, and a
+/// version that moves whenever the catalog changes, so the pages read again.
+///
+/// The pages never touch files or the catalog. They ask for a `Job` (`jobs.blood`), whose answer
+/// comes back as an `Event`; scans, analyses and changes go through the queue in `queue.blood`, and
+/// how a change is reported and taken back is in `actions.blood`.
 namespace oriel.tidyui
 
-pub struct State { known: Vec<oriel.kit.KnownFolder> = [] }
+pub const PAGE_KEY: str = "oriel.tidy.view"
+/// The folder shown last, by its id.
+pub const ROOT_KEY: str = "oriel.tidy.root"
+/// Convert's groups the owner has on, as a JSON array, under Electron Oriel's key.
+const CONVERT_GROUPS_KEY: str = "glazier.convert-groups"
+/// The rest of Tidy up's switches, as a JSON array of the ones off, and whether videos go to AV1.
+const OFF_KEY: str = "oriel.tidy.off"
+const AV1_KEY: str = "oriel.tidy.av1"
 
-pub enum Job { None }
+/// Whether the engine is open.
+pub enum Phase { Starting, Ready, Failed { why: str } }
 
-pub enum Event { None }
+/// What one read answered last. The last answer stays while a newer one is on its way, and only the
+/// newest question's answer is taken.
+pub struct Loaded<T> { data: Option<T> = .None, error: str = "", asked: u64 = 0 }
+
+pub enum Answer<T> { Got { value: T }, Failed { why: str } }
+
+pub fn nothing_read<T>() -> Loaded<T> { Loaded {} }
+
+/// The number to ask the next question with.
+pub fn Loaded.ask<T>(mut l: Loaded<T>) -> u64 { l.asked += 1; l.asked }
+
+/// Takes an answer in, unless a newer question was asked since. False when it was stale.
+pub fn Loaded.land<T>(mut l: Loaded<T>, stamp: u64, move answer: Answer<T>) -> bool {
+    if stamp != l.asked { return false }
+    match move answer {
+        .Got { value } => { l.data = .Some(move value); l.error = "" }
+        .Failed { why } => { l.error = why }
+    }
+    true
+}
+
+/// Forgets what was read; an answer still on its way is not taken.
+pub fn Loaded.clear<T>(mut l: Loaded<T>) { l.data = .None; l.error = ""; l.asked += 1 }
+
+/// Overview's numbers, and what the draw could not work out itself without a clock.
+pub struct Overview {
+    tidy: oriel.tidy.Tidy
+    /// "just now", "3 hours ago"; empty before the first scan.
+    scanned: str = ""
+    held_files: i64 = 0
+    held_bytes: i64 = 0
+    /// A few of the files similar sets would keep, for the card that points at them.
+    keepers: Vec<oriel.tidy.FileRow> = []
+}
+
+/// What is asked over the page before something is done.
+pub enum Question {
+    Forget { root: i64, name: str }
+    /// Whether to take on a folder. `why` says why it is asked.
+    Take { path: str, why: str }
+}
+
+/// What the launch asked of Tidy, done once the engine is open.
+pub struct Checks { root: str = "", page: Option<Page> = .None, similar: Option<bool> = .None }
+
+/// Where the last draw put things, which moving the cursor by key needs and no message brings.
+/// A draw only ever writes what it is drawing, so running it twice changes nothing.
+@derive(Copy)
+pub struct Layout { across: u64 = 1, line: f32 = 56.0, top: f32 = 0.0, inspector: bool = false, grid: GridSeen = GridSeen {} }
+
+pub struct State {
+    data: oriel.paths.DataRoot
+    engine: Option<oriel.tidy.TidyEngine> = .None
+    phase: Phase = .Starting
+    roots: Vec<oriel.tidy.Root> = []
+    root: Option<i64> = .None
+    settings: Option<oriel.tidy.Settings> = .None
+    capabilities: Option<oriel.tidy.EncoderCapabilities> = .None
+    capabilities_asked: bool = false
+    ffmpeg: str = ""
+    page: Page = .Overview
+    /// Moves whenever the catalog may have changed.
+    version: u64 = 0
+    switches: Switches = Switches {}
+    overview: Loaded<Overview> = nothing_read<Overview>()
+    /// Overview's numbers are being read, are older than the catalog, and are due after this many
+    /// more wakes.
+    overview_reading: bool = false
+    overview_behind: bool = false
+    overview_due: u64 = 0
+    /// Categories whose estimate was asked for, and those whose estimate failed since the catalog
+    /// last changed.
+    estimating: Vec<oriel.tidy.OptimizeCategory> = []
+    failed: Vec<oriel.tidy.OptimizeCategory> = []
+    queue: Queue = Queue {}
+    undo: Undo = Undo {}
+    tidied: Option<Tidied> = .None
+    /// The most duplicate sets seen while an analysis runs; see `duplicate_sets_shown`.
+    held_sets: i64 = -1
+    locations: bool = false
+    question: Option<Question> = .None
+    known: Vec<oriel.kit.KnownFolder> = []
+    checks: Option<Checks> = .None
+    /// Folders handed over before the engine was open.
+    waiting: Vec<oriel.kit.HandOff> = []
+    /// The row of the Tidy page the keyboard is on, the rows whose details are open, and whether
+    /// the list of files left alone is.
+    plan_cursor: Option<PlanRow> = .None
+    expanded: Vec<PlanRow> = []
+    /// Rows Tidy up took on this visit stay listed, as done once their work is.
+    started: Vec<PlanRow> = []
+    skipped_open: bool = false
+    library: Library
+    picker: Option<Picker> = .None
+    /// A `std.hot` box with a `Layout`.
+    layout: u64
+    duplicates: DuplicatesPage = DuplicatesPage {}
+    history: HistoryPage = HistoryPage {}
+    holding: HoldingPage = HoldingPage {}
+    settings_page: SettingsPage = SettingsPage {}
+}
 
 /// What a call asks for beside its change of state.
 @derive(std.Default)
@@ -15,48 +127,274 @@ pub struct Out {
     shell: Vec<oriel.kit.Request> = []
 }
 
-pub fn State.new(_boot: oriel.kit.Boot, mut _out: Out) -> State { State {} }
+pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
+    let page = Page.from_key(boot.prefs.get(PAGE_KEY) ?? "") ?? .Overview
+    let s = State {
+        data: boot.data.clone(), page, switches: read_switches(boot.prefs), library: Library.new(boot.prefs)
+        layout: std.hot.box_new<Layout>(Layout {}), checks: Checks.of(boot)
+    }
+    s.root = try { Option.Some(std.text.parse_i64(boot.prefs.get(ROOT_KEY) ?? "")?) } catch { _ => Option.None }
+    out.jobs.push(Job { engine: .None, work: .Open { data: boot.data.clone() } })
+    s
+}
 
-pub fn commands() -> Vec<oriel.kit.Command> { [] }
-pub fn enabled(_s: State, _name: str) -> bool { true }
-pub fn folders(_s: State) -> Vec<str> { [] }
-pub fn foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
-pub fn work(_s: State) -> oriel.kit.Work { oriel.kit.Work {} }
+priv fn Checks.of(boot: oriel.kit.Boot) -> Option<Checks> {
+    let root = boot.variable("ORIEL_TIDY_ROOT") ?? ""
+    let asked = boot.variable("ORIEL_TIDY_PAGE") ?? ""
+    if root == "" && asked == "" { return .None }
+    let parts = asked.split(":")
+    let similar: Option<bool> = match asked { "duplicates:identical" => .Some(false), "duplicates:variants" => .Some(true), _ => .None }
+    .Some(Checks { root, page: Page.from_key(parts[0]), similar })
+}
 
-/// Until Tidy is here it hands the folder to View.
-pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
-    match m {
-        .Offered { at } => if at < s.known.len() { out.shell.push(.HandOff { to: .View, what: .Folder { path: s.known[at].path.clone() } }) }
+/// The strings of a stored JSON array; none when it is not one.
+priv fn stored_list(text: str) -> Option<Vec<str>> {
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
+    if !value.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(each) && each.as_str() is .Some(word) { out.push(word) } }
+    .Some(out)
+}
+
+priv fn read_switches(prefs: oriel.kit.Prefs) -> Switches {
+    let s = Switches { av1: prefs.get(AV1_KEY) == .Some("true") }
+    if stored_list(prefs.get(CONVERT_GROUPS_KEY) ?? "") is .Some(on) {
+        for r in PlanRow.all() { if r.shrinks() { s.set(r, on.contains(r.key())) } }
+    }
+    if stored_list(prefs.get(OFF_KEY) ?? "") is .Some(off) {
+        for r in PlanRow.all() { if !r.shrinks() { s.set(r, !off.contains(r.key())) } }
+    }
+    s
+}
+
+priv fn store_switches(s: Switches, mut out: Out) {
+    let groups: Vec<str> = []
+    let off: Vec<str> = []
+    // As the Rust app orders them.
+    for r in [PlanRow.Pictures, PlanRow.Animations, PlanRow.Videos] { if s.is_on(r) { groups.push(std.json.encode(r.key())) } }
+    for r in [PlanRow.CleanUp, PlanRow.SilentTracks] { if !s.is_on(r) { off.push(std.json.encode(r.key())) } }
+    let on_list = std.text.join(groups, ",")
+    let off_list = std.text.join(off, ",")
+    out.shell.push(.Prefer { key: CONVERT_GROUPS_KEY, value: "[$on_list]" })
+    out.shell.push(.Prefer { key: OFF_KEY, value: "[$off_list]" })
+    out.shell.push(.Prefer { key: AV1_KEY, value: if s.av1 { "true" } else { "false" } })
+}
+
+pub fn State.set_switch(mut s: State, r: PlanRow, on: bool, mut out: Out) { s.switches.set(r, on); store_switches(s.switches, mut out) }
+pub fn State.set_av1(mut s: State, on: bool, mut out: Out) { s.switches.av1 = on; store_switches(s.switches, mut out) }
+
+pub fn State.is_ready(s: State) -> bool { s.phase is .Ready }
+
+/// Asks the engine something, once it is open.
+pub fn State.ask(s: State, mut out: Out, move work: Work) {
+    if s.engine is .Some(e) { out.jobs.push(Job { engine: .Some(e), work }) }
+}
+
+/// The folder on screen.
+pub fn State.root_at(s: State) -> Option<u64> {
+    let .Some(id) = s.root else { return .None }
+    for i in 0..s.roots.len() { if s.roots[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.root_path(s: State) -> str { if s.root_at() is .Some(i) { s.roots[i].path.clone() } else { "" } }
+pub fn State.root_name(s: State) -> str { if s.root_at() is .Some(i) { s.roots[i].name.clone() } else { "" } }
+
+/// What the plan's rows are worked out from, once Overview is read.
+pub fn State.plan(s: State) -> Option<PlanInput> {
+    let .Some(o) = s.overview.data else { return .None }
+    .Some(PlanInput { tidy: o.tidy.clone(), switches: s.switches, failed: s.failed.clone() })
+}
+
+pub fn State.go(mut s: State, page: Page, mut out: Out) {
+    if s.page == page { return }
+    if s.page is .Duplicates { s.stop_clips(mut out) }
+    s.page = page
+    out.shell.push(.Prefer { key: PAGE_KEY, value: page.key() })
+    s.page_shown(mut out)
+}
+
+/// The page came on screen: it reads what it needs, if the catalog has moved since it last did.
+pub fn State.page_shown(mut s: State, mut out: Out) {
+    if !s.is_ready() { return }
+    match s.page {
+        .Overview => if s.overview_behind { s.ask_overview(mut out) }
+        .Library => library_shown(mut s, mut out)
+        .Duplicates => duplicates_shown(mut s, mut out)
+        .History => history_shown(mut s, mut out)
+        .Holding => holding_shown(mut s, mut out)
     }
 }
 
-pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut _out: Out) {
-    if n is .Folders { folders } { s.known = folders.clone() }
+/// The catalog may have changed: every page reads again.
+pub fn State.changed(mut s: State, mut out: Out) {
+    s.version += 1
+    s.failed.clear()
+    s.read_overview(mut out)
+    s.page_shown(mut out)
 }
 
-pub fn on_event(mut _s: State, move _e: Event, mut _out: Out, mut _tex: oriel.kit.Textures, mut _sh: ui.Window) needs { ui.WindowHost } {}
-
-pub fn spec(_j: Job) -> oriel.kit.JobSpec { oriel.kit.JobSpec { lane: .Tidy } }
-
-pub fn run(
-    move _j: Job, _post: oriel.kit.Post<Event>, _cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken
-) needs { oriel.runtime.Sys, oriel.kit.Waker } {}
-
-pub fn draw_sidebar(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.nav_item(mut v, cx, "overview", oriel.kit.NavItem { label: "Overview", icon: .WandSparkles, current: true }, .Shell(.None))
+/// Reads Overview's numbers and holding's size again. On a large catalog that takes the engine over
+/// a second, in which nothing else gets an answer and no change goes on. So only Overview itself
+/// reads them at once; under another page they wait until the owner's changes have settled.
+pub fn State.read_overview(mut s: State, mut out: Out) {
+    s.overview_behind = true
+    if s.page is .Overview { s.ask_overview(mut out); return }
+    s.overview_due += 1
+    out.shell.push(.Wake { ask: ASK_OVERVIEW, ms: 1000 })
 }
 
-pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut _v => }
-    oriel.kit.notice(mut v, cx, "empty", .WandSparkles, "Tidy is not here yet", "This page is a placeholder.") { mut v =>
-        oriel.kit.offered_folders(mut v, cx, "offered", s.known) { i => .Tidy(.Offered { at: i }) }
+pub fn State.overview_waited(mut s: State, mut out: Out) {
+    s.overview_due = s.overview_due.saturating_sub(1)
+    s.catch_up_overview(mut out)
+}
+
+/// Asks once more if the catalog has moved since, unless this is not the time. A running change ends
+/// with a read of its own.
+priv fn State.catch_up_overview(mut s: State, mut out: Out) {
+    if !s.overview_behind { return }
+    if !(s.page is .Overview) {
+        if s.overview_due > 0 { return }
+        if s.queue.running() is .Some(i) && s.queue.items[i].kind is .Change { return }
+    }
+    s.ask_overview(mut out)
+}
+
+/// One read at a time: what moves meanwhile is read once this one lands, however often it moved.
+priv fn State.ask_overview(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    if s.overview_reading || !s.is_ready() { return }
+    s.overview_reading = true
+    s.overview_behind = false
+    let stamp = s.overview.ask()
+    s.ask(mut out, .Overview { stamp, root })
+}
+
+pub fn State.overview_read(mut s: State, stamp: u64, move answer: Answer<Overview>, mut out: Out) {
+    s.overview_reading = false
+    if s.overview.land(stamp, move answer) { s.want_estimates(mut out) }
+    s.catch_up_overview(mut out)
+}
+
+/// Asks for an estimate of each category Overview counts that has none yet. Each converts a small
+/// sample once and the engine keeps it, so Overview read again carries it.
+pub fn State.want_estimates(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let wanted: Vec<oriel.tidy.OptimizeCategory> = []
+    if s.overview.data is .Some(o) {
+        for entry in o.tidy.convert.categories {
+            if entry.files > 0 && entry.estimate is .None && !s.estimating.contains(entry.category) && !s.failed.contains(entry.category) { wanted.push(entry.category) }
+        }
+    }
+    for category in wanted {
+        s.estimating.push(category)
+        s.ask(mut out, .Estimate { root, category })
     }
 }
 
-pub fn draw_overlay(_s: State, _cx: oriel.kit.Look, mut _v: ui.View<oriel.msg.Msg>) {}
+/// Shows a folder, remembered for the next launch.
+pub fn State.select_root(mut s: State, id: i64, mut out: Out) {
+    if s.root == .Some(id) { return }
+    s.show_root(.Some(id), mut out)
+    s.changed(mut out)
+}
 
-pub fn draw_settings(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.settings_group(mut v, cx, "none", "Tidy") { mut v =>
-        oriel.kit.settings_row(mut v, cx, "none", "Nothing to set yet", "Tidy's settings go here.", true) { mut _v => }
+priv fn State.show_root(mut s: State, id: Option<i64>, mut out: Out) {
+    s.root = id
+    if id is .Some(n) { out.shell.push(.Prefer { key: ROOT_KEY, value: "$n" }) }
+    // What was read for the last one goes.
+    s.overview.clear()
+    s.estimating.clear()
+    s.failed.clear()
+    s.held_sets = -1
+    s.expanded.clear()
+    s.started.clear()
+    s.tidied = .None
+    s.skipped_open = false
+    library_root_changed(mut s)
+    duplicates_root_changed(mut s, mut out)
+    history_root_changed(mut s)
+    holding_root_changed(mut s)
+}
+
+/// Takes a new list of folders, keeping the one on screen while it is still there.
+pub fn State.set_roots(mut s: State, move roots: Vec<oriel.tidy.Root>, prefer: Option<i64>, mut out: Out) {
+    s.roots = move roots
+    let next: Option<i64> = .None
+    for wanted in [prefer, s.root] {
+        if next is .None && wanted is .Some(id) { for r in s.roots { if r.id == id { next = .Some(id) } } }
     }
+    if next is .None && !s.roots.is_empty() { next = .Some(s.roots[0].id) }
+    if next != s.root || s.version == 0 { s.show_root(next, mut out) }
+    s.changed(mut out)
+}
+
+/// The count of duplicate sets for the sidebar. An analysis takes similar sets apart and finds them
+/// again as it goes, so what the catalog holds can swing from 14 to 4 and back while the sets are
+/// no different. Until it ends the count only rises, and a change the owner made starts it afresh.
+pub fn State.duplicate_sets_shown(s: State) -> i64 {
+    let .Some(o) = s.overview.data else { return 0 }
+    let sets = o.tidy.duplicates.exact.sets + o.tidy.duplicates.similar.sets
+    if s.queue.analysing() is .None { sets } else { std.num.max<i64>(sets, s.held_sets) }
+}
+
+priv fn holder(roots: [oriel.tidy.Root], folder: str) -> Option<u64> {
+    for i in 0..roots.len { if oriel.tidy.relative_within(folder, roots[i].path) is .Some(_) { return .Some(i) } }
+    .None
+}
+
+/// Shows what another mode handed over: in the Library, in the folder of Tidy's that holds it. A
+/// folder none holds is added, once the owner agrees for a file's folder. The worker refuses one
+/// outside the sandbox with the reason.
+pub fn State.take_over(mut s: State, move what: oriel.kit.HandOff, mut out: Out) {
+    if !s.is_ready() { s.waiting.push(move what); return }
+    let folder = what.folder()
+    if holder(s.roots, folder) is .Some(i) {
+        let id = s.roots[i].id
+        let dir = oriel.tidy.relative_within(folder, s.roots[i].path) ?? ""
+        s.select_root(id, mut out)
+        let search = match what { .File { path } => oriel.kit.file_name(path), .Folder { .. } => "" }
+        open_library(mut s, Filters { dir: if dir == "" { .None } else { .Some(dir) } }, search, mut out)
+        return
+    }
+    if what is .Folder { path } { s.add_folder(path, mut out); return }
+    // The outermost folder another mode uses that holds it, so Tidy does not add a small folder a
+    // later, larger one would overlap.
+    let best = folder.clone()
+    for k in s.known {
+        if oriel.tidy.relative_within(folder, k.path) is .None || k.path.len() >= best.len() { continue }
+        if !s.overlaps(k.path) { best = k.path.clone() }
+    }
+    s.question = .Some(.Take { path: best, why: "No folder Tidy tidies holds this file. " })
+}
+
+priv fn State.overlaps(s: State, folder: str) -> bool {
+    for r in s.roots { if oriel.tidy.roots_overlap(folder, r.path) { return true } }
+    false
+}
+
+/// Adds a folder, shows it on the Tidy page and scans it.
+pub fn State.add_folder(mut s: State, path: str, mut out: Out) { s.ask(mut out, .AddRoot { folder: path.clone(), at_launch: false }) }
+
+/// A folder another mode uses, picked from the menu or the welcome.
+pub fn State.offered(mut s: State, at: u64, mut out: Out) {
+    let folders = s.offered_folders()
+    if at >= folders.len() { return }
+    s.locations = false
+    s.add_folder(folders[at].path, mut out)
+}
+
+/// The other modes' folders that Tidy could take on.
+pub fn State.offered_folders(s: State) -> Vec<oriel.kit.KnownFolder> {
+    let out: Vec<oriel.kit.KnownFolder> = []
+    for k in s.known { if !k.is_used_by(.Tidy) && !s.overlaps(k.path) { out.push(k.clone()) } }
+    out
+}
+
+/// Does what the launch asked, once the folders are known.
+pub fn State.apply_checks(mut s: State, mut out: Out) {
+    let .Some(c) = std.mem.take(mut s.checks) else { return }
+    if c.page is .Some(p) { s.go(p, mut out) }
+    if c.similar is .Some(similar) { open_duplicates(mut s, similar, mut out) }
+    if c.root != "" { s.ask(mut out, .AddRoot { folder: c.root.clone(), at_launch: true }) }
 }

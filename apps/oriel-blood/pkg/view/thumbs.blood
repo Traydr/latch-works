@@ -1,0 +1,137 @@
+/// The pictures of View: thumbnails, kept as WebP files in the data root's view folder, and the
+/// full-size pictures of the viewer and the comic reader. A worker makes each.
+///
+/// A picture's name in the textures is its kind, its size in pixels and its item's id, which ends
+/// in the file's size and time, so a changed file gets a new picture:
+/// `vt|440|/a/b.jpg:123:1700000000000`.
+namespace oriel.view
+
+/// The longest side a picture in the viewer is decoded to.
+priv const MAX_SIDE: u32 = 4096
+
+/// The disk cache is pruned to this many files once it holds a hundred more.
+pub const MAX_CACHED: u64 = 5000
+
+/// What the workers need beside a job: found once at start.
+pub struct Kit {
+    pub vips: Option<oriel.media.Vips> = .None
+    pub mpv: Option<oriel.media.Libmpv> = .None
+    pub ffmpeg: str = ""
+    pub ffprobe: str = ""
+    /// Where ffmpeg is from, for the settings: `managed`, `PATH`; or why there is none.
+    pub source: str = ""
+    pub problems: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureKind {
+    /// A tile's, from the cache.
+    Thumbnail
+    /// The viewer's, by its longest side.
+    Full
+    /// A comic's page, by its width.
+    Page
+}
+
+pub fn picture_key(kind: PictureKind, pixels: u32, id: str) -> str {
+    let mark = match kind { .Thumbnail => "vt", .Full => "vf", .Page => "vp" }
+    "$mark|$pixels|$id"
+}
+
+/// The kind, size and item id of a picture's name.
+pub fn parse_picture_key(key: str) -> Option<(PictureKind, u32, str)> {
+    if key.len() < 5 { return .None }
+    let kind = match key[0..3] { "vt|" => PictureKind.Thumbnail, "vf|" => PictureKind.Full, "vp|" => PictureKind.Page, _ => return .None }
+    let end: u64 = 3
+    while end < key.len() && key.byte(end) != '|' { end += 1 }
+    if end >= key.len() { return .None }
+    let pixels = std.text.parse_u64(key[3..end]) catch { _ => return .None }
+    .Some((kind, pixels.to_u32(), key[end + 1..key.len()].clone()))
+}
+
+/// The size thumbnails are made at for a setting: twice it, for a 2× display.
+pub fn request_size(setting: u32) -> u32 { std.num.clamp<u32>(setting * 2, 64, 1024) }
+
+/// A thumbnail's file name, as the Rust app names it.
+pub fn cache_name(id: str, pixels: u32) -> str {
+    let sum = std.crypto.sha1(std.bytes.of_str("thumb-v3|$id|$pixels"))
+    let out = str.with_capacity(45)
+    for each in sum {
+        for digit in [each >> 4, each & 15] { out.push_byte(std.enc.hex_digit_lower(digit.to_u64())) }
+    }
+    out.push(".webp")
+    out
+}
+
+/// Makes the picture `key` names and hands it to the window; a new thumbnail is stored after it
+/// is on its way.
+priv fn make_picture(
+    key: str, video: bool, folder: str, kit: Kit, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
+) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker, std.sys.Fs, std.sys.Process } {
+    let .Some((kind, pixels, id)) = parse_picture_key(key) else { let _ = post.send(.NotMade { key: key.clone(), why: "bad name" }); return }
+    let path = path_of_id(id)
+    let file = if kind is .Thumbnail { std.path.join(folder, cache_name(id, pixels)) } else { "" }
+    if file != "" && (std.sys.Fs.exists(file) ?? false) {
+        let read: Option<oriel.media.Still> = try { Option.Some(oriel.media.decode(file, pixels)?) } catch { _ => Option.None }
+        if read is .Some(still) { hand_over(key, move still, true, post); return }
+    }
+    let made = try { decode_for(kind, path, pixels, video, kit, cancel)? }
+    match move made {
+        .Err(e) => { let _ = post.send(.NotMade { key: key.clone(), why: e.message.clone() }) }
+        .Ok(still) => {
+            // Shown first: encoding takes longer than decoding did.
+            let kept: Option<oriel.media.Still> = if file == "" || kit.vips is .None { .None } else { .Some(still.clone()) }
+            hand_over(key, move still, false, post)
+            if kept is .Some(still) { if encode(still, path, video, kit) is .Some(bytes) { store(file, bytes) } }
+        }
+    }
+}
+
+priv fn hand_over(key: str, move still: oriel.media.Still, cached: bool, post: oriel.kit.Post<Event>) needs { oriel.kit.Waker } {
+    let _ = post.send(.Made { key: key.clone(), cached, w: still.width, h: still.height, rgba: std.mem.take(mut still.rgba) })
+}
+
+priv fn decode_for(
+    kind: PictureKind, path: str, pixels: u32, video: bool, kit: Kit, cancel: oriel.runtime.CancelToken
+) -> oriel.media.Still needs { oriel.media.Native, oriel.runtime.Sys, std.sys.Process } fails { oriel.media.Error } {
+    if video {
+        if kit.ffmpeg == "" { fail oriel.media.Error { message: "ffmpeg is missing" } }
+        let png = oriel.tools.poster_frame(kit.ffmpeg, path, .Some(cancel)) catch { e => fail oriel.media.Error { message: "$e" } }
+        return oriel.media.decode_bytes(png.view_of(), pixels)?
+    }
+    if !(kind is .Page) { return oriel.media.decode(path, std.num.min<u32>(pixels, MAX_SIDE))? }
+    // A page is as wide as the reader's column, however long it is.
+    let info = oriel.media.probe(path)?
+    let side = if info.width >= info.height || info.width == 0 { pixels.to_u64() } else { pixels.to_u64() * info.height.to_u64() / info.width.to_u64() }
+    oriel.media.decode(path, std.num.min<u64>(side, 16_384).to_u32())?
+}
+
+/// Lossless for what was, as sharp is asked for them; nothing without libvips.
+priv fn encode(still: oriel.media.Still, path: str, video: bool, kit: Kit) -> Option<Vec<u8>> needs { oriel.media.Native } {
+    let .Some(vips) = kit.vips else { return .None }
+    let settings = if video { oriel.media.WebpSettings.lossy(82, 4) } else {
+        match oriel.domain.get_extension(path) { "png" | "bmp" | "gif" => oriel.media.WebpSettings.lossless(0), _ => oriel.media.WebpSettings.lossy(92, 5) }
+    }
+    try { Option.Some(vips.encode_webp(still, settings)?) } catch { _ => Option.None }
+}
+
+/// A thumbnail that can't be stored is made again next time.
+priv fn store(file: str, bytes: [u8]) needs { std.sys.Fs, oriel.runtime.Sys } {
+    let _ = try oriel.runtime.write_atomic(file, bytes)
+}
+
+/// Deletes the cache's WebP files, all of them or all but the `keep` newest once there are a
+/// hundred more. How many are left, and how many went.
+pub fn trim_cache(folder: str, keep: u64) -> (u64, u64) needs { std.sys.Fs, oriel.runtime.Sys } {
+    let listing = oriel.runtime.read_folder(folder) catch { _ => return (0, 0) }
+    let files: Vec<(f64, str)> = []
+    for each in listing.entries { if each.name.ends_with(".webp") && each.facts.is_file() { files.push((each.facts.modified_ms(), each.name.clone())) } }
+    let all = files.len()
+    if keep > 0 && all <= keep + 100 { return (all, 0) }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    let gone: u64 = 0
+    for i in keep..all {
+        if try { std.sys.Fs.remove(std.path.join(folder, files[i].1))? } is .Ok(_) { gone += 1 }
+    }
+    (all - gone, gone)
+}

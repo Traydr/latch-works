@@ -1,0 +1,242 @@
+/// What a press, a key and a menu do on Duplicates.
+namespace oriel.tidyui
+
+/// What a version's menu asks for, by place in `TidyDuplicatesMsg.Act`.
+pub enum VersionAct { Look, QuickLook, Reveal, OpenInView, Prefer }
+
+pub fn VersionAct.at(n: u8) -> VersionAct { match n { 0 => .Look, 1 => .QuickLook, 2 => .Reveal, 3 => .OpenInView, _ => .Prefer } }
+pub fn VersionAct.index(a: VersionAct) -> u8 { match a { .Look => 0, .QuickLook => 1, .Reveal => 2, .OpenInView => 3, .Prefer => 4 } }
+
+pub fn scope_at(tab: u8) -> oriel.tidy.DuplicateScope { match tab { 1 => .Variants, 2 => .Exact, _ => .Similar } }
+
+/// Whether the set on the stage is one of similar versions, not identical copies.
+pub fn State.shows_similar(s: State) -> bool {
+    let .Some(at) = s.duplicates.active() else { return false }
+    if s.duplicates.read.data is .Some(q) { q.sets[at].set.kind is .Similar } else { false }
+}
+
+pub fn State.on_duplicates(mut s: State, move m: oriel.msg.TidyDuplicatesMsg, mut out: Out) {
+    match m {
+        .Tab { tab } => s.change_scope(scope_at(tab), mut out)
+        .Set { at } => { s.duplicates.at = at; s.duplicates.looking = false; s.follow_set(mut out) }
+        // A set that has just come under the pointer is not decided by the press meant for the last.
+        .Tile { at } => if s.duplicates.arming == 0 { s.keep_only(at, mut out) }
+        .Tick { at } => s.toggle_keep(at)
+        .Over { at, on, picture } => {
+            if on { s.duplicates.hover = .Some(at); s.duplicates.keyboard = false }
+            else if s.duplicates.hover == .Some(at) { s.duplicates.hover = .None }
+            s.duplicates.on_picture = on && picture
+        }
+        .Folder { at } => s.pick_folder(at)
+        .Keep => s.decide(mut out)
+        .KeepAll => s.dismiss(mut out)
+        .Skip => s.skip_set(mut out)
+        .Page { down } => s.page_versions(down, mut out)
+        .Menu { at, open } => { s.duplicates.menu = if open { .Some(at) } else { .None } }
+        .Act { at, act } => { s.duplicates.menu = .None; s.act_on_version(at, VersionAct.at(act), mut out) }
+        .Matching { open } => { s.duplicates.matching = open }
+        .Level { level } => s.set_similarity(level, mut out)
+        .Variants { on } => s.set_variants(on, mut out)
+        .CheckNow => if s.root is .Some(root) { s.start_analysis(root, .AskedFor, mut out) }
+        .Again => s.read_sets(mut out)
+        .Close => if s.duplicates.quick is .Some(_) { s.duplicates.quick = .None } else { s.close_loupe(mut out) }
+        .Flip { by } => s.step_version(by.to_i64(), mut out)
+        .Zoom { x, y } => s.zoom(!s.duplicates.zoomed, x, y)
+        .Pan { dx, dy } => s.scroll_picture(dx, dy)
+        .Play { at } => s.play_version(at, mut out)
+        .Mute => s.mute_videos(mut out)
+        .Seek { ratio, held } => s.seek_video(ui.clamp01(ratio), held, mut out)
+    }
+}
+
+priv fn State.act_on_version(mut s: State, at: u64, act: VersionAct, mut out: Out) {
+    let .Some(file) = s.duplicates.file(at) else { return }
+    match act {
+        .Look => s.open_loupe(at, mut out)
+        .QuickLook => { s.duplicates.quick = .Some(at) }
+        .Reveal => out.shell.push(.ShowInFinder { path: file.abs_path.clone() })
+        .OpenInView => out.shell.push(.HandOff { to: .View, what: .File { path: file.abs_path.clone() } })
+        .Prefer => s.prefer_folder(file.dir, mut out)
+    }
+}
+
+// The loupe.
+
+priv fn State.open_loupe(mut s: State, at: u64, mut out: Out) {
+    s.duplicates.focus = at
+    s.duplicates.zoomed = false
+    s.duplicates.looking = true
+    s.stop_clips(mut out)
+}
+
+priv fn State.close_loupe(mut s: State, mut out: Out) {
+    if !s.duplicates.looking { return }
+    s.duplicates.looking = false
+    s.duplicates.zoomed = false
+    s.stop_clips(mut out)
+}
+
+/// Another version: the first press moves on from what a key acts on until now. The loupe shows one,
+/// so the video of another stops.
+priv fn State.step_version(mut s: State, by: i64, mut out: Out) {
+    let n = s.duplicates.versions().to_i64()
+    if n == 0 { return }
+    let to = std.num.clamp<i64>(s.duplicates.target().to_i64() + by, 0, n - 1).to_u64()
+    let same = s.duplicates.looking && to == s.duplicates.focused()
+    s.duplicates.focus = to
+    s.duplicates.keyboard = true
+    if s.duplicates.looking { if !same { s.stop_clips(mut out) }; return }
+    // Brings its line onto the stage when it is not whole there.
+    let g = s.grid_seen()
+    if g.scrolls { out.shell.push(.Reveal { list: VERSION_LIST, y: (to / std.num.max<u64>(g.columns, 1)).to_f32() * g.pitch + g.pad, h: g.pitch }) }
+}
+
+/// The largest version's width: every one is drawn at it when zoomed, so the same part stays in view
+/// from one to the next. The height is the focused one's there.
+fn SetView.actual(view: SetView, at: u64) -> (f32, f32) {
+    let widest: f32 = 0.0
+    for r in view.rows { widest = std.num.max<f32>(widest, (r.file.width ?? 0).to_f32()) }
+    if at >= view.rows.len() { return (widest, widest) }
+    let (w, h) = ((view.rows[at].file.width ?? 0).to_f32(), (view.rows[at].file.height ?? 0).to_f32())
+    (widest, if w > 0.0 && h > 0.0 { widest * h / w } else { widest })
+}
+
+/// Actual size with the point at these shares of the picture in the middle, or fitted again.
+priv fn State.zoom(mut s: State, on: bool, x: f32, y: f32) {
+    s.duplicates.zoomed = on
+    if !on { return }
+    let .Some(view) = s.duplicates.view() else { return }
+    let (w, h) = view.actual(s.duplicates.focused())
+    let g = s.grid_seen()
+    s.duplicates.pan_x = x * w - g.loupe_w / 2.0
+    s.duplicates.pan_y = y * h - g.loupe_h / 2.0
+    s.scroll_picture(0.0, 0.0)
+}
+
+priv fn State.scroll_picture(mut s: State, dx: f32, dy: f32) {
+    let .Some(view) = s.duplicates.view() else { return }
+    let (w, h) = view.actual(s.duplicates.focused())
+    let g = s.grid_seen()
+    s.duplicates.pan_x = std.num.clamp<f32>(s.duplicates.pan_x + dx, 0.0, ui.nonneg_f32(w - g.loupe_w))
+    s.duplicates.pan_y = std.num.clamp<f32>(s.duplicates.pan_y + dy, 0.0, ui.nonneg_f32(h - g.loupe_h))
+}
+
+/// What the last draw laid out.
+fn State.grid_seen(s: State) -> GridSeen { std.hot.with_box<Layout, GridSeen>(s.layout) { at => at.grid } }
+
+/// The next line of versions down, or the first ones again.
+priv fn State.page_versions(s: State, down: bool, mut out: Out) {
+    let g = s.grid_seen()
+    if !g.scrolls || (down && g.below == 0) { return }
+    out.shell.push(.ScrollTo { list: VERSION_LIST, y: if down { g.end.to_f32() * g.pitch } else { 0.0 } })
+}
+
+// Keys.
+
+/// ⇧ and a digit arrive as the sign it types. These are the signs of American and British keyboards.
+priv const SHIFTED: [str; 9] = ["!", "@ \"", "# £", "$", "%", "^", "&", "*", "("]
+
+pub fn duplicates_commands() -> Vec<oriel.kit.Command> {
+    let out: Vec<oriel.kit.Command> = [
+        command("Keep", "enter", "Keep the suggestion")
+        command("OnlySheet", "1–9", "Keep only this one, or click it")
+        command("AlsoSheet", "shift-1–9", "Keep this one as well")
+        command("FolderSheet", "alt-1–9", "Keep from a folder")
+        command("KeepAll", "n", "Keep all")
+        command("Skip", "s", "Skip")
+        command("Previous", "up k", "Previous")
+        command("Next", "down j", "Next")
+        command("Left", "left h", "Move between versions")
+        command("Right", "right l", "")
+        command("NextLine", "pagedown", "Next line of versions")
+        command("FirstLine", "pageup", "")
+        command("Look", "space c", "Look closer")
+        command("ActualSize", "z", "Actual size")
+        command("QuickLook", "cmd-y", "Quick Look")
+        command("Reveal", "cmd-shift-r", "Show in Finder")
+        command("Sound", "m", "Sound on or off")
+        command("Prefer", "p", "Prefer this folder")
+        command("Close", "escape", "")
+    ]
+    for n in 1u64..10 {
+        out.push(command("Only$n", "$n", ""))
+        out.push(command("Also$n", SHIFTED[n - 1], ""))
+        out.push(command("Folder$n", "alt-$n", ""))
+    }
+    out
+}
+
+priv fn command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
+    oriel.kit.Command { name: "duplicates::$name", keys: keys.clone(), sheet: sheet.clone(), group: if sheet == "" { "" } else { "Duplicates" } }
+}
+
+/// The version or folder a numbered command names, from 1.
+priv fn numbered(name: str, kind: str) -> Option<u64> {
+    let start = "duplicates::$kind"
+    if !name.starts_with(start) || name.len() != start.len() + 1 { return .None }
+    let n = std.text.parse_u64(name[start.len()..name.len()]) catch { _ => return .None }
+    .Some(n)
+}
+
+pub fn duplicates_enabled(s: State, name: str) -> bool {
+    let d = s.duplicates
+    if d.active() is .None { return false }
+    // A picture shown large only closes.
+    if d.quick is .Some(_) { return name == "duplicates::Close" || name == "duplicates::QuickLook" || name == "duplicates::Look" }
+    if name == "duplicates::Close" { return d.looking }
+    if name == "duplicates::ActualSize" { return s.shows_similar() }
+    if numbered(name, "Only") is .Some(n) { return n <= d.versions() }
+    if numbered(name, "Also") is .Some(n) { return n <= d.versions() }
+    true
+}
+
+/// Whether a command decides a set, which a key held down must not repeat.
+pub fn decides(name: str) -> bool {
+    match name { "duplicates::Keep" | "duplicates::KeepAll" | "duplicates::Skip" => true, _ => numbered(name, "Only") is .Some(_) || numbered(name, "Also") is .Some(_) }
+}
+
+pub fn State.duplicates_command(mut s: State, name: str, mut out: Out) {
+    if numbered(name, "Only") is .Some(n) { s.keep_only(n - 1, mut out); return }
+    if numbered(name, "Also") is .Some(n) {
+        s.toggle_keep(n - 1)
+        if s.duplicates.looking && s.duplicates.focused() != n - 1 { s.stop_clips(mut out) }
+        s.duplicates.focus = n - 1
+        return
+    }
+    if numbered(name, "Folder") is .Some(n) { s.pick_folder(n - 1); return }
+    let at = s.duplicates.target()
+    match name {
+        "duplicates::Keep" => s.decide(mut out)
+        "duplicates::KeepAll" => s.dismiss(mut out)
+        "duplicates::Skip" => s.skip_set(mut out)
+        "duplicates::Previous" => s.step_set(-1, mut out)
+        "duplicates::Next" => s.step_set(1, mut out)
+        "duplicates::Left" => s.step_version(-1, mut out)
+        "duplicates::Right" => s.step_version(1, mut out)
+        "duplicates::NextLine" => s.page_versions(true, mut out)
+        "duplicates::FirstLine" => s.page_versions(false, mut out)
+        "duplicates::Look" => s.look_key(at, mut out)
+        "duplicates::ActualSize" => {
+            let zooms = !s.duplicates.looking || !s.duplicates.zoomed
+            if !s.duplicates.looking { s.open_loupe(at, mut out) }
+            let g = s.grid_seen()
+            s.zoom(zooms, g.point_x, g.point_y)
+        }
+        "duplicates::QuickLook" => { s.duplicates.quick = if s.duplicates.quick is .Some(_) { .None } else { .Some(at) } }
+        "duplicates::Reveal" => s.act_on_version(at, .Reveal, mut out)
+        "duplicates::Prefer" => s.act_on_version(at, .Prefer, mut out)
+        "duplicates::Sound" => s.mute_videos(mut out)
+        "duplicates::Close" => s.on_duplicates(.Close, mut out)
+        _ => {}
+    }
+}
+
+/// Space and C: the loupe opens and closes, but there Space plays a video. Identical copies have
+/// nothing to compare, so one is shown large.
+priv fn State.look_key(mut s: State, at: u64, mut out: Out) {
+    if s.duplicates.quick is .Some(_) { s.duplicates.quick = .None; return }
+    if !s.shows_similar() { s.duplicates.quick = .Some(at); return }
+    if !s.duplicates.looking { s.open_loupe(at, mut out); return }
+    let video = if s.duplicates.file(at) is .Some(f) { f.kind is .Video } else { false }
+    if video { s.play_version(at, mut out) } else { s.close_loupe(mut out) }
+}

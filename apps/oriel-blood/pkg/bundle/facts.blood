@@ -1,0 +1,80 @@
+/// What the bundle step reads from the files it packs, and the `Info.plist` it writes.
+namespace oriel.bundle
+
+/// The version `pkg/app/launch.blood` gives the app: read from there, so it is written once.
+fn app_version(source: str) -> str fails { BundleError } {
+    for line in source.split("\n") {
+        if line.starts_with("pub const VERSION: str = \"") { return line.split("\"")[1].clone() }
+    }
+    fail BundleError { why: "pkg/app/launch.blood gives no VERSION" }
+}
+
+/// What the loader reads in a library or program.
+struct Links { id: str, links: Vec<str>, beside: bool, minimum: str }
+
+fn Links.of(path: str) -> Links needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
+    Links.read(run("/usr/bin/otool", ["-l", path.clone()])?)
+}
+
+/// Reads `otool -l`: a `cmd` line starts each command, and its fields follow.
+fn Links.read(text: str) -> Links {
+    let found = Links { id: "", links: [], beside: false, minimum: "0" }
+    let command = ""
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for word in line.trim().split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+        if words.len() < 2 { continue }
+        let value = words[1].clone()
+        match words[0] {
+            "cmd" => command = value,
+            "minos" => found.minimum = value,
+            "path" => if command == "LC_RPATH" && (value == "@loader_path" || value == "@loader_path/") { found.beside = true },
+            "name" => {
+                if command == "LC_ID_DYLIB" { found.id = value }
+                else if command.starts_with("LC_") && command.ends_with("_DYLIB") { found.links.push(value) }
+            },
+            _ => {},
+        }
+    }
+    found
+}
+
+fn is_system(link: str) -> bool { link.starts_with("/usr/lib/") || link.starts_with("/System/Library/") }
+
+/// Whether the macOS version `a` comes after `b`, part by part.
+fn is_newer(a: str, b: str) -> bool {
+    let left = a.split(".")
+    let right = b.split(".")
+    for i in 0..3u64 {
+        let ours = version_part(left, i)
+        let theirs = version_part(right, i)
+        if ours != theirs { return ours > theirs }
+    }
+    false
+}
+
+priv fn version_part(parts: Vec<str>, i: u64) -> u64 {
+    if i < parts.len() { std.text.parse_u64(parts[i]) ?? 0 } else { 0 }
+}
+
+/// The same keys as the Rust app's, under this app's own name and id.
+fn info_plist(version: str, minimum_macos: str) -> str {
+    let keys = [
+        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundleDisplayName", oriel.paths.APP_NAME),
+        ("CFBundleName", oriel.paths.APP_NAME),
+        ("CFBundleExecutable", oriel.paths.MAC_EXECUTABLE),
+        ("CFBundleIdentifier", oriel.paths.BUNDLE_ID),
+        ("CFBundleIconFile", ICON),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", version.clone()),
+        ("CFBundleVersion", version.clone()),
+        ("LSMinimumSystemVersion", minimum_macos.clone()),
+        ("LSApplicationCategoryType", "public.app-category.photography"),
+    ]
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    for (key, value) in keys { text.push("  <key>$key</key>\n  <string>$value</string>\n") }
+    text.push("  <key>NSHighResolutionCapable</key>\n  <true/>\n</dict>\n</plist>\n")
+    text
+}

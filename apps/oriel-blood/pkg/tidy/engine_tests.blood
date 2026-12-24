@@ -1,0 +1,126 @@
+/// Which folders Tidy takes and which it leaves: the sandbox, its own holding, and nothing else's.
+namespace oriel.tidy
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Why a folder is no root, or "" when it became one.
+priv fn root_refusal(engine: TidyEngine, folder: str) -> str needs { Works } {
+    match try engine.add_root(folder) {
+        .Ok(_) => ""
+        .Err(error) => "$error"
+    }
+}
+
+test "a root outside the sandbox is refused, through a link too, and roots never nest" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-sandbox")?
+        defer std.r#test.TempDir.close(move temp)?
+        let engine = open_engine(temp.path(), Media {})?
+        defer engine.close()
+        assert root_refusal(engine, "/usr/share").contains("sandbox")
+        std.sys.Fs.symlink("/usr/share", temp.join("link")?)?
+        assert root_refusal(engine, temp.join("link")?).contains("sandbox")
+        assert engine.roots()?.is_empty()
+        std.sys.Fs.make_dir_all(temp.join("archive/inner")?)?
+        assert root_refusal(engine, temp.join("archive")?) == ""
+        for refused in ["archive/inner", "archive", "no-such-folder"] { std.test.assert_eq(refused, root_refusal(engine, temp.join(refused)?).is_empty(), false) }
+        assert engine.roots()?.len() == 1
+    } }
+}
+
+test "a change in a root that is outside the sandbox now is refused" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-outside")?
+        defer std.r#test.TempDir.close(move temp)?
+        write_text(temp.join("archive/._junk.png")?, "junk")?
+        let bench = Bench.over(temp.path(), Media {})?
+        defer bench.engine.close()
+        let junk = bench.id("._junk.png")?
+        let plan = bench.perform(.Hold { file_ids: [junk] })?
+        bench.undo_and_check([plan.id])?
+        bench.scan()?
+        let again = bench.id("._junk.png")?
+        // An old catalog, or one edited by hand.
+        bench.sql("UPDATE roots SET path = '/usr/share'")?
+        let refused = match try bench.change(.Hold { file_ids: [again] }) { .Ok(_) => "", .Err(error) => "$error" }
+        assert refused.contains("outside Tidy's sandbox")
+        bench.check_tree(bench.before)?
+        assert bench.held()?.is_empty()
+    } }
+}
+
+/// Restore, Undo and Empty Holding move only what is in Tidy's own holding. A row that points
+/// elsewhere, as another app's catalog might, leaves that file where it is.
+test "only Tidy's own holding is restored, undone or emptied" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-foreign")?
+        defer std.r#test.TempDir.close(move temp)?
+        write_text(temp.join("archive/a.txt")?, "mine")?
+        let bench = Bench.over(temp.path(), Media {})?
+        defer bench.engine.close()
+        let plan = bench.perform(.Hold { file_ids: [bench.id("a.txt")?] })?
+        let own = bench.held()?[0].hold_path.clone()
+        let batch = temp.join("home/.latch-works/oriel/holding/1-archive/2026-10-31_000000-manual")?
+        write_text("$batch/a.txt", "the other app's")?
+        bench.sql("UPDATE holding SET hold_path = '$batch/a.txt', batch_path = '$batch'")?
+        let restored = bench.restore("a.txt")?
+        assert (restored.restored, restored.failed.len()) == (0, 1)
+        assert restored.failed[0].contains("holding")
+        let undone = bench.undo_once([plan.id])?
+        assert undone.plans[0].undone == 0
+        let emptied = bench.empty_holding()?
+        assert (emptied.emptied, emptied.failed.len()) == (0, 1)
+        assert std.sys.Fs.read_text("$batch/a.txt")? == "the other app's"
+        assert std.sys.Fs.read_text(own)? == "mine"
+        assert !std.sys.Fs.exists("${bench.archive}/a.txt")?
+
+        // Back in Tidy's holding, but gone from there: it says so, and empties.
+        let own_batch = std.path.parent(own) ?? ""
+        std.sys.Fs.remove_tree(own_batch)?
+        bench.sql("UPDATE holding SET hold_path = '$own', batch_path = '$own_batch'")?
+        assert bench.restore("a.txt")?.failed[0].contains("missing from holding")
+        let gone = bench.empty_holding()?
+        assert (gone.emptied, gone.failed.len()) == (1, 0)
+        assert bench.held()?.is_empty()
+        assert std.sys.Fs.read_text("$batch/a.txt")? == "the other app's"
+    } }
+}
+
+test "a stopped scan records nothing and says it was stopped" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-stop-scan")?
+        defer std.r#test.TempDir.close(move temp)?
+        write_text(temp.join("archive/a.txt")?, "mine")?
+        let engine = open_engine(temp.path(), Media {})?
+        defer engine.close()
+        let root = engine.add_root(temp.join("archive")?)?
+        let stopped = unwatched()
+        stopped.cancel_token().cancel()
+        let ended = provide { Progress.Quiet(stopped) } { (try engine.run(engine.ask(.Scan { root_id: root.id }))).err() }
+        assert ended == .Some(.Cancelled)
+        assert engine.overview(root.id)?.files == 0
+        // It left the queue, so the next one runs.
+        let _ = engine.run(engine.ask(.Scan { root_id: root.id }))?
+        assert engine.overview(root.id)?.files == 1
+    } }
+}
+
+test "an undo asked for while its change still waits takes back what that change makes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-undo-work")?
+        defer std.r#test.TempDir.close(move temp)?
+        write_text(temp.join("archive/a.txt")?, "mine")?
+        let bench = Bench.over(temp.path(), Media {})?
+        defer bench.engine.close()
+        let change = bench.engine.ask(.Perform { request: .Hold { file_ids: [bench.id("a.txt")?] } })
+        let undo = bench.engine.ask(.UndoWork { tickets: [change.ticket ?? 0] })
+        let _ = bench.engine.run(change)?
+        assert bench.held_paths()? == ["a.txt"]
+        let undone = match bench.engine.run(undo)? { .Undone(undone) => undone.complete && undone.plans.len() == 1, _ => false }
+        assert undone
+        bench.check_tree(bench.before)?
+    } }
+}

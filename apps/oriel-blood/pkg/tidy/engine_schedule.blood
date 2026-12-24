@@ -1,0 +1,319 @@
+/// Whose turn it is: one piece of work runs at a time, so a scan and a change never touch a root
+/// together. This queue is the only one: the UI lists what waits from what each piece of work
+/// reports through its progress.
+///
+/// - Work the owner asked for (a scan, a change, "Check now") runs in the order it was asked for,
+///   ahead of every waiting piece of background analysis.
+/// - Background analysis that is running when asked-for work arrives steps aside at its next
+///   checkpoint, once its items in flight have finished, and carries on when no asked-for work
+///   waits, before any other background analysis.
+/// - A paused piece of work keeps its turn, so a paused change holds what waits behind it; paused
+///   background analysis still steps aside for asked-for work.
+///
+/// Work takes its place when it is asked for, before a thread runs it, so the order is the order
+/// asked. Background analysis gives way only to work that has a thread already: with fewer threads
+/// than jobs, waiting for one the analysis itself keeps busy would never end.
+namespace oriel.tidy
+
+/// Which work goes first.
+@derive(Copy, Eq, Show)
+enum Priority {
+    /// Work the owner asked for: scans, changes, and analysis they started.
+    AskedFor
+    /// Analysis nobody asked for just now, which runs only while no asked-for work waits.
+    Background
+}
+
+/// A piece of work's place: waiting for its turn, holding it, or stepped aside.
+@derive(Copy, Eq, Show)
+enum Place { Waiting, Running, SteppedAside }
+
+struct QueueEntry {
+    id: u64
+    background: bool
+    roots: Vec<i64>
+    /// Set once a thread runs the work.
+    cancel: Option<oriel.runtime.CancelToken> = .None
+    place: Place = .Waiting
+    /// What the work's progress was last told, so a promotion is reported once.
+    told_background: Option<bool> = .None
+}
+
+/// What waits and runs, in the order it was asked for.
+struct WorkQueue {
+    next_id: u64 = 1
+    entries: Vec<QueueEntry> = []
+    /// Roots whose scan waits, and the background analyses that wait with what they were last
+    /// asked to do: asking again for one that waits joins it rather than queueing another.
+    scans: Vec<i64> = []
+    analyses: Vec<(i64, AnalysisKind)> = []
+    /// The plans each finished change made, by its ticket, for `Operation.UndoWork`.
+    made: Vec<(u64, Vec<i64>)> = []
+}
+
+/// How many finished changes' plans are remembered.
+priv const REMEMBERED_CHANGES: u64 = 256
+
+fn WorkQueue.position(queue: WorkQueue, id: u64) -> Option<u64> {
+    for index in 0..queue.entries.len() { if queue.entries[index].id == id { return .Some(index) } }
+    .None
+}
+
+/// Takes a place behind everything asked for before it.
+fn WorkQueue.enter(mut queue: WorkQueue, priority: Priority, move roots: Vec<i64>) -> u64 {
+    let id = queue.next_id
+    queue.next_id += 1
+    queue.entries.push(QueueEntry { id, background: priority == .Background, roots: move roots })
+    id
+}
+
+fn WorkQueue.leave(mut queue: WorkQueue, id: u64) {
+    if queue.position(id) is .Some(index) { let _ = try std.Vec.remove(mut queue.entries, index) }
+}
+
+/// Names the roots a waiting piece of work is about, which its place holds against removal.
+fn WorkQueue.set_roots(mut queue: WorkQueue, id: u64, move roots: Vec<i64>) {
+    if queue.position(id) is .Some(index) { queue.entries[index].roots = move roots }
+}
+
+/// Takes the place of a scan, or joins one of the root that waits.
+fn WorkQueue.enter_scan(mut queue: WorkQueue, root_id: i64) -> Option<u64> {
+    if queue.scans.contains(root_id) { return .None }
+    queue.scans.push(root_id)
+    .Some(queue.enter(.AskedFor, [root_id]))
+}
+
+/// Takes the place of a background analysis, or joins the one of the root that waits, which then
+/// does what either asked.
+fn WorkQueue.enter_analysis(mut queue: WorkQueue, root_id: i64, kind: AnalysisKind) -> Option<u64> {
+    for index in 0..queue.analyses.len() {
+        if queue.analyses[index].0 != root_id { continue }
+        if kind == .CatchingUp { queue.analyses[index].1 = kind }
+        return .None
+    }
+    queue.analyses.push((root_id, kind))
+    .Some(queue.enter(.Background, [root_id]))
+}
+
+/// Ends what later work may join, as `operation` starts or is given up, and says what kind of
+/// analysis it had become.
+fn WorkQueue.stop_waiting(mut queue: WorkQueue, operation: Operation) -> Option<AnalysisKind> {
+    match operation {
+        .Scan { root_id } => {
+            queue.scans.retain { id => id != root_id }
+            .None
+        }
+        .Analyze { root_id, kind } => {
+            if kind == .AskedFor { return .Some(kind) }
+            let asked = kind
+            for entry in queue.analyses { if entry.0 == root_id { asked = entry.1 } }
+            queue.analyses.retain { entry => entry.0 != root_id }
+            .Some(asked)
+        }
+        _ => .None
+    }
+}
+
+/// The plans the changes with these tickets made, oldest first.
+fn WorkQueue.plans_made(queue: WorkQueue, tickets: [u64]) -> Vec<i64> {
+    let plans: Vec<i64> = []
+    for entry in queue.made { for ticket in tickets { if ticket == entry.0 { push_unique(mut plans, entry.1) } } }
+    plans
+}
+
+/// Whether asked-for work with a thread waits.
+fn WorkQueue.asked_for_waits(queue: WorkQueue) -> bool {
+    for entry in queue.entries { if entry.place == .Waiting && !entry.background && entry.cancel.is_some() { return true } }
+    false
+}
+
+/// Whether `id` may take the turn now.
+fn WorkQueue.may_run(queue: WorkQueue, id: u64) -> bool {
+    let .Some(own) = queue.position(id) else { return false }
+    for entry in queue.entries { if entry.place == .Running { return false } }
+    if !queue.entries[own].background {
+        for index in 0..own { if queue.entries[index].place == .Waiting && !queue.entries[index].background { return false } }
+        return true
+    }
+    if queue.asked_for_waits() { return false }
+    // Background work that stepped aside goes on before any that has not started.
+    for place in [Place.SteppedAside, Place.Waiting] {
+        for entry in queue.entries { if entry.background && entry.place == place && entry.cancel.is_some() { return entry.id == id } }
+    }
+    false
+}
+
+/// Whether background work that runs should give its turn up.
+fn WorkQueue.steps_aside(queue: WorkQueue, id: u64) -> bool {
+    let .Some(own) = queue.position(id) else { return false }
+    queue.entries[own].background && queue.asked_for_waits()
+}
+
+/// Whether the work runs in the background, when its progress has not been told so yet.
+fn WorkQueue.background_news(mut queue: WorkQueue, id: u64) -> Option<bool> {
+    let .Some(own) = queue.position(id) else { return .None }
+    let background = queue.entries[own].background
+    if queue.entries[own].told_background == .Some(background) { return .None }
+    queue.entries[own].told_background = .Some(background)
+    .Some(background)
+}
+
+/// Whether asked-for work on a root waits or runs, so the root cannot be removed.
+fn WorkQueue.is_busy(queue: WorkQueue, root_id: i64) -> bool {
+    for entry in queue.entries {
+        if entry.roots.contains(root_id) && (!entry.background || entry.cancel.is_none()) { return true }
+    }
+    false
+}
+
+/// Makes background work on a root asked-for work, in its place in the queue, whether it waits,
+/// runs or stepped aside; whether there was any.
+fn WorkQueue.promote(mut queue: WorkQueue, root_id: i64) -> bool {
+    let promoted = false
+    for index in 0..queue.entries.len() {
+        if !queue.entries[index].background || !queue.entries[index].roots.contains(root_id) { continue }
+        queue.entries[index].background = false
+        if queue.entries[index].place == .SteppedAside { queue.entries[index].place = .Waiting }
+        promoted = true
+    }
+    promoted
+}
+
+fn WorkQueue.remember(mut queue: WorkQueue, id: u64, move plans: Vec<i64>) {
+    if queue.made.len() >= REMEMBERED_CHANGES { let _ = try std.Vec.remove(mut queue.made, 0) }
+    queue.made.push((id, move plans))
+}
+
+/// The queue in a box every thread can reach through this copy of its handle, one at a time.
+@derive(Copy)
+struct WorkQueueHandle { home: u64 }
+
+fn WorkQueueHandle.new() -> WorkQueueHandle {
+    let made = std.hot.try_box_new_shared<WorkQueue>(WorkQueue {})
+    match move made { .Ok(home) => WorkQueueHandle { home }, .Err(_) => WorkQueueHandle { home: 0 } }
+}
+
+/// Runs `body` with the queue, or says `otherwise` once the engine is closed. Keep it short: a
+/// thread that wants the queue meanwhile spins.
+fn WorkQueueHandle.with<R>(handle: WorkQueueHandle, move otherwise: R, body: (mut WorkQueue) -> R from {}) -> R {
+    loop {
+        match std.hot.try_box_claim<WorkQueue>(handle.home) {
+            .Claimed(claimed) => {
+                let queue = move claimed
+                let answer = body(mut queue)
+                std.hot.box_put<WorkQueue>(handle.home, move queue)
+                return answer
+            }
+            .Busy => {}
+            .Invalid => return otherwise
+        }
+    }
+}
+
+fn WorkQueueHandle.close(handle: WorkQueueHandle) { let _ = std.hot.try_box_into_inner<WorkQueue>(handle.home) }
+
+/// Why a root cannot be removed now.
+priv const ROOT_BUSY: str = "Work on this folder is still going, or paused, and a paused job waits until it is resumed. Let it finish or stop it, then forget the folder."
+
+/// Refuses a root while asked-for work on it waits or runs.
+fn WorkQueueHandle.check_removable(handle: WorkQueueHandle, root_id: i64) fails { TidyError } {
+    let busy = handle.with(false) { mut queue => queue.is_busy(root_id) }
+    if busy { fail TidyError.Refused { reason: ROOT_BUSY } }
+}
+
+/// Readies a root for removal: refused while asked-for work on it waits or runs; its background
+/// analysis, which is only worth finishing for a root that stays, is stopped, and this returns once
+/// that has let go of its turn.
+fn WorkQueueHandle.stop_work_on(handle: WorkQueueHandle, root_id: i64) needs { oriel.runtime.Sys } fails { TidyError } {
+    handle.check_removable(root_id)?
+    let stopping = handle.with([]) { mut queue =>
+        let ids: Vec<u64> = []
+        for entry in queue.entries { if entry.roots.contains(root_id) { ids.push(entry.id) } }
+        ids
+    }
+    let tokens = handle.with([]) { mut queue =>
+        let tokens: Vec<oriel.runtime.CancelToken> = []
+        for entry in queue.entries { if stopping.contains(entry.id) && entry.cancel is .Some(token) { tokens.push(token) } }
+        tokens
+    }
+    for token in tokens { token.cancel() }
+    let never = oriel.runtime.CancelToken.new()
+    loop {
+        let left = handle.with(false) { mut queue =>
+            let left = false
+            for id in stopping { if queue.position(id).is_some() { left = true } }
+            left
+        }
+        if !left { return }
+        let _ = never.sleep(WAIT_SLICE_NS)
+    }
+}
+
+/// The turn of a piece of work, for the layer its passes run under.
+@derive(Copy)
+struct Turn { queue: WorkQueueHandle, id: u64 }
+
+/// Waits for the turn, saying so through `Progress` while it does. Fails at once, or while it waits,
+/// when the work is cancelled; the caller leaves the queue however the work ends.
+fn Turn.wait(turn: Turn) needs { Progress, oriel.runtime.Sys } fails { TidyError } {
+    let (id, cancel) = (turn.id, progress_cancel_token())
+    turn.queue.with(()) { mut queue => if queue.position(id) is .Some(own) { queue.entries[own].cancel = .Some(cancel) } }
+    progress_check()?
+    turn.tell_background()
+    turn.wait_in_line()?
+}
+
+/// Says whether the work runs behind the owner's, which a promotion changes under way.
+fn Turn.tell_background(turn: Turn) needs { Progress, oriel.runtime.Sys } {
+    let id = turn.id
+    let news = turn.queue.with<Option<bool>>(.None) { mut queue => queue.background_news(id) }
+    if news is .Some(background) {
+        Progress.background(background)
+        Progress.pause_token().set_background(background)
+    }
+}
+
+fn Turn.start(turn: Turn) -> bool {
+    let id = turn.id
+    turn.queue.with(true) { mut queue =>
+        let runs = queue.may_run(id)
+        if runs && queue.position(id) is .Some(own) { queue.entries[own].place = .Running }
+        runs
+    }
+}
+
+fn Turn.wait_in_line(turn: Turn) needs { Progress, oriel.runtime.Sys } fails { TidyError } {
+    if turn.start() { return }
+    Progress.waiting(true)
+    defer Progress.waiting(false)
+    let cancel = progress_cancel_token()
+    loop {
+        progress_check()?
+        if turn.start() { return }
+        let _ = cancel.sleep(WAIT_SLICE_NS)
+    }
+}
+
+/// The progress of work that holds a turn: what it reports goes on to the caller's progress, and a
+/// checkpoint gives the turn up to asked-for work when the work runs in the background.
+layer Progress.Turn(turn: Turn): Progress needs { Progress, oriel.runtime.Sys } {
+    fn phase(label: str, total: u64) { Progress.phase(label, total) }
+    fn done(count: u64) { Progress.done(count) }
+    fn item(part: Option<ProgressPart>) { Progress.item(part) }
+    fn stage(part: Option<ProgressPart>) { Progress.stage(part) }
+    fn paused_here(here: bool) { Progress.paused_here(here) }
+    fn runs_through_pause(on: bool) { Progress.runs_through_pause(on) }
+    fn waiting(on: bool) { Progress.waiting(on) }
+    fn background(on: bool) { Progress.background(on) }
+    fn pause_token() -> oriel.runtime.PauseToken { Progress.pause_token() }
+    fn turn_wanted() -> bool {
+        turn.tell_background()
+        let id = turn.id
+        turn.queue.with(false) { mut queue => queue.steps_aside(id) }
+    }
+    fn give_turn() fails { TidyError } {
+        let id = turn.id
+        turn.queue.with(()) { mut queue => if queue.position(id) is .Some(own) { queue.entries[own].place = .SteppedAside } }
+        turn.wait_in_line()?
+    }
+}

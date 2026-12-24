@@ -1,0 +1,44 @@
+/// What `ORIEL_SCRIPT`'s `mark` prints: how long the frames since the last mark took to make, and
+/// the memory in use. The Rust app's `ORIEL_SPIKE_*` runs measure the same.
+namespace oriel.app
+
+struct Meter {
+    started_ns: u64
+    /// Microseconds of work for each frame since the last mark: draw, layout, upload and submit.
+    frames: Vec<u64> = []
+    /// Set by the script, and printed by the loop.
+    due: str = ""
+}
+
+fn Meter.new() -> Meter needs { ui.WindowHost } { Meter { started_ns: ui.WindowHost.now_ns() } }
+
+/// The value `share` of the way up `sorted`, in milliseconds.
+priv fn at_share(sorted: Vec<u64>, share: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    let at = (share * (sorted.len() - 1).to_f64()).round().to_u64()
+    sorted[at].to_f64() / 1000.0
+}
+
+/// Prints one line of JSON for the mark that is due and starts counting again.
+fn Meter.print(mut m: Meter) needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
+    let name = std.mem.take(mut m.due)
+    let frames = std.mem.take(mut m.frames)
+    let since = (ui.WindowHost.now_ns() - m.started_ns) / 1_000_000
+    frames.sort()
+    let late: u64 = 0
+    for each in frames { if each > 8333 { late += 1 } }
+    let memory = footprint()
+    warn("{\"mark\":\"$name\",\"since_start_ms\":$since,\"frames\":${frames.len()},\"p50_ms\":${at_share(frames, 0.5)},\"p95_ms\":${at_share(frames, 0.95)},\"p99_ms\":${at_share(frames, 0.99)},\"max_ms\":${at_share(frames, 1.0)},\"over_8_3_ms\":$late,\"footprint\":\"$memory\"}")
+}
+
+/// The memory macOS counts against this process, as its own tool words it.
+priv fn footprint() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/footprint")
+    c.args = ["--pid", "${std.sys.Process.pid()}"]
+    let got = std.sys.Process.run(c) catch { _ => return "" }
+    for line in got.stdout.split("\n") {
+        let sides = line.split("Footprint: ")
+        if sides.len() == 2 { return sides[1].split(" (")[0].trim().clone() }
+    }
+    ""
+}

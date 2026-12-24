@@ -51,6 +51,8 @@ pub struct App {
     prefs: oriel.kit.Prefs
     book: u64
     now_ms: u64 = 0
+    /// The key being handled is one held down, repeating.
+    held: bool = false
     w: f32 = 1320.0
     h: f32 = 860.0
     system_dark: bool = true
@@ -66,6 +68,8 @@ pub struct App {
     welcome: Welcome = Welcome {}
     toast: Option<ShownToast> = .None
     jobs: oriel.kit.Jobs = oriel.kit.Jobs {}
+    /// Whether the indicator or the panel was due to show at the last `due`.
+    jobs_shown: bool = false
     marks: [Option<oriel.kit.Activity>; 3] = [Option.None, Option.None, Option.None]
     holds: [bool; 3] = [false, false, false]
     /// A text field has the keyboard.
@@ -80,6 +84,8 @@ pub struct App {
     sync: oriel.syncui.State
     todo: Vec<Todo> = []
     priv wakes: Vec<Waking> = []
+    /// What a script answers the next picker with.
+    picks: Option<str> = .None
     /// Something changed that the next frame must show.
     dirty: bool = true
 }
@@ -175,24 +181,37 @@ pub fn App.tell(mut a: App, mode: oriel.kit.ModeId, move n: oriel.kit.Notice) {
     }
 }
 
+/// Queues the cancels among a mode's requests, ahead of the jobs it asks for in the same breath: a
+/// cancel means the work that was there, also when its key is the new job's. Gives back the rest.
+priv fn App.cancel_first(mut a: App, mode: oriel.kit.ModeId, move asked: Vec<oriel.kit.Request>) -> Vec<oriel.kit.Request> {
+    let rest: Vec<oriel.kit.Request> = []
+    for r in move asked {
+        match move r { .Cancel { key } => a.todo.push(.Cancel { mode, key }), other => rest.push(move other) }
+    }
+    rest
+}
+
 pub fn App.take_view(mut a: App, move out: oriel.view.Out) {
     let oriel.view.Out { jobs, shell } = move out
+    let rest = a.cancel_first(.View, move shell)
     for job in move jobs { a.todo.push(.Run { job: .View { job } }) }
-    for r in move shell { a.take(.View, move r) }
+    for r in move rest { a.take(.View, move r) }
     a.dirty = true
 }
 
 pub fn App.take_tidy(mut a: App, move out: oriel.tidyui.Out) {
     let oriel.tidyui.Out { jobs, shell } = move out
+    let rest = a.cancel_first(.Tidy, move shell)
     for job in move jobs { a.todo.push(.Run { job: .Tidy { job } }) }
-    for r in move shell { a.take(.Tidy, move r) }
+    for r in move rest { a.take(.Tidy, move r) }
     a.dirty = true
 }
 
 pub fn App.take_sync(mut a: App, move out: oriel.syncui.Out) {
     let oriel.syncui.Out { jobs, shell } = move out
+    let rest = a.cancel_first(.Sync, move shell)
     for job in move jobs { a.todo.push(.Run { job: .Sync { job } }) }
-    for r in move shell { a.take(.Sync, move r) }
+    for r in move rest { a.take(.Sync, move r) }
     a.dirty = true
 }
 
@@ -276,9 +295,10 @@ pub fn App.due(mut a: App) -> Option<u64> {
         if now >= each.at_ms { a.tell(each.mode, .Woke { ask: each.ask, now_ms: now.to_i64() }) } else { a.wakes.push(each) }
     }
     for each in a.wakes { next = sooner(next, each.at_ms) }
-    if a.jobs.shows_at(now) is .Some(at) {
-        if now >= at { a.dirty = true } else { next = sooner(next, at) }
-    }
+    // The indicator comes on by time alone, so nothing else would draw it.
+    let shows = a.jobs.shows(now)
+    if shows != a.jobs_shown { a.jobs_shown = shows; a.dirty = true }
+    if a.jobs.shows_at(now) is .Some(at) { next = sooner(next, at) }
     next
 }
 

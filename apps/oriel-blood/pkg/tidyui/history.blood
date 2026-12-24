@@ -1,0 +1,316 @@
+/// History: every change Tidy made to the folder, newest first, by day, with what it did and its
+/// Undo. Duplicate decisions made one after another read as one entry, which opens to list its
+/// sets, each with a picture of what stayed and its own Undo; any other entry opens to list its
+/// steps. `history_log.blood` makes the entries and `history_draw.blood` draws them.
+namespace oriel.tidyui
+
+pub const HISTORY_LIST: str = "tidy-history"
+
+/// How many entries are read at first, and how many more "Show earlier changes" adds.
+const HISTORY_PAGE: u64 = 200
+/// Steps an entry lists when it opens, and how many "Show all" adds.
+const PREVIEW_STEPS: u64 = 8
+const STEP_PAGE: u64 = 500
+
+pub struct StepList { total: i64, steps: Vec<oriel.tidy.PlanStep> }
+
+/// What the page keeps between draws. It is `State.history`.
+pub struct HistoryPage {
+    log: Loaded<HistoryLog> = nothing_read<HistoryLog>()
+    wanted: u64 = 200
+    /// The entries that are open, by key.
+    open: Vec<str> = []
+    /// What was read of each plan's steps, and how many are asked for beyond the preview.
+    steps: Map<i64, StepList> = Map.new<i64, StepList>()
+    showing: Map<i64, u64> = Map.new<i64, u64>()
+    /// The first file each plan put in holding, which names the copy a duplicate decision kept.
+    held: Map<i64, oriel.tidy.HoldingItem> = Map.new<i64, oriel.tidy.HoldingItem>()
+    /// Entries and sets whose Undo is under way, by key.
+    undoing: Vec<str> = []
+    focused: str = ""
+    /// The rows of the list, worked out whenever one of the above changes.
+    rows: oriel.kit.Rows = oriel.kit.Rows {}
+}
+
+/// The page's reads, and their answers.
+pub enum HistoryWork {
+    Log { stamp: u64, root: i64, wanted: u64 }
+    Steps { plan: i64, wanted: u64 }
+    /// The first held file of each of these plans.
+    Held { root: i64, plans: Vec<i64> }
+}
+pub enum HistoryEvent {
+    Log { stamp: u64, answer: Answer<HistoryLog> }
+    Steps { plan: i64, answer: Answer<StepList> }
+    Held { items: Vec<oriel.tidy.HoldingItem> }
+}
+
+pub fn history_msg(move m: oriel.msg.TidyHistoryMsg) -> oriel.msg.Msg { .Tidy(.History(move m)) }
+
+/// The page came on screen, or the catalog moved while it was. The times it shows age, so it reads
+/// each time.
+pub fn history_shown(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let stamp = s.history.log.ask()
+    s.ask(mut out, .History(.Log { stamp, root, wanted: s.history.wanted }))
+}
+
+/// Another folder is on screen: what was read holds no more.
+pub fn history_root_changed(mut s: State) {
+    let asked = s.history.log.asked + 1
+    s.history = HistoryPage {}
+    s.history.log.asked = asked
+}
+
+fn HistoryPage.entry(h: HistoryPage, at: u64) -> Option<HistoryEntry> {
+    let .Some(log) = h.log.data else { return .None }
+    if at < log.entries.len() { .Some(log.entries[at].clone()) } else { .None }
+}
+
+fn HistoryPage.place(h: HistoryPage, key: str) -> Option<u64> {
+    let .Some(log) = h.log.data else { return .None }
+    log.entries.find_index { e => e.key == key }
+}
+
+pub fn State.on_history(mut s: State, m: oriel.msg.TidyHistoryMsg, mut out: Out) {
+    match m {
+        .Open { at } => s.open_entry(at, mut out)
+        .Undo { at } => s.undo_entry(at, mut out)
+        .UndoSet { at, set } => if s.history.entry(at) is .Some(e) && set < e.decisions.len() { s.undo_decision(e.decisions[set], mut out) }
+        .MoreSteps { at } => if s.history.entry(at) is .Some(e) && e.only_plan() is .Some(p) {
+            let listed = if s.history.steps.get_view(p.id) is .Some(l) { l.steps.len() } else { 0u64 }
+            s.history.showing.insert(p.id, listed + STEP_PAGE)
+            s.ask(mut out, .History(.Steps { plan: p.id, wanted: listed + STEP_PAGE }))
+        }
+        .Earlier => { s.history.wanted += HISTORY_PAGE; history_shown(mut s, mut out) }
+    }
+}
+
+priv fn State.open_entry(mut s: State, at: u64, mut out: Out) {
+    let .Some(e) = s.history.entry(at) else { return }
+    s.history.focused = e.key.clone()
+    if s.history.open.find_index({ k => k == e.key }) is .Some(i) {
+        let _ = s.history.open.remove(i) catch { _ => return }
+    } else {
+        s.history.open.push(e.key.clone())
+        s.read_entry(e, mut out)
+    }
+    s.history.lay_out()
+}
+
+/// Reads what an open entry lists: each set's first step and what it held for a run of duplicate
+/// decisions, the first steps for a change.
+priv fn State.read_entry(s: State, e: HistoryEntry, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let plans: Vec<i64> = []
+    for d in e.decisions { if d is .Plan(p) { plans.push(p.id) } }
+    for id in plans {
+        let wanted: u64 = if e.is_run() { 1 } else { s.history.showing.lookup(id) ?? PREVIEW_STEPS }
+        s.ask(mut out, .History(.Steps { plan: id, wanted }))
+    }
+    if e.is_run() && !plans.is_empty() { s.ask(mut out, .History(.Held { root, plans })) }
+}
+
+fn HistoryPage.is_undoing(h: HistoryPage, key: str) -> bool { h.undoing.contains(key.clone()) }
+
+/// Undoes every change of the entry that can be, with one toast for them all.
+priv fn State.undo_entry(mut s: State, at: u64, mut out: Out) {
+    let .Some(e) = s.history.entry(at) else { return }
+    if e.undoable() == 0 || s.history.is_undoing(e.key) { return }
+    s.history.undoing.push(e.key.clone())
+    let ids: Vec<i64> = []
+    let plans: Vec<oriel.tidy.PlanSummary> = []
+    // Oldest first, as an Undo takes them back from the end.
+    let i = e.decisions.len()
+    while i > 0 {
+        i -= 1
+        match e.decisions[i] { .Dismissal(d) => ids.push(d.id), .Plan(p) => if p.can_undo() { plans.push(p.clone()) } }
+    }
+    if !ids.is_empty() { s.bring_back(move ids, plans.is_empty(), mut out) }
+    if !plans.is_empty() { s.run_undo(UndoEntry { act: .Plans { plans: move plans }, title: e.title() }, mut out) }
+}
+
+/// Undoes one set of a run.
+priv fn State.undo_decision(mut s: State, d: Decision, mut out: Out) {
+    let key = d.key()
+    if !d.undoable() || s.history.is_undoing(key) { return }
+    s.history.undoing.push(key)
+    match d {
+        .Plan(p) => s.run_undo(UndoEntry { act: .Plans { plans: [p.clone()] }, title: p.title.clone() }, mut out)
+        .Dismissal(x) => s.bring_back([x.id], true, mut out)
+    }
+}
+
+/// Takes dismissals back: their sets are open again. Nothing on screen says where they went, so a
+/// toast does, when `announce`.
+priv fn State.bring_back(mut s: State, move ids: Vec<i64>, announce: bool, mut out: Out) {
+    s.forget_dismissals(ids)
+    let n = ids.len()
+    let words = if !announce { "" } else if n > 1 { "${oriel.domain.format.plural(n, "set")} back in Duplicates" } else { "Back in Duplicates" }
+    s.ask(mut out, .Duplicates(.Restore { ids, words, undone: false }))
+}
+
+pub fn State.take_history(mut s: State, move e: HistoryEvent, mut out: Out) {
+    match move e {
+        .Log { stamp, answer } => {
+            if !s.history.log.land(stamp, move answer) { return }
+            // What was being undone has been: the catalog changed, which is why this was read.
+            if !s.queue.is_changing() { s.history.undoing.clear() }
+            let open: Vec<HistoryEntry> = []
+            if s.history.log.data is .Some(log) { for x in log.entries { if s.history.open.contains(x.key.clone()) { open.push(x.clone()) } } }
+            for x in open { s.read_entry(x, mut out) }
+        }
+        // A read that fails leaves what is listed.
+        .Steps { plan, answer } => if move answer is .Got { value } { s.history.steps.insert(plan, move value) }
+        .Held { items } => { for item in move items { if item.plan_id is .Some(id) { s.history.held.insert(id, move item) } } }
+    }
+    s.history.lay_out()
+}
+
+// The rows, in `kit.Rows`: `first` is the entry and `count` the row's place under it.
+
+const ROW_DAY: u32 = 1
+const ROW_ENTRY: u32 = 2
+const ROW_STEP: u32 = 3
+const ROW_SET: u32 = 4
+const ROW_KEPT: u32 = 5
+const ROW_MORE_STEPS: u32 = 6
+const ROW_WAIT: u32 = 7
+const ROW_EARLIER: u32 = 8
+/// Added to the last row of a day's card.
+const ROW_LAST: u32 = 16
+
+fn HistoryPage.lay_out(mut h: HistoryPage) {
+    let rows = oriel.kit.Rows {}
+    if h.log.data is .Some(log) {
+        for i in 0..log.entries.len() {
+            let e = log.entries[i]
+            if e.heading != "" { rows.push(44.0, 0.0, i, 0, ROW_DAY) }
+            let open = h.open.contains(e.key.clone())
+            let end: u32 = if e.last { ROW_LAST } else { 0 }
+            rows.push(61.0, if e.last && !open { 9.0 } else { 0.0 }, i, 0, ROW_ENTRY + (if open { 0u32 } else { end }))
+            if !open { continue }
+            let (kind, count, high) = under(h, e)
+            for j in 0..count { rows.push(high, if e.last && j + 1 == count { 9.0 } else { 0.0 }, i, j, (if j + 1 == count { row_after(h, e, kind) + end } else { kind })) }
+        }
+        if log.more { rows.push(48.0, 0.0, log.entries.len(), 0, ROW_EARLIER) }
+    }
+    h.rows = move rows
+}
+
+/// What an open entry lists: the kind of its rows, how many, and how high each is. The button for
+/// more steps is the last.
+priv fn under(h: HistoryPage, e: HistoryEntry) -> (u32, u64, f32) {
+    if e.is_run() { return (ROW_SET, e.decisions.len(), 57.0) }
+    if e.only_dismissal() is .Some(d) { return (ROW_KEPT, d.files.len(), 45.0) }
+    if e.only_plan() is .Some(p) && h.steps.get_view(p.id) is .Some(list) {
+        let more: u64 = if list.total > list.steps.len().to_i64() { 1 } else { 0 }
+        return (ROW_STEP, list.steps.len() + more, 45.0)
+    }
+    (ROW_WAIT, 1, 45.0)
+}
+
+priv fn row_after(h: HistoryPage, e: HistoryEntry, kind: u32) -> u32 {
+    if kind == ROW_STEP && e.only_plan() is .Some(p) && h.steps.get_view(p.id) is .Some(list) && list.total > list.steps.len().to_i64() { return ROW_MORE_STEPS }
+    kind
+}
+
+/// Where an entry's row stands in the list.
+priv fn HistoryPage.stands(h: HistoryPage, at: u64) -> Option<oriel.kit.RowAt> {
+    for r in h.rows.rows { if r.first.to_u64() == at && (r.kind & 15) == ROW_ENTRY { return .Some(r) } }
+    .None
+}
+
+/// The page's keys. All names start with `history::`.
+pub fn history_commands() -> Vec<oriel.kit.Command> {
+    [
+        oriel.kit.Command { name: "history::Up", keys: "up", sheet: "Move", group: "History" }
+        oriel.kit.Command { name: "history::Down", keys: "down" }
+        oriel.kit.Command { name: "history::Open", keys: "right", sheet: "Expand", group: "History" }
+        oriel.kit.Command { name: "history::Close", keys: "left", sheet: "Collapse", group: "History" }
+        oriel.kit.Command { name: "history::Undo", keys: "u", sheet: "Undo", group: "History" }
+    ]
+}
+
+pub fn history_enabled(s: State, name: str) -> bool {
+    let .Some(log) = s.history.log.data else { return false }
+    if log.entries.is_empty() { return false }
+    name == "history::Up" || name == "history::Down" || s.history.place(s.history.focused) is .Some(_)
+}
+
+pub fn State.history_command(mut s: State, name: str, mut out: Out) {
+    let .Some(log) = s.history.log.data else { return }
+    let n = log.entries.len()
+    if n == 0 { return }
+    let at = s.history.place(s.history.focused)
+    if name == "history::Up" || name == "history::Down" {
+        let down = name == "history::Down"
+        let next: u64 = if at is .Some(i) { if down { std.num.min<u64>(i + 1, n - 1) } else if i > 0 { i - 1 } else { 0 } } else if down { 0 } else { n - 1 }
+        s.history.focused = log.entries[next].key.clone()
+        if s.history.stands(next) is .Some(r) { out.shell.push(.Reveal { list: HISTORY_LIST, y: r.y + 16.0, h: r.h }) }
+        return
+    }
+    let .Some(i) = at else { return }
+    let open = s.history.open.contains(s.history.focused.clone())
+    match name {
+        "history::Open" => if !open { s.open_entry(i, mut out) }
+        "history::Close" => if open { s.open_entry(i, mut out) }
+        "history::Undo" => s.undo_entry(i, mut out)
+        _ => {}
+    }
+}
+
+pub fn draw_history_overlay(_s: State, _cx: oriel.kit.Look, mut _v: ui.View<oriel.msg.Msg>) {}
+pub fn history_foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
+
+// On a worker.
+
+priv fn run_history(e: oriel.tidy.TidyEngine, move w: HistoryWork, post: oriel.kit.Post<Event>) needs { std.sys.Clock, std.sys.Fs, oriel.kit.Waker } {
+    let event: HistoryEvent = match move w {
+        .Log { stamp, root, wanted } => .Log { stamp, answer: answer_of(try read_log(e, root, wanted)) }
+        .Steps { plan, wanted } => .Steps { plan, answer: answer_of(try read_steps(e, plan, wanted)) }
+        .Held { root, plans } => .Held { items: try { read_held(e, root, plans)? } catch { _ => return } }
+    }
+    let _ = post.send(.History(move event))
+}
+
+/// The engine answers at most `MAX_HISTORY_ROWS` at once.
+priv fn read_log(e: oriel.tidy.TidyEngine, root: i64, wanted: u64) -> HistoryLog needs { std.sys.Clock, std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let plans: Vec<oriel.tidy.PlanSummary> = []
+    while plans.len() < wanted {
+        let limit = std.num.min<i64>((wanted - plans.len()).to_i64(), oriel.tidy.MAX_HISTORY_ROWS)
+        let page = e.list_plans(oriel.tidy.PlanListRequest { root_id: .Some(root), offset: plans.len().to_i64(), limit })?
+        let end = page.len().to_i64() < limit
+        for p in move page { plans.push(p) }
+        if end { break }
+    }
+    make_log(plans, e.list_dismissals(root, wanted)?, wanted)
+}
+
+priv fn read_steps(e: oriel.tidy.TidyEngine, plan: i64, wanted: u64) -> StepList needs { std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let out = StepList { total: 0, steps: [] }
+    while out.steps.len() < wanted {
+        let limit = std.num.min<i64>((wanted - out.steps.len()).to_i64(), oriel.tidy.MAX_HISTORY_ROWS)
+        let page = e.plan_steps(oriel.tidy.PlanStepsRequest { plan_id: plan, offset: out.steps.len().to_i64(), limit })?
+        out.total = page.total
+        let end = page.steps.len().to_i64() < limit
+        for step in page.steps { out.steps.push(step.clone()) }
+        if end { break }
+    }
+    out
+}
+
+/// Reads holding a page at a time until each plan's first held file is found, or the list ends.
+priv fn read_held(e: oriel.tidy.TidyEngine, root: i64, plans: [i64]) -> Vec<oriel.tidy.HoldingItem> needs { std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let out: Vec<oriel.tidy.HoldingItem> = []
+    let missing: Map<i64, bool> = Map.new<i64, bool>()
+    for id in plans { missing.insert(id, true) }
+    let offset: i64 = 0
+    while missing.len() > 0 {
+        let page = e.list_holding(oriel.tidy.HoldingRequest { root_id: root, offset, limit: oriel.tidy.MAX_HISTORY_ROWS })?
+        for item in page.items { if item.plan_id is .Some(id) && missing.contains(id) { let _ = missing.remove(id); out.push(item.clone()) } }
+        offset += page.items.len().to_i64()
+        if page.items.is_empty() || offset >= page.total { break }
+    }
+    out
+}

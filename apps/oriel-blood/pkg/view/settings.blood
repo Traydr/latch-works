@@ -1,0 +1,243 @@
+/// View's settings and remembered folders, in the settings file the Electron app wrote
+/// (`DataRoot.view_settings`): the same keys, defaults and version-3 envelope. Each field is read on
+/// its own, so a file damaged in one place keeps the rest, and keys nothing reads are not written
+/// back.
+namespace oriel.view
+
+priv const SETTINGS_VERSION: u64 = 3
+priv const MAX_PATH_LENGTH: u64 = 4096
+priv const MAX_EXTENSION_COUNT: u64 = 64
+priv const MAX_EXTENSION_LENGTH: u64 = 16
+priv const MAX_EXCLUDED_CHILDREN: u64 = 256
+
+@derive(Eq, Show)
+pub struct Filters {
+    pub image_extensions: Vec<str>
+    pub video_extensions: Vec<str>
+    pub show_images: bool = true
+    pub show_videos: bool = true
+}
+
+/// What View keeps per opened folder: comic mode, and the children a recursive scan skips.
+@derive(Eq, Show)
+pub struct RootPreferences {
+    pub root: str
+    pub comic_mode: bool = false
+    pub excluded: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub remember_last_folder: bool = true
+    pub recursive_default: bool = false
+    pub autoplay_on_hover: bool = true
+    pub autoplay_videos: bool = true
+    pub loop_viewer_navigation: bool = true
+    pub preview_audio_enabled: bool = false
+    pub loop_videos: bool = true
+    pub thumbnail_size: u32 = 220
+    pub sort_mode: oriel.domain.GallerySortMode = .NameAsc
+    pub random_seed: i64 = 1
+    pub filters: Filters
+    /// In the order of their roots, as the Rust's sorted map writes them.
+    pub roots: Vec<RootPreferences> = []
+    pub last_folder: Option<str> = .None
+    /// The folder the owner opened, which the last folder is inside: View starts there again, able
+    /// to step back up to it.
+    pub last_opened: Option<str> = .None
+    pub debug_logging: bool = false
+    pub performance_monitoring: bool = false
+}
+
+pub fn Settings.defaults() -> Settings {
+    let images: Vec<str> = []
+    for each in oriel.domain.IMAGE_EXTENSIONS { images.push(each.clone()) }
+    let videos: Vec<str> = []
+    for each in oriel.domain.VIDEO_EXTENSIONS { videos.push(each.clone()) }
+    Settings { filters: Filters { image_extensions: images, video_extensions: videos } }
+}
+
+/// The folder's preferences, or the defaults.
+pub fn Settings.of_root(s: Settings, root: str) -> RootPreferences {
+    for each in s.roots { if each.root == root { return each.clone() } }
+    RootPreferences { root: root.clone() }
+}
+
+/// Stores a folder's preferences, its exclusions without repeats.
+pub fn Settings.set_root(mut s: Settings, move prefs: RootPreferences) {
+    let excluded: Vec<str> = []
+    for each in prefs.excluded { if !excluded.contains(each) { excluded.push(each.clone()) } }
+    prefs.excluded = excluded
+    for i in 0..s.roots.len() {
+        if s.roots[i].root == prefs.root { s.roots[i] = move prefs; return }
+    }
+    s.roots.push(move prefs)
+    s.roots.sort_by { a, b => a.root.cmp(b.root) }
+}
+
+/// Excludes `folder` if it was included, and includes it if it was excluded.
+pub fn RootPreferences.toggle_excluded(mut p: RootPreferences, folder: str) {
+    let kept: Vec<str> = []
+    let was = false
+    for each in p.excluded { if each == folder { was = true } else { kept.push(each.clone()) } }
+    if !was { kept.push(folder.clone()) }
+    p.excluded = kept
+}
+
+/// Rounded, within 64 to 1024.
+pub fn thumbnail_size(value: f64) -> u32 { std.num.clamp((value + 0.5).floor(), 64.0, 1024.0).to_u32() }
+
+pub fn sort_key(mode: oriel.domain.GallerySortMode) -> str {
+    match mode {
+        .NameAsc => "name-asc", .NameDesc => "name-desc", .DateNewest => "date-newest", .DateOldest => "date-oldest", .Random => "random"
+    }
+}
+
+priv fn sort_of_key(key: str) -> Option<oriel.domain.GallerySortMode> {
+    match key {
+        "name-asc" => .Some(.NameAsc), "name-desc" => .Some(.NameDesc), "date-newest" => .Some(.DateNewest)
+        "date-oldest" => .Some(.DateOldest), "random" => .Some(.Random), _ => .None
+    }
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(found) { found.as_str() } else { .None } }
+priv fn flag_in(v: std.json.Value, key: str, or: bool) -> bool { if v.get_view(key) is .Some(found) { found.as_bool() ?? or } else { or } }
+
+/// Reads the file's text; text that is no JSON gives none.
+pub fn Settings.parse(text: str) -> Option<Settings> {
+    let whole = std.json.Value.parse(text) catch { _ => return .None }
+    let s = if whole.get_view("settings") is .Some(found) { read_settings(found) } else { Settings.defaults() }
+    let version: Option<u64> = if whole.get_view("version") is .Some(found) { found.as_u64() } else { .None }
+    if version != .Some(SETTINGS_VERSION) {
+        // Extensions added to the defaults after lists could be saved.
+        for each in ["gif", "avif"] { if !s.filters.image_extensions.contains(each) { s.filters.image_extensions.push(each.clone()) } }
+        if !s.filters.video_extensions.contains("m4v") { s.filters.video_extensions.push("m4v") }
+    }
+    .Some(s)
+}
+
+priv fn read_settings(v: std.json.Value) -> Settings {
+    let s = Settings.defaults()
+    s.remember_last_folder = flag_in(v, "rememberLastFolder", s.remember_last_folder)
+    s.recursive_default = flag_in(v, "recursiveDefault", s.recursive_default)
+    s.autoplay_on_hover = flag_in(v, "autoplayOnHover", s.autoplay_on_hover)
+    s.autoplay_videos = flag_in(v, "autoplayVideos", s.autoplay_videos)
+    s.loop_viewer_navigation = flag_in(v, "loopViewerNavigation", s.loop_viewer_navigation)
+    s.preview_audio_enabled = flag_in(v, "previewAudioEnabled", s.preview_audio_enabled)
+    s.loop_videos = flag_in(v, "loopVideos", s.loop_videos)
+    if v.get_view("thumbnailSize") is .Some(found) {
+        if found.is_number() && found.as_f64() is .Some(size) && std.f64.is_finite(size) { s.thumbnail_size = thumbnail_size(size) }
+    }
+    if text_in(v, "sortMode") is .Some(key) { s.sort_mode = sort_of_key(key) ?? s.sort_mode }
+    if v.get_view("randomSeed") is .Some(found) { s.random_seed = whole_number(found) ?? s.random_seed }
+    if v.get_view("filters") is .Some(f) {
+        if f.get_view("imageExtensions") is .Some(list) { s.filters.image_extensions = read_extensions(list) ?? s.filters.image_extensions.clone() }
+        if f.get_view("videoExtensions") is .Some(list) { s.filters.video_extensions = read_extensions(list) ?? s.filters.video_extensions.clone() }
+        s.filters.show_images = flag_in(f, "showImages", true)
+        s.filters.show_videos = flag_in(f, "showVideos", true)
+    }
+    if v.get_view("rootGalleryPreferences") is .Some(map) { s.roots = read_roots(map) ?? [] }
+    if text_in(v, "lastFolderPath") is .Some(path) && is_path(path) { s.last_folder = .Some(path) }
+    if text_in(v, "lastOpenedFolderPath") is .Some(path) && is_path(path) { s.last_opened = .Some(path) }
+    if v.get_view("debug") is .Some(d) {
+        s.debug_logging = flag_in(d, "enableDebugLogging", false)
+        s.performance_monitoring = flag_in(d, "enablePerformanceMonitoring", false)
+    }
+    s
+}
+
+/// A JSON number that is a whole number, as zod's `int()` accepts one.
+priv fn whole_number(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let n = v.as_f64()?
+    if std.f64.is_finite(n) && n.floor() == n && n.abs() <= 9_007_199_254_740_991.0 { .Some(n.to_i64()) } else { .None }
+}
+
+/// A string of 1 to 4096 characters, kept exactly.
+priv fn is_path(path: str) -> bool {
+    let units: u64 = 0
+    for c in path.chars() { let scalar: u32 = c; units += if scalar < 0x10000 { 1 } else { 2 } }
+    units > 0 && units <= MAX_PATH_LENGTH
+}
+
+/// Each extension without its leading dot, trimmed and lowercased, letters and digits only; at most
+/// 64, without repeats. Any bad one, or none, gives the defaults.
+priv fn read_extensions(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() || v.len() > MAX_EXTENSION_COUNT { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let raw = v.at_view(i)?.as_str()?
+        let bare = if raw.starts_with(".") { raw[1..raw.len()].clone() } else { raw }
+        let each = oriel.domain.lowercase(bare.trim())
+        if each.is_empty() || each.len() > MAX_EXTENSION_LENGTH { return .None }
+        for c in std.bytes.of_str(each) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return .None } }
+        if !out.contains(each) { out.push(each) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Every entry valid, or none kept.
+priv fn read_roots(v: std.json.Value) -> Option<Vec<RootPreferences>> {
+    let out: Vec<RootPreferences> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !is_path(keys[i]) { return .None }
+                let comic_mode = values[i].get_view("comicMode")?.as_bool()?
+                let list = values[i].get_view("excludedRootChildPaths")?
+                if !list.is_array() || list.len() > MAX_EXCLUDED_CHILDREN { return .None }
+                let excluded: Vec<str> = []
+                for n in 0..list.len() {
+                    let path = list.at_view(n)?.as_str()?
+                    if !is_path(path) { return .None }
+                    excluded.push(path)
+                }
+                out.push(RootPreferences { root: keys[i].clone(), comic_mode, excluded })
+            }
+        }
+        _ => return .None
+    }
+    out.sort_by { a, b => a.root.cmp(b.root) }
+    .Some(out)
+}
+
+/// The file's text: two spaces a level, the keys in the Rust's order.
+pub fn Settings.text(s: Settings) -> str {
+    let o = "{\n  \"version\": $SETTINGS_VERSION,\n  \"settings\": {\n"
+    let flag = "    "
+    for pair in [
+        ("rememberLastFolder", s.remember_last_folder), ("recursiveDefault", s.recursive_default), ("autoplayOnHover", s.autoplay_on_hover)
+        ("autoplayVideos", s.autoplay_videos), ("loopViewerNavigation", s.loop_viewer_navigation)
+        ("previewAudioEnabled", s.preview_audio_enabled), ("loopVideos", s.loop_videos)
+    ] { o.push("$flag\"${pair.0}\": ${pair.1},\n") }
+    o.push("    \"thumbnailSize\": ${s.thumbnail_size},\n    \"sortMode\": \"${sort_key(s.sort_mode)}\",\n    \"randomSeed\": ${s.random_seed},\n")
+    o.push("    \"filters\": {\n      \"imageExtensions\": ${text_list(s.filters.image_extensions, 6)},\n")
+    o.push("      \"videoExtensions\": ${text_list(s.filters.video_extensions, 6)},\n")
+    o.push("      \"showImages\": ${s.filters.show_images},\n      \"showVideos\": ${s.filters.show_videos}\n    },\n    \"rootGalleryPreferences\": {")
+    for i in 0..s.roots.len() {
+        let r = s.roots[i]
+        o.push(if i == 0 { "\n" } else { ",\n" })
+        o.push("      ${std.json.encode(r.root)}: {\n        \"comicMode\": ${r.comic_mode},\n")
+        o.push("        \"excludedRootChildPaths\": ${text_list(r.excluded, 8)}\n      }")
+    }
+    o.push(if s.roots.is_empty() { "},\n" } else { "\n    },\n" })
+    o.push("    \"lastFolderPath\": ${optional(s.last_folder)},\n    \"lastOpenedFolderPath\": ${optional(s.last_opened)},\n")
+    o.push("    \"debug\": {\n      \"enableDebugLogging\": ${s.debug_logging},\n      \"enablePerformanceMonitoring\": ${s.performance_monitoring}\n    }\n  }\n}\n")
+    o
+}
+
+priv fn optional(path: Option<str>) -> str { if path is .Some(p) { std.json.encode(p) } else { "null" } }
+
+priv fn text_list(items: Vec<str>, depth: u64) -> str {
+    if items.is_empty() { return "[]" }
+    let room = ""
+    for _ in 0..depth { room.push(" ") }
+    let o = "["
+    for i in 0..items.len() {
+        if i > 0 { o.push(",") }
+        o.push("\n$room  ${std.json.encode(items[i])}")
+    }
+    o.push("\n$room]")
+    o
+}

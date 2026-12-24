@@ -59,6 +59,9 @@ pub fn sandbox_rule(data: oriel.paths.DataRoot) -> str {
     "Tidy works only on folders inside ${data.sandbox()} or the temp folder."
 }
 
+/// An absolute path with its `.` and `..` resolved by name, as Node's `path.resolve`.
+pub fn resolved_by_name(path: str) -> str { "/${std.text.join(path_names(path), "/")}" }
+
 priv fn path_names(path: str) -> Vec<str> {
     let names: Vec<str> = []
     for name in move path.split("/") {

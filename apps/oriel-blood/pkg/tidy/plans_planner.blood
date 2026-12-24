@@ -1,0 +1,423 @@
+/// The planner: a request becomes concrete steps against the catalog as it is now, saved as a draft
+/// plan the owner can review. Nothing here touches the disk; the executor does, and re-checks each
+/// file first.
+namespace oriel.tidy
+
+/// What the executor re-checks a file against before touching it.
+@derive(Copy, Eq, Show)
+struct Expected { size: i64 = 0, mtime_ms: f64 = 0.0, ctime_ms: f64 = 0.0 }
+
+/// A step before it is stored.
+@derive(Eq, Show)
+struct DraftStep {
+    spec: StepSpec
+    root_id: i64
+    from_rel: str
+    /// The absolute path a move, rename or conversion writes to.
+    to_abs: Option<str> = .None
+    expected: Expected = Expected {}
+    /// A conversion's source as the catalog hashed it, so identical copies can share one encode.
+    source_sha256: Option<str> = .None
+}
+
+/// Why a duplicate decision is not carried out.
+pub const CHANGED_SINCE_SEEN: str = "These files have changed since you saw them, so nothing was moved. Look at them again."
+
+priv const BAD_GROUP: str = "Every duplicate group must keep a file and remove others."
+
+/// What the planner reads besides the files.
+struct PlannerContext { roots: Vec<Root>, settings: Settings }
+
+/// A request expanded into steps, with what the owner should know before applying it.
+struct PlanDraft {
+    steps: Vec<DraftStep> = []
+    warnings: Vec<str> = []
+    /// What the plan is about, counted: duplicate sets, empty folders, or else its steps.
+    count: i64 = 0
+    /// The files each group that keeps several remembers as not duplicates of each other.
+    dismissals: Vec<Vec<i64>> = []
+}
+
+/// Saves a request as a draft plan, refusing, in a sandboxed run, a move into a folder outside the
+/// sandbox.
+fn EngineCore.draft(core: EngineCore, request: PlanRequest) -> PlanPreview needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
+    if request is .Move { target_dir, .. } {
+        if !target_dir.starts_with("/") { fail TidyError.Refused { reason: "\"$target_dir\" is not a full path." } }
+        if !core.data.admits_tidy_root(target_dir) { fail TidyError.Refused { reason: "$target_dir is outside Tidy's sandbox. ${sandbox_rule(core.data)}" } }
+    }
+    core.catalog.work { mut db => try draft_and_save(mut db, request) }?
+}
+
+priv fn draft_and_save(mut db: bsqlite.Database, request: PlanRequest) -> PlanPreview needs { std.sys.Clock, std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    let context = PlannerContext { roots: stored(try list_roots(mut db))?, settings: stored(try read_settings(mut db))? }
+    let draft = draft_steps(mut db, context, request)?
+    save_plan(mut db, context, request.kind(), draft)?
+}
+
+priv fn file_step(record: FileRecord, move spec: StepSpec, move to_abs: Option<str>) -> DraftStep {
+    DraftStep {
+        source_sha256: if spec.converts() { record.sha256.clone() } else { .None }
+        spec: move spec
+        root_id: record.root_id
+        from_rel: record.rel_path.clone()
+        to_abs: move to_abs
+        expected: Expected { size: record.size, mtime_ms: record.mtime_ms, ctime_ms: record.ctime_ms }
+    }
+}
+
+/// `name` in the folder of a record's file, in full.
+priv fn beside_original(record: FileRecord, name: str) -> Option<str> {
+    .Some(to_absolute_path(record.root_path, if record.dir.is_empty() { name.clone() } else { "${record.dir}/$name" }))
+}
+
+/// The ids once each, in the order first given.
+priv fn unique_ids(ids: [i64]) -> Vec<i64> {
+    let seen: Map<i64, bool> = Map.new()
+    let unique: Vec<i64> = []
+    for id in ids {
+        if seen.contains(id) { continue }
+        seen.insert(id, true)
+        unique.push(id)
+    }
+    unique
+}
+
+priv fn load_records(mut db: bsqlite.Database, ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { TidyError } {
+    let unique = unique_ids(ids)
+    let records = stored(try get_file_records(mut db, unique))?
+    if records.len() != unique.len() { fail TidyError.Refused { reason: "Some of these files are no longer in the catalog, so nothing changed." } }
+    records
+}
+
+/// Records by id.
+priv fn positions(records: [FileRecord]) -> Map<i64, u64> {
+    let by_id: Map<i64, u64> = Map.new()
+    for at in 0..records.len() { by_id.insert(records[at].id, at) }
+    by_id
+}
+
+/// The step that makes `plan` of a video, or `.None` when there is nothing to convert.
+priv fn video_step(record: FileRecord, plan: oriel.format.ArchiveVideoPlan, quality: VideoQuality, require_smaller: bool) -> Option<DraftStep> {
+    let .ConvertMp4 { file_name, video, audio } = plan else { return .None }
+    .Some(file_step(record, .ConvertVideo { video, audio, quality, require_smaller }, beside_original(record, file_name)))
+}
+
+/// Hold steps for duplicate decisions, and how many groups changed anything. A file some group
+/// keeps, or that shares its bytes on disk with a kept file, is never removed.
+priv fn draft_resolution(mut db: bsqlite.Database, groups: [ResolveGroup], mut draft: PlanDraft) -> i64 needs { std.sys.Fs } fails { TidyError } {
+    let all: Vec<i64> = []
+    let kept: Map<i64, bool> = Map.new()
+    for group in groups {
+        for id in group.keep { all.push(id); kept.insert(id, true) }
+        for id in group.remove { all.push(id) }
+    }
+    let records = load_records(mut db, all)?
+    let by_id = positions(records)
+    let removed: Map<i64, bool> = Map.new()
+    let resolved: i64 = 0
+    let changed_since_seen: u64 = 0
+
+    for group in groups {
+        // A scan may have caught the catalog up since the page was read, so the steps' own checks
+        // would pass: what is decided about is what the page showed, not what is there now.
+        if !is_as_seen(group, records, by_id) {
+            changed_since_seen += 1
+            continue
+        }
+        if group.keep.is_empty() { fail TidyError.Refused { reason: BAD_GROUP } }
+        for id in group.remove { if group.keep.contains(id) { fail TidyError.Refused { reason: BAD_GROUP } } }
+        let members: Vec<FileRecord> = []
+        let keepers: Vec<Keeper> = []
+        for id in group.keep {
+            let .Some(at) = by_id.get_cloned(id) else { continue }
+            let record = records[at].clone()
+            keepers.push(Keeper { path: to_absolute_path(record.root_path, record.rel_path), size: record.size, mtime_ms: record.mtime_ms, ctime_ms: record.ctime_ms, sha256: record.sha256.clone() })
+            members.push(record)
+        }
+        for id in group.remove { if by_id.get_cloned(id) is .Some(at) { members.push(records[at].clone()) } }
+        let suggested: Vec<str> = []
+        for id in group.suggested { if by_id.get_cloned(id) is .Some(at) { suggested.push(records[at].rel_path.clone()) } }
+
+        let changed = false
+        for at in removals_for(members, group.keep) {
+            let id = members[at].id
+            if removed.contains(id) || kept.contains(id) { continue }
+            removed.insert(id, true)
+            changed = true
+            // The kept copy of the same picture, which the reason names.
+            let instead = members[0].rel_path.clone()
+            for pair in group.kept_for {
+                if pair.0 != id { continue }
+                if by_id.get_cloned(pair.1) is .Some(other) { instead = records[other].rel_path.clone() }
+                break
+            }
+            draft.steps.push(file_step(members[at], .Hold { reason: duplicate_hold_reason(instead), keepers: keepers.clone(), suggested: suggested.clone() }, .None))
+        }
+        let kept_ids = unique_ids(group.keep)
+        if kept_ids.len() > 1 {
+            draft.dismissals.push(kept_ids)
+            changed = true
+        }
+        if changed { resolved += 1 }
+    }
+    if changed_since_seen == groups.len() { fail TidyError.Refused { reason: CHANGED_SINCE_SEEN } }
+    if changed_since_seen == 1 {
+        draft.warnings.push("1 set has changed since you saw it and stays as it is. Look at it again.")
+    } else if changed_since_seen > 1 {
+        draft.warnings.push("$changed_since_seen sets have changed since you saw them and stay as they are. Look at them again.")
+    }
+    // Keepers already favour preferred folders, so removing a copy from one is a deliberate pick
+    // (or every copy is in one) and is not warned about.
+    resolved
+}
+
+priv fn is_as_seen(group: ResolveGroup, records: [FileRecord], by_id: Map<i64, u64>) -> bool {
+    for seen in group.seen {
+        let .Some(at) = by_id.get_cloned(seen.id) else { return false }
+        let record = records[at].clone()
+        if !seen.still_holds(record.size, record.mtime_ms, record.ctime_ms, record.sha256) { return false }
+    }
+    true
+}
+
+/// Steps removing each of a root's empty folders, deepest first.
+priv fn draft_folder_removals(mut db: bsqlite.Database, root_id: i64) -> Vec<DraftStep> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let folders = texts_of(db.query_params("SELECT rel_path FROM empty_folders WHERE root_id = ?1 ORDER BY length(rel_path) DESC", [.Int(root_id)])?)?
+    [DraftStep { spec: .RemoveFolder, root_id, from_rel: folder.clone() } for folder in folders]
+}
+
+priv fn junk_records(mut db: bsqlite.Database, root_id: i64, dir: Option<str>) -> Vec<FileRecord> needs { std.sys.Fs } fails { TidyError } {
+    let rows = match dir {
+        .None => stored(try db.query_params("SELECT f.id FROM files f WHERE f.root_id = ?1 AND f.is_junk = 1", [.Int(root_id)]))?
+        .Some(folder) => stored(try db.query_params("SELECT f.id FROM files f WHERE f.root_id = ?1 AND f.is_junk = 1 AND f.dir = ?2", [.Int(root_id), bsqlite.OwnedVal.text(folder)]))?
+    }
+    let ids = stored(try ids_of(rows))?
+    load_records(mut db, ids)?
+}
+
+priv fn junk_hold(record: FileRecord) -> DraftStep { file_step(record, .Hold { reason: "System junk", keepers: [], suggested: [] }, .None) }
+
+/// A plain file name: no path separators, no NUL, not `.` or `..`, and at most 255 UTF-16 units.
+priv fn is_plain_file_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let units: u64 = 0
+    for c in std.text.chars(name) {
+        if c == std.text.Char('/') || c == std.text.Char('\\') || c == std.text.Char(0) { return false }
+        units += if c > std.text.Char(0xFFFF) { 2 } else { 1 }
+    }
+    units <= 255
+}
+
+priv fn require_files(ids: [i64]) fails { TidyError } {
+    if ids.is_empty() { fail TidyError.Refused { reason: "The request names no files." } }
+}
+
+/// Expands a request into concrete steps against the current catalog. Nothing touches disk.
+priv fn draft_steps(mut db: bsqlite.Database, context: PlannerContext, request: PlanRequest) -> PlanDraft needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    let draft = PlanDraft {}
+    let count: Option<i64> = .None
+    match request {
+        .Hold { file_ids } => {
+            require_files(file_ids)?
+            for record in load_records(mut db, file_ids)? { draft.steps.push(file_step(record, .Hold { reason: "Removed", keepers: [], suggested: [] }, .None)) }
+        }
+        .Move { file_ids, target_dir } => draft_moves(mut db, context, file_ids, target_dir, mut draft)?
+        .Rename { renames } => draft_renames(mut db, renames, mut draft)?
+        .FixExtension { file_ids } => {
+            require_files(file_ids)?
+            for record in load_records(mut db, file_ids)? {
+                let .Some(format) = record.format else { continue }
+                let .Some(extension) = preferred_extension(format) else { continue }
+                if !record.ext_mismatch { continue }
+                let name = oriel.format.replace_file_extension(record.name, extension)
+                draft.steps.push(file_step(record, .Rename, beside_original(record, name)))
+            }
+        }
+        .Optimize { root_id, categories, file_ids } => {
+            if categories.is_empty() { fail TidyError.Refused { reason: "The request names no categories." } }
+            for candidate in stored(try find_optimize_candidates(mut db, root_id))?.candidates {
+                if !categories.contains(candidate.change.category) { continue }
+                if file_ids is .Some(wanted) && !wanted.contains(candidate.record.id) { continue }
+                if convert_spec(candidate, context.settings.reencode_quality) is .Some(spec) {
+                    draft.steps.push(file_step(candidate.record, spec.clone(), beside_original(candidate.record, candidate.change.target_name)))
+                }
+            }
+        }
+        .Reencode { file_ids, codec, quality } => {
+            let archive = match codec { .Avc => oriel.format.ArchiveVideoCodec.Avc, .Hevc => oriel.format.ArchiveVideoCodec.Hevc, .Av1 => oriel.format.ArchiveVideoCodec.Av1 }
+            draft_videos(mut db, file_ids, .Some(archive), quality, mut draft)?
+        }
+        .StripAudio { file_ids } => draft_videos(mut db, file_ids, .None, context.settings.reencode_quality, mut draft)?
+        .ResolveDuplicates { groups } => {
+            if groups.is_empty() { fail TidyError.Refused { reason: BAD_GROUP } }
+            for group in groups { if group.keep.is_empty() || group.remove.is_empty() { fail TidyError.Refused { reason: BAD_GROUP } } }
+            count = .Some(draft_resolution(mut db, groups, mut draft)?)
+        }
+        .CleanJunk { root_id } => for record in junk_records(mut db, root_id, .None)? { draft.steps.push(junk_hold(record)) }
+        .RemoveEmptyFolders { root_id } => {
+            let folders = stored(try draft_folder_removals(mut db, root_id))?
+            count = .Some(folders.len().to_i64())
+            for folder in folders {
+                // A folder holding only junk such as `._` files counts as empty; its junk goes first.
+                for record in junk_records(mut db, root_id, .Some(folder.from_rel.clone()))? { draft.steps.push(junk_hold(record)) }
+                draft.steps.push(folder.clone())
+            }
+        }
+        .ShrinkVideos { root_id, limit_bytes } => {
+            let scan = stored(try find_shrink_candidates(mut db, root_id))?
+            let batch = shrink_batch([candidate.item.clone() for candidate in scan.candidates], limit_bytes)
+            // As the scan listed them, so a run stopped partway has done the best of its batch.
+            for candidate in scan.candidates[0..batch] {
+                let .Some(source) = video_source_of(candidate.record) else { continue }
+                let plan = oriel.format.plan_video_reencode(source, .Av1)
+                if video_step(candidate.record, plan, context.settings.reencode_quality, true) is .Some(step) { draft.steps.push(step.clone()) }
+            }
+        }
+        .Cleanup { root_id } => {
+            let scan = stored(try find_optimize_candidates(mut db, root_id))?
+            // Renames and junk first, so folders that held only junk are empty when their turn comes.
+            for fix in stored(try extension_fixes(mut db, root_id, scan.candidates))? { draft.steps.push(file_step(fix.record, .Rename, beside_original(fix.record, fix.name))) }
+            for record in junk_records(mut db, root_id, .None)? { draft.steps.push(junk_hold(record)) }
+            draft.steps.append_move(stored(try draft_folder_removals(mut db, root_id))?)
+        }
+    }
+    draft.count = count ?? draft.steps.len().to_i64()
+    draft.steps = keep_copies_together(draft.steps)
+    draft
+}
+
+priv fn draft_moves(mut db: bsqlite.Database, context: PlannerContext, file_ids: [i64], target_dir: str, mut draft: PlanDraft) needs { std.sys.Fs } fails { TidyError } {
+    require_files(file_ids)?
+    let target = resolved_by_name(target_dir)
+    let in_root = false
+    for root in context.roots { if is_within(target, root.path) { in_root = true } }
+    if !in_root { draft.warnings.push("The target folder is outside every root, so moved files leave Tidy's catalog.") }
+    for record in load_records(mut db, file_ids)? { draft.steps.push(file_step(record, .Move, .Some(std.path.join(target, record.name)))) }
+}
+
+priv fn draft_renames(mut db: bsqlite.Database, renames: [Rename], mut draft: PlanDraft) needs { std.sys.Fs } fails { TidyError } {
+    let ids: Vec<i64> = [rename.file_id for rename in renames]
+    require_files(ids)?
+    let records = load_records(mut db, ids)?
+    let by_id = positions(records)
+    for rename in renames {
+        let name: str = rename.name.trim().clone()
+        let .Some(at) = by_id.get_cloned(rename.file_id) else { continue }
+        if name == records[at].name { continue }
+        if !is_plain_file_name(name) { fail TidyError.Refused { reason: "\"$name\" is not a usable file name." } }
+        draft.steps.push(file_step(records[at], .Rename, beside_original(records[at], name)))
+    }
+}
+
+/// Re-encodes to `codec`, or, without one, soundtracks dropped.
+priv fn draft_videos(mut db: bsqlite.Database, file_ids: [i64], codec: Option<oriel.format.ArchiveVideoCodec>, quality: VideoQuality, mut draft: PlanDraft) needs { std.sys.Fs } fails { TidyError } {
+    require_files(file_ids)?
+    let skipped: u64 = 0
+    for record in load_records(mut db, file_ids)? {
+        let step: Option<DraftStep> = .None
+        if record.kind == .Video && video_source_of(record) is .Some(source) {
+            step = match codec {
+                .Some(to) => video_step(record, oriel.format.plan_video_reencode(source, to), quality, true)
+                .None => video_step(record, oriel.format.plan_strip_audio(source), quality, false)
+            }
+        }
+        if step is .Some(made) { draft.steps.push(made.clone()) } else { skipped += 1 }
+    }
+    if skipped > 0 { draft.warnings.push("$skipped selected files are not videos Tidy can rewrite and are left out.") }
+}
+
+/// What a step does with one of Convert's candidates.
+priv fn convert_spec(candidate: OptimizeCandidate, quality: VideoQuality) -> Option<StepSpec> {
+    match candidate.change.category {
+        .StillToAvif => .Some(.ConvertAvif)
+        .AnimationToMp4 => {
+            let mime = candidate.change.mime_type ?? ""
+            .Some(.ConvertAnimation { mime_type: if mime == "image/webp" { .Webp } else if mime == "image/png" { .Png } else { .Gif } })
+        }
+        .VideoRemux | .VideoConvert => {
+            let .Some(tracks) = candidate.change.tracks else { return .None }
+            .Some(.ConvertVideo { video: tracks.video, audio: tracks.audio, quality, require_smaller: false })
+        }
+        .RenameAvif | .RenameMp4 => .Some(.Rename)
+    }
+}
+
+/// Moves each conversion up beside the first with the same bytes and the same change, so the time
+/// between the first of a set of copies changing and the last is one encode, not a whole run.
+/// Everything else keeps its order.
+priv fn keep_copies_together(steps: [DraftStep]) -> Vec<DraftStep> {
+    let group_of: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for at in 0..steps.len() {
+        if steps[at].source_sha256 is .Some(sha256) {
+            let key = "$sha256 ${steps[at].spec.to_text()}"
+            if group_of.get_cloned(key) is .Some(group) {
+                groups[group].push(at)
+                continue
+            }
+            group_of.insert(key, groups.len())
+        }
+        groups.push([at])
+    }
+    let ordered: Vec<DraftStep> = Vec.with_capacity(steps.len())
+    for group in groups { for at in group { ordered.push(steps[at].clone()) } }
+    ordered
+}
+
+/// Saves a draft plan and its steps, and returns the preview the owner reviews before applying.
+priv fn save_plan(mut db: bsqlite.Database, context: PlannerContext, kind: PlanKind, draft: PlanDraft) -> PlanPreview needs { std.sys.Clock, std.sys.Fs } fails { TidyError } {
+    if draft.steps.is_empty() && draft.dismissals.is_empty() { fail TidyError.NothingToDo }
+    let plan_id = stored(try store_draft(mut db, kind, draft))?
+    preview_of(context, plan_id, kind, draft)
+}
+
+priv fn store_draft(mut db: bsqlite.Database, kind: PlanKind, draft: PlanDraft) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let id: i64 = 0
+    db.transaction_immediate { mut db =>
+        let _ = db.exec_params("INSERT INTO plans (kind, created_at, status, count) VALUES (?1, ?2, 'draft', ?3)", [bsqlite.OwnedVal.text(kind.as_str()), .Int(catalog_now_ms()), .Int(draft.count)])?
+        id = db.last_insert_rowid()
+        run_each(mut db, "INSERT INTO plan_steps (plan_id, action, root_id, from_rel, to_abs, spec, expected_size, expected_mtime_ms, expected_ctime_ms, bytes_before, source_sha256)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", draft.steps.len()) { at =>
+            [
+                .Int(id)
+                bsqlite.OwnedVal.text(draft.steps[at].spec.action().as_str())
+                .Int(draft.steps[at].root_id)
+                bsqlite.OwnedVal.text(draft.steps[at].from_rel)
+                sql_opt_text(draft.steps[at].to_abs.clone())
+                bsqlite.OwnedVal.text(draft.steps[at].spec.to_text())
+                .Int(draft.steps[at].expected.size)
+                .Real(draft.steps[at].expected.mtime_ms)
+                .Real(draft.steps[at].expected.ctime_ms)
+                .Int(draft.steps[at].expected.size)
+                sql_opt_text(draft.steps[at].source_sha256.clone())
+            ]
+        }?
+        for file_ids in draft.dismissals { let _ = add_dismissal(mut db, file_ids, .Some(id))? }
+    }?
+    id
+}
+
+priv fn preview_of(context: PlannerContext, plan_id: i64, kind: PlanKind, draft: PlanDraft) -> PlanPreview {
+    let preview = PlanPreview {
+        plan_id, kind, steps: draft.steps.len().to_i64(), by_action: [], bytes_to_holding: 0, bytes_touched: 0
+        lockstep: LockstepCounts {}, warnings: draft.warnings.clone()
+    }
+    for step in draft.steps {
+        let action = step.spec.action()
+        count_action(mut preview.by_action, action)
+        preview.bytes_touched += step.expected.size
+        if action == .Hold || step.spec.converts() { preview.bytes_to_holding += step.expected.size }
+        if action == .RemoveFolder { continue }
+        // Sync only syncs media; junk and other files never reach Pane View.
+        if oriel.domain.is_supported_media_file(step.from_rel) { preview.lockstep.removed_paths += 1 }
+        if step.to_abs is .Some(to) && oriel.domain.is_supported_media_file(to) {
+            for root in context.roots { if is_within(to, root.path) { preview.lockstep.added_paths += 1; break } }
+        }
+    }
+    preview
+}
+
+priv fn count_action(mut counts: Vec<ActionCount>, action: PlanStepAction) {
+    for at in 0..counts.len() { if counts[at].action == action { counts[at].steps += 1; return } }
+    counts.push(ActionCount { action, steps: 1 })
+}

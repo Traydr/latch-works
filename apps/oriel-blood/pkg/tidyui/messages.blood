@@ -1,0 +1,290 @@
+/// What a press, a key, the shell and a worker's answer do to Tidy.
+namespace oriel.tidyui
+
+pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
+    match move m {
+        .Page { page } => { s.locations = false; s.go(Page.at(page), mut out) }
+        .Locations { open } => { s.locations = open }
+        .Root { id } => { s.locations = false; s.select_root(id, mut out) }
+        .Offered { at } => s.offered(at, mut out)
+        .AddFolder => s.open_add_picker(mut out)
+        .Rescan => { s.locations = false; if s.root is .Some(root) { s.start_scan(root, false, mut out) } }
+        .RevealRoot => { s.locations = false; if s.root is .Some(_) { out.shell.push(.ShowInFinder { path: s.root_path() }) } }
+        .AskForget => { s.locations = false; if s.root is .Some(root) { s.question = .Some(.Forget { root, name: s.root_name() }) } }
+        .Forget { yes } => if std.mem.take(mut s.question) is .Some(.Forget { root, name }) && yes { s.forget_root(root, name, mut out) }
+        .TakeFolder { yes } => if std.mem.take(mut s.question) is .Some(.Take { path, .. }) && yes { s.add_folder(path, mut out) }
+        .OpenInView => if s.root is .Some(_) { out.shell.push(.HandOff { to: .View, what: .Folder { path: s.root_path() } }) }
+        .SyncFolder => if s.root is .Some(_) { out.shell.push(.HandOff { to: .Sync, what: .Folder { path: s.root_path() } }) }
+        .UndoLast => s.undo_last(mut out)
+        .Plan(m) => s.on_plan(m, mut out)
+        .Library(m) => s.on_library(move m, mut out)
+        .Picker(m) => s.on_picker(move m, mut out)
+        .Duplicates(m) => s.on_duplicates(m, mut out)
+        .History(m) => s.on_history(m, mut out)
+        .Holding(m) => s.on_holding(m, mut out)
+        .Settings(m) => s.on_settings(m, mut out)
+    }
+}
+
+pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
+    match move n {
+        .Command { name } => s.command(name, mut out)
+        .ToastAction { ask } => s.undo_offered(ask, mut out)
+        .Job { id, ask } => s.on_job(id, ask, mut out)
+        .HandOff(what) => s.take_over(what, mut out)
+        .Wanted { keys } => s.wanted(keys, mut out)
+        .Woke { ask, now_ms } => match ask {
+            ASK_READ_AGAIN => s.read_again(mut out)
+            ASK_PROGRESS => s.read_progress(now_ms, mut out)
+            ASK_SEARCH => s.search_due(mut out)
+            ASK_DUE => s.ask_due(mut out)
+            ASK_OVERVIEW => s.overview_waited(mut out)
+            ASK_SUMMARY => s.summary_due(mut out)
+            ASK_ARM => if s.duplicates.arming > 0 { s.duplicates.arming -= 1 }
+            _ => {}
+        }
+        .SetUp(f) => if f.tidy { if s.is_ready() { s.add_folder(f.folder, mut out) } else { s.waiting.push(.Folder { path: f.folder.clone() }) } }
+        .Folders { folders } => { s.known = folders }
+        .Shown { on } => if !on { s.hide_clips(mut out) }
+        .Picked { .. } => {}
+    }
+}
+
+/// Pictures a draw wanted, and pages of rows, which ask the same way.
+priv fn State.wanted(mut s: State, keys: [str], mut out: Out) {
+    for key in keys {
+        if parse_rows_key(key) is .Some((stamp, page)) {
+            if stamp == s.library.stamp { s.ask_rows(page, mut out) }
+        } else if !s.settings_wanted(key, mut out) && !s.clip_wanted(key, mut out) {
+            out.jobs.push(Job { engine: s.engine, work: .Picture { key: key.clone(), ffmpeg: s.ffmpeg.clone() } })
+        }
+    }
+}
+
+/// Takes in what a worker sent. Decoded pictures become textures here, through `tex` and `sh`.
+pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
+    match move e {
+        .Opened { answer } => s.opened(move answer, mut out)
+        .Overview { stamp, answer } => s.overview_read(stamp, move answer, mut out)
+        .Due { roots } => { for root in roots { s.start_analysis(root, .CatchingUp, mut out) } }
+        .Estimated { root, category, worked } => {
+            for i in 0..s.estimating.len() { if s.estimating[i] == category { let _ = s.estimating.remove(i) catch { _ => return }; break } }
+            if s.root != .Some(root) { return }
+            // A failed one is asked for again once the catalog moves.
+            if worked { s.read_overview(mut out) } else { s.failed.push(category) }
+        }
+        .Capabilities { found } => { s.capabilities = .Some(found) }
+        .Roots { roots } => { s.set_roots(move roots, .None, mut out) }
+        .AddedRoot { folder, at_launch, answer } => s.added(folder, at_launch, move answer, mut out)
+        .LastPlan { plan } => s.undo_from_journal(plan, mut out)
+        .SavedSettings { answer } => match move answer {
+            .Got { value } => {
+                s.settings = .Some(value.settings.clone())
+                s.changed(mut out)
+                if value.analyze { for r in s.roots.clone() { s.start_analysis(r.id, .AfterChange, mut out) } }
+            }
+            .Failed { why } => out.shell.push(.Toast(oriel.kit.Toast.fault("The setting was not saved", why)))
+        }
+        .Ended { id, outcome } => s.ended(id, move outcome, mut out)
+        .Rows { stamp, page, answer } => {
+            tex.release(mut sh, "rows:$stamp:$page")
+            s.take_rows(stamp, page, move answer, mut out)
+        }
+        .Facets { stamp, answer } => { let _ = s.library.facets.land(stamp, move answer) }
+        .Folders { stamp, answer } => { let _ = s.library.folders.land(stamp, move answer) }
+        .AllIds { stamp, answer } => s.take_all_ids(stamp, move answer, mut out)
+        .Summary { stamp, answer } => { let _ = s.library.targets.land(stamp, move answer) }
+        .Places { groups } => s.take_places(move groups, mut out)
+        .FolderListed { stamp, path, answer } => s.take_listing(stamp, path, move answer)
+        .Picture { key, w, h, rgba } => tex.put(mut sh, key, rgba, w, h)
+        .NoPicture { key } => tex.fail(key)
+        .Duplicates(e) => s.take_duplicates(move e, mut out, mut sh)
+        .History(e) => s.take_history(move e, mut out)
+        .Holding(e) => s.take_holding(move e, mut out)
+        .Settings(e) => {
+            if e is .Order { key, .. } { tex.release(mut sh, key) }
+            s.take_settings(move e, mut out)
+        }
+    }
+}
+
+priv fn State.opened(mut s: State, move answer: Answer<Opened>, mut out: Out) {
+    match move answer {
+        .Failed { why } => { s.phase = .Failed { why } }
+        .Got { value } => {
+            let Opened { engine, ffmpeg, roots, settings } = move value
+            s.engine = .Some(engine)
+            s.ffmpeg = ffmpeg
+            s.settings = .Some(settings)
+            s.phase = .Ready
+            s.set_roots(move roots, .None, mut out)
+            s.apply_checks(mut out)
+            for what in move std.mem.take(mut s.waiting) { s.take_over(what, mut out) }
+            s.want_capabilities(mut out)
+            // Working this out reads every duplicate set, so what is on screen comes first.
+            out.shell.push(.Wake { ask: ASK_DUE, ms: 1500 })
+        }
+    }
+}
+
+priv fn State.ask_due(mut s: State, mut out: Out) {
+    if s.settings is .Some(now) { if !now.auto_analyze { return } }
+    s.ask(mut out, .Due { roots: [root.id for root in s.roots] })
+}
+
+/// A folder was added, or refused with the engine's reason. The page a launch asked for stays.
+priv fn State.added(mut s: State, folder: str, at_launch: bool, move answer: Answer<AddedRoot>, mut out: Out) {
+    match move answer {
+        .Failed { why } => {
+            let name = oriel.kit.file_name(folder)
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Tidy can't take “$name”", why)))
+        }
+        .Got { value } => {
+            let AddedRoot { id, new, roots } = move value
+            s.set_roots(move roots, .Some(id), mut out)
+            if !new { return }
+            if !at_launch { s.go(.Overview, mut out) }
+            s.start_scan(id, false, mut out)
+        }
+    }
+}
+
+// Keys.
+
+/// Everything Tidy can be asked by key, in the order the shortcut sheet lists it.
+pub fn commands() -> Vec<oriel.kit.Command> {
+    let out: Vec<oriel.kit.Command> = [
+        oriel.kit.Command { name: "tidy::AddFolder", keys: "cmd-o", sheet: "Add folder" }
+        oriel.kit.Command { name: "tidy::Rescan", keys: "cmd-r", sheet: "Rescan" }
+        oriel.kit.Command { name: "tidy::UndoChange", keys: "cmd-z", sheet: "Undo the last change" }
+        oriel.kit.Command { name: "tidy::MainAction", keys: "cmd-enter", sheet: "Run the page's main action" }
+    ]
+    for p in Page.all() { out.push(oriel.kit.Command { name: p.command(), keys: p.keys(), sheet: p.label() }) }
+    out.push(oriel.kit.Command { name: "overview::Up", keys: "up", sheet: "Move between rows", group: "Tidy page" })
+    out.push(oriel.kit.Command { name: "overview::Down", keys: "down" })
+    out.push(oriel.kit.Command { name: "overview::Open", keys: "right enter", sheet: "Open a row", group: "Tidy page" })
+    out.push(oriel.kit.Command { name: "overview::Close", keys: "left", sheet: "Close a row", group: "Tidy page" })
+    out.push(oriel.kit.Command { name: "overview::Switch", keys: "space", sheet: "Switch a row on or off", group: "Tidy page" })
+    out.push(oriel.kit.Command { name: "overview::Duplicates", keys: "d", sheet: "Review similar versions", group: "Tidy page" })
+    for c in move library_commands() { out.push(c) }
+    for c in move duplicates_commands() { out.push(c) }
+    for c in move history_commands() { out.push(c) }
+    for c in move holding_commands() { out.push(c) }
+    out
+}
+
+priv fn library_commands() -> Vec<oriel.kit.Command> {
+    [
+        library_command("library::Find", "/ cmd-f", "Search")
+        library_command("library::Up", "up", "Move")
+        library_command("library::Down", "down", "")
+        library_command("library::Left", "left", "")
+        library_command("library::Right", "right", "")
+        library_command("library::ExtendUp", "shift-up", "Extend the selection")
+        library_command("library::ExtendDown", "shift-down", "")
+        library_command("library::ExtendLeft", "shift-left", "")
+        library_command("library::ExtendRight", "shift-right", "")
+        library_command("library::Look", "space", "Quick Look")
+        library_command("library::Rename", "enter", "Rename")
+        library_command("library::SelectAll", "cmd-a", "Select all")
+        library_command("library::Hold", "cmd-backspace", "Move to holding")
+        library_command("library::Move", "cmd-shift-m", "Move to…")
+        library_command("library::Reveal", "cmd-shift-r", "Show in Finder")
+        library_command("library::Inspector", "i", "Inspector")
+        library_command("library::Clear", "escape", "Clear selection")
+    ]
+}
+
+priv fn library_command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
+    oriel.kit.Command { name: name.clone(), keys: keys.clone(), sheet: sheet.clone(), group: if sheet == "" { "" } else { "Library" } }
+}
+
+/// Something floats over the page and has the keys.
+priv fn State.is_covered(s: State) -> bool {
+    s.picker is .Some(_) || s.question is .Some(_) || s.locations || s.library.filter_open || s.library.more_open
+        || s.duplicates.matching || s.duplicates.menu is .Some(_)
+}
+
+pub fn enabled(s: State, name: str) -> bool {
+    if !s.is_ready() || s.is_covered() { return false }
+    if name.starts_with("tidy::") {
+        return match name {
+            "tidy::Rescan" => s.root is .Some(_)
+            "tidy::MainAction" => s.page is .Overview && s.root is .Some(_)
+            _ => true
+        }
+    }
+    if s.root is .None { return false }
+    match s.page {
+        .Overview => name.starts_with("overview::") || name == "library::Find"
+        .Library => name.starts_with("library::") && s.library_takes(name)
+        .Duplicates => name.starts_with("duplicates::") && duplicates_enabled(s, name)
+        .History => name.starts_with("history::") && history_enabled(s, name)
+        .Holding => name.starts_with("holding::") && holding_enabled(s, name)
+    }
+}
+
+/// The Library's keys now: the rename field has its own, Quick Look only moves on and closes, and
+/// Return in the search is not a rename.
+priv fn State.library_takes(s: State, name: str) -> bool {
+    let l = s.library
+    if l.renaming is .Some(_) { return false }
+    if l.look { return name == "library::Up" || name == "library::Down" || name == "library::Left" || name == "library::Right" || name == "library::Look" || name == "library::Reveal" }
+    match name {
+        "library::Rename" => !l.typing && l.selection.len() <= 1 && l.cursor_row() is .Some(_)
+        "library::Look" => l.single() is .Some(_)
+        "library::Hold" | "library::Move" => !l.selection.is_empty()
+        "library::Reveal" => l.first() is .Some(_)
+        "library::Left" | "library::Right" | "library::ExtendLeft" | "library::ExtendRight" => l.grid
+        "library::Clear" => l.typing || !l.selection.is_empty() || !l.resting
+        _ => true
+    }
+}
+
+pub fn State.command(mut s: State, name: str, mut out: Out) {
+    for p in Page.all() { if p.command() == name { s.go(p, mut out); return } }
+    match name {
+        "tidy::AddFolder" => s.open_add_picker(mut out)
+        "tidy::Rescan" => if s.root is .Some(root) { s.start_scan(root, false, mut out) }
+        "tidy::UndoChange" => s.undo_last(mut out)
+        "tidy::MainAction" => s.tidy_up(mut out)
+        "overview::Up" => s.step_plan(-1, mut out)
+        "overview::Down" => s.step_plan(1, mut out)
+        "overview::Open" => s.open_plan_row(true)
+        "overview::Close" => s.open_plan_row(false)
+        "overview::Switch" => s.switch_plan_row(mut out)
+        "overview::Duplicates" => open_duplicates(mut s, true, mut out)
+        "library::Find" => { s.go(.Library, mut out); s.library.typing = true; out.shell.push(.Focus { name: SEARCH_FIELD }) }
+        "library::Up" => s.move_cursor(0 - s.across(), false, mut out)
+        "library::Down" => s.move_cursor(s.across(), false, mut out)
+        "library::Left" => s.move_cursor(-1, false, mut out)
+        "library::Right" => s.move_cursor(1, false, mut out)
+        "library::ExtendUp" => s.move_cursor(0 - s.across(), true, mut out)
+        "library::ExtendDown" => s.move_cursor(s.across(), true, mut out)
+        "library::ExtendLeft" => s.move_cursor(-1, true, mut out)
+        "library::ExtendRight" => s.move_cursor(1, true, mut out)
+        "library::Look" => s.act(.Look, mut out)
+        "library::Rename" => s.act(.Rename, mut out)
+        "library::SelectAll" => s.select_all(mut out)
+        "library::Hold" => s.act(.Hold, mut out)
+        "library::Move" => s.act(.Move, mut out)
+        "library::Reveal" => s.act(.Reveal, mut out)
+        "library::Inspector" => s.toggle_inspector(mut out)
+        "library::Clear" => s.escape_library(mut out)
+        _ => {
+            if name.starts_with("duplicates::") { s.duplicates_command(name, mut out) }
+            else if name.starts_with("history::") { s.history_command(name, mut out) }
+            else if name.starts_with("holding::") { s.holding_command(name, mut out) }
+        }
+    }
+}
+
+// What the shell asks after each change.
+
+/// The folders Tidy uses, offered by the other modes.
+pub fn folders(s: State) -> Vec<str> { [r.path.clone() for r in s.roots] }
+
+pub fn work(s: State) -> oriel.kit.Work { s.queue.work() }
+
+/// Lets the engine go, once the workers have ended.
+pub fn close(s: State) needs { std.sys.Fs } { if s.engine is .Some(e) { e.close() } }

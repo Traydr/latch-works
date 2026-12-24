@@ -1,0 +1,64 @@
+/// View's section of Settings.
+namespace oriel.view
+
+/// This mode's section of Settings: groups of rows.
+pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let t = s.settings
+    oriel.kit.settings_group(mut v, cx, "gallery", "Gallery") { mut v =>
+        toggle(mut v, cx, "reopen", "Reopen the last folder at start", "", t.remember_last_folder, .ReopenLast)
+        toggle(mut v, cx, "recursive", "Include subfolders by default", "", t.recursive_default, .Recursive)
+        oriel.kit.settings_row(mut v, cx, "size", "Thumbnail size", "", false) { mut v =>
+            v.row("control", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "value", "${t.thumbnail_size} px wide", oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
+                oriel.kit.slider(mut v, cx, "size", "Thumbnail size", (t.thumbnail_size.to_f32() - 140.0) / 200.0, 180.0, 0.05) { ratio => .View(.ThumbnailSize { ratio }) }
+            }
+        }
+        toggle(mut v, cx, "images", "Show images", "", t.filters.show_images, .Images)
+        toggle(mut v, cx, "videos", "Show videos", "", t.filters.show_videos, .Videos)
+        toggle(mut v, cx, "hover", "Autoplay video on hover", "", t.autoplay_on_hover, .HoverPlay)
+        toggle_last(mut v, cx, "sound", "Enable audio in video preview", t.preview_audio_enabled, .HoverSound)
+    }
+    oriel.kit.settings_group(mut v, cx, "viewer", "Viewer") { mut v =>
+        toggle(mut v, cx, "autoplay", "Autoplay videos in viewer", "", t.autoplay_videos, .Autoplay)
+        toggle(mut v, cx, "loop", "Loop videos", "", t.loop_videos, .LoopVideos)
+        toggle_last(mut v, cx, "around", "Step from the last item back to the first", t.loop_viewer_navigation, .LoopViewer)
+    }
+    oriel.kit.settings_group(mut v, cx, "storage", "Storage") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "cache", "Thumbnail cache", "Thumbnails are made again as folders are shown.", false) { mut v =>
+            oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { label: "Clear", size: .Row }, .View(.ClearThumbnails))
+        }
+        let found = s.kit.ffmpeg != ""
+        oriel.kit.settings_row(mut v, cx, "tools", "ffmpeg and ffprobe", if found { s.kit.ffmpeg } else if s.equipped { "They were not found, so videos have no thumbnails." } else { "" }, true) { mut v =>
+            oriel.kit.text(mut v, "state", if found { "Available" } else if s.equipped { "Missing" } else { "Looking…" }, oriel.kit.regular(oriel.kit.SMALL), if found { cx.p.success } else { cx.p.muted })
+        }
+    }
+    oriel.kit.settings_group(mut v, cx, "keys", "Keys") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "sheet", "Keyboard shortcuts", "", true) { mut v =>
+            oriel.kit.button(mut v, cx, "show", oriel.kit.Button { label: "Show", size: .Row }, .Shell(.Command { name: "oriel::ShowShortcuts" }))
+        }
+    }
+    oriel.kit.settings_group(mut v, cx, "diagnostics", "Diagnostics") { mut v =>
+        toggle(mut v, cx, "logging", "Enable debug logging", "", t.debug_logging, .Logging)
+        toggle(mut v, cx, "monitoring", "Enable performance monitoring", "", t.performance_monitoring, .Monitoring)
+        oriel.kit.settings_row(mut v, cx, "report", "Diagnostics", "Worker, cache and runtime details, to paste into a bug report.", !s.diagnostics) { mut v =>
+            v.row("buttons", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                oriel.kit.button(mut v, cx, "show", oriel.kit.Button { label: if s.diagnostics { "Hide" } else { "Show" }, size: .Row }, .View(.Diagnostics { open: !s.diagnostics }))
+                oriel.kit.button(mut v, cx, "refresh", oriel.kit.Button { label: "Refresh", size: .Row, disabled: !s.diagnostics }, .View(.DiagnosticsRefresh))
+                oriel.kit.button(mut v, cx, "copy", oriel.kit.Button { label: "Copy diagnostics", size: .Row }, .View(.DiagnosticsCopy))
+            }
+        }
+        if s.diagnostics {
+            v.col("details", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+                oriel.kit.paragraph(mut v, "report", s.report, oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground, cx.settings_width() - 34.0)
+            }
+        }
+    }
+}
+
+priv fn toggle(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, words: str, on: bool, which: oriel.msg.ViewSwitch) {
+    oriel.kit.settings_row(mut v, cx, key, label, words, false) { mut v => oriel.kit.switch(mut v, cx, "switch", label, on, .View(.Switch(which))) }
+}
+
+priv fn toggle_last(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, on: bool, which: oriel.msg.ViewSwitch) {
+    oriel.kit.settings_row(mut v, cx, key, label, "", true) { mut v => oriel.kit.switch(mut v, cx, "switch", label, on, .View(.Switch(which))) }
+}

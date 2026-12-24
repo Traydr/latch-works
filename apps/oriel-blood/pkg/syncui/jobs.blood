@@ -1,0 +1,336 @@
+/// Sync's work on the workers. Every job runs on Sync's own thread, one after another, so an edit
+/// of the profiles and a run never overlap, and two runs can't either.
+///
+/// The profiles file is opened afresh by each job: the page only has a copy of what it says,
+/// without the tokens, which stay on the worker.
+namespace oriel.syncui
+
+/// The key a run is stopped by, and its row on the activity panel.
+pub const RUN_JOB: str = "run"
+
+/// Work for a worker. It owns everything it needs: a worker sees no state.
+pub enum Job {
+    Store { data: oriel.paths.DataRoot, edit: Edit }
+    Run { data: oriel.paths.DataRoot, order: Order }
+}
+
+/// A change to the profiles, or only a look at them.
+pub enum Edit {
+    Open
+    Create { name: str, api_url: str, source_root: str, token: str }
+    /// The same for the first start's welcome, while the page may show anything.
+    SetUp { name: str, api_url: str, source_root: str, token: str }
+    Update { id: str, name: str, api_url: str, source_root: str, token: str, clear_token: bool }
+    Delete { id: str }
+    Activate { id: str }
+    /// The pretend profile and plan of `ORIEL_SYNC_CHECK`.
+    Pretend
+}
+
+/// One run: what it does, for which profile.
+pub struct Order {
+    kind: oriel.sync.RunAction
+    profile_id: str
+    /// The token typed under the plan, which is saved before it is used; empty to use the saved one.
+    typed: str = ""
+    /// Prune's plan, the one that was on screen.
+    reviewed: Option<Reviewed> = .None
+}
+
+/// A plan somebody can look at, and what it was made for.
+pub struct Reviewed {
+    /// Names this plan, so a Prune runs once for the one that was reviewed.
+    id: str
+    plan: oriel.sync.LockstepPlan
+    profile_id: str
+    api_url: str
+    source_root: str
+    /// When it was made: the computer's uptime, and the local date for a plan left for days.
+    planned_at: u64
+    date: str
+}
+
+/// The profiles as the page knows them.
+@derive(std.Default)
+pub struct Known {
+    profiles: Vec<Profile> = []
+    active: Option<str> = .None
+    /// Why Sync's secret key could not be read, when a token needed it.
+    key_error: Option<str> = .None
+}
+
+/// One profile without its token.
+@derive(std.Eq, std.Show)
+pub struct Profile {
+    id: str
+    name: str
+    api_url: str
+    source_root: str
+    token: oriel.sync.TokenState
+    last_run: Option<LastRun> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct LastRun { run: oriel.sync.LastRun, ended_ms: f64, date: str }
+
+/// What an edit came to.
+pub enum Stored {
+    Opened { error: Option<str> }
+    Created
+    SetUp
+    /// `moved`: the server or the folder is another now. `token`: the token was replaced or forgotten.
+    Updated { id: str, moved: bool, token: bool }
+    Deleted { id: str, was_active: bool }
+    Activated { changed: bool }
+    Pretended { reviewed: Reviewed, facts: PlanFacts }
+    Failed { error: str }
+    /// The welcome's profile could not be made.
+    NotSetUp { error: str }
+}
+
+/// What a worker answers. `at` is the computer's uptime in milliseconds, the clock of the window.
+pub enum Event {
+    /// The profiles, before any answer that may have changed them. `wall_ms` is the time of day at `at`.
+    Known { known: Known, at: u64, wall_ms: f64 }
+    Stored { what: Stored }
+    /// The run has its token and starts. Nothing was sent before this.
+    Began { kind: oriel.sync.RunAction, at: u64 }
+    /// The run never started. `moved`: the plan is for another server or folder.
+    Refused { kind: oriel.sync.RunAction, error: str, moved: bool }
+    Run { event: oriel.sync.RunEvent, at: u64 }
+    Planned { reviewed: Reviewed, facts: PlanFacts, at: u64 }
+    Pushed { summary: oriel.sync.RunSummary, at: u64 }
+    Pruned { summary: oriel.sync.RunSummary, at: u64 }
+    Checked { result: oriel.sync.DoctorResult, at: u64 }
+    Cancelled { at: u64 }
+    Failed { error: str, at: u64 }
+}
+
+pub fn spec(j: Job) -> oriel.kit.JobSpec {
+    match j {
+        .Store { .. } => oriel.kit.JobSpec { lane: .Sync }
+        .Run { .. } => oriel.kit.JobSpec { lane: .Sync, key: RUN_JOB }
+    }
+}
+
+/// Everything a job uses.
+pub bundle Needs = { oriel.sync.Io, oriel.domain.Unicode, oriel.kit.Waker }
+
+pub fn run(move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken) needs { Needs } {
+    match move j {
+        .Store { data, edit } => {
+            let (store, error) = oriel.sync.ProfileStore.open(data)
+            let what = match move edit {
+                .Open => Stored.Opened { error }
+                .Pretend => pretend(mut store, data)
+                .SetUp { name, api_url, source_root, token } => {
+                    try { let _ = make(mut store, .Create { name, api_url, source_root, token })?; Stored.SetUp }
+                    catch { e => Stored.NotSetUp { error: e.message() } }
+                }
+                change => try { make(mut store, change)? } catch { e => Stored.Failed { error: e.message() } }
+            }
+            tell(store, post)
+            let _ = post.send(.Stored { what })
+        }
+        .Run { data, order } => carry_out(data, order, post, cancel)
+    }
+}
+
+/// The computer's uptime in milliseconds.
+priv fn now() -> u64 needs { oriel.runtime.Sys } { oriel.runtime.uptime_ns() / 1_000_000 }
+
+/// Sends the page what the profiles say now.
+priv fn tell(store: oriel.sync.ProfileStore, post: oriel.kit.Post<Event>) needs { std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker } {
+    let known = Known { active: store.active_profile_id(), key_error: store.key_error() }
+    for p in store.profiles() {
+        let last_run: Option<LastRun> = match p.last_run {
+            .Some(run) => {
+                let ended_ms = (oriel.domain.format.parse_iso_timestamp(run.completed_at) ?? 0).to_f64()
+                .Some(LastRun { run: run.clone(), ended_ms, date: oriel.domain.format.date(ended_ms) })
+            }
+            .None => .None
+        }
+        known.profiles.push(Profile {
+            id: p.id.clone(), name: p.name.clone(), api_url: p.api_url.clone(), source_root: p.source_root.clone()
+            token: store.token_state(p.id), last_run
+        })
+    }
+    let _ = post.send(.Known { known, at: now(), wall_ms: oriel.domain.format.now_ms() })
+}
+
+priv fn some(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+priv fn make(mut store: oriel.sync.ProfileStore, move edit: Edit) -> Stored needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { oriel.sync.SyncError } {
+    match move edit {
+        .Create { name, api_url, source_root, token } => {
+            let _ = store.create(oriel.sync.ProfileInput { name, api_url, source_root, token: some(token) })?
+            .Created
+        }
+        .Update { id, name, api_url, source_root, token, clear_token } => {
+            let before = store.profile(id)
+            let replaced = token != "" || clear_token
+            let after = store.update(id, oriel.sync.ProfilePatch {
+                name: .Some(name), api_url: .Some(api_url), source_root: .Some(source_root), token: some(token), clear_token
+            })?
+            let moved = match before { .Some(b) => b.api_url != after.api_url || b.source_root != after.source_root, .None => true }
+            .Updated { id, moved, token: replaced }
+        }
+        .Delete { id } => {
+            let was_active = store.active_profile_id() == .Some(id.clone())
+            store.delete(id)?
+            .Deleted { id, was_active }
+        }
+        .Activate { id } => {
+            let changed = store.active_profile_id() != .Some(id.clone())
+            store.set_active(id)?
+            .Activated { changed }
+        }
+        .Open | .Pretend | .SetUp { .. } => .Opened { error: .None }
+    }
+}
+
+/// Hands a run's events to `follow`. It can't answer the page itself: a layer over `Waker` would
+/// need `main` to provide it. A run calls it from several tasks at once.
+priv layer Reporting(move line: std.sync.Mutex<std.sync.Sink<oriel.sync.RunEvent>>): oriel.sync.Observer {
+    defer hang_up(move line)
+    fn emit(move event: oriel.sync.RunEvent) { line.with { mut sink => let _ = sink.send(event.clone()) } }
+}
+
+priv fn hang_up(move line: std.sync.Mutex<std.sync.Sink<oriel.sync.RunEvent>>) { std.sync.Sink.release(std.sync.Mutex.into_inner(move line)) }
+
+/// Tells the page a run's events, with the time each came, until the run is over.
+priv fn follow(events: std.sync.Channel<oriel.sync.RunEvent>, post: oriel.kit.Post<Event>) needs { oriel.runtime.Sys, oriel.kit.Waker } {
+    loop {
+        let event = events.recv() catch { std.sync.ChannelClosed {} => return }
+        let _ = post.send(.Run { event, at: now() })
+    }
+}
+
+/// `perform`, reporting to `events`, which it closes after its last one.
+priv fn reported(
+    data: oriel.paths.DataRoot, order: Order, profile: oriel.sync.Profile, target: oriel.sync.ApiTarget
+    events: std.sync.Channel<oriel.sync.RunEvent>, cancel: oriel.runtime.CancelToken
+) -> std.Result<Outcome, oriel.sync.SyncError> needs { oriel.sync.Io, oriel.domain.Unicode } {
+    let line = std.sync.Mutex.new<std.sync.Sink<oriel.sync.RunEvent>>(events.sink())
+    let ended: std.Result<Outcome, oriel.sync.SyncError> = provide { Reporting(move line) } { try perform(data, order, profile, target, cancel) }
+    std.sync.Channel.close(events)
+    ended
+}
+
+/// How a run ended, before it is told.
+priv enum Outcome {
+    Planned { reviewed: Reviewed, facts: PlanFacts, summary: oriel.sync.RunSummary }
+    Pushed { summary: oriel.sync.RunSummary }
+    Pruned { summary: oriel.sync.RunSummary }
+    Checked { result: oriel.sync.DoctorResult }
+}
+
+priv fn carry_out(data: oriel.paths.DataRoot, move order: Order, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) needs { Needs } {
+    let kind = order.kind
+    let (store, _) = oriel.sync.ProfileStore.open(data)
+    if order.typed != "" {
+        try { let _ = store.update(order.profile_id, oriel.sync.ProfilePatch { token: .Some(order.typed.clone()) })? }
+        catch { e => { let _ = post.send(.Refused { kind, error: e.message(), moved: false }); return } }
+        tell(store, post)
+    }
+    let profile = store.profile(order.profile_id)
+    let token = store.api_token(order.profile_id)
+    let .Some(profile) = profile else { let _ = post.send(.Refused { kind, error: "Profile not found", moved: false }); return }
+    let .Some(token) = token else { let _ = post.send(.Refused { kind, error: NEEDS_TOKEN, moved: false }); return }
+    // The page checked this too, but the profile on disk is the one the run would use.
+    if order.reviewed is .Some(r) && (r.api_url != profile.api_url || r.source_root != profile.source_root) {
+        let _ = post.send(.Refused { kind, error: PLAN_MOVED, moved: true })
+        return
+    }
+    let _ = post.send(.Began { kind, at: now() })
+    let target = oriel.sync.ApiTarget { url: profile.api_url.clone(), token }
+    let events = std.sync.Channel.unbounded<oriel.sync.RunEvent>()
+    let ended: std.Result<Outcome, oriel.sync.SyncError> = scope {
+        let worker = fork { reported(data, order, profile, target, events, cancel) }
+        follow(events, post)
+        worker.join_ok()
+    }
+    std.sync.Channel.release(move events)
+    match move ended {
+        // A cancelled run says so even when its last call came back whole.
+        .Ok(outcome) => if cancel.is_cancelled() { let _ = post.send(.Cancelled { at: now() }) } else { deliver(mut store, profile.id, outcome, post) }
+        .Err(.Cancelled) => { let _ = post.send(.Cancelled { at: now() }) }
+        .Err(.Unfinalized { run }) => {
+            keep(mut store, profile.id, run.summary, post)
+            let _ = post.send(.Failed { error: run.message.clone(), at: now() })
+        }
+        .Err(failure) => { let _ = post.send(.Failed { error: failure.message(), at: now() }) }
+    }
+}
+
+priv fn perform(
+    data: oriel.paths.DataRoot, order: Order, profile: oriel.sync.Profile, target: oriel.sync.ApiTarget, cancel: oriel.runtime.CancelToken
+) -> Outcome needs { oriel.sync.Io, oriel.domain.Unicode, oriel.sync.Observer } fails { oriel.sync.SyncError } {
+    match order.kind {
+        .Plan => {
+            let client = oriel.sync.PaneViewClient.new(target)?
+            let planned = plan(data, profile, .None, .Some(client), cancel)?
+            let facts = PlanFacts.of(planned.plan.items)
+            let reviewed = Reviewed {
+                // One plan is made at a time, so the moment names it.
+                id: "${profile.id}/${now()}", plan: planned.plan.clone(), profile_id: profile.id.clone(), api_url: profile.api_url.clone()
+                source_root: profile.source_root.clone(), planned_at: now(), date: oriel.domain.format.date(oriel.domain.format.now_ms())
+            }
+            .Planned { reviewed, facts, summary: planned.summary.clone() }
+        }
+        // The plan on screen is by size alone, and a push again after failures sends only what is
+        // still to send, so a push plans first, with hashes where they tell files apart.
+        .Push => {
+            let client = oriel.sync.PaneViewClient.new(target)?
+            let planned = plan(data, profile, .RemoteAware, .Some(client.clone()), cancel)?
+            let pushed = oriel.sync.push_changes(planned.plan, oriel.sync.PushOptions { hash_cache: data.hash_cache() }, client, cancel)?
+            .Pushed { summary: pushed.summary.clone() }
+        }
+        .Prune => {
+            let .Some(reviewed) = order.reviewed else { fail oriel.sync.SyncError.Failed { failure: oriel.sync.Failure { message: PLAN_GONE } } }
+            let client = oriel.sync.PaneViewClient.new(target)?
+            .Pruned { summary: oriel.sync.prune_deleted(reviewed.plan, .None, client, cancel)? }
+        }
+        .Doctor => {
+            let options = oriel.sync.DoctorOptions {
+                source_root: .Some(profile.source_root.clone()), api_url: .Some(target.url.clone()), api_token: .Some(target.token.clone())
+            }
+            .Checked { result: oriel.sync.doctor(options, cancel) }
+        }
+    }
+}
+
+priv fn plan(
+    data: oriel.paths.DataRoot, profile: oriel.sync.Profile, mode: oriel.sync.HashMode, move client: Option<oriel.sync.PaneViewClient>, cancel: oriel.runtime.CancelToken
+) -> oriel.sync.PlanResult needs { oriel.sync.Io, oriel.domain.Unicode, oriel.sync.Observer } fails { oriel.sync.SyncError } {
+    let options = oriel.sync.PlanOptions { source_root: profile.source_root.clone(), hash_cache: data.hash_cache(), hash_mode: mode }
+    oriel.sync.plan_sync(options, client, cancel)?
+}
+
+/// Keeps a run's summary on its profile, and tells the page.
+priv fn keep(mut store: oriel.sync.ProfileStore, id: str, summary: oriel.sync.RunSummary, post: oriel.kit.Post<Event>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker } {
+    // The run itself went as it did; a file that can't be written only loses the note of it.
+    let _ = try store.record_last_run(id, summary)
+    tell(store, post)
+}
+
+priv fn deliver(mut store: oriel.sync.ProfileStore, id: str, move outcome: Outcome, post: oriel.kit.Post<Event>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker } {
+    match move outcome {
+        .Planned { reviewed, facts, summary } => {
+            keep(mut store, id, summary, post)
+            let _ = post.send(.Planned { reviewed, facts, at: now() })
+        }
+        .Pushed { summary } => {
+            keep(mut store, id, summary, post)
+            let _ = post.send(.Pushed { summary, at: now() })
+        }
+        .Pruned { summary } => {
+            keep(mut store, id, summary, post)
+            let _ = post.send(.Pruned { summary, at: now() })
+        }
+        .Checked { result } => {
+            keep(mut store, id, result.summary, post)
+            let _ = post.send(.Checked { result, at: now() })
+        }
+    }
+}

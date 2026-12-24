@@ -1,0 +1,49 @@
+/// Tidy's pages, in the sidebar's order: Tidy is home, with Duplicates beside it, as the owner
+/// decides those; Library and History are the archive; Holding comes last. The sidebar, the keys
+/// and the shortcut sheet are made from this list.
+namespace oriel.tidyui
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    /// What Tidy up would do to the folder, and the button that does it.
+    Overview
+    Duplicates
+    Library
+    History
+    Holding
+}
+
+pub fn Page.all() -> [Page; 5] { [Page.Overview, Page.Duplicates, Page.Library, Page.History, Page.Holding] }
+
+pub fn Page.index(p: Page) -> u8 { match p { .Overview => 0, .Duplicates => 1, .Library => 2, .History => 3, .Holding => 4 } }
+
+pub fn Page.at(index: u8) -> Page { match index { 1 => .Duplicates, 2 => .Library, 3 => .History, 4 => .Holding, _ => .Overview } }
+
+pub fn Page.label(p: Page) -> str {
+    match p { .Overview => "Tidy", .Duplicates => "Duplicates", .Library => "Library", .History => "History", .Holding => "Holding" }
+}
+
+/// The page's name in the stored `oriel.tidy.view`, as the Rust app writes it.
+pub fn Page.key(p: Page) -> str {
+    match p { .Overview => "overview", .Duplicates => "duplicates", .Library => "library", .History => "history", .Holding => "holding" }
+}
+
+/// Convert, Clean up and Shrink, pages once, are the Tidy page's rows now.
+pub fn Page.from_key(key: str) -> Option<Page> {
+    if key == "convert" || key == "cleanup" || key == "shrink" { return .Some(.Overview) }
+    for p in Page.all() { if p.key() == key { return .Some(p) } }
+    .None
+}
+
+/// ⌘1 to ⌘3 switch the modes, so the pages take ⌥⌘1 to ⌥⌘5.
+pub fn Page.keys(p: Page) -> str {
+    match p { .Overview => "cmd-alt-1", .Duplicates => "cmd-alt-2", .Library => "cmd-alt-3", .History => "cmd-alt-4", .Holding => "cmd-alt-5" }
+}
+
+pub fn Page.command(p: Page) -> str {
+    match p { .Overview => "tidy::ShowTidy", .Duplicates => "tidy::ShowDuplicates", .Library => "tidy::ShowLibrary", .History => "tidy::ShowHistory", .Holding => "tidy::ShowHolding" }
+}
+
+pub fn Page.icon(p: Page) -> oriel.kit.Icon {
+    match p { .Overview => .WandSparkles, .Duplicates => .Copy, .Library => .Library, .History => .RotateCcw, .Holding => .Archive }
+}

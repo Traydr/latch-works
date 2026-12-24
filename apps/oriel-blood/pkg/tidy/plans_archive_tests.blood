@@ -1,0 +1,130 @@
+/// The archive the round trips change, as the Rust app's tests build it: stills that are identical,
+/// similar and variants, clips of every kind Tidy converts, junk, an empty folder, and files whose
+/// names lie. Building it takes a few seconds, so it is built once into the temp folder and each
+/// test changes a copy.
+namespace oriel.tidy
+
+bundle Works = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode, std.test.Asserts,
+}
+
+enum ArchiveKind { Full, Shrink }
+
+/// Change it with the archive's recipe, so an older copy in the temp folder is not taken for it.
+priv const RECIPE: str = "1"
+
+/// 2022-05-06 and 2023-01-02: a copy is newer than its original.
+priv const ORIGINAL_NS: i64 = 1_651_820_889_000_000_000
+priv const COPIED_NS: i64 = 1_672_628_645_000_000_000
+
+/// Runs a tool of the test's own to its end.
+fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    let output = oriel.tools.ToolRun.new(program, args.clone(), 120 * oriel.tools.SECOND_NS).run()?
+    if !output.success() { std.test.assert_eq(std.text.join(args, " "), output.stderr, "") }
+}
+
+/// Copies a folder with its dates, as clones where the volume can.
+fn copy_tree(from: str, to: str) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    run_tool("/bin/cp", ["-Rpc", from.clone(), to.clone()])?
+}
+
+/// A copy of the archive of that kind at `to`.
+fn put_archive(kind: ArchiveKind, media: Media, to: str) needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error } {
+    let name = if kind is .Full { "full" } else { "shrink" }
+    let built = "${std.r#test.tmp_root()?}/oriel-blood-test-archive-$RECIPE-$name"
+    if !path_exists(built) {
+        let making = "$built-${std.sys.Process.pid()}-${oriel.runtime.uptime_ns()}"
+        std.sys.Fs.make_dir_all(making)?
+        if kind is .Full { build_archive(media, making)? } else { build_shrink_archive(media, making)? }
+        // Another test may have built it meanwhile.
+        if (try oriel.runtime.rename_new(making, built)).is_err() { std.sys.Fs.remove_tree(making)? }
+    }
+    copy_tree(built, to)?
+}
+
+priv fn build_archive(media: Media, archive: str) needs { Works } fails { std.sys.IoError, oriel.tools.ToolError, oriel.media.Error } {
+    let ffmpeg = media.ffmpeg.clone() ?? "ffmpeg"
+    for folder in ["photos", "dup", "clips", "pages/fanbox", "pages/pixiv", "alt", "empty", "extra", "stale"] { std.sys.Fs.make_dir_all("$archive/$folder")? }
+    let sunset = archive_picture(1)
+    save_picture(ffmpeg, sunset, "$archive/photos/sunset.png", [])?
+    save_picture(ffmpeg, sunset, "$archive/photos/sunset-small.jpg", ["-vf", "scale=320:240:flags=lanczos", "-q:v", "8"])?
+    save_picture(ffmpeg, archive_picture(2), "$archive/photos/forest.png", [])?
+    for copy in ["dup/forest (1).png", "photos/forest copy.png"] { std.sys.Fs.write("$archive/$copy", std.sys.Fs.read("$archive/photos/forest.png")?)? }
+    std.sys.Fs.write("$archive/photos/cover.jpg", oriel.media.open_libavif()?.encode_archive(archive_picture(3).still(), 1)?)?
+    // One page in three versions in one folder, and another site's copies of two of them.
+    let page = variant_picture(7)
+    let captioned = page.with_caption()
+    save_picture(ffmpeg, page, "$archive/pages/fanbox/101_jp.png", [])?
+    save_picture(ffmpeg, captioned, "$archive/pages/fanbox/101_en.png", [])?
+    save_picture(ffmpeg, page.with_face(), "$archive/pages/fanbox/101_clean.png", [])?
+    save_picture(ffmpeg, page, "$archive/pages/pixiv/900_p0.jpg", ["-vf", "scale=480:360:flags=lanczos", "-q:v", "5"])?
+    // The captioned page's pixels in other bytes: a copy, not an identical file.
+    save_picture(ffmpeg, captioned, "$archive/pages/pixiv/900_p1.png", ["-compression_level", "1"])?
+    // Two outfits of another picture, and nothing else.
+    let outfit = variant_picture(3)
+    save_picture(ffmpeg, outfit, "$archive/alt/outfit-a.png", [])?
+    save_picture(ffmpeg, outfit.with_face(), "$archive/alt/outfit-b.png", [])?
+    // Two stills in no set.
+    save_picture(ffmpeg, variant_picture(11), "$archive/extra/harbour.png", [])?
+    save_picture(ffmpeg, variant_picture(12), "$archive/extra/field.jpg", ["-q:v", "3"])?
+    build_clips(ffmpeg, archive)?
+    for text in [
+        ("._sunset.png", "junk"), ("notes.txt", "not media"), ("stale/.DS_Store", "Finder's view settings"), ("stale/Thumbs.db", "Explorer's thumbnails")
+        ("photos/.DS_Store", "Finder's view settings"), ("blank.dat", ""), ("extra/empty.txt", "")
+    ] { std.sys.Fs.write("$archive/${text.0}", std.bytes.of_str(text.1))? }
+    for rel in ["photos/sunset.png", "photos/forest.png", "extra/harbour.png", "extra/field.jpg", "clips/talk.mov", "clips/scene.webm", "clips/loop.gif", "clips/sticker.webm", "clips/odd.webm", "clips/old.mp4"] {
+        oriel.runtime.set_modified("$archive/$rel", ORIGINAL_NS)?
+    }
+    for rel in ["dup/forest (1).png", "photos/forest copy.png", "dup/with-sound-copy.mp4"] { oriel.runtime.set_modified("$archive/$rel", COPIED_NS)? }
+}
+
+priv fn save_picture(ffmpeg: str, picture: Picture, path: str, args: [str]) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let source = "$path.ppm"
+    std.sys.Fs.write(source, picture.ppm())?
+    let all: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", source.clone()]
+    for arg in args { all.push(arg.clone()) }
+    all.push(path.clone())
+    run_tool(ffmpeg, all)?
+    std.sys.Fs.remove(source)?
+}
+
+/// Encodes one clip, its arguments split at the spaces.
+priv fn save_clip(ffmpeg: str, args: str, path: str) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    let all: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error"]
+    for arg in args.split(" ") { all.push(arg.clone()) }
+    all.push(path.clone())
+    run_tool(ffmpeg, all)?
+}
+
+priv const TONE: str = "-f lavfi -i sine=frequency=440:duration=3"
+priv const H264: str = "-c:v libx264 -pix_fmt yuv420p"
+
+priv fn build_clips(ffmpeg: str, archive: str) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let size = "=s=320x240:d=3:r=12"
+    for clip in [
+        ("with-sound.mp4", "-f lavfi -i testsrc2$size $TONE $H264 -c:a aac -shortest")
+        ("silent-track.mp4", "-f lavfi -i smptebars$size -f lavfi -i anullsrc=r=44100:cl=stereo $H264 -c:a aac -t 3")
+        ("no-audio.mp4", "-f lavfi -i mandelbrot=s=320x240:r=12 -t 3 $H264")
+        ("talk.mov", "-f lavfi -i zoneplate$size $TONE $H264 -c:a aac -shortest")
+        ("scene.webm", "-f lavfi -i yuvtestsrc$size $TONE -c:v libvpx-vp9 -b:v 300k -c:a libopus -shortest")
+        ("loop.gif", "-f lavfi -i colorspectrum=s=200x150:d=2:r=10 -vf split[a][b];[a]palettegen[p];[b][p]paletteuse")
+        ("sticker.webm", "-f lavfi -i cellauto=s=450x600:rate=25 -t 2 -vf format=yuva420p -c:v libvpx-vp9 -auto-alt-ref 0 -b:v 300k")
+        ("odd.webm", "-f lavfi -i testsrc2=s=720x540:rate=25 -t 2 -vf scale=717:534 -c:v libvpx-vp9 -b:v 300k")
+        ("old.mp4", "-f lavfi -i rgbtestsrc=s=640x360:d=2:r=25 -c:v mpeg4")
+        // The same footage again, re-encoded smaller.
+        ("with-sound-small.mp4", "-i $archive/clips/with-sound.mp4 -vf scale=240:180 $H264 -crf 35 -c:a aac")
+    ] { save_clip(ffmpeg, clip.1, "$archive/clips/${clip.0}")? }
+    std.sys.Fs.write("$archive/dup/with-sound-copy.mp4", std.sys.Fs.read("$archive/clips/with-sound.mp4")?)?
+}
+
+/// `busy.mp4` is noisy and at a high bitrate, which AV1 shrinks, with an identical copy; `lean.mp4`
+/// is at a low bitrate already; and `tiny.mp4` is too small to bother with.
+priv fn build_shrink_archive(media: Media, archive: str) needs { Works } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let ffmpeg = media.ffmpeg.clone() ?? "ffmpeg"
+    std.sys.Fs.make_dir_all("$archive/clips")?
+    let sound = "-pix_fmt yuv420p -c:a aac -b:a 16k -shortest"
+    save_clip(ffmpeg, "-f lavfi -i testsrc2=s=320x180:r=30,noise=alls=24:allf=t -f lavfi -i sine=frequency=440:duration=1 -t 1 -c:v libx264 -crf 18 $sound", "$archive/clips/busy.mp4")?
+    save_clip(ffmpeg, "-f lavfi -i mandelbrot=s=640x360:r=30 -f lavfi -i sine=frequency=440:duration=2 -t 2 -c:v libx264 -b:v 40k $sound", "$archive/clips/lean.mp4")?
+    save_clip(ffmpeg, "-f lavfi -i mandelbrot=s=320x180:r=30 -f lavfi -i sine=frequency=440:duration=1 -t 1 -c:v libx264 -b:v 8k $sound", "$archive/clips/tiny.mp4")?
+}

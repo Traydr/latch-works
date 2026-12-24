@@ -1,0 +1,234 @@
+/// What floats over the plan's lower part: a finished push's or prune's result, and the run log.
+/// A run under way is on the shell's activity panel instead.
+namespace oriel.syncui
+
+pub const LOG_HEIGHT: f32 = 260.0
+const PANEL_WIDTH: f32 = 400.0
+const MARGIN: f32 = 16.0
+/// Points along the throughput chart, and its height.
+const CHART_BUCKETS: u64 = 48
+const CHART_HEIGHT: f32 = 46.0
+const LOG_LINE: f32 = 18.0
+
+const HEAD: f32 = 97.0
+const CHART: f32 = 107.0
+const STATS: f32 = 79.0
+
+/// Whether the panel is about items, or about a run that ended before it had any.
+fn State.item_run(s: State) -> bool { s.changes_server() && s.run.progress.queued_at is .Some(_) }
+
+/// What the panel's foot offers beside Done: Prune, and Push again.
+fn State.offers_prune(s: State) -> bool { s.run.progress.kind is .Some(.Push) && s.prune_refusal() is .None }
+fn State.offers_push(s: State) -> bool { s.run.progress.kind is .Some(.Push) && s.run.progress.failed > 0 }
+
+pub fn State.panel_height(s: State) -> f32 {
+    let p = s.run.progress
+    let body = if s.item_run() { HEAD + STATS + (if p.bytes_total > 0 { CHART } else { 0.0 }) } else { 73.0 + (if p.scan_files_found > 0 { 58.0 } else { 0.0 }) }
+    let more = (if s.offers_prune() { 48.0f32 } else { 0.0f32 }) + (if s.offers_push() { 48.0f32 } else { 0.0f32 })
+    body + 72.0 + more + 2.0
+}
+
+fn floating(cx: oriel.kit.Look) -> ui.Style {
+    let p = cx.p
+    ui.Style {
+        overlay: true, blocks_input: true, clip_children: true, radius: oriel.kit.RADIUS_LG, bg: .Some(p.popover), border_w: 1.0, border: .Some(p.popover_border)
+        shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: if p.dark { 0.4 } else { 0.14 }
+    }
+}
+
+/// The run panel in the lower right corner, and the log along the bottom beside it.
+fn draw_floating(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let panel = s.floats_run_panel()
+    if !panel && !s.log_open { return }
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("floating", ui.Box {
+        style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: MARGIN, align: .End, justify: .End
+        pad: ui.Insets { left: cx.sidebar_w() + MARGIN, top: 0.0, right: MARGIN, bottom: MARGIN }
+    }) { mut v =>
+        // While a run goes, its place is kept free for the activity panel, which stands there.
+        let beside: f32 = if s.shows_run_panel() { PANEL_WIDTH + MARGIN } else { 0.0 }
+        if s.log_open { draw_log(mut v, s, cx, cx.page_w() - MARGIN * 2.0 - beside) }
+        if panel { draw_run_panel(mut v, s, cx) } else if beside > 0.0 && s.log_open { v.spacer("kept", .Fixed { pt: PANEL_WIDTH }, .Fixed { pt: 1.0 }) }
+    }
+}
+
+fn draw_run_panel(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let p = cx.p
+    let r = s.run.progress
+    let elapsed = r.ended_at ?? s.run.now
+    let st = v.style(floating(cx))
+    v.col("run-panel", ui.Box { style: st, w: .Fixed { pt: PANEL_WIDTH }, h: .Fixed { pt: s.panel_height() } }) { mut v =>
+        v.describe(0u8, "Run")
+        if s.item_run() { draw_items(mut v, s, cx, elapsed) } else { draw_preparing(mut v, s, cx, elapsed) }
+        v.col("foot", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            oriel.kit.button(mut v, cx, "done", oriel.kit.Button { label: "Done", kind: .Primary, fill: true }, .Sync(.CloseRun))
+            if s.offers_prune() {
+                let n = s.counts().delete
+                let count = oriel.domain.format.count(n)
+                danger_button(mut v, cx, "prune", "Prune $count…", "Delete the ${describe_remote_entries(n)} the reviewed plan lists", true, s.busy(), p.popover, .AskPrune)
+            }
+            if s.offers_push() {
+                let count = oriel.domain.format.count(r.failed)
+                oriel.kit.button(mut v, cx, "again", oriel.kit.Button {
+                    label: "Push again", fill: true, disabled: s.busy(), tip: "Plan again and push what is still to send, the $count failed included"
+                }, .Sync(.Push))
+            }
+        }
+    }
+}
+
+/// A part of the panel, `height` high with the line under it.
+@inline
+fn part(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, height: f32, gap: f32, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Fixed { pt: height } }) { mut v =>
+        v.col("part", ui.Box { h: .Fixed { pt: height - 1.0 }, gap, pad: ui.Insets.all(16.0) }) { mut v => body(mut v) }
+        oriel.kit.line(mut v, "line", 0.0, cx.p.popover_border, 0.0)
+    }
+}
+
+/// Words at each end of a line `height` high.
+fn ends(mut v: ui.View<oriel.msg.Msg>, key: str, height: f32, left: str, left_font: ui.Font, left_ink: ui.Color, right: str, right_font: ui.Font, right_ink: ui.Color) {
+    v.row(key, ui.Box { h: .Fixed { pt: height }, gap: 8.0, align: .Center }) { mut v =>
+        let room = PANEL_WIDTH - 34.0 - 8.0 - v.measure_text(right, right_font)
+        let shown = oriel.kit.fit(mut v, left, left_font, room, .End)
+        oriel.kit.text(mut v, "left", shown, left_font, left_ink)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        oriel.kit.text(mut v, "right", right, right_font, right_ink)
+    }
+}
+
+/// A bar 8 high that fills from the left.
+fn bar(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, ratio: f32, ink: ui.Color) {
+    let width = PANEL_WIDTH - 34.0
+    let back = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.over_srgb(cx.p.popover, ink, 0.2)) })
+    v.row("bar", ui.Box { style: back, w: .Fixed { pt: width }, h: .Fixed { pt: 8.0 } }) { mut v =>
+        let front = v.style(ui.Style { corners: .Capsule, bg: .Some(ink) })
+        let filled = width * ui.clamp01(ratio)
+        if filled > 0.0 { v.rect("fill", ui.Box { style: front, w: .Fixed { pt: std.num.max<f32>(filled, 8.0) }, h: .Fixed { pt: 8.0 } }) }
+    }
+}
+
+/// A run that ended before its work list was known.
+fn draw_preparing(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, elapsed: f64) {
+    let p = cx.p
+    let r = s.run.progress
+    let caption = oriel.kit.regular(oriel.kit.CAPTION)
+    part(mut v, cx, "preparing", s.panel_height() - 74.0, 12.0) { mut v =>
+        ends(mut v, "head", 20.0, s.run.label, oriel.kit.semibold(oriel.kit.LABEL), p.foreground, oriel.domain.format.duration(.Some(elapsed)), caption, p.muted)
+        bar(mut v, cx, 1.0, p.primary)
+        if r.scan_files_found > 0 {
+            v.row("stats", ui.Box { gap: 12.0 }) { mut v =>
+                stat(mut v, cx, "Files", oriel.domain.format.count(r.scan_files_found), p.foreground)
+                stat(mut v, cx, "Hashed", oriel.domain.format.bytes(r.bytes_hashed), p.foreground)
+            }
+        }
+    }
+}
+
+fn draw_items(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, elapsed: f64) {
+    let p = cx.p
+    let r = s.run.progress
+    let prune = r.kind is .Some(.Prune)
+    let name = if prune { "Prune" } else { "Push" }
+    let title = match r.phase {
+        .Cancelled => "$name cancelled"
+        .Error => "$name failed"
+        _ => if r.failed > 0 { "$name finished with failures" } else { "$name complete" }
+    }
+    let ink = if r.failed > 0 || r.phase is .Error | .Cancelled { p.danger } else if r.phase is .Done { p.success } else { p.primary }
+    let caption = oriel.kit.regular(oriel.kit.CAPTION)
+    part(mut v, cx, "head", HEAD, 8.0) { mut v =>
+        ends(mut v, "title", 24.0, title, oriel.kit.semibold(oriel.kit.LABEL), p.foreground, oriel.domain.format.duration(.Some(elapsed)), caption, p.muted)
+        bar(mut v, cx, s.run.ratio() ?? 0.0, ink)
+        let so_far = if r.bytes_total > 0 {
+            let done = oriel.domain.format.bytes(r.bytes_done + r.bytes_failed)
+            let all = oriel.domain.format.bytes(r.bytes_total)
+            "$done / $all"
+        } else {
+            let done = oriel.domain.format.count(r.pushed + r.failed + r.skipped)
+            let all = oriel.domain.format.count(r.item_total)
+            "$done / $all items"
+        }
+        v.row("so-far", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "words", so_far, caption, p.muted) }
+    }
+    if r.bytes_total > 0 {
+        part(mut v, cx, "chart", CHART, 8.0) { mut v =>
+            let rate = oriel.domain.format.bytes(s.run.rate())
+            ends(mut v, "title", 20.0, "Throughput", caption, p.muted, "$rate/s on average", oriel.kit.medium(oriel.kit.BODY), p.foreground)
+            draw_chart(mut v, s, cx, elapsed)
+        }
+    }
+    part(mut v, cx, "stats", STATS, 0.0) { mut v =>
+        v.row("row", ui.Box { gap: 12.0 }) { mut v =>
+            let done = oriel.domain.format.count(r.pushed)
+            let all = oriel.domain.format.count(r.item_total)
+            stat(mut v, cx, if prune { "Deleted" } else { "Pushed" }, "$done / $all", p.success)
+            if r.failed > 0 { stat(mut v, cx, "Failed", oriel.domain.format.count(r.failed), p.danger) }
+            if r.skipped > 0 { stat(mut v, cx, "Skipped", oriel.domain.format.count(r.skipped), p.foreground) }
+        }
+    }
+}
+
+/// The run's rate over time as bars, and each failure as a red dashed line where it happened.
+fn draw_chart(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, elapsed: f64) {
+    let p = cx.p
+    let r = s.run.progress
+    let start = r.queued_at ?? 0.0
+    let series = throughput_series(CHART_BUCKETS, start, elapsed, r.spans)
+    let marks = failure_marks(start, elapsed, r.failure_times)
+    let peak: f64 = 1.0
+    for rate in series { peak = std.num.max<f64>(peak, rate) }
+    let width = PANEL_WIDTH - 34.0
+    let step = (width + 1.0) / CHART_BUCKETS.to_f32()
+    let ink = ui.Color.over_srgb(p.popover, p.primary, 0.55)
+    v.canvas_static("throughput", ui.Size { w: width, h: CHART_HEIGHT }) { mut c =>
+        for i in 0..series.len() {
+            let h = (series[i] / peak * 42.0).to_f32() + 2.0
+            let x = i.to_f32() * step + (step - 1.0) / 2.0
+            c.line(ui.canvas.Pt.new(x, CHART_HEIGHT), ui.canvas.Pt.new(x, CHART_HEIGHT - h), ui.canvas.StrokeStyle { width: step - 1.0, ink })
+        }
+        let last: f32 = -9.0
+        for mark in marks {
+            let x = std.f32.round(mark * (width - 1.0)) + 0.5
+            if x == last { continue }
+            last = x
+            let y: f32 = 0.0
+            while y < CHART_HEIGHT {
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, std.num.min<f32>(y + 3.0, CHART_HEIGHT)), ui.canvas.StrokeStyle { width: 1.0, ink: p.danger })
+                y += 5.0
+            }
+        }
+    }
+    v.describe(0u8, "Upload throughput over the run")
+}
+
+/// One figure of the run panel: its label above, its value below.
+fn stat(mut v: ui.View<oriel.msg.Msg>, _cx: oriel.kit.Look, label: str, value: str, ink: ui.Color) {
+    v.col(label, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        v.row("label", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "words", label, oriel.kit.regular(oriel.kit.CAPTION), _cx.p.foreground) }
+        v.row("value", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "words", value, oriel.kit.semibold(oriel.kit.HEADING), ink) }
+    }
+}
+
+fn draw_log(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, width: f32) {
+    let p = cx.p
+    let st = v.style(floating(cx))
+    v.col("run-log", ui.Box { style: st, w: .Fixed { pt: width }, h: .Fixed { pt: LOG_HEIGHT } }) { mut v =>
+        v.describe(0u8, "Run log")
+        v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.text(mut v, "title", "Run log", oriel.kit.semibold(oriel.kit.BODY), p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.button(mut v, cx, "close", oriel.kit.Button { label: "Close", kind: .Ghost, size: .Row, tip: oriel.kit.display(RUN_LOG_KEYS) }, .Sync(.Log { open: false }))
+        }
+        oriel.kit.line(mut v, "line", 0.0, p.popover_border, 0.0)
+        let font = ui.Font.sized(oriel.kit.CAPTION, ui.FACE_MONO)
+        v.scroll("lines", ui.Box { h: .Fixed { pt: LOG_HEIGHT - 50.0 } }) { mut v =>
+            v.col("all", ui.Box { pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+                if s.run.logs.is_empty() { oriel.kit.text(mut v, "none", "Nothing logged yet", font, p.muted) }
+                for i in 0..s.run.logs.len() {
+                    v.row_ix(i, ui.Box { min_h: LOG_LINE, align: .Center }) { mut v => oriel.kit.paragraph(mut v, "line", s.run.logs[i], font, p.muted, width - 34.0) }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,171 @@
+/// Undoing a plan: held files come back, moved files move back, a converted file goes to holding
+/// and its original returns. Nothing is overwritten and nothing is deleted.
+namespace oriel.tidy
+
+/// Why a step could not be undone, and whether that is a file another program has open.
+struct UndoFailure { message: str, in_use: bool = false }
+
+/// Reverses a plan's finished steps, newest first. A step whose result changed since is left alone
+/// and noted. A step whose file another program has open is left to undo again: the plan stays
+/// undoable, and this fails once the rest are back.
+priv fn undo_plan(core: EngineCore, plan_id: i64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} fails { TidyError } {
+    let steps = core.catalog.ask { mut db => try load_steps(mut db, plan_id, .Done, true) }?
+    let run = core.change_run(plan_id, .None, false)?
+    let in_use: Vec<str> = []
+    let failed: Vec<str> = []
+    Progress.phase("Undoing", steps.len())
+    for index in 0..steps.len() {
+        progress_checkpoint()?
+        let step = steps[index].clone()
+        let failure = undo_and_record(core.catalog, run, step)?
+        if failure is .Some(why) {
+            let name = name_of(step.to_abs ?? step.from_rel)
+            if why.in_use { in_use.push(name) } else { failed.push(name) }
+        }
+        Progress.done(index + 1)
+    }
+    if !in_use.is_empty() { fail TidyError.Refused { reason: "Another program has ${first_and_more(in_use)} open. Close it, then Undo again." } }
+    // Steps that could not be undone stay done, and so does the plan: History must not say undone.
+    if !failed.is_empty() { fail TidyError.Refused { reason: "${first_and_more(failed)} could not be put back, and stay as they are." } }
+    core.catalog.ask { mut db => try mark_plan_undone(mut db, plan_id) }?
+}
+
+priv fn first_and_more(names: [str]) -> str {
+    if names.len() > 1 { "${names[0]} and ${names.len() - 1} more" } else { names[0].clone() }
+}
+
+/// What a plan had marked as not duplicates comes back with it.
+priv fn mark_plan_undone(mut db: bsqlite.Database, plan_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM duplicate_dismissals WHERE plan_id = ?1", [.Int(plan_id)])?
+        set_plan_status(mut db, plan_id, .Undone)?
+    }?
+}
+
+/// Undoes one step and records that it did, or why not.
+priv fn undo_and_record(catalog: Catalog, run: ChangeRun, step: StepRecord) -> Option<UndoFailure> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let _ = catalog.ask { mut db => try db.exec_params("UPDATE plan_steps SET undo_started_at = ?1 WHERE id = ?2", [.Int(catalog_now_ms()), .Int(step.id)]) }?
+    let failure: Option<UndoFailure> = try {
+        undo_step(catalog, run, step)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(UndoFailure { message: io_words(kind, path), in_use: is_file_in_use(kind) })
+        TidyError.Catalog { error } => fail TidyError.Catalog { error }
+        error => .Some(UndoFailure { message: "$error" })
+    }
+    // The owner has put it back already, which is what this would have done.
+    if failure.is_none() || already_restored(catalog, step)? {
+        catalog.ask { mut db => try mark_step_undone(mut db, step.id) }?
+        return .None
+    }
+    if failure is .Some(why) && !why.in_use { catalog.ask { mut db => try note_undo_failure(mut db, step.id, "Undo failed: ${why.message}") }? }
+    catalog.ask { mut db => try clear_undo_start(mut db, step.id) }?
+    failure
+}
+
+priv fn mark_step_undone(mut db: bsqlite.Database, step_id: i64) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE plan_steps SET status = 'undone', undone_at = ?1, message = CASE WHEN message LIKE 'Undo failed%' THEN NULL ELSE message END WHERE id = ?2", [.Int(catalog_now_ms()), .Int(step_id)])?
+}
+
+priv fn note_undo_failure(mut db: bsqlite.Database, step_id: i64, message: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE plan_steps SET message = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(message), .Int(step_id)])?
+}
+
+priv fn clear_undo_start(mut db: bsqlite.Database, step_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE plan_steps SET undo_started_at = NULL WHERE id = ?1", [.Int(step_id)])?
+}
+
+/// Whether a step that held a file cannot be undone only because the owner has restored the file
+/// already.
+priv fn already_restored(catalog: Catalog, step: StepRecord) -> bool needs { std.sys.Fs } fails { TidyError } {
+    if step.action != .Hold { return false }
+    let .Some(id) = step.holding_id else { return false }
+    holding_state(catalog, id)? == "restored"
+}
+
+/// A holding row's state, or "" when there is no such row.
+priv fn holding_state(catalog: Catalog, id: i64) -> str needs { std.sys.Fs } fails { TidyError } {
+    let found = catalog.ask { mut db => try holding_record_by_id(mut db, id) }?
+    if found is .Some(record) { record.state.clone() } else { "" }
+}
+
+priv fn undo_step(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    match step.action {
+        .Hold => if step.holding_id is .Some(id) { let _ = restore_held(catalog, run.places, id)? }
+        .Move | .Rename => {
+            let .Some(target) = step.to_abs else { return }
+            if resolved_by_name(target) == resolved_by_name(step.source_path()) { return }
+            if oriel.runtime.facts(target)?.size.to_i64() != step.expected_size { fail TidyError.Refused { reason: "The moved file has changed since." } }
+            if path_exists(step.source_path()) { fail TidyError.Refused { reason: "Something now exists at the original path." } }
+            move_file(target, step.source_path())?
+            row_follows_back(catalog, run, step, target)?
+        }
+        .ConvertAvif | .ConvertAnimation | .ConvertVideo => undo_conversion(catalog, run, step)?
+        .RemoveFolder => {
+            std.sys.Fs.make_dir_all(step.source_path())?
+            // Finder or Explorer may have written fresh files into the folder already; those win.
+            bring_back(catalog, run.places, held_with_folder(catalog, step)?)
+        }
+    }
+}
+
+/// Points a moved file's row back at where it came from. A file that had left every root has no
+/// row until the scan an undo asks for.
+priv fn row_follows_back(catalog: Catalog, run: ChangeRun, step: StepRecord, target: str) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let located = locate(run.roots, target)
+    if located is .Some(place) { relocate_row(catalog, run.roots, place.0, place.1, step.source_path())? }
+}
+
+/// The held system files that left with a removed folder.
+priv fn held_with_folder(catalog: Catalog, step: StepRecord) -> Vec<i64> needs { std.sys.Fs } fails { TidyError } {
+    let records = catalog.ask { mut db => try holding_records(mut db, "h.plan_id = ?1 AND h.root_id = ?2 AND h.state = 'held' AND h.reason IN (?3, ?4)", [
+        .Int(step.plan_id), .Int(step.root_id), bsqlite.OwnedVal.text(FOLDER_FILES_REASON), bsqlite.OwnedVal.text(FINDER_SETTINGS_REASON),
+    ]) }?
+    [record.id for record in records if dir_of(record.original_rel) == step.from_rel]
+}
+
+priv fn undo_conversion(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let .Some(target) = step.to_abs else { return }
+    let .Some(holding_id) = step.holding_id else { return }
+    // The original must be able to come back before the converted file is held, or the undo would
+    // leave the root with neither.
+    let original = restorable(catalog, run.places, holding_id)?
+    let same_path = resolved_by_name(target) == resolved_by_name(step.source_path())
+    if !same_path && path_exists(original.original_path()) { fail TidyError.Refused { reason: "Something already exists at ${original.original_rel}." } }
+    let output = try oriel.runtime.facts(target)
+    let held: Option<i64> = .None
+    if output is .Ok(facts) {
+        if step.bytes_after != .Some(facts.size.to_i64()) { fail TidyError.Refused { reason: "The converted file has changed since." } }
+        let located = locate(run.roots, target)
+        let .Some(place) = located else { fail TidyError.Refused { reason: "The converted file is outside every root." } }
+        held = .Some(hold_file(catalog, run.places, HoldRequest {
+            root_id: place.0, root_path: root_path_of(run.roots, place.0), rel_path: place.1.clone(), batch: run.batch.clone()
+            plan_id: .Some(step.plan_id), reason: "Undone conversion"
+        })?)
+    }
+    try { let _ = restore_held(catalog, run.places, holding_id)? } catch {
+        // Neither would be there: the converted file goes back, and the step stays done.
+        std.sys.IoError { kind, path } => {
+            if held is .Some(id) { let _ = put_back(catalog, run.places, id) }
+            fail std.sys.IoError { kind, path }
+        }
+        error => {
+            if held is .Some(id) { let _ = put_back(catalog, run.places, id) }
+            fail error
+        }
+    }
+    point_row_at_original(catalog, run.roots, step)?
+}
+
+priv fn root_path_of(roots: [Root], root_id: i64) -> str {
+    for root in roots { if root.id == root_id { return root.path.clone() } }
+    ""
+}
+
+/// After a conversion's undo, points its row back at the original; see `point_back_at_original`.
+priv fn point_row_at_original(catalog: Catalog, roots: [Root], step: StepRecord) needs { std.sys.Fs } fails { TidyError } {
+    let located = locate(roots, step.to_abs ?? "")
+    if located is .Some(place) { catalog.ask { mut db => try point_back_at_original(mut db, step.root_id, place.1, step.from_rel) }? }
+}

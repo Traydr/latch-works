@@ -1,0 +1,128 @@
+/// Byte-identical copies: there is nothing to compare, so the picture shows once and the choice is
+/// where the file stays. Each place leads with its folder, then the date, since the oldest copy is
+/// the usual pick.
+namespace oriel.tidyui
+
+const COPY_ROW: f32 = 56.0
+/// The least the list keeps beside the picture, or it goes below it, and the least at which a row
+/// says what happens to it.
+const COPIES_LIST_LEAST: f32 = 320.0
+const COPIES_FATE_LEAST: f32 = 352.0
+/// What a row needs to show its whole date; the picture gives way for it, down to a third.
+const COPIES_LIST_WHOLE: f32 = 430.0
+
+fn draw_copies(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], reason: str, stage: Stage) {
+    if view.rows.is_empty() { return }
+    let first = view.rows[0].file
+    let shape = shape_of(first) ?? 4.0 / 3.0
+    let (w, h) = (stage.w - 40.0, stage.h - 32.0)
+    let (side_w, side_h) = fitted(std.num.max<f32>(w * 0.33, std.num.min<f32>(w * 0.5, w - 24.0 - COPIES_LIST_WHOLE)), h, shape)
+    let beside = w - side_w - 24.0 >= COPIES_LIST_LEAST
+    let (pic_w, pic_h) = if beside { (side_w, side_h) } else { fitted(w, h * 0.35, shape) }
+    let list = if beside { Stage { w: w - pic_w - 24.0, h } } else { Stage { w, h: h - pic_h - 24.0 } }
+    if beside {
+        v.row("copies", ui.Box { h: .Fixed { pt: stage.h }, gap: 24.0, pad: insets(20.0, 16.0) }) { mut v =>
+            copies_picture(mut v, s, cx, first, pic_w, pic_h)
+            copies_list(mut v, s, cx, view, kept, reason, list)
+        }
+    } else {
+        v.col("copies", ui.Box { h: .Fixed { pt: stage.h }, gap: 24.0, pad: insets(20.0, 16.0) }) { mut v =>
+            copies_picture(mut v, s, cx, first, pic_w, pic_h)
+            copies_list(mut v, s, cx, view, kept, reason, list)
+        }
+    }
+}
+
+priv fn copies_picture(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, file: oriel.tidy.FileRow, w: f32, h: f32) {
+    let clip = s.duplicates.videos.of(file.id)
+    v.stack("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        set_picture(mut v, cx, "still", file, clip, COPIES_PICTURE, w, h)
+        if file.kind is .Video && file.probe_error is .None { video_controls(mut v, s, cx, 0, clip, w, h, "") }
+    }
+}
+
+priv fn copies_list(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], reason: str, room: Stage) {
+    let p = cx.p
+    let n = view.rows.len()
+    let first = view.rows[0].file
+    let same_name = true
+    for r in view.rows { if r.file.name != first.name { same_name = false } }
+    let facts: Vec<str> = []
+    if same_name { facts.push(first.name.clone()) }
+    facts.push(format_label(first.format))
+    if details(first) != "" { facts.push(details(first)) }
+    facts.push("${size_label(first.size)} each")
+    let head: f32 = 92.0
+    let small = oriel.kit.regular(oriel.kit.CAPTION)
+    v.col("list", ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h } }) { mut v =>
+        v.col("head", ui.Box { h: .Fixed { pt: head } }) { mut v =>
+            oriel.kit.text(mut v, "title", oriel.domain.format.plural_as(n, "identical copy", "identical copies"), oriel.kit.semibold(oriel.kit.HEADING), p.foreground)
+            v.spacer("gap-1", .Fill, .Fixed { pt: 4.0 })
+            caption(mut v, cx, "facts", oriel.kit.fit(mut v, std.text.join(facts, " · "), small, room.w, .End))
+            v.spacer("gap-2", .Fill, .Fixed { pt: 20.0 })
+            v.row("hint", ui.Box { align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "keep", "Keep the copy in", oriel.kit.medium(oriel.kit.CAPTION), p.muted)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if room.w >= 340.0 { caption(mut v, cx, "several", "Check more than one to keep several") }
+            }
+        }
+        // The card is as tall as its rows, up to what the stage leaves it.
+        let all = n.to_f32() * COPY_ROW
+        let high = std.num.min<f32>(all, ui.nonneg_f32(room.h - head - 2.0))
+        let l = Lines { count: n, lines: n, plan: GridPlan { columns: 1, line: COPY_ROW, scrolls: all > high + 0.5 }, gap: 0.0, pad: 0.0, w: room.w - 2.0, h: high }
+        let st = v.style(ui.Style { clip_children: true, ..card_style(p) })
+        v.stack("card", ui.Box { style: st, w: .Fixed { pt: room.w }, h: .Fixed { pt: high + 2.0 }, pad: ui.Insets.all(1.0) }) { mut v =>
+            let key = "copies-${view.set.key}"
+            let (from, to) = l.look(s, cx, v.scope_id().child(key))
+            draw_lines(mut v, key, l, from, to, 0.0) { mut v, at => copy_row(mut v, s, cx, view, kept, reason, same_name, at, room.w - 2.0) }
+            if l.plan.scrolls && s.grid_seen().below > 0 { fade(mut v, "fade-foot", p.card, l.w, l.h, 48.0, true) }
+        }
+    }
+}
+
+priv fn copy_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], reason: str, same_name: bool, at: u64, w: f32) {
+    let p = cx.p
+    let d = s.duplicates
+    let file = view.rows[at].file
+    let on = has(kept, file.id)
+    let place = folder_label(file.dir)
+    let focused = d.keyboard && d.focused() == at
+    let st = v.style(ui.Style {
+        bg: .Some(if focused { p.hover } else { ui.Color.clear() }), hover_bg: .Some(p.hover), border_w: if focused { 2.0 } else { 0.0 }, border: .Some(p.foreground)
+    })
+    v.stack("row", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: COPY_ROW } }) { mut v =>
+        v.row("cells", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: COPY_ROW }, gap: 12.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+            v.describe(if on { ui.SELECTED } else { 0u8 }, file.name)
+            oriel.kit.checkbox(mut v, cx, "tick", "", on, false, duplicates_msg(.Tick { at }))
+            let tip = if !on { oriel.kit.labelled("Keep the copy in $place as well", "shift-${at + 1}") } else if reason == "" { "Keeping the copy in $place" } else { reason.clone() }
+            cx.tip(v.scope_id().child("tick"), tip)
+            let number = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.border) })
+            v.row("number", ui.Box { style: number, w: .Fixed { pt: if at < 99 { 28.0 } else { 36.0 } }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v => caption(mut v, cx, "words", "${at + 1}") }
+            let says = w >= COPIES_FATE_LEAST
+            let fate = if d.hover == .Some(at) && !d.keyboard { "Keep only this" } else if on { "Keep" } else { "To holding" }
+            let fate_font = if on { oriel.kit.medium(oriel.kit.SMALL) } else { oriel.kit.regular(oriel.kit.SMALL) }
+            let fate_w = if says { v.measure_text(fate, fate_font) + 2.0 } else { 0.0 }
+            let room = w - 16.0 - 32.0 - 28.0 - 32.0 - 36.0 - (if says { fate_w + 12.0 } else { 0.0 }) - (if at < 99 { 0.0 } else { 8.0 })
+            let notes: Vec<str> = [view.dates[at].clone()]
+            if !same_name { notes.push(file.name.clone()) }
+            if view.set.hard_linked_ids.contains(file.id) { notes.push("a hard link, so it frees nothing") }
+            v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 1.0 }) { mut v =>
+                let (font, small) = (oriel.kit.regular(oriel.kit.BODY), oriel.kit.regular(oriel.kit.CAPTION))
+                oriel.kit.text(mut v, "folder", oriel.kit.fit(mut v, folder_title(file.dir), font, room, .Start), font, p.foreground)
+                oriel.kit.text(mut v, "notes", oriel.kit.fit(mut v, std.text.join(notes, " · "), small, room, .End), small, p.muted)
+            }
+            cx.tip(v.scope_id().child("words"), file.rel_path)
+            if says {
+                v.row("fate", ui.Box { w: .Fixed { pt: fate_w }, justify: .End }) { mut v =>
+                    oriel.kit.text(mut v, "words", fate, fate_font, if on { p.foreground } else { p.muted })
+                }
+            }
+            version_menu_button(mut v, s, cx, at)
+        }
+        version_presses(mut v, s, at, -1.0)
+        if at > 0 && !focused {
+            let rule = v.style(ui.Style { bg: .Some(p.border) })
+            v.rect("line", ui.Box { style: rule, w: .Fixed { pt: w }, h: .Fixed { pt: 1.0 } })
+        }
+    }
+}

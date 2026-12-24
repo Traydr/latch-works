@@ -1,0 +1,339 @@
+/// Duplicates on screen: the bar, the queue beside the stage, why the suggestion keeps what it
+/// keeps, and the decision bar at the stage's foot.
+namespace oriel.tidyui
+
+/// What the decision bar takes of the window's foot: its commands, its padding and its rule.
+const DECISION_FOOT: f32 = 73.0
+const FOLDERS_WIDTH: f32 = 240.0
+/// The narrowest window the folder panel shows in; below that the badges and ⌥1–9 still pick one.
+const FOLDERS_LEAST_WINDOW: f32 = 1280.0
+/// Stages narrower than these give the bar's commands less padding, and its count of versions out
+/// of sight fewer words.
+const NARROW_STAGE: f32 = 672.0
+const ROOMY_STAGE: f32 = 736.0
+const WIDE_STAGE: f32 = 928.0
+const DECISION_LINE: f32 = 38.0
+
+const TILE_PICTURE: u32 = 768
+const COPIES_PICTURE: u32 = 1024
+/// The next set's versions whose pictures are decoded ahead: as many as a grid shows at first.
+const NEXT_SET_TILES: u64 = 8
+
+const MATCHING_BUTTON: str = "tidy-matching"
+const VERSION_MENU: str = "tidy-version-menu"
+
+/// The room beside the queue for the versions, over the decision bar.
+@derive(Copy)
+pub struct Stage { w: f32, h: f32 }
+
+fn queue_width(cx: oriel.kit.Look) -> f32 { if cx.w < oriel.kit.NARROW_WINDOW { 208.0 } else { 256.0 } }
+fn folders_width(cx: oriel.kit.Look) -> f32 { if cx.w >= FOLDERS_LEAST_WINDOW { FOLDERS_WIDTH } else { 0.0 } }
+
+pub fn draw_duplicates(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let d = s.duplicates
+    oriel.kit.top_bar(mut v, cx, Page.label(.Duplicates), "", .Shell(.ToggleRail)) { mut v =>
+        if d.read.data is .Some(q) && q.counts.checking > 0 { checking_line(mut v, s, cx, q.counts.checking) }
+        // What counts as similar matters only where similar versions are shown.
+        if !(s.duplicates_scope() is .Exact) && s.settings is .Some(now) {
+            oriel.kit.button(mut v, cx, "matching", oriel.kit.Button { label: "Matching: ${level_label(now.similarity)}…", selected: d.matching }, duplicates_msg(.Matching { open: !d.matching }))
+            cx.mark(MATCHING_BUTTON, v.scope_id().child("matching"))
+        }
+    }
+    let .Some(q) = d.read.data else {
+        if d.read.error != "" {
+            oriel.kit.notice(mut v, cx, "error", .CircleAlert, "Couldn't read duplicates", d.read.error) { mut v =>
+                oriel.kit.button(mut v, cx, "again", oriel.kit.Button { label: "Try again" }, duplicates_msg(.Again))
+            }
+        } else {
+            v.row("loading", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.text(mut v, "words", "Finding duplicates…", oriel.kit.semibold(oriel.kit.HEADING), cx.p.foreground)
+            }
+        }
+        return
+    }
+    let high = cx.h - oriel.kit.TOP_BAR
+    v.row("body", ui.Box { h: .Fixed { pt: high } }) { mut v =>
+        draw_queue(mut v, s, cx, q, high)
+        if d.active() is .Some(at) { draw_stage(mut v, s, cx, q, at, high) } else { draw_no_sets(mut v, s, cx, q) }
+    }
+}
+
+/// In the bar, since a line that came and went in the queue would move every row under the pointer.
+priv fn checking_line(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, count: i64) {
+    let running = s.queue.analysing() is .Some(_) || s.queue.scanning() is .Some(_)
+    let sets = oriel.domain.format.plural(count, "set")
+    oriel.kit.text(mut v, "checking", if running { "Checking $sets" } else { "$sets not checked yet" }, oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
+    if !running { oriel.kit.button(mut v, cx, "check-now", oriel.kit.Button { label: "Check now", size: .Row }, duplicates_msg(.CheckNow)) }
+}
+
+priv fn draw_stage(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, q: SetQueue, at: u64, high: f32) {
+    let d = s.duplicates
+    let view = q.sets[at]
+    let kept = d.kept(view)
+    let similar = view.set.kind is .Similar
+    let folders = folders_width(cx)
+    let w = cx.page_w() - queue_width(cx)
+    let stage = Stage { w: w - folders, h: high - DECISION_FOOT }
+    ask_for_next_set(s, cx, q)
+    v.col("stage", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
+        v.row("upper", ui.Box { h: .Fixed { pt: stage.h } }) { mut v =>
+            v.col("versions", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h } }) { mut v =>
+                if similar && d.looking { draw_loupe(mut v, s, cx, view, kept, stage) }
+                else { draw_versions(mut v, s, cx, view, kept, stage) }
+            }
+            if folders > 0.0 { draw_folders(mut v, cx, view, kept, stage.h) }
+        }
+        draw_decision_bar(mut v, s, cx, view, kept, w, stage.w)
+    }
+}
+
+/// The reason over the versions, and what they all share beside it when both fit on the line: the
+/// tiles then have one line less, which goes to their pictures.
+priv fn draw_versions(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], stage: Stage) {
+    let picked = s.duplicates.chosen.contains(view.set.key)
+    let close_call = view.close_call && !picked
+    let reason = if picked { pick_words(view.rows, kept) } else { view.reason.clone() }
+    let similar = view.set.kind is .Similar
+    let video = has_video(view.rows)
+    let common = if similar { common_facts(view.set, view.rows, shared_lanes(view.set, view.rows, kept, video), video) } else { "" }
+    let wanted = letters(reason).to_f32() * 7.6 + letters(common).to_f32() * 6.8 + (if close_call { 24.0 } else { 0.0 }) + 24.0
+    let beside = common != "" && wanted <= stage.w - 40.0
+    let line = reason != "" || beside
+    if line {
+        v.row("decision", ui.Box { h: .Fixed { pt: DECISION_LINE }, gap: 8.0, align: .Center, pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+            let room = stage.w - 40.0
+            if close_call { oriel.kit.icon(mut v, "close-call", .TriangleAlert, 16.0, cx.p.warning); room -= 24.0 }
+            let small = oriel.kit.regular(oriel.kit.CAPTION)
+            if beside { room -= v.measure_text(common, small) + 24.0 }
+            let font = oriel.kit.regular(oriel.kit.BODY)
+            oriel.kit.text(mut v, "reason", oriel.kit.fit(mut v, reason, font, room, .End), font, cx.p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if beside { oriel.kit.text(mut v, "common", common, small, cx.p.muted) }
+        }
+    }
+    let left = Stage { w: stage.w, h: stage.h - (if line { DECISION_LINE } else { 0.0 }) }
+    if similar { draw_grid_of(mut v, s, cx, view, kept, close_call, if beside { "" } else { common }, left) } else { draw_copies(mut v, s, cx, view, kept, reason, left) }
+}
+
+/// Asks for the pictures the next set shows first, before those on screen: the newest asked is
+/// decoded first, so moving on then finds them ready.
+priv fn ask_for_next_set(s: State, cx: oriel.kit.Look, q: SetQueue) {
+    let d = s.duplicates
+    if d.at + 1 >= d.shown.len() { return }
+    let next = q.sets[d.shown[d.at + 1]]
+    let similar = next.set.kind is .Similar
+    let count = std.num.min<u64>(next.rows.len(), if similar { NEXT_SET_TILES } else { 1 })
+    for i in 0..count { ask_picture(cx, next.rows[i].file, if similar { TILE_PICTURE } else { COPIES_PICTURE }) }
+    if d.looking && similar && !next.rows.is_empty() { ask_picture(cx, next.rows[std.num.min<u64>(1, next.rows.len() - 1)].file, LOOK_THUMB) }
+}
+
+fn ask_picture(cx: oriel.kit.Look, file: oriel.tidy.FileRow, pixels: u32) { if thumb_key(file, pixels) is .Some(key) { let _ = cx.picture(key) } }
+
+/// A picture's width over its height, when the file says.
+fn shape_of(file: oriel.tidy.FileRow) -> Option<f32> {
+    let (w, h) = ((file.width ?? 0).to_f32(), (file.height ?? 0).to_f32())
+    if w > 0.0 && h > 0.0 { .Some(w / h) } else { .None }
+}
+
+/// A version's picture whole in its place, rounded, with its video over it once that plays.
+fn set_picture(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, file: oriel.tidy.FileRow, clip: Option<ClipView>, pixels: u32, w: f32, h: f32) {
+    let r = oriel.kit.RADIUS
+    let st = v.style(ui.Style { radius: r })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+        if clip is .Some(c) && c.place > 0 && c.w > 0 && c.h > 0 {
+            let (cw, ch) = fitted(w, h, c.w.to_f32() / c.h.to_f32())
+            v.image_styled("frame", ui.Size { w: cw, h: ch }, ui.ImageId.external(ui.ExternalSlot { raw: c.place.to_u32() }), st)
+            return
+        }
+        let name = thumb_key(file, pixels)
+        if name is .Some(k) && cx.picture(k) is .Some(pic) {
+            let (pw, ph) = fitted(w, h, pic.w.to_f32() / std.num.max<f32>(pic.h.to_f32(), 1.0))
+            v.image_styled("picture", ui.Size { w: pw, h: ph }, pic.id, st)
+            return
+        }
+        // Its ground holds its place until it is decoded.
+        let ground = v.style(ui.Style { radius: r, bg: .Some(cx.p.well) })
+        let failed = if name is .Some(k) { cx.failed(k) } else { true }
+        v.row("ground", ui.Box { style: ground, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+            if failed { oriel.kit.icon(mut v, "kind", kind_icon(file), 24.0, cx.p.muted) }
+        }
+    }
+    v.decorative()
+}
+
+/// A band the colour of the ground that hides what goes under an edge.
+fn fade(mut v: ui.View<oriel.msg.Msg>, key: str, ground: ui.Color, w: f32, h: f32, high: f32, foot: bool) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: if foot { .End } else { .Start } }) { mut v =>
+        let (solid, none) = (ground.with_alpha(0.88), ground.with_alpha(0.0))
+        let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: if foot { none } else { solid }, to: if foot { solid } else { none }, vertical: true }) })
+        v.rect("band", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: high } })
+    }
+    v.decorative()
+}
+
+// The decision bar.
+
+/// What the stage leaves out of sight at its start, then the commands at its end, the main one last.
+priv fn draw_decision_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], w: f32, stage_w: f32) {
+    let d = s.duplicates
+    let looking = d.looking && view.set.kind is .Similar
+    let exact = view.set.kind is .Exact
+    let narrow = stage_w < NARROW_STAGE
+    let n = view.rows.len()
+    let line = v.style(ui.Style { bg: .Some(cx.p.border) })
+    v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+    v.row("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: DECISION_FOOT - 1.0 }, gap: 12.0, align: .Center, pad: insets(20.0, 0.0) }) { mut v =>
+        if !looking { out_of_sight(mut v, cx, s.grid_seen(), view, kept, stage_w) }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if looking {
+            // What the arrows, the commands and the space between them leave.
+            let keys = "← → flip · 1–$n or ↩ keep · Z actual size"
+            if v.measure_text(keys, oriel.kit.regular(oriel.kit.CAPTION)) <= w - 560.0 { caption(mut v, cx, "keys", keys) }
+            let at = d.focused()
+            oriel.kit.button(mut v, cx, "previous", oriel.kit.Button { icon: .Some(.ChevronLeft), kind: .Ghost, size: .Decision, disabled: at == 0, tip: "Previous version  ←" }, duplicates_msg(.Flip { by: -1 }))
+            oriel.kit.button(mut v, cx, "next", oriel.kit.Button { icon: .Some(.ChevronRight), kind: .Ghost, size: .Decision, disabled: at + 1 >= n, tip: "Next version  →" }, duplicates_msg(.Flip { by: 1 }))
+        }
+        decision_button(mut v, cx, "skip", "Skip", "Skip for now  S", narrow, duplicates_msg(.Skip))
+        if !removal_ids(view.set, kept).is_empty() {
+            let tip = if exact { "Keep every copy  N" } else { "Keep every version: they are not duplicates  N" }
+            decision_button(mut v, cx, "keep-every", keep_every_label(n), tip, narrow, duplicates_msg(.KeepAll))
+        }
+        let longest: u64 = if exact || stage_w >= WIDE_STAGE { NAMED_LONGEST } else if narrow { 7 } else if stage_w < ROOMY_STAGE { 10 } else { 14 }
+        keep_button(mut v, cx, if looking { "Keep ${d.focused() + 1}" } else { decision_label(view.rows, kept, longest) }, narrow)
+    }
+}
+
+/// The second click of two on the control just drawn is on the next set, so it does nothing.
+priv fn single_clicks(mut v: ui.View<oriel.msg.Msg>) {
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => if clicks > 1 { .Take } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+priv fn decision_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, tip: str, narrow: bool, msg: oriel.msg.Msg) {
+    let p = cx.p
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.outline), bg: .Some(if p.dark { p.background } else { p.popover })
+        hover_bg: .Some(p.secondary_hover), pressed_bg: .Some(p.secondary_active)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, pad: insets(if narrow { 16.0 } else { 24.0 }, 0.0) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0u8, label)
+        oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.LABEL), p.foreground)
+    }
+    single_clicks(mut v)
+    cx.tip(v.scope_id().child(key), tip)
+}
+
+/// Skip beside it stays where it is as the number in its label changes, since it has a least width.
+priv fn keep_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, label: str, narrow: bool) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.button), hover_bg: .Some(p.button_hover), pressed_bg: .Some(p.button_active) })
+    v.row("decide", ui.Box {
+        style: st, w: .Hug, min_w: if narrow { 112.0 } else { 128.0 }, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, justify: .Center
+        pad: insets(if narrow { 16.0 } else { 24.0 }, 0.0)
+    }) { mut v =>
+        v.on_click(duplicates_msg(.Keep))
+        v.describe(0u8, label)
+        oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.LABEL), oriel.kit.white())
+        oriel.kit.text(mut v, "keys", "↩", oriel.kit.regular(oriel.kit.CAPTION), oriel.kit.white().with_alpha(0.85))
+    }
+    single_clicks(mut v)
+}
+
+/// The versions out of sight, below or else back above, and which of them the Keep beside it would
+/// keep, so nothing is decided unseen.
+pub fn hidden_words(below: bool, count: u64, kept: [u64], stage_w: f32) -> str {
+    let (narrow, tight) = (stage_w < NARROW_STAGE, stage_w < WIDE_STAGE)
+    let words = if !below { "$count above" }
+        else if stage_w < ROOMY_STAGE || (tight && kept.len > 0) { "$count more" } else { "$count more below" }
+    if kept.len == 0 { return words }
+    let numbers = version_numbers(kept)
+    if !tight && letters(numbers) <= NAMED_LONGEST { return "$words · keeping $numbers" }
+    if narrow { return if kept.len == 1 { "$words · ${kept[0]}" } else { words } }
+    if kept.len == 1 { "$words · keeping ${kept[0]}" } else { "$words · ${kept.len} kept" }
+}
+
+priv fn out_of_sight(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, g: GridSeen, view: SetView, kept: [i64], stage_w: f32) {
+    let below = g.below > 0
+    if !g.scrolls || (!below && g.above == 0) { return }
+    let (from, to) = if below { (g.shown, view.rows.len()) } else { (0u64, g.above) }
+    let hidden: Vec<u64> = []
+    for i in from..std.num.min<u64>(to, view.rows.len()) { if has(kept, view.rows[i].file.id) { hidden.push(i + 1) } }
+    let narrow = stage_w < NARROW_STAGE
+    let p = cx.p
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(if hidden.is_empty() { p.outline } else { p.primary }), bg: .Some(if p.dark { p.background } else { p.popover })
+        hover_bg: .Some(p.secondary_hover), pressed_bg: .Some(p.secondary_active)
+    })
+    let words = hidden_words(below, to - from, hidden, stage_w)
+    v.row("hidden", ui.Box {
+        style: st, w: .Hug, min_w: if narrow { 108.0 } else { 0.0 }, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, justify: .Center, pad: insets(if narrow { 8.0 } else { 16.0 }, 0.0)
+    }) { mut v =>
+        v.on_click(duplicates_msg(.Page { down: below }))
+        v.describe(0u8, words)
+        oriel.kit.icon(mut v, "icon", if below { .ChevronDown } else { .ChevronUp }, 20.0, p.foreground)
+        oriel.kit.text(mut v, "label", words, oriel.kit.regular(oriel.kit.LABEL), p.foreground)
+    }
+    cx.tip(v.scope_id().child("hidden"), if below { "Show the next line of versions" } else { "Back to the first versions" })
+}
+
+/// How much of the page's foot the bar takes while a set shows.
+pub fn duplicates_foot(s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot { height: if s.duplicates.active() is .Some(_) { DECISION_FOOT } else { 0.0 } } }
+
+/// Nothing in this scope: what that means, and where to go from here.
+priv fn draw_no_sets(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, q: SetQueue) {
+    let scope = s.duplicates_scope()
+    let printing = q.fingerprinted < q.fingerprintable
+    let checking = q.counts.checking
+    let freed = s.duplicates.freed
+    let title = match scope {
+        .Variants => if q.compared < q.comparable { "No variants found yet" } else { "No sets of variants" }
+        .Exact => "No identical copies"
+        _ => if freed > 0 { "All similar sets done" } else if printing || checking > 0 { "No similar versions found yet" } else { "No similar versions" }
+    }
+    let words = if freed > 0 { "${size_label(freed)} moved to holding." }
+        else if printing && scope is .Similar { "Still checking for similar versions: ${oriel.domain.format.count(q.fingerprinted)} of ${oriel.domain.format.count(q.fingerprintable)}." }
+        else if checking > 0 && !(scope is .Exact) { "${oriel.domain.format.plural(checking, "set")} still being checked, and shown here once that is done." }
+        else if scope is .Variants { "Similar sets whose pictures each differ in one area come here, since none of them is a copy." }
+        else { "" }
+    let exact = scope is .Exact
+    oriel.kit.notice(mut v, cx, "none", .CircleCheck, title, words) { mut v =>
+        oriel.kit.button(mut v, cx, "back", oriel.kit.Button { label: "Back to Tidy" }, .Tidy(.Page { page: Page.index(.Overview) }))
+        if (if exact { q.counts.similar } else { q.counts.exact }) > 0 {
+            oriel.kit.button(mut v, cx, "other", oriel.kit.Button { label: if exact { "Show similar versions" } else { "Show identical copies" } }, duplicates_msg(.Tab { tab: if exact { 0 } else { 2 } }))
+        }
+    }
+}
+
+// What floats over the page.
+
+pub fn draw_duplicates_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let d = s.duplicates
+    if d.matching { draw_matching(mut v, s, cx) }
+    if d.menu is .Some(at) { draw_version_menu(mut v, s, cx, at) }
+    if d.quick is .Some(at) && d.file(at) is .Some(file) {
+        look_at_file(mut v, cx, file, "${size_label(file.size)} · ${file.rel_path}", duplicates_msg(.Close))
+    }
+}
+
+/// The commands that act on one version, each with the key that does the same. The Rust app has
+/// them under the right mouse button too, which `ui` does not report.
+priv fn draw_version_menu(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64) {
+    oriel.kit.hanging(mut v, cx, "version-menu", VERSION_MENU, 252.0, true, 6.0, duplicates_msg(.Menu { at, open: false })) { mut v =>
+        if s.shows_similar() { oriel.kit.menu_item(mut v, cx, "look", oriel.kit.MenuItem { label: "Look closer", note: oriel.kit.display("space") }, duplicates_msg(.Act { at, act: VersionAct.index(.Look) })) }
+        oriel.kit.menu_item(mut v, cx, "quick", oriel.kit.MenuItem { label: "Quick Look", note: oriel.kit.display("cmd-y") }, duplicates_msg(.Act { at, act: VersionAct.index(.QuickLook) }))
+        oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: "Show in Finder", note: oriel.kit.display("cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
+        oriel.kit.menu_item(mut v, cx, "view", oriel.kit.MenuItem { label: "Open in View" }, duplicates_msg(.Act { at, act: VersionAct.index(.OpenInView) }))
+        oriel.kit.line(mut v, "line", 0.0, cx.p.border, 5.0)
+        oriel.kit.menu_item(mut v, cx, "prefer", oriel.kit.MenuItem { label: "Prefer this folder", note: oriel.kit.display("p") }, duplicates_msg(.Act { at, act: VersionAct.index(.Prefer) }))
+    }
+}
+
+/// A version's `…`, which a menu hangs from.
+fn version_menu_button(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64) {
+    let open = s.duplicates.menu == .Some(at)
+    oriel.kit.button(mut v, cx, "menu", oriel.kit.Button { icon: .Some(.Ellipsis), kind: .Ghost, size: .Row, selected: open }, duplicates_msg(.Menu { at, open: !open }))
+    if open { cx.mark(VERSION_MENU, v.scope_id().child("menu")) }
+}

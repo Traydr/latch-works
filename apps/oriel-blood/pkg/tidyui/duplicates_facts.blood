@@ -1,0 +1,147 @@
+/// A version's facts against the one kept, in lanes: Dimensions, Length and Sound for videos, Size
+/// and Format. Every tile of a set shows the same lanes in the same order, so versions line up.
+namespace oriel.tidyui
+
+/// How a version's value compares with the keeper's, which decides how its lane is drawn. `Plain`
+/// is the keeper's own value, or one that differs without being a loss.
+@derive(Copy, Eq, Show)
+pub enum Standing { Plain, Same, Worse }
+
+@derive(Eq, Show)
+pub struct Lane {
+    label: str
+    value: str
+    standing: Standing
+    /// The value with its comparison cut down, where a narrow tile would cut the whole off:
+    /// "1152×3456 · 92%". Empty when it has none.
+    short: str = ""
+}
+
+/// What a lane shows when the file has no such value.
+const NO_FACT: str = "—"
+
+/// The value where its label does not show: "Yes" says nothing without "Sound" before it.
+pub fn Lane.said_alone(l: Lane) -> str {
+    if l.label == "Sound" && l.value == "Yes" { return "Sound" }
+    if l.label == "Sound" && l.value == "Not checked" { return "Sound not checked" }
+    l.value.clone()
+}
+
+/// Whether `room` letters would cut this value off when it has a shorter form to take instead.
+pub fn Lane.overflows(l: Lane, room: u64, labelled: bool) -> bool {
+    l.short != "" && letters(if labelled { l.value.clone() } else { l.said_alone() }) > room
+}
+
+pub fn Lane.shown(l: Lane, compact: bool, labelled: bool) -> str {
+    if compact && l.short != "" { l.short.clone() } else if labelled { l.value.clone() } else { l.said_alone() }
+}
+
+/// A share below the keeper's in the fewest letters: "1/4", "92%".
+pub fn ratio_share(ratio: f64) -> str {
+    if ratio <= 0.55 { "1/${std.f64.round(1.0 / ratio).to_u64()}" } else { "${std.f64.round(ratio * 100.0).to_u64()}%" }
+}
+
+/// "1/4 the pixels", "75% of the pixels"; none for a ratio near 1.
+pub fn ratio_label(ratio: f64, noun: str) -> Option<str> {
+    if ratio > 0.97 && ratio < 1.03 { return .None }
+    if ratio < 1.0 { return .Some(if ratio <= 0.55 { "${ratio_share(ratio)} the $noun" } else { "${ratio_share(ratio)} of the $noun" }) }
+    .Some("${std.text.fmt_f64_fixed(ratio, if ratio >= 10.0 { 0 } else { 1 })}× the $noun")
+}
+
+/// Whether a set's tiles carry the video lanes: when any version is a video, every tile does, so
+/// the lanes stay level across the set.
+pub fn has_video(rows: [SetRow]) -> bool {
+    for r in rows { if r.file.kind is .Video { return true } }
+    false
+}
+
+priv fn pixels_of(file: oriel.tidy.FileRow) -> f64 { ((file.width ?? 0) * (file.height ?? 0)).to_f64() }
+
+pub fn facts_of(file: oriel.tidy.FileRow, keeper: oriel.tidy.FileRow, video: bool) -> Vec<Lane> {
+    let own = file.id == keeper.id
+    let lanes: Vec<Lane> = [dimensions_lane(file, keeper, own)]
+    if video {
+        lanes.push(length_lane(file, keeper, own))
+        lanes.push(sound_lane(file, keeper, own))
+    }
+    lanes.push(size_lane(file, keeper, own))
+    lanes.push(Lane { label: "Format", value: format_label(file.format), standing: compared(own, file.format == keeper.format) })
+    lanes
+}
+
+priv fn compared(own: bool, equal: bool) -> Standing { if equal && !own { .Same } else { .Plain } }
+
+priv fn dimensions_lane(file: oriel.tidy.FileRow, keeper: oriel.tidy.FileRow, own: bool) -> Lane {
+    let size = dimensions(file)
+    if size == "" { return Lane { label: "Dimensions", value: NO_FACT, standing: compared(own, true) } }
+    let whole = pixels_of(keeper)
+    let ratio: f64 = if own || whole <= 0.0 { 1.0 } else { pixels_of(file) / whole }
+    if ratio < 0.97 && ratio > 0.0 && ratio_label(ratio, "pixels") is .Some(words) {
+        return Lane { label: "Dimensions", value: "$size ($words)", standing: .Worse, short: "$size · ${ratio_share(ratio)}" }
+    }
+    Lane { label: "Dimensions", value: size.clone(), standing: compared(own, dimensions(keeper) == size) }
+}
+
+priv fn length_lane(file: oriel.tidy.FileRow, keeper: oriel.tidy.FileRow, own: bool) -> Lane {
+    if file.kind is .Video && file.duration_ms is .Some(ms) {
+        let apart: f64 = if own || keeper.duration_ms is .None { 0.0 } else { std.f64.round((ms - (keeper.duration_ms ?? ms)) / 1000.0) }
+        let length = oriel.domain.format.duration(.Some(ms))
+        if apart < 0.0 { return Lane { label: "Length", value: "$length (${(0.0 - apart).to_u64()} s shorter)", standing: .Worse } }
+        return Lane { label: "Length", value: length, standing: compared(own, apart == 0.0) }
+    }
+    Lane { label: "Length", value: NO_FACT, standing: compared(own, keeper.duration_ms is .None) }
+}
+
+priv fn sound_lane(file: oriel.tidy.FileRow, keeper: oriel.tidy.FileRow, own: bool) -> Lane {
+    if file.kind is .Video && file.audio_state is .Some(state) {
+        let lost = !own && keeper.audio_state == .Some(oriel.tidy.AudioState.Sound) && state is .None | .Silent
+        let words = match state { .None => "No sound track", .Silent => "Silent", .Sound => "Yes", .Unmeasured => "Not checked" }
+        return Lane { label: "Sound", value: words, standing: if lost { .Worse } else { compared(own, keeper.audio_state == .Some(state)) } }
+    }
+    Lane { label: "Sound", value: NO_FACT, standing: compared(own, keeper.audio_state is .None) }
+}
+
+priv fn size_lane(file: oriel.tidy.FileRow, keeper: oriel.tidy.FileRow, own: bool) -> Lane {
+    let apart = file.size - keeper.size
+    let size = size_label(file.size)
+    if own || apart == 0 { return Lane { label: "Size", value: size, standing: compared(own, true) } }
+    let by = size_label(if apart < 0 { 0 - apart } else { apart })
+    let smaller = apart < 0
+    Lane { label: "Size", value: "$size ($by ${if smaller { "smaller" } else { "larger" }})", standing: .Plain, short: "$size · ${if smaller { "−" } else { "+" }}$by" }
+}
+
+/// Which lanes, by place, every version shares with its keeper: what those say goes on one quiet
+/// line, and only what tells the versions apart keeps a line of its own.
+pub fn shared_lanes(set: oriel.tidy.DuplicateSet, rows: [SetRow], kept: [i64], video: bool) -> Vec<bool> {
+    let shared: Vec<bool> = [true for _ in 0..(if video { 5u64 } else { 3u64 })]
+    for i in 0..rows.len {
+        let k = keeper_at(set, rows, i, kept)
+        if k == i { continue }
+        let lanes = facts_of(rows[i].file, rows[k].file, video)
+        for n in 0..lanes.len() { if !(lanes[n].standing is .Same) { shared[n] = false } }
+    }
+    shared
+}
+
+/// What is true of every version, for one line: the format first, the thing most often asked.
+pub fn common_facts(set: oriel.tidy.DuplicateSet, rows: [SetRow], shared: [bool], video: bool) -> str {
+    if rows.len == 0 { return "" }
+    let lanes = facts_of(rows[0].file, rows[0].file, video)
+    let parts: Vec<str> = []
+    if one_picture(set) { parts.push("Same picture") }
+    for format in [true, false] {
+        for n in 0..lanes.len() { if shared[n] && (lanes[n].label == "Format") == format && lanes[n].value != NO_FACT { parts.push(lanes[n].said_alone()) } }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// What a version's notes line says: the picture it repeats under Spot variants, the byte-identical
+/// copies that go with it, and a hard link that frees nothing.
+pub fn tile_notes(set: oriel.tidy.DuplicateSet, row: SetRow, at: u64) -> str {
+    let notes: Vec<str> = []
+    if copy_of_number(set, at) is .Some(of) && !one_picture(set) { notes.push("Same picture as $of") }
+    if row.copies.len() == 1 { notes.push("Also in ${folder_label(row.copies[0].dir)}") }
+    else if row.copies.len() > 1 { notes.push("Also in ${row.copies.len()} other folders") }
+    if set.hard_linked_ids.contains(row.file.id) { notes.push("A hard link, so it frees nothing") }
+    std.text.join(notes, " · ")
+}

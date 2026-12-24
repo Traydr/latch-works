@@ -6,7 +6,7 @@ pub struct Welcome {
     tidy: bool = false
     sync: bool = false
     api_url: str = ""
-    token: str = ""
+    token: oriel.kit.Secret = oriel.kit.Secret.new()
     problem: str = ""
 }
 
@@ -14,6 +14,6 @@ pub struct Welcome {
 pub fn Welcome.problem_with(w: Welcome) -> str {
     if w.folder == "" { return "Choose a folder first, or skip this." }
     if w.sync && !(w.api_url.starts_with("https://") || w.api_url.starts_with("http://")) { return "Enter Pane View's address, starting with https://." }
-    if w.sync && w.token.trim() == "" { return "Enter the API token from Pane View's settings." }
+    if w.sync && w.token.reveal().trim() == "" { return "Enter the API token from Pane View's settings." }
     ""
 }

@@ -1,12 +1,81 @@
-/// Sync, as a placeholder that follows the contract in `AGENTS.md`. `pkg/view` shows every part of
-/// it at work; the Sync agent replaces the insides and keeps the `pub` names, which `app` calls.
+/// Sync: a folder on this computer pushed to a Pane View, one profile for each.
+///
+/// The page works on copies: the profiles as the worker last told them, without their tokens, and
+/// the plan it made. Runs and edits are jobs on Sync's own thread (`jobs.blood`). While one is under
+/// way the page refuses the next, so one run goes at a time and it keeps the profile it began with.
 namespace oriel.syncui
 
-pub struct State { known: Vec<oriel.kit.KnownFolder> = [] }
+@derive(std.Eq, std.Show)
+pub enum Screen { Workspace, Form { editing: Option<str> } }
 
-pub enum Job { None }
+@derive(Copy, std.Eq, std.Show)
+pub enum Menu { None, Profiles, Profile }
 
-pub enum Event { None }
+@derive(Copy, std.Eq, std.Show)
+pub enum RunFilter { All, Remaining, Done, Failed }
+
+/// What waits for a yes.
+@derive(std.Eq, std.Show)
+pub enum Question { None, Delete { id: str }, Prune { plan: str, title: str } }
+
+pub struct Form {
+    name: str = ""
+    api_url: str = ""
+    source_root: str = ""
+    token: oriel.kit.Secret = oriel.kit.Secret.new()
+    clear_token: bool = false
+}
+
+@derive(Copy)
+pub struct Clock { at: u64 = 0, wall_ms: f64 = 0.0 }
+
+pub struct State {
+    data: oriel.paths.DataRoot
+    /// The profiles were read once.
+    loaded: bool = false
+    known: Known = Known {}
+    /// The computer's uptime and the time of day at one moment, to tell the time by the window's clock.
+    clock: Clock = Clock {}
+    /// The folders every mode uses.
+    folders: Vec<oriel.kit.KnownFolder> = []
+    screen: Screen = .Workspace
+    form: Form = Form {}
+    session_token: oriel.kit.Secret = oriel.kit.Secret.new()
+    menu: Menu = .None
+    question: Question = .None
+    error: Option<str> = .None
+
+    reviewed: Option<Reviewed> = .None
+    facts: PlanFacts = PlanFacts {}
+    tree: PlanTree
+    rows: Vec<PlanRow> = []
+    places: oriel.kit.Rows = oriel.kit.Rows {}
+    filter: str = ""
+    /// Which actions show: uploads, updates, deletes; none of them on shows all.
+    only: [bool; 3] = [false, false, false]
+    run_filter: RunFilter = .All
+    opened: Map<str, bool> = Map.new<str, bool>()
+    whole: Set<str> = Set.new<str>()
+    show_skipped: bool = false
+
+    /// The plan whose deletes were sent to Prune, whatever came of it.
+    pruned_plan: Option<str> = .None
+    /// A push completed since the plan on screen was made.
+    push_completed: bool = false
+    doctor: Option<oriel.sync.DoctorResult> = .None
+    run: RunState = RunState {}
+    /// A run was asked for and has not begun yet.
+    starting: Option<oriel.sync.RunAction> = .None
+    /// Edits of the profiles that have not been answered.
+    storing: u32 = 0
+    /// When the run whose panel was closed began.
+    dismissed: Option<u64> = .None
+    log_open: bool = false
+    /// What another mode handed Sync while it was busy.
+    pending: Option<oriel.kit.HandOff> = .None
+    check: Check = .None
+    plan_at_start: bool = false
+}
 
 /// What a call asks for beside its change of state.
 @derive(std.Default)
@@ -15,41 +84,134 @@ pub struct Out {
     shell: Vec<oriel.kit.Request> = []
 }
 
-pub fn State.new(_boot: oriel.kit.Boot, mut _out: Out) -> State { State {} }
-
-pub fn commands() -> Vec<oriel.kit.Command> { [] }
-pub fn enabled(_s: State, _name: str) -> bool { true }
-pub fn folders(_s: State) -> Vec<str> { [] }
-pub fn foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
-pub fn work(_s: State) -> oriel.kit.Work { oriel.kit.Work {} }
-
-pub fn on(mut _s: State, move _m: oriel.msg.SyncMsg, mut _out: Out) {}
-
-pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut _out: Out) {
-    if n is .Folders { folders } { s.known = folders.clone() }
+pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
+    let (check, refused) = asked_check(boot)
+    let s = State { data: boot.data.clone(), tree: PlanTree.default(), error: refused, check, plan_at_start: boot.variable("ORIEL_SYNC_PLAN") == .Some("1") }
+    s.store(.Open, mut out)
+    s
 }
 
-pub fn on_event(mut _s: State, move _e: Event, mut _out: Out, mut _tex: oriel.kit.Textures, mut _sh: ui.Window) needs { ui.WindowHost } {}
-
-pub fn spec(_j: Job) -> oriel.kit.JobSpec { oriel.kit.JobSpec { lane: .Sync } }
-
-pub fn run(
-    move _j: Job, _post: oriel.kit.Post<Event>, _cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken
-) needs { oriel.runtime.Sys, oriel.kit.Waker } {}
-
-pub fn draw_sidebar(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.nav_item(mut v, cx, "overview", oriel.kit.NavItem { label: "Overview", icon: .RefreshCw, current: true }, .Shell(.None))
+pub fn commands() -> Vec<oriel.kit.Command> {
+    [
+        oriel.kit.Command { name: "sync::ToggleRunLog", keys: RUN_LOG_KEYS, sheet: "Show or hide the run log" }
+        oriel.kit.Command { name: "sync::FilterPlan", keys: "/", sheet: "Filter the plan" }
+    ]
 }
 
-pub fn draw_page(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.top_bar(mut v, cx, "Sync", "", .Shell(.ToggleRail)) { mut _v => }
-    oriel.kit.notice(mut v, cx, "empty", .RefreshCw, "Sync is not here yet", "This page is a placeholder.") { mut _v => }
+pub fn enabled(s: State, name: str) -> bool {
+    if name == "sync::FilterPlan" { s.shows_plan() && s.question is .None && s.menu is .None } else { true }
 }
 
-pub fn draw_overlay(_s: State, _cx: oriel.kit.Look, mut _v: ui.View<oriel.msg.Msg>) {}
+/// The folders Sync pushes, for the other modes to be offered.
+pub fn folders(s: State) -> Vec<str> { [p.source_root.clone() for p in s.known.profiles if p.source_root != ""] }
 
-pub fn draw_settings(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    oriel.kit.settings_group(mut v, cx, "none", "Sync") { mut v =>
-        oriel.kit.settings_row(mut v, cx, "none", "Nothing to set yet", "Sync's settings go here.", true) { mut _v => }
+/// How much of the window's foot Sync keeps for its own: the token's band, and the run panel and
+/// the log, which float over the plan's lower part.
+pub fn foot(s: State, cx: oriel.kit.Look) -> oriel.kit.Foot {
+    let band = if s.screen is .Workspace { s.band_height(cx) } else { 0.0 }
+    let panel = if s.floats_run_panel() { s.panel_height() + 16.0 } else { 0.0 }
+    let log = if s.log_open { LOG_HEIGHT + 16.0 } else { 0.0 }
+    oriel.kit.Foot { height: std.num.max<f32>(band, std.num.max<f32>(panel, log)) }
+}
+
+// Asked of the state
+
+pub fn State.profile(s: State, id: str) -> Option<Profile> {
+    for p in s.known.profiles { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn State.active(s: State) -> Option<Profile> {
+    let .Some(id) = s.known.active else { return .None }
+    s.profile(id)
+}
+
+/// Whether a run holds the profile it started with: while it goes, no other profile may become
+/// active, and its profile may not be edited, deleted or run again.
+pub fn State.holds(s: State) -> bool { s.run.running || s.starting is .Some(_) }
+
+/// Whether an edit or a run would have to wait. The page refuses it instead.
+pub fn State.busy(s: State) -> bool { s.holds() || s.storing > 0 || !s.loaded }
+
+pub fn State.shows_plan(s: State) -> bool { s.screen is .Workspace && s.reviewed is .Some(_) }
+
+fn State.changes_server(s: State) -> bool {
+    match s.run.progress.kind { .Some(.Push) | .Some(.Prune) => true, _ => false }
+}
+
+/// The run panel's place: while a run goes, and after a push or prune until closed.
+pub fn State.shows_run_panel(s: State) -> bool {
+    let p = s.run.progress
+    s.run.running || (s.changes_server() && !(p.phase is .Idle) && p.started_at is .Some(_) && p.started_at != s.dismissed)
+}
+
+/// The panel itself. A run under way is on the shell's activity panel instead.
+pub fn State.floats_run_panel(s: State) -> bool { s.shows_run_panel() && !s.run.running }
+
+/// Whether the plan's rows show the run's state: a push or prune is on screen and queued.
+pub fn State.shows_run_state(s: State) -> bool {
+    s.shows_run_panel() && s.changes_server() && s.run.progress.queued_at is .Some(_)
+}
+
+pub fn State.counts(s: State) -> oriel.sync.PlanCounts {
+    match s.reviewed { .Some(r) => r.plan.counts, .None => oriel.sync.PlanCounts {} }
+}
+
+/// Why Prune may not run now, or none when it may.
+pub fn State.prune_refusal(s: State) -> Option<str> {
+    let plan: Option<(str, oriel.sync.PlanCounts)> = match s.reviewed { .Some(r) => .Some((r.id.clone(), r.plan.counts)), .None => .None }
+    prune_refusal(plan, s.pruned_plan.clone(), s.push_completed)
+}
+
+/// The time of day by the window's clock, in milliseconds since 1970.
+pub fn State.wall_ms(s: State, now_ms: u64) -> f64 { s.clock.wall_ms + (now_ms.to_f64() - s.clock.at.to_f64()) }
+
+// The activity panel
+
+pub fn work(s: State) -> oriel.kit.Work {
+    if !s.run.running {
+        // A profile being saved must not be cut off, and a run asked for is about to begin.
+        let shown: Option<oriel.kit.Activity> = if s.starting is .Some(_) { .Some(.Working) } else { .None }
+        return oriel.kit.Work { shown, holds_quit: s.storing > 0 || s.starting is .Some(_) }
     }
+    let shown: oriel.kit.Activity = match s.run.ratio() {
+        .Some(ratio) => if s.changes_server() { .Progress { ratio } } else { .Working }
+        .None => .Working
+    }
+    oriel.kit.Work { shown: .Some(shown), holds_quit: s.changes_server(), jobs: [s.job_row()] }
+}
+
+/// The run as the activity panel lists it: what it does, how far it has got, and Stop.
+fn State.job_row(s: State) -> oriel.kit.JobRow {
+    let p = s.run.progress
+    let queued = p.queued_at is .Some(_)
+    let label = match p.kind {
+        .Some(.Plan) => "Planning"
+        .Some(.Doctor) => "Checking connection"
+        .Some(.Push) => if queued { "Pushing" } else { "Preparing push" }
+        .Some(.Prune) => if queued { "Pruning" } else { "Preparing prune" }
+        .None => "Preparing run"
+    }
+    if s.changes_server() && queued {
+        let done = if p.bytes_total > 0 {
+            let moved = oriel.domain.format.bytes(p.bytes_done + p.bytes_failed)
+            let all = oriel.domain.format.bytes(p.bytes_total)
+            "$moved of $all"
+        } else {
+            let moved = oriel.domain.format.count(p.pushed + p.failed + p.skipped)
+            let all = oriel.domain.format.count(p.item_total)
+            "$moved of $all items"
+        }
+        let left = match s.run.remaining_ms() {
+            .Some(ms) => std.text.concat(oriel.domain.format.duration(.Some(ms)), " left")
+            .None => "Estimating…"
+        }
+        return oriel.kit.JobRow { id: RUN_JOB, label, stoppable: true, ratio: s.run.ratio() ?? 0.0, detail: "$done · $left" }
+    }
+    let detail = if p.scan_files_found > 0 {
+        let files = oriel.domain.format.count(p.scan_files_found)
+        let hashed = oriel.domain.format.bytes(p.bytes_hashed)
+        "$files files · $hashed hashed"
+    } else { s.run.label.clone() }
+    oriel.kit.JobRow { id: RUN_JOB, label, stoppable: true, detail }
 }

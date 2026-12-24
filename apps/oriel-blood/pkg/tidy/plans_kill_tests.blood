@@ -1,0 +1,305 @@
+/// Tidy killed at every point of a change, an undo and a recovery. The work runs in a child process
+/// whose file calls are counted, and which kills itself (SIGKILL, so nothing of it runs on) just
+/// before the one it was told to. Then the engine opens again as after a crash, and every file must
+/// be where the catalog says, whole, with the Undo putting all of it back.
+namespace oriel.tidy
+
+priv extern service KillSys {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
+    /// Ends a child that hangs, so a test fails rather than waits.
+    fn alarm(seconds: u32) -> u32 = "alarm";
+    fn exit_now(status: i32) = "_exit";
+}
+
+/// Counts the calls that change the disk and kills the process before number `at`. The catalog's
+/// writes go through here too, so there is a point before and after each rename, which does not.
+priv layer Dying(at: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// Without it the catalog writes through the calls below, not past them.
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.write(path, bytes)? }
+    fn remove(path: str) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.create_dir_mode(path, mode)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.make_dir_all(path)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.write_all(fd, bytes)? }
+    fn write_at(fd: std.os.Fd, offset: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.write_at(fd, offset, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.sync(fd, how)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.truncate(fd, len)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.link_os(from, to)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.sync_dir_os(dir)? }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.set_times(path, atime, mtime)? }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { die_at(count, at); std.sys.Fs.set_times_fd(fd, atime, mtime)? }
+    ..
+}
+
+priv fn die_at(count: std.sync.Atomic<u64>, at: u64) needs { std.sys.Process } {
+    if count.fetch_add(1, .AcqRel) + 1 == at {
+        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)
+        while true {}
+    }
+}
+
+/// What the child does.
+priv enum ChildWork { Run { operation: Operation }, Open }
+
+@derive(Copy, Eq, Show)
+priv enum ChildEnd { Finished, Killed, Failed { status: i32 } }
+
+bundle Killing = { Works, KillSys }
+
+/// Does the work in a child that dies before its call number `at`. No engine may be open here.
+priv fn in_a_child(folder: str, work: ChildWork, at: u64) -> ChildEnd needs { Killing } {
+    let pid = KillSys.fork()
+    if pid == 0 {
+        let _ = KillSys.alarm(60)
+        // The parent's threads did not come along, so the child has a pool of its own.
+        let done: Option<()> = provide { std.tasks.PoolTasks } { try child_work(folder, work, at) }
+        KillSys.exit_now(if done.is_some() { 0 } else { 3 })
+    }
+    let status: i32 = 0
+    let _ = KillSys.waitpid(pid, mut status, 0)
+    match status { 0 => .Finished, 9 => .Killed, _ => .Failed { status } }
+}
+
+priv fn child_work(folder: str, work: ChildWork, at: u64) needs { Works } fails { TidyError, oriel.paths.RootError } {
+    let media = child_media()
+    match work {
+        .Run { operation } => {
+            let engine = open_engine(folder, media)?
+            let _ = provide { Dying(at) } { engine.run(engine.ask(operation))? }
+        }
+        .Open => { let _ = provide { Dying(at) } { open_engine(folder, media)? } }
+    }
+}
+
+/// The command line tools alone: libvips keeps threads, which a forked child would be without.
+priv fn child_media() -> Media needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tools = try oriel.tools.MediaTools.locate()
+    if tools is .Ok(tools) { Media { ffmpeg: .Some(tools.ffmpeg.clone()), ffprobe: .Some(tools.ffprobe.clone()) } } else { Media {} }
+}
+
+/// A small archive with one of everything a change moves, scanned; its engine closed.
+priv fn small_bench(folder: str) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error, oriel.paths.RootError } {
+    let archive = "$folder/archive"
+    for within in ["clips", "empty/inner", "stale", "docs"] { std.sys.Fs.make_dir_all("$archive/$within")? }
+    let full = "$folder/full"
+    put_archive(.Full, Media.locate(), full)?
+    for rel in ["clips/talk.mov", "clips/silent-track.mp4"] { run_tool("/bin/cp", ["-p", "$full/$rel", "$archive/$rel"])? }
+    run_tool("/bin/cp", ["-p", "$full/photos/cover.jpg", "$archive/cover.jpg"])?
+    std.sys.Fs.remove_tree(full)?
+    for text in [("docs/a.txt", "first"), ("docs/b.txt", "second"), ("._junk.png", "junk"), ("stale/.DS_Store", "Finder's")] {
+        std.sys.Fs.write("$archive/${text.0}", std.bytes.of_str(text.1))?
+        oriel.runtime.set_modified("$archive/${text.0}", ORIGINAL_NS + 123_456_789)?
+    }
+    let bench = Bench.over(folder, child_media())?
+    bench.engine.close()
+    bench
+}
+
+/// Every file of before is whole somewhere the catalog knows: where it was, or in holding, or where
+/// a finished step says it went; and nothing half-made lies about.
+priv fn check_nothing_lost(bench: Bench, at: u64) needs { Works } fails { TidyError, std.sys.IoError } {
+    let now = Tree.of(bench.archive)?
+    let moved: Map<str, str> = Map.new()
+    for plan in bench.engine.list_plans(PlanListRequest { root_id: .None, offset: 0, limit: 1 })? {
+        for step in bench.steps(plan.id)? { if step.status == .Done && step.action != .RemoveFolder { if step.to is .Some(to) { moved.insert(step.from.clone(), to.clone()) } } }
+        std.test.assert_eq("at $at, no plan is still running", plan.status == .Applying || plan.status == .Draft, false)
+    }
+    for rel in bench.before.files.keys_view() {
+        let state = bench.before.file(rel)
+        if now.has(rel) && now.file(rel) == state { continue }
+        if bench.held_from(rel)? is .Some(item) {
+            std.test.assert_eq("at $at, $rel in holding", state_at(item.hold_path)?, state)
+            continue
+        }
+        let to = moved.get_cloned(rel) ?? ""
+        std.test.assert_eq("at $at, $rel is somewhere", now.has(to) && now.file(to) == state, true)
+    }
+    for rel in now.files.keys_view() { std.test.assert_eq("at $at, $rel is whole", rel.contains("glazier-tmp"), false) }
+    std.test.assert_eq("at $at, nothing is under way", bench.number("SELECT COUNT(*) FROM holding WHERE state IN ('moving', 'restoring')")?, 0)
+    std.test.assert_eq("at $at, no step is under way", bench.number("SELECT COUNT(*) FROM plan_steps WHERE (status = 'pending' AND started_at IS NOT NULL) OR (status = 'done' AND undo_started_at IS NOT NULL)")?, 0)
+    bench.check_holding()?
+}
+
+/// After the change is done to its end or as far as it got, one Undo puts all of it back. Folders
+/// that a change made and an undo leaves are `left`.
+priv fn check_undoes(bench: Bench, left: [str]) needs { Works } fails { TidyError, std.sys.IoError } {
+    for plan in bench.engine.list_plans(PlanListRequest { root_id: .None, offset: 0, limit: 1 })? {
+        if plan.can_undo() { bench.undo([plan.id])? }
+    }
+    for folder in left { if std.sys.Fs.exists("${bench.archive}/$folder")? { std.sys.Fs.remove("${bench.archive}/$folder")? } }
+    bench.check_tree(bench.before)?
+    bench.scan()?
+}
+
+priv enum KillCase { Cleanup, Move, Remux, Strip }
+
+priv fn request_for(bench: Bench, kind: KillCase) -> PlanRequest needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    match kind {
+        .Cleanup => .Cleanup { root_id: bench.root.id }
+        .Move => .Move { file_ids: [bench.id("docs/a.txt")?, bench.id("docs/b.txt")?], target_dir: "${bench.archive}/moved" }
+        .Remux => .Optimize { root_id: bench.root.id, categories: [.VideoRemux], file_ids: .None }
+        .Strip => .StripAudio { file_ids: [bench.id("clips/silent-track.mp4")?] }
+    }
+}
+
+/// Kills the change, and then the recovery and the undo, at every point there is. How many points
+/// the change had.
+priv fn kill_everywhere(mut bench: Bench, left: [str], kind: KillCase) -> u64 needs { Killing } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
+    let at: u64 = 1
+    loop {
+        bench.engine = open_engine(bench.folder, bench.media)?
+        let asked = request_for(bench, kind)?
+        bench.engine.close()
+        let end = in_a_child(bench.folder, .Run { operation: .Perform { request: asked } }, at)
+        std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+        // Now and then the recovery is killed too, somewhere in it.
+        if at % 4 == 0 { let _ = in_a_child(bench.folder, .Open, at / 4) }
+        bench.engine = open_engine(bench.folder, bench.media)?
+        check_nothing_lost(bench, at)?
+        if end == .Finished { break }
+        check_undoes(bench, left)?
+        bench.engine.close()
+        at += 1
+    }
+    let points = at
+    // The change stands whole: now its undo is killed at each point, and undone to its end.
+    let plan = bench.engine.list_plans(PlanListRequest { root_id: .None, offset: 0, limit: 1 })?[0].id
+    std.test.assert_eq("the change is whole", bench.engine.get_plan(plan)?.status, PlanStatus.Applied)
+    at = 1
+    loop {
+        bench.engine.close()
+        let end = in_a_child(bench.folder, .Run { operation: .Undo { plan_ids: [plan] } }, at)
+        std.test.assert_eq("at $at of the undo, the child ended as told", end == .Finished || end == .Killed, true)
+        if at % 4 == 0 { let _ = in_a_child(bench.folder, .Open, at / 4) }
+        bench.engine = open_engine(bench.folder, bench.media)?
+        check_nothing_lost(bench, at)?
+        check_undoes(bench, left)?
+        if end == .Finished { break }
+        at += 1
+        let again = bench.perform(request_for(bench, kind)?)?
+        plan = again.id
+    }
+    points
+}
+
+test "a cleanup killed at any point loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-cleanup")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let points = kill_everywhere(mut bench, [], .Cleanup)?
+        bench.engine.close()
+        assert points > 40
+    } }
+}
+
+test "a move killed at any point loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-move")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let points = kill_everywhere(mut bench, ["moved"], .Move)?
+        bench.engine.close()
+        assert points > 20
+    } }
+}
+
+test "a conversion to another name killed at any point loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-remux")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let points = kill_everywhere(mut bench, [], .Remux)?
+        bench.engine.close()
+        assert points > 20
+    } }
+}
+
+test "a conversion in place killed at any point loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-strip")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let points = kill_everywhere(mut bench, [], .Strip)?
+        bench.engine.close()
+        assert points > 20
+    } }
+}
+
+/// Two files held afresh, and the engine closed for a child to work on them.
+priv fn hold_two(mut bench: Bench) -> Vec<i64> needs { Works } fails { TidyError, oriel.paths.RootError } {
+    bench.engine = open_engine(bench.folder, bench.media)?
+    for rel in TWO { if bench.held_from(rel)?.is_none() { let _ = bench.perform(.Hold { file_ids: [bench.id(rel)?] })? } }
+    let ids = [item.id for item in bench.held()?]
+    bench.engine.close()
+    ids
+}
+
+priv const TWO: [str; 2] = ["docs/a.txt", "docs/b.txt"]
+
+test "a restore from holding killed at any point loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-restore")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let at: u64 = 1
+        loop {
+            let ids = hold_two(mut bench)?
+            let end = in_a_child(bench.folder, .Run { operation: .RestoreHolding { ids } }, at)
+            std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+            bench.engine = open_engine(bench.folder, bench.media)?
+            check_nothing_lost(bench, at)?
+            let now = Tree.of(bench.archive)?
+            // In one place, and only one.
+            for rel in TWO { std.test.assert_eq("at $at, $rel is in one place", now.has(rel) != bench.held_from(rel)?.is_some(), true) }
+            bench.scan()?
+            bench.engine.close()
+            if end == .Finished { break }
+            at += 1
+        }
+        assert at > 10
+        bench.check_tree(bench.before)?
+    } }
+}
+
+test "an emptying of holding killed at any point leaves every file held or in the trash" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-empty")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let at: u64 = 1
+        loop {
+            let _ = hold_two(mut bench)?
+            let end = in_a_child(bench.folder, .Run { operation: .EmptyHolding { root_id: bench.root.id } }, at)
+            std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+            bench.engine = open_engine(bench.folder, bench.media)?
+            let trash = "${bench.folder}/data/sandbox-trash"
+            let (kept, thrown) = (Tree.of(bench.holding())?.files.values(), Tree.of(trash)?.files.values())
+            for rel in TWO {
+                let state = bench.before.file(rel)
+                std.test.assert_eq("at $at, $rel is in one place", kept.contains(state) != thrown.contains(state), true)
+            }
+            // One that went to the trash may still be listed; emptying again settles it.
+            let again = bench.empty_holding()?
+            assert again.failed.is_empty()
+            assert bench.held()?.is_empty()
+            assert Tree.of(trash)?.files.len() == 2
+            bench.check_holding()?
+            for rel in TWO {
+                std.sys.Fs.write("${bench.archive}/$rel", std.bytes.of_str(if rel == TWO[0] { "first" } else { "second" }))?
+                oriel.runtime.set_modified("${bench.archive}/$rel", bench.before.file(rel).mtime_ns)?
+            }
+            std.sys.Fs.remove_tree(trash)?
+            bench.scan()?
+            bench.engine.close()
+            if end == .Finished { break }
+            at += 1
+        }
+        assert at > 10
+    } }
+}

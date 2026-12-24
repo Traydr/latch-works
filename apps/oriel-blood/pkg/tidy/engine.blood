@@ -1,0 +1,359 @@
+/// The engine the Tidy UI talks to: its roots and settings, the queries behind Overview, the
+/// Library and Duplicates, the history and holding.
+///
+/// `TidyEngine` is a `Copy` handle: open it once, give it to every job, and close it last. Queries
+/// run on the calling thread, wait only for the catalog, and never for the queue. What changes the
+/// archive or reads all of it is an `Operation` (`engine_reports.blood`), run by
+/// `engine_operations.blood`.
+namespace oriel.tidy
+
+/// What the engine's handles share. A lent copy holds the same catalog and caches, and is closed.
+linear struct EngineCore {
+    catalog: Catalog
+    caches: std.sync.Shared<std.sync.Mutex<EngineCaches>>
+    /// What Convert's encodes in flight hold, its changes' and its estimates' alike.
+    encoding: std.sync.Shared<std.sync.Mutex<EncodeMemory>>
+    data: oriel.paths.DataRoot
+    media: Media
+    libavif: Option<oriel.media.Libavif>
+}
+
+fn EngineCore.share(core: EngineCore) -> EngineCore {
+    EngineCore {
+        catalog: core.catalog.share()
+        caches: core.caches.share()
+        encoding: core.encoding.share()
+        data: core.data.clone()
+        media: core.media.clone()
+        libavif: core.libavif
+    }
+}
+
+priv fn close_core(move core: EngineCore) needs { std.sys.Fs } {
+    let EngineCore { catalog, caches, encoding, .. } = move core
+    std.sync.Shared.release_mutex(move caches)
+    std.sync.Shared.release_mutex(move encoding)
+    Catalog.close(move catalog)
+}
+
+/// Tidy's engine. Copies are one engine, with one catalog and one queue of work.
+@derive(Copy)
+pub struct TidyEngine { priv home: u64, priv queue: WorkQueueHandle }
+
+/// Why nothing runs on an engine that was closed.
+priv const CLOSED: str = "Tidy is closed."
+
+/// Opens the engine on the data root's catalog, with the tools `Media.locate` finds. It takes a
+/// moment, since it asks the tools who they are and puts right what a crash left halfway, so call
+/// it on a worker.
+pub fn TidyEngine.open(data: oriel.paths.DataRoot) -> TidyEngine needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    TidyEngine.open_with(data, data.tidy_catalog(), Media.locate(), (try oriel.media.open_libavif()).ok())?
+}
+
+/// Opens the engine on a catalog of its own, with the tools given; for tests and tools. Holding
+/// stays where the data root keeps it.
+pub fn TidyEngine.open_with(data: oriel.paths.DataRoot, catalog_path: str, media: Media, libavif: Option<oriel.media.Libavif>) -> TidyEngine needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys
+} fails { TidyError } {
+    let folder = std.path.parent(catalog_path) ?? ""
+    try { if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? } } catch { std.sys.IoError { .. } => fail TidyError.Refused { reason: "$folder could not be made." } }
+    let catalog = Catalog.open(catalog_path) catch { error => fail TidyError.Catalog { error } }
+    let core = EngineCore {
+        catalog: move catalog
+        caches: std.sync.Shared.new_mutex(EngineCaches {})
+        encoding: std.sync.Shared.new_mutex(EncodeMemory { limit: encode_memory_limit() })
+        data: data.clone(), media: media.clone(), libavif
+    }
+    let ready = try make_ready(core)
+    if ready is .Err(error) {
+        close_core(move core)
+        fail error.clone()
+    }
+    match std.hot.try_box_new_shared<EngineCore>(move core) {
+        .Ok(home) => TidyEngine { home, queue: WorkQueueHandle.new() }
+        .Err(back) => {
+            close_core(move back)
+            fail TidyError.Refused { reason: "Tidy could not be opened." }
+        }
+    }
+}
+
+/// Held files keep their place when the data folder moves, and a change a crash stopped halfway is
+/// cancelled, its half-done step put right, so its finished steps can be undone.
+priv fn make_ready(core: EngineCore) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let folder = core.data.tidy()
+    core.catalog.ask { mut db => try follow_data_folder(mut db, folder) }?
+    recover_interrupted_plans(core.catalog, core.data)?
+}
+
+/// Lets the engine go once every job that used it has ended.
+pub fn TidyEngine.close(engine: TidyEngine) needs { std.sys.Fs } {
+    engine.queue.close()
+    loop {
+        match std.hot.try_box_claim<EngineCore>(engine.home) {
+            .Claimed(core) => {
+                std.hot.box_put<EngineCore>(engine.home, move core)
+                break
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+    let last = std.hot.try_box_into_inner<EngineCore>(engine.home)
+    if move last is .Some(core) { close_core(move core) }
+}
+
+/// The engine's parts, lent; close them with `close_core`.
+fn TidyEngine.lend(engine: TidyEngine) -> EngineCore fails { TidyError } {
+    loop {
+        match std.hot.try_box_claim<EngineCore>(engine.home) {
+            .Claimed(core) => {
+                let lent = core.share()
+                std.hot.box_put<EngineCore>(engine.home, move core)
+                return lent
+            }
+            .Busy => {}
+            .Invalid => fail TidyError.Refused { reason: CLOSED }
+        }
+    }
+}
+
+/// Runs a query on the catalog.
+fn TidyEngine.query<R>(engine: TidyEngine, body: (mut bsqlite.Database) -> Result<R, bsqlite.Error> from {}) -> R needs { std.sys.Fs } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.catalog.ask(body)?
+}
+
+/// Runs a query on the catalog that uses what the engine keeps, or keeps more.
+fn EngineCore.read<R>(core: EngineCore, body: (mut bsqlite.Database, mut EngineCaches) -> Result<R, bsqlite.Error> from {}) -> R from {} fails { TidyError } {
+    let answer: Option<Result<R, bsqlite.Error>> = .None
+    // Always in this order, so two threads never each hold what the other wants.
+    core.catalog.with { mut db => answer = .Some(core.read_kept(mut db, body)) }
+    match move answer {
+        .Some(.Ok(value)) => value
+        .Some(.Err(error)) => fail TidyError.Catalog { error }
+        .None => fail TidyError.Catalog { error: .Usage }
+    }
+}
+
+priv fn with_caches<R: ?Discard>(caches: std.sync.Shared<std.sync.Mutex<EngineCaches>>, body: (mut EngineCaches) -> R from { body }) -> R from { body } {
+    std.sync.Shared.with_mutex(caches, body)
+}
+
+/// The inner half of `read`: a closure can be passed on once, not through two at a time.
+fn EngineCore.read_kept<R>(core: EngineCore, mut db: bsqlite.Database, body: (mut bsqlite.Database, mut EngineCaches) -> Result<R, bsqlite.Error> from {}) -> Result<R, bsqlite.Error> from {} {
+    let answer: Option<Result<R, bsqlite.Error>> = .None
+    with_caches(core.caches) { mut caches => answer = .Some(body(mut db, mut caches)) }
+    move answer ?? .Err(.Usage)
+}
+
+fn TidyEngine.read<R>(engine: TidyEngine, body: (mut bsqlite.Database, mut EngineCaches) -> Result<R, bsqlite.Error> from {}) -> R needs { std.sys.Fs } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.read(body)?
+}
+
+// Roots and settings.
+
+pub fn TidyEngine.roots(engine: TidyEngine) -> Vec<Root> needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try list_roots(mut db) }?
+}
+
+/// Adds a folder as a root, refusing one that is missing, a file, overlapping another root or
+/// outside the sandbox. Scanning it (`Operation.Scan`) is the caller's next step.
+pub fn TidyEngine.add_root(engine: TidyEngine, folder: str) -> Root needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    add_root_folder(core.catalog, core.data, folder)?
+}
+
+/// Says whether `remove_root` would refuse a root now, for a caller with something to do first that
+/// cannot be taken back, as Forget's emptying of holding. It waits for nothing.
+pub fn TidyEngine.check_root_removable(engine: TidyEngine, root_id: i64) fails { TidyError } { engine.queue.check_removable(root_id)? }
+
+/// Forgets a root and its catalog rows, and lists the roots left. Files on disk are untouched. It
+/// is refused while a scan, a change or an asked-for analysis of the root waits or runs; background
+/// analysis of it is stopped first, which can take as long as the file it is on.
+pub fn TidyEngine.remove_root(engine: TidyEngine, root_id: i64) -> Vec<Root> needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    engine.queue.stop_work_on(root_id)?
+    engine.query { mut db => try { remove_root(mut db, root_id)?; list_roots(mut db)? } }?
+}
+
+pub fn TidyEngine.settings(engine: TidyEngine) -> Settings needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try read_settings(mut db) }?
+}
+
+/// Stores new settings and says whether the roots need analysing for them.
+pub fn TidyEngine.update_settings(engine: TidyEngine, settings: Settings) -> SettingsUpdate needs { std.sys.Fs } fails { TidyError } {
+    let before = engine.query { mut db => try { let before = read_settings(mut db)?; write_settings(mut db, settings)?; before } }?
+    // New sets may have AVIFs to read before they offer anything, Spot variants on or off.
+    let new_sets = before.spot_variants != settings.spot_variants || before.similarity != settings.similarity
+    SettingsUpdate { settings: settings.clone(), analyze: (settings.auto_analyze && !before.auto_analyze) || new_sets }
+}
+
+/// What this machine can encode with. The first call asks ffmpeg, which takes a moment.
+pub fn TidyEngine.capabilities(engine: TidyEngine) -> EncoderCapabilities needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.capabilities()
+}
+
+fn EngineCore.capabilities(core: EngineCore) -> EncoderCapabilities needs { std.sys.Process, oriel.runtime.Sys } {
+    let kept = core.caches.with_mutex { mut caches => caches.capabilities }
+    if kept is .Some(known) { return known }
+    let found = encoder_capabilities(core.media, core.libavif.is_some())
+    core.caches.with_mutex { mut caches => caches.capabilities = .Some(found) }
+    found
+}
+
+// Overview, the Library and Duplicates.
+
+/// Whether a root has analysis to catch up on when Tidy starts, such as prints an older version
+/// made, which sets cannot compare until they are made again.
+pub fn TidyEngine.analysis_due(engine: TidyEngine, root_id: i64) -> bool needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+}
+
+/// Overview's numbers for a root: duplicates, conversions, Shrink, silent soundtracks, clean-up,
+/// what needs a look, and how far analysis has come.
+pub fn TidyEngine.overview(engine: TidyEngine, root_id: i64) -> Tidy needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    engine.read { mut db, mut caches => try overview(mut db, mut caches, root_id) }?
+}
+
+/// One page of the Library, with its filters, search, folder and sort.
+pub fn TidyEngine.list_files(engine: TidyEngine, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { TidyError } {
+    engine.read { mut db, mut caches => try {
+        if query.filter.flags.contains(.Convertible) { prepare_convertible(mut db, mut caches, query.filter.root_id)? }
+        list_files(mut db, query)?
+    } }?
+}
+
+/// Every matching file's id, in path order, up to `MAX_BULK_FILES`.
+pub fn TidyEngine.list_file_ids(engine: TidyEngine, filter: FileFilter) -> FileIdList needs { std.sys.Fs } fails { TidyError } {
+    engine.read { mut db, mut caches => try {
+        if filter.flags.contains(.Convertible) { prepare_convertible(mut db, mut caches, filter.root_id)? }
+        list_file_ids(mut db, filter)?
+    } }?
+}
+
+/// The filter menu's counts, the convertible files' included.
+pub fn TidyEngine.file_facets(engine: TidyEngine, filter: FileFilter) -> FileFacets needs { std.sys.Fs } fails { TidyError } {
+    engine.read { mut db, mut caches => try {
+        prepare_convertible(mut db, mut caches, filter.root_id)?
+        file_facets(mut db, filter)?
+    } }?
+}
+
+/// The files with these ids that are still in the catalog.
+pub fn TidyEngine.get_files(engine: TidyEngine, ids: [i64]) -> Vec<FileRow> needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try { let records = get_file_records(mut db, ids)?; [record.to_file_row() for record in records] } }?
+}
+
+pub fn TidyEngine.selection_summary(engine: TidyEngine, ids: [i64]) -> SelectionSummary needs { std.sys.Fs } fails { TidyError } {
+    engine.read { mut db, mut caches => try {
+        for root_id in roots_of_files(mut db, ids)? { prepare_convertible(mut db, mut caches, .Some(root_id))? }
+        selection_summary(mut db, ids)?
+    } }?
+}
+
+pub fn TidyEngine.list_folders(engine: TidyEngine, root_id: i64) -> Vec<str> needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    engine.query { mut db => try list_folders(mut db, root_id) }?
+}
+
+pub fn TidyEngine.list_empty_folders(engine: TidyEngine, root_id: i64) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try list_empty_folders(mut db, root_id) }?
+}
+
+/// Duplicate sets, most bytes to reclaim first, with the counts Duplicates' queue shows.
+pub fn TidyEngine.duplicate_sets(engine: TidyEngine, request: DuplicateSetRequest) -> DuplicateSetPage needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    engine.read { mut db, mut caches => try duplicate_page(mut db, mut caches, request) }?
+}
+
+/// Marks files as not duplicates of each other, so a set made only of them stays hidden. Answers
+/// the dismissal's id.
+pub fn TidyEngine.dismiss_duplicate_set(engine: TidyEngine, ids: [i64]) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try add_dismissal(mut db, ids, .None) }?
+}
+
+pub fn TidyEngine.restore_duplicate_set(engine: TidyEngine, dismissal_id: i64) needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try remove_dismissal(mut db, dismissal_id) }?
+}
+
+/// The sets marked as not duplicates by hand under a root, newest first, for History.
+pub fn TidyEngine.list_dismissals(engine: TidyEngine, root_id: i64, limit: u64) -> Vec<DuplicateDismissal> needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try list_dismissals(mut db, root_id, limit) }?
+}
+
+/// The folders under a root the owner has chosen between, in groups by depth, best first, for
+/// Settings › Folder priority.
+pub fn TidyEngine.folder_priority(engine: TidyEngine, root_id: i64) -> Vec<FolderGroup> needs { std.sys.Fs } fails { TidyError } {
+    engine.query { mut db => try { let settings = read_settings(mut db)?; load_folder_history(mut db, settings.folder_orders)?.groups(root_id) } }?
+}
+
+/// What Convert would change under a root.
+pub fn TidyEngine.optimize_summary(engine: TidyEngine, root_id: i64) -> OptimizeSummary needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    engine.read { mut db, mut caches => try optimize_summary(mut db, mut caches, root_id) }?
+}
+
+/// Tiles Shrink shows for the batch that runs next.
+priv const SHRINK_PREVIEW_ROWS: u64 = 60
+
+/// What Shrink would re-encode under a root.
+pub fn TidyEngine.shrink_summary(engine: TidyEngine, root_id: i64) -> ShrinkSummary needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    let scan = engine.query { mut db => try find_shrink_candidates(mut db, root_id) }?
+    let shown = std.num.min(scan.candidates.len(), SHRINK_PREVIEW_ROWS)
+    ShrinkSummary {
+        items: [candidate.item.clone() for candidate in scan.candidates]
+        preview: [candidate.record.to_file_row() for candidate in scan.candidates[0..shown]]
+        skipped: scan.skipped.clone()
+        speed_measured: scan.speed_measured
+    }
+}
+
+// The history and holding.
+
+/// Why an operation on a plan that has been deleted fails.
+priv const NO_PLAN: str = "That plan no longer exists."
+
+/// Drafts a request as a plan and returns what it would do, without applying it.
+pub fn TidyEngine.preview_plan(engine: TidyEngine, request: PlanRequest) -> PlanPreview needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.draft(request)?
+}
+
+/// Every plan but drafts, newest first; at most `MAX_HISTORY_ROWS`.
+pub fn TidyEngine.list_plans(engine: TidyEngine, request: PlanListRequest) -> Vec<PlanSummary> needs { std.sys.Fs } fails { TidyError } {
+    let page = PlanListRequest { root_id: request.root_id, offset: request.offset, limit: std.num.clamp(request.limit, 1, MAX_HISTORY_ROWS) }
+    engine.query { mut db => try list_plans(mut db, page) }?
+}
+
+/// One plan, whatever its status.
+pub fn TidyEngine.get_plan(engine: TidyEngine, plan_id: i64) -> PlanSummary needs { std.sys.Fs } fails { TidyError } {
+    let core = engine.lend()?
+    defer close_core(move core)
+    core.plan_summary(plan_id)?
+}
+
+fn EngineCore.plan_summary(core: EngineCore, plan_id: i64) -> PlanSummary needs { std.sys.Fs } fails { TidyError } {
+    let found = core.catalog.ask { mut db => try get_plan(mut db, plan_id) }?
+    if found is .Some(plan) { return plan.clone() }
+    fail TidyError.Refused { reason: NO_PLAN }
+}
+
+/// One page of a plan's steps, in the order they were planned.
+pub fn TidyEngine.plan_steps(engine: TidyEngine, request: PlanStepsRequest) -> PlanStepPage needs { std.sys.Fs } fails { TidyError } {
+    let page = PlanStepsRequest { plan_id: request.plan_id, offset: request.offset, limit: std.num.clamp(request.limit, 1, MAX_HISTORY_ROWS) }
+    engine.query { mut db => try list_plan_steps(mut db, page) }?
+}
+
+/// A root's held files, newest first, with their count and bytes.
+pub fn TidyEngine.list_holding(engine: TidyEngine, request: HoldingRequest) -> HoldingList needs { std.sys.Fs } fails { TidyError } {
+    let page = HoldingRequest { root_id: request.root_id, offset: request.offset, limit: std.num.clamp(request.limit, 1, MAX_HISTORY_ROWS) }
+    engine.query { mut db => try list_holding(mut db, page) }?
+}

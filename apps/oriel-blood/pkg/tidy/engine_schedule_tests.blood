@@ -1,0 +1,379 @@
+/// Whose turn it is: the queue on its own, then with the engine's work in it.
+namespace oriel.tidy
+
+/// What happened, in order, across threads.
+struct LogLines { lines: Vec<str> = [] }
+
+@derive(Copy)
+struct EventLog { home: u64 }
+
+priv fn EventLog.new() -> EventLog {
+    let made = std.hot.try_box_new_shared<LogLines>(LogLines {})
+    match move made { .Ok(home) => EventLog { home }, .Err(_) => EventLog { home: 0 } }
+}
+
+priv fn EventLog.push(log: EventLog, line: str) {
+    loop {
+        match std.hot.try_box_claim<LogLines>(log.home) {
+            .Claimed(claimed) => {
+                let kept = move claimed
+                kept.lines.push(line.clone())
+                std.hot.box_put<LogLines>(log.home, move kept)
+                return
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+}
+
+priv fn EventLog.lines(log: EventLog) -> Vec<str> {
+    loop {
+        match std.hot.try_box_claim<LogLines>(log.home) {
+            .Claimed(claimed) => {
+                let kept = move claimed
+                let lines = kept.lines.clone()
+                std.hot.box_put<LogLines>(log.home, move kept)
+                return lines
+            }
+            .Busy => {}
+            .Invalid => return []
+        }
+    }
+}
+
+priv fn EventLog.has(log: EventLog, line: str) -> bool { log.lines().contains(line) }
+
+/// Waits for the line; fails after a minute.
+priv fn EventLog.wait_for(log: EventLog, line: str) needs { oriel.runtime.Sys, std.test.Asserts } {
+    let never = oriel.runtime.CancelToken.new()
+    let tries: u64 = 0
+    while !log.has(line) && tries < 12_000 {
+        let _ = never.sleep(5_000_000)
+        tries += 1
+    }
+    std.test.assert_eq("saw $line in ${log.lines()}", log.has(line), true)
+}
+
+priv fn position_of(lines: Vec<str>, line: str) -> u64 { lines.find_index({ seen => seen == line }) ?? 1_000_000 }
+
+/// Logs the work's phases, items and waits. With `hold_until` set, each item it reports done waits
+/// for that line first, so the work cannot outrun the test.
+priv layer Logged(name: str, log: EventLog, pause: oriel.runtime.PauseToken, hold_until: str): Progress needs { oriel.runtime.Sys } {
+    fn phase(label: str, _total: u64) { log.push("$name phase $label") }
+    fn done(_count: u64) {
+        log.push("$name item")
+        while !hold_until.is_empty() && !log.has(hold_until) { let _ = pause.cancel_token().sleep(2_000_000) }
+    }
+    fn item(_part: Option<ProgressPart>) {}
+    fn stage(part: Option<ProgressPart>) { if part is .Some(named) { log.push("$name stage ${named.name}") } }
+    fn paused_here(here: bool) { if here { log.push("$name pauses") } }
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(on: bool) { log.push("$name ${if on { "waits" } else { "goes" }}") }
+    fn background(on: bool) { if on { log.push("$name is background") } }
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+priv bundle Turning = { std.tasks.Tasks, oriel.runtime.Sys }
+
+/// Takes a turn that was asked for, says it runs, and gives it up.
+priv fn take_turn(queue: WorkQueueHandle, id: u64, name: str, log: EventLog) needs { Turning } {
+    provide { Logged(name.clone(), log, unwatched(), "") } {
+        if (try Turn { queue, id }.wait()).is_ok() { log.push("$name runs") }
+        queue.with(()) { mut queue => queue.leave(id) }
+    }
+}
+
+priv fn enter(queue: WorkQueueHandle, priority: Priority, root_id: i64) -> u64 { queue.with(0u64) { mut queue => queue.enter(priority, [root_id]) } }
+
+/// Has the turn itself, so the rest waits.
+priv fn hold_turn(queue: WorkQueueHandle, log: EventLog) -> u64 needs { Turning } {
+    let id = enter(queue, .AskedFor, 1)
+    provide { Logged("first", log, unwatched(), "") } { let _ = try Turn { queue, id }.wait() }
+    id
+}
+
+test "asked-for work runs in order, ahead of background work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let (queue, log) = (WorkQueueHandle.new(), EventLog.new())
+        let held = hold_turn(queue, log)
+        let ids = [enter(queue, .Background, 1), enter(queue, .AskedFor, 1), enter(queue, .AskedFor, 1)]
+        scope {
+            // They wait in another order than they were asked for: the place counts, not the thread.
+            let change = fork { take_turn(queue, ids[2], "change", log) }
+            log.wait_for("change waits")
+            let analysis = fork { take_turn(queue, ids[0], "background", log) }
+            log.wait_for("background waits")
+            let scan = fork { take_turn(queue, ids[1], "scan", log) }
+            log.wait_for("scan waits")
+            queue.with(()) { mut queue => queue.leave(held) }
+            let _ = std.tasks.Task.join_ok(move change)
+            let _ = std.tasks.Task.join_ok(move scan)
+            let _ = std.tasks.Task.join_ok(move analysis)
+        }
+        assert log.lines().filter({ line => line.ends_with(" runs") }) == ["scan runs", "change runs", "background runs"]
+        assert !queue.with(true) { mut queue => !queue.entries.is_empty() }
+        queue.close()
+    }
+}
+
+test "promoted background work goes first in its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let (queue, log) = (WorkQueueHandle.new(), EventLog.new())
+        let held = hold_turn(queue, log)
+        let ids = [enter(queue, .Background, 2), enter(queue, .AskedFor, 1)]
+        scope {
+            let analysis = fork { take_turn(queue, ids[0], "analysis", log) }
+            log.wait_for("analysis waits")
+            let scan = fork { take_turn(queue, ids[1], "scan", log) }
+            log.wait_for("scan waits")
+            // "Check now" on root 2: its analysis runs as asked for, and it was asked first.
+            let promoted = queue.with(false) { mut queue => queue.promote(2) }
+            let nothing = queue.with(true) { mut queue => queue.promote(3) }
+            assert (promoted, nothing) == (true, false)
+            queue.with(()) { mut queue => queue.leave(held) }
+            let _ = std.tasks.Task.join_ok(move analysis)
+            let _ = std.tasks.Task.join_ok(move scan)
+        }
+        assert log.lines().filter({ line => line.ends_with(" runs") }) == ["analysis runs", "scan runs"]
+        queue.close()
+    }
+}
+
+/// Background work of 40 items on four threads, one of which waits for a scan to arrive.
+priv fn analyze_items(queue: WorkQueueHandle, id: u64, log: EventLog) needs { Turning } {
+    provide { Logged("analysis", log, unwatched(), "") } {
+        let turn = Turn { queue, id }
+        let _ = try turn.wait()
+        log.push("analysis starts")
+        let never = oriel.runtime.CancelToken.new()
+        provide { Progress.Turn(turn) } {
+            let _ = try run_concurrently(40, 4, 1, { index, _ =>
+                while index == 5 && !log.has("scan waits") { let _ = never.sleep(1_000_000) }
+                let _ = never.sleep(2_000_000)
+                log.push("item $index")
+                .Ok(())
+            })
+        }
+        log.push("analysis ends")
+        queue.with(()) { mut queue => queue.leave(id) }
+    }
+}
+
+priv fn short_scan(queue: WorkQueueHandle, id: u64, log: EventLog) needs { Turning } {
+    provide { Logged("scan", log, unwatched(), "") } {
+        let _ = try Turn { queue, id }.wait()
+        log.push("scan runs")
+        let _ = oriel.runtime.CancelToken.new().sleep(30_000_000)
+        log.push("scan ends")
+        queue.with(()) { mut queue => queue.leave(id) }
+    }
+}
+
+test "background work steps aside with nothing in flight and goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let (queue, log) = (WorkQueueHandle.new(), EventLog.new())
+        let background = enter(queue, .Background, 1)
+        scope {
+            let analysis = fork { analyze_items(queue, background, log) }
+            log.wait_for("analysis starts")
+            let asked = enter(queue, .AskedFor, 1)
+            let scan = fork { short_scan(queue, asked, log) }
+            let _ = std.tasks.Task.join_ok(move scan)
+            let _ = std.tasks.Task.join_ok(move analysis)
+        }
+        let lines = log.lines()
+        let (runs, ends) = (position_of(lines, "scan runs"), position_of(lines, "scan ends"))
+        assert runs < ends
+        assert ends < position_of(lines, "analysis ends")
+        // Nothing of the analysis was in flight while the scan ran, and it went on after.
+        for index in runs..ends { std.test.assert_eq("$lines", lines[index].starts_with("item "), false) }
+        assert lines.slice(ends, lines.len()).any({ line => line.starts_with("item ") })
+        assert lines.count({ line => line.starts_with("item ") }) == 40
+        assert lines.contains("analysis waits")
+        queue.close()
+    }
+}
+
+priv fn paused_checkpoint(queue: WorkQueueHandle, id: u64, log: EventLog) -> Option<TidyError> needs { Turning } {
+    let pause = unwatched()
+    provide { Logged("analysis", log, pause, "") } {
+        let turn = Turn { queue, id }
+        let _ = try turn.wait()
+        let _ = pause.pause()
+        log.push("paused")
+        let ended = provide { Progress.Turn(turn) } { try progress_checkpoint() }
+        queue.with(()) { mut queue => queue.leave(id) }
+        ended.err()
+    }
+}
+
+test "a root with asked-for work is not removed and background work on it stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let (queue, log) = (WorkQueueHandle.new(), EventLog.new())
+        let held = hold_turn(queue, log)
+        assert (try queue.stop_work_on(1)).is_err()
+        assert (try queue.stop_work_on(2)).is_ok()
+        queue.with(()) { mut queue => queue.leave(held) }
+        let id = enter(queue, .Background, 1)
+        scope {
+            let analysis = fork { paused_checkpoint(queue, id, log) }
+            log.wait_for("paused")
+            assert (try queue.stop_work_on(1)).is_ok()
+            assert std.tasks.Task.join_ok(move analysis) == .Some(.Cancelled)
+        }
+        queue.close()
+    }
+}
+
+test "encodes wait while those in flight fill the memory and a huge one still runs alone" {
+    let memory = EncodeMemory { limit: 10 }
+    assert memory.take(4) && memory.take(4)
+    assert !memory.take(4)
+    memory.give(4)
+    assert memory.take(4)
+    memory.give(4)
+    memory.give(4)
+    assert memory.take(100)
+    assert !memory.take(1)
+}
+
+/// Runs an operation under logged progress; what it ended with, when it failed.
+priv fn run_logged(engine: TidyEngine, queued: Queued, name: str, log: EventLog, pause: oriel.runtime.PauseToken, hold_until: str) -> Option<TidyError> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} {
+    let ended = provide { Logged(name.clone(), log, pause, hold_until.clone()) } { (try engine.run(queued)).err() }
+    log.push("$name ended")
+    ended
+}
+
+test "background analysis steps aside for a scan and goes on after" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-aside")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        put_archive(.Full, media, temp.join("archive")?)?
+        let engine = open_engine(temp.path(), media)?
+        defer engine.close()
+        let root = engine.add_root(temp.join("archive")?)?
+        let _ = engine.run(engine.ask(.Scan { root_id: root.id }))?
+        assert engine.analysis_due(root.id)?
+        let log = EventLog.new()
+        let analysis = engine.ask(.Analyze { root_id: root.id, kind: .AfterChange })
+        // Asked for again while it waits, it is joined, not queued twice.
+        assert engine.ask(.Analyze { root_id: root.id, kind: .AfterChange }).ticket.is_none()
+        scope {
+            let analysing = fork { run_logged(engine, analysis, "analysis", log, unwatched(), "scan waits") }
+            log.wait_for("analysis item")
+            let scan = engine.ask(.Scan { root_id: root.id })
+            let scanning = fork { run_logged(engine, scan, "scan", log, unwatched(), "") }
+            assert std.tasks.Task.join_ok(move scanning) == .None
+            assert std.tasks.Task.join_ok(move analysing) == .None
+        }
+        let lines = log.lines()
+        let first = lines.find_index({ line => line.starts_with("scan phase") }) ?? 0
+        let last = position_of(lines, "scan ended")
+        for index in first..last { std.test.assert_eq("nothing of the analysis ran while the scan did", lines[index].starts_with("analysis item"), false) }
+        assert position_of(lines, "analysis waits") < last
+        assert lines.slice(last, lines.len()).any({ line => line.starts_with("analysis item") })
+        assert !engine.analysis_due(root.id)?
+    } }
+}
+
+test "a paused scan holds its root and what waits behind it, and stops when cancelled" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-paused")?
+        defer std.r#test.TempDir.close(move temp)?
+        put_archive(.Shrink, Media.locate(), temp.join("archive")?)?
+        let engine = open_engine(temp.path(), Media {})?
+        defer engine.close()
+        let root = engine.add_root(temp.join("archive")?)?
+        let log = EventLog.new()
+        let (first, second) = (unwatched(), unwatched())
+        let _ = first.pause()
+        let scan = engine.ask(.Scan { root_id: root.id })
+        let analysis = engine.ask(.Analyze { root_id: root.id, kind: .AfterChange })
+        scope {
+            let scanning = fork { run_logged(engine, scan, "scan", log, first, "") }
+            // Background work waits only for asked-for work that has a thread.
+            log.wait_for("scan pauses")
+            let analysing = fork { run_logged(engine, analysis, "analysis", log, second, "") }
+            log.wait_for("analysis waits")
+            assert log.has("analysis is background")
+            // What the pages read answers meanwhile, and the root stays.
+            assert (engine.roots() ?? []).len() == 1
+            let tidy: Option<Tidy> = try engine.overview(root.id)
+            assert tidy.is_some()
+            assert (try engine.check_root_removable(root.id)).is_err()
+            let kept: Option<Vec<Root>> = try engine.remove_root(root.id)
+            assert kept.is_none()
+            let _ = second.pause()
+            let _ = first.resume()
+            assert std.tasks.Task.join_ok(move scanning) == .None
+            log.wait_for("analysis goes")
+            // Removing the root stops its background analysis, paused or not.
+            let left: Option<Vec<Root>> = try engine.remove_root(root.id)
+            assert left == .Some([])
+            assert std.tasks.Task.join_ok(move analysing) == .Some(.Cancelled)
+        }
+
+        // Paused before it starts and then stopped, a scan records nothing.
+        let again = engine.add_root(temp.join("archive")?)?
+        let third = unwatched()
+        let _ = third.pause()
+        let last = engine.ask(.Scan { root_id: again.id })
+        scope {
+            let scanning = fork { run_logged(engine, last, "last", log, third, "") }
+            let _ = first.cancel_token().sleep(50_000_000)
+            assert !log.has("last ended")
+            third.cancel_token().cancel()
+            assert std.tasks.Task.join_ok(move scanning) == .Some(.Cancelled)
+        }
+        assert engine.overview(again.id)?.files == 0
+    } }
+}
+
+/// A stand-in for ffmpeg that works for half a second, ticking, the first time it encodes, and then
+/// does the real thing.
+priv fn slow_ffmpeg(folder: str, real: str) -> str needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let shim = "$folder/slow-ffmpeg"
+    std.sys.Fs.write(shim, std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in *-c:v*) if [ ! -f '$folder/pid' ]; then echo $$$$ > '$folder/pid'; i=0; while [ $$i -lt 25 ]; do echo t >> '$folder/ticks'; sleep 0.02; i=$$((i+1)); done; fi;; esac\nexec '$real' \"$$@\"\n"))?
+    run_tool("/bin/chmod", ["755", shim.clone()])?
+    shim
+}
+
+priv fn length_of(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read(path) ?? []).len() }
+
+test "a paused change keeps its tool suspended and goes on when resumed" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-suspended")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Shrink)?
+        bench.engine.close()
+        bench.engine = open_engine(temp.path(), Media { ffmpeg: .Some(slow_ffmpeg(temp.path(), bench.media.ffmpeg.clone() ?? "")?), ..bench.media.clone() })?
+        defer bench.engine.close()
+        let (log, pause, never) = (EventLog.new(), unwatched(), oriel.runtime.CancelToken.new())
+        let queued = bench.engine.ask(.Perform { request: .Reencode { file_ids: [bench.id("clips/busy.mp4")?], codec: .Av1, quality: .High } })
+        let ticks = temp.join("ticks")?
+        scope {
+            let changing = fork { run_logged(bench.engine, queued, "change", log, pause, "") }
+            while length_of(ticks) == 0 { let _ = never.sleep(5_000_000) }
+            let _ = pause.pause()
+            let _ = never.sleep(150_000_000)
+            let at = length_of(ticks)
+            let _ = never.sleep(200_000_000)
+            // Not one more tick: the tool itself is stopped.
+            assert length_of(ticks) == at
+            assert at < 50
+            assert !log.has("change ended")
+            let _ = pause.resume()
+            assert std.tasks.Task.join_ok(move changing) == .None
+        }
+        assert std.sys.Fs.read(ticks)?.len() == 50
+        // Each part of a video's step is named, so a long one never looks stuck.
+        let stages = log.lines().filter({ line => line.starts_with("change stage") })
+        assert stages[0] == "change stage Encoding"
+        assert stages.len() >= 3
+        assert bench.video("clips/busy.mp4")?.video_codec == .Some("av1")
+    } }
+}

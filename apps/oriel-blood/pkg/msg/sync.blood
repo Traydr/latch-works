@@ -1,4 +1,47 @@
 namespace oriel.msg
 
-/// What Sync's controls send. A placeholder: Sync's own messages replace these.
-pub enum SyncMsg { None }
+/// What Sync's controls send. A profile goes by its id and a folder of the plan by its path.
+pub enum SyncMsg {
+    None
+    /// The menu open over the page: 0 none, 1 the profiles, 2 the active profile's.
+    Menu { which: u8 }
+    Choose { id: str }
+    NewProfile
+    EditProfile { id: str }
+    AskDelete { id: str }
+    /// A folder another mode uses, to sync as well.
+    SyncFolder { path: str }
+    /// The profile form: 0 its name, 1 the server, 2 the folder.
+    FormText { field: u8, text: str }
+    FormToken(TokenEdit)
+    ForgetToken { on: bool }
+    ChooseFolder
+    SaveProfile
+    CloseForm
+    /// The token typed under the plan.
+    SessionToken(TokenEdit)
+    Check
+    /// Shows the profile's folder in another mode: 0 View, 1 Tidy.
+    OpenIn { mode: u8 }
+    Plan
+    Push
+    AskPrune
+    /// Answers the question on screen.
+    Answer { yes: bool }
+    Filter { text: str }
+    /// Shows only an action's changes, or stops doing so: 0 uploads, 1 updates, 2 deletes.
+    OnlyAction { which: u8 }
+    /// Shows the run's changes: 0 all, 1 still to come, 2 done, 3 failed.
+    OnlyRun { which: u8 }
+    Folder { path: str, open: bool }
+    ShowAll { path: str }
+    Skipped
+    Stop
+    CloseRun
+    CloseDoctor
+    Log { open: bool }
+}
+
+/// A change to a masked field, in parts, since the text it holds is only bullets: `op` is
+/// `oriel.kit.change_code`'s, and the places are bytes of the bullets.
+pub struct TokenEdit { op: u8, anchor: u64, caret: u64, text: str, time_ns: u64, basis: Option<u64> }

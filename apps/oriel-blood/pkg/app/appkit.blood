@@ -1,0 +1,22 @@
+/// What `ui` does not say about its window, asked of AppKit.
+namespace oriel.app
+
+/// The Objective-C runtime. Every message here takes no argument and answers a word, and AppKit
+/// allows it on the main thread, which is the window's.
+pub extern service ObjC {
+    priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn send(object: u64, selector: u64) -> u64 = "objc_msgSend";
+}
+
+/// `NSWindowStyleMaskFullScreen`.
+const FULL_SCREEN: u64 = 1 << 14
+
+/// Whether the app's window fills the screen. Asked, not remembered: the green button, the menu
+/// bar and Mission Control change it without telling the app.
+fn is_full_screen() -> bool needs { ObjC } {
+    let app = ObjC.send(ObjC.class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
+    // A message to nil answers nil, so an app with no window answers no.
+    let window = ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
+    ObjC.send(window, ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+}

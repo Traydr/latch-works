@@ -1,0 +1,422 @@
+/// The executor: it applies a reviewed plan step by step. `plans_undo.blood` undoes one, newest
+/// step first.
+///
+/// This is the code that moves the owner's files, so it keeps these guarantees exactly:
+///
+/// - each file is read again just before it is touched, and one that changed since the scan (its
+///   size, its mtime, or its ctime unless its bytes still hash the same) is skipped, never acted on
+///   from stale facts. A conversion, which keeps its original and checks its result, takes a file
+///   the catalog has no hash of when only its ctime moved and it is still the same inode;
+/// - nothing is deleted: what a step takes out of a root goes to holding, outside the root, and a
+///   conversion's original goes there only once the new file has been checked;
+/// - each step settles on its own, so one failure never stops the rest, and a stopped run leaves
+///   the remaining steps pending;
+/// - every finished step can be undone, and an undo never overwrites anything;
+/// - the catalog says what a step is about to do before it does it, so a crash at any point is put
+///   right when the catalog next opens (`plans_recovery.blood`).
+namespace oriel.tidy
+
+/// Holding's reason for a `.DS_Store` or `Thumbs.db` that left with the empty folder it was in.
+priv const FOLDER_FILES_REASON: str = "Left by Finder or Explorer in an empty folder"
+
+/// The same reason as older catalogs have it, when only `.DS_Store` left with its folder.
+priv const FINDER_SETTINGS_REASON: str = "Finder's settings for an empty folder"
+
+priv const CHANGED_SINCE_SCAN: str = "The file changed since the scan; rescan before changing it."
+
+/// Why a duplicate's step was left alone, where the plan's summary counts it.
+@derive(Copy, Eq, Show)
+enum KeptFileProblem { KeptFileChanged, KeptFileGone }
+
+priv fn skip_code(reason: KeptFileProblem) -> str {
+    match reason { .KeptFileChanged => "kept-file-changed", .KeptFileGone => "kept-file-gone" }
+}
+
+/// A step left alone, with why; `stale` when the catalog is out of date for its file, so a scan has
+/// to catch it up before it can be tried again.
+@derive(Eq, Show)
+struct StepSkip { message: str, stale: bool = false, reason: Option<KeptFileProblem> = .None }
+
+priv fn stale_skip(message: str) -> StepSkip { StepSkip { message: message.clone(), stale: true } }
+
+/// A duplicate decision's file left alone because the copy kept instead changed or went.
+priv fn kept_file_skip(reason: KeptFileProblem) -> StepSkip {
+    let message = match reason {
+        .KeptFileChanged => "The file kept instead has changed since the scan."
+        .KeptFileGone => "The file kept instead is no longer there."
+    }
+    StepSkip { message, stale: true, reason: .Some(reason) }
+}
+
+/// How one step ended.
+@derive(Eq, Show)
+enum StepOutcome {
+    Done {
+        bytes_after: i64
+        message: Option<str>
+        /// The result's SHA-256, for a conversion whose source's bytes were confirmed.
+        output_sha256: Option<str>
+    }
+    Skipped { skip: StepSkip }
+    Failed { message: str }
+}
+
+priv fn done_with(bytes_after: i64) -> StepOutcome { .Done { bytes_after, message: .None, output_sha256: .None } }
+
+/// What the steps of one run share.
+struct ChangeRun {
+    places: HoldingPlaces
+    roots: Vec<Root>
+    kind: Option<PlanKind>
+    /// The holding batch this run's files go to.
+    batch: str
+    /// ffmpeg has SVT-AV1, which every AV1 encode uses.
+    svt_av1: bool
+}
+
+/// What a run of the plan needs of the engine.
+fn EngineCore.change_run(core: EngineCore, plan_id: i64, kind: Option<PlanKind>, svt_av1: bool) -> ChangeRun needs { std.sys.Clock, std.sys.Fs } fails { TidyError } {
+    ChangeRun {
+        places: HoldingPlaces { data: core.data.clone() }
+        roots: core.catalog.ask { mut db => try list_roots(mut db) }?
+        kind
+        batch: holding_batch_name(.Some(plan_id))
+        svt_av1
+    }
+}
+
+/// The root a path lies in, the deepest if roots nest, with the path relative to it.
+priv fn locate(roots: [Root], path: str) -> Option<(i64, str)> {
+    let found: Option<(i64, str)> = .None
+    let depth: u64 = 0
+    for root in roots {
+        if root.path.len() < depth { continue }
+        if relative_within(path, root.path) is .Some(relative) {
+            depth = root.path.len()
+            found = .Some((root.id, relative.clone()))
+        }
+    }
+    found
+}
+
+/// Whether the owner stopped the work.
+priv fn is_stopped() -> bool needs { Progress, oriel.runtime.Sys } { progress_cancel_token().is_cancelled() }
+
+/// Whether an error is a file another program holds open: `EBUSY`. `EPERM` is a locked file or a
+/// denied permission here, which closing nothing fixes.
+priv fn is_file_in_use(kind: std.sys.IoKind) -> bool { kind is .Other { code } && code == 16 }
+
+/// An error's words for a step, with the file it is about.
+priv fn io_words(kind: std.sys.IoKind, path: str) -> str {
+    let why = match kind {
+        .NotFound => "is no longer there"
+        .Denied => "may not be changed: permission denied"
+        .Exists => "is in the way"
+        _ => "could not be changed"
+    }
+    let name = name_of(path)
+    match kind {
+        .Other { code } => "$name $why (error $code)."
+        _ => "$name $why."
+    }
+}
+
+/// Where a file now on disk is, as the catalog records it.
+priv fn identity_of(facts: oriel.runtime.Facts) -> FileIdentity {
+    FileIdentity { ctime_ms: whole_ms(facts.ctime_ns), dev: "${facts.dev}", ino: "${facts.ino}" }
+}
+
+/// A file's inode as the catalog's `FileRecord.inode` words it.
+priv fn inode_text(facts: oriel.runtime.Facts) -> str { "${facts.dev}:${facts.ino}" }
+
+/// Re-reads the source just before touching it. A file that changed since the scan (size, mtime or
+/// ctime) or vanished is skipped. When only the ctime moved, as when a sync client tags a file it
+/// sees arrive, `is_planned_file` decides.
+priv fn check_source(core: EngineCore, step: StepRecord) -> oriel.runtime.Facts needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { StepSkip, TidyError } {
+    let source = step.source_path()
+    let found = try oriel.runtime.facts(source)
+    let .Ok(current) = found else { fail stale_skip("The file is no longer there.") }
+    if !current.is_file() || current.size.to_i64() != step.expected_size || whole_ms(current.mtime_ns) != step.expected_mtime_ms.to_i64() {
+        fail stale_skip(CHANGED_SINCE_SCAN)
+    }
+    if whole_ms(current.ctime_ns) != step.expected_ctime_ms.to_i64() && !is_planned_file(core, step, current)? { fail stale_skip(CHANGED_SINCE_SCAN) }
+    let again = try oriel.runtime.facts(source)
+    if again is .Ok(now) && now.same_file(current) && now.size == current.size && now.mtime_ns == current.mtime_ns { return now }
+    fail stale_skip(CHANGED_SINCE_SCAN)
+}
+
+/// Re-reads what a duplicate goes in favour of, just before it goes, as `check_source` does the
+/// file itself. Any of them changed or gone, and the page or the answers it rested on are out of
+/// date: the step is skipped, and the scan that catches them up follows.
+priv fn check_keepers(keepers: [Keeper]) needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { StepSkip, TidyError } {
+    for keeper in keepers {
+        let found = try oriel.runtime.facts(keeper.path)
+        let .Ok(current) = found else { fail kept_file_skip(.KeptFileGone) }
+        if !current.is_file() || current.size.to_i64() != keeper.size || whole_ms(current.mtime_ns) != keeper.mtime_ms.to_i64() { fail kept_file_skip(.KeptFileChanged) }
+        if whole_ms(current.ctime_ns) != keeper.ctime_ms.to_i64() && !hashes_to(keeper.path, current, keeper.sha256)? { fail kept_file_skip(.KeptFileChanged) }
+    }
+}
+
+/// Whether a file whose size and mtime stand, but whose ctime moved, is the one the plan was
+/// drafted for: it still hashes to the SHA-256 the catalog has for it. Most files have none, as only
+/// possible copies are hashed. A conversion then goes by the inode: writing to a file moves its
+/// mtime and replacing it changes its inode, so what moved was its attributes. Its original goes to
+/// holding and its result is checked, so nothing is lost if that is ever wrong. Any other step needs
+/// the hash.
+priv fn is_planned_file(core: EngineCore, step: StepRecord, current: oriel.runtime.Facts) -> bool needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let found = catalogued_record(core, step)?
+    let .Some(record) = found else { return false }
+    if record.sha256.is_some() { return hashes_to(step.source_path(), current, record.sha256)? }
+    step.spec.converts() && current.ino != 0 && record.inode() == inode_text(current)
+}
+
+/// Whether a file's bytes hash to `sha256`; false without one, or unread.
+priv fn hashes_to(path: str, current: oriel.runtime.Facts, sha256: Option<str>) -> bool needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let .Some(wanted) = sha256 else { return false }
+    match try hash_whole_file(path, HashedState.of(current)) {
+        .Ok(hashed) => hashed == wanted
+        .Err(.Cancelled) => fail TidyError.Cancelled
+        .Err(.Unreadable) => false
+    }
+}
+
+/// The catalog's row of a step's source.
+priv fn catalogued_record(core: EngineCore, step: StepRecord) -> Option<FileRecord> needs { std.sys.Fs } fails { TidyError } {
+    core.catalog.ask { mut db => try file_record_at(mut db, step.root_id, step.from_rel) }?
+}
+
+/// Points a catalog row at a file's new path when the bytes did not change (move, rename). A file
+/// moved out of every root leaves the catalog.
+priv fn relocate_row(catalog: Catalog, roots: [Root], root_id: i64, from: str, target: str) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let located = locate(roots, target)
+    let .Some(place) = located else {
+        catalog.ask { mut db => try forget_file(mut db, root_id, from) }?
+        return
+    }
+    let identity = identity_of(oriel.runtime.facts_followed(target)?)
+    catalog.ask { mut db => try relocate_file(mut db, root_id, from, place.0, place.1, identity) }?
+}
+
+/// Runs one step, leaving the disk as it found it when it does not finish.
+priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> StepOutcome needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { StepSkip, std.sys.IoError, TidyError } {
+    if step.spec is .RemoveFolder { return remove_folder(core, run, step)? }
+    let source = check_source(core, step)?
+    match step.spec {
+        .Hold { reason, keepers, .. } => {
+            check_keepers(keepers)?
+            let _ = hold_file(core.catalog, run.places, hold_request(run, step, step.from_rel, reason))?
+            core.catalog.ask { mut db => try forget_file(mut db, step.root_id, step.from_rel) }?
+            done_with(0)
+        }
+        .Move | .Rename => {
+            let .Some(target) = step.to_abs else { return .Failed { message: "The step has no target." } }
+            if resolved_by_name(target) == resolved_by_name(step.source_path()) { return done_with(source.size.to_i64()) }
+            if path_exists(target) { fail StepSkip { message: "${name_of(target)} already exists there." } }
+            move_file(step.source_path(), target)?
+            relocate_row(core.catalog, run.roots, step.root_id, step.from_rel, target)?
+            done_with(source.size.to_i64())
+        }
+        .ConvertAvif | .ConvertAnimation { .. } | .ConvertVideo { .. } => convert_step(core, run, step, source)?
+        .RemoveFolder => done_with(0)
+    }
+}
+
+/// Holds the step's own file, which its row then names.
+priv fn hold_request(run: ChangeRun, step: StepRecord, rel_path: str, reason: str) -> HoldRequest {
+    HoldRequest {
+        root_id: step.root_id, root_path: step.root_path.clone(), rel_path: rel_path.clone(), batch: run.batch.clone()
+        plan_id: .Some(step.plan_id), step_id: .Some(step.id), reason: reason.clone()
+    }
+}
+
+/// Removes an empty folder. Finder's and Explorer's files are not catalogued, so they go to holding
+/// first; when the folder then stays all the same, they go back into it.
+priv fn remove_folder(core: EngineCore, run: ChangeRun, step: StepRecord) -> StepOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { StepSkip, std.sys.IoError, TidyError } {
+    let folder = step.source_path()
+    // A link to a folder is not the folder the scan saw.
+    let there = try oriel.runtime.facts(folder)
+    let is_folder = there is .Ok(facts) && facts.is_folder()
+    let listed = try oriel.runtime.read_folder(folder)
+    if !is_folder { fail StepSkip { message: "The folder is no longer there." } }
+    let .Ok(listing) = listed else { fail StepSkip { message: "The folder is no longer there." } }
+    let names: Vec<str> = [entry.name.clone() for entry in listing.entries]
+    names.sort()
+    if listing.skipped > 0 { fail StepSkip { message: "The folder is no longer empty." } }
+    for name in names { if !oriel.domain.is_folder_system_file(name) { fail StepSkip { message: "The folder is no longer empty." } } }
+    let held: Vec<i64> = []
+    let removed = try {
+        for name in names {
+            let request = hold_request(run, step, "${step.from_rel}/$name", FOLDER_FILES_REASON)
+            request.step_id = .None
+            held.push(hold_file(core.catalog, run.places, request)?)
+        }
+        // Only an empty folder goes this way.
+        std.sys.Fs.remove(folder)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            bring_back(core.catalog, run.places, held)
+            fail std.sys.IoError { kind, path }
+        }
+        error => {
+            bring_back(core.catalog, run.places, held)
+            fail error
+        }
+    }
+    removed
+    core.catalog.ask { mut db => try forget_empty_folder(mut db, step.root_id, step.from_rel) }?
+    done_with(0)
+}
+
+/// Puts held files back as far as they will go; what will not stays in holding, where it is listed.
+priv fn bring_back(catalog: Catalog, places: HoldingPlaces, ids: [i64]) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } {
+    for id in ids { let _ = put_back(catalog, places, id) }
+}
+
+/// Whether a held file came back.
+priv fn put_back(catalog: Catalog, places: HoldingPlaces, id: i64) -> bool needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } {
+    try {
+        let _ = restore_held(catalog, places, id)?
+        true
+    } catch { _ => false }
+}
+
+/// Says a step is about to change the disk; until its outcome is recorded, a crash leaves it to
+/// `recover_interrupted_plans`.
+priv fn begin_step(catalog: Catalog, step_id: i64) needs { std.sys.Clock, std.sys.Fs } fails { TidyError } {
+    let _ = catalog.ask { mut db => try db.exec_params("UPDATE plan_steps SET started_at = ?1 WHERE id = ?2", [.Int(catalog_now_ms()), .Int(step_id)]) }?
+}
+
+priv fn record_step_outcome(mut db: bsqlite.Database, step_id: i64, outcome: StepOutcome) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    match outcome {
+        .Done { bytes_after, message, output_sha256 } => {
+            let _ = db.exec_params("UPDATE plan_steps SET status = 'done', message = ?1, bytes_after = ?2, done_at = ?3, output_sha256 = ?4 WHERE id = ?5",
+                [sql_opt_text(message), .Int(bytes_after), .Int(catalog_now_ms()), sql_opt_text(output_sha256), .Int(step_id)])?
+        }
+        .Skipped { skip } => leave_step(mut db, step_id, "skipped", skip.message, skip.reason)?
+        .Failed { message } => leave_step(mut db, step_id, "failed", message, .None)?
+    }
+}
+
+/// Records a step that changed nothing, whatever it had got ready.
+priv fn leave_step(mut db: bsqlite.Database, step_id: i64, status: str, message: str, reason: Option<KeptFileProblem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let code: Option<str> = if reason is .Some(why) { .Some(skip_code(why)) } else { .None }
+    let _ = db.exec_params("UPDATE plan_steps SET status = ?1, message = ?2, reason = ?3, holding_id = NULL, bytes_after = NULL, output_mtime_ms = NULL, output_inode = NULL, output_sha256 = NULL WHERE id = ?4",
+        [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.text(message), sql_opt_text(code), .Int(step_id)])?
+}
+
+/// Settles a plan's status from how its steps ended.
+priv fn settle_plan(mut db: bsqlite.Database, plan_id: i64, cancelled: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = db.query_params("SELECT SUM(status = 'failed'), SUM(status = 'done') FROM plan_steps WHERE plan_id = ?1", [.Int(plan_id)])?
+    let (failed, done) = (cell_sum(row.rows[0], 0)?, cell_sum(row.rows[0], 1)?)
+    set_plan_status(mut db, plan_id, if cancelled { .Cancelled } else if failed == 0 { .Applied } else if done == 0 { .Failed } else { .Partial })?
+    forget_dismissals_of_idle_plan(mut db, plan_id)?
+}
+
+/// What the progress of an apply says while a step of this action runs. Shrink runs the step
+/// Convert's videos do, but to make AV1 and save space.
+pub fn describe_action(action: PlanStepAction, kind: Option<PlanKind>) -> str {
+    match action {
+        .Hold => "Moving files to holding"
+        .Move => "Moving files"
+        .Rename => "Renaming files"
+        .ConvertAvif => "Converting stills to AVIF"
+        .ConvertAnimation => "Converting animations to MP4"
+        .ConvertVideo => if kind == .Some(.ShrinkVideos) { "Shrinking videos" } else { "Converting videos to MP4" }
+        .RemoveFolder => "Removing empty folders"
+    }
+}
+
+/// How many AVIF encodes run at once: the cores but two, at least one; `encode_memory` bounds what
+/// they hold.
+priv fn still_concurrency() -> u64 needs { std.tasks.Tasks } {
+    let cores = std.tasks.Tasks.width()
+    if cores > 3 { cores - 2 } else { 1 }
+}
+
+/// Runs a step and records how it ended; whether its file was out of date in the catalog. It fails
+/// only when the work is stopped or the catalog cannot be written, and leaves the step pending then.
+priv fn run_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    begin_step(core.catalog, step.id)?
+    let outcome = try { execute_step(core, run, step)? } catch {
+        StepSkip { message, stale, reason } => StepOutcome.Skipped { skip: StepSkip { message, stale, reason } }
+        std.sys.IoError { kind, path } => StepOutcome.Failed { message: if is_file_in_use(kind) { "Another program has ${name_of(step.from_rel)} open, so it was left as it was." } else { io_words(kind, path) } }
+        TidyError.Cancelled => fail TidyError.Cancelled
+        // What the step did stands, and stays pending for `recover_interrupted_plans` to settle.
+        TidyError.Catalog { error } => fail TidyError.Catalog { error }
+        error => StepOutcome.Failed { message: "$error" }
+    }
+    // A stop makes the tools a step runs fail; such a step was not tried.
+    if !(outcome is .Done { .. }) && is_stopped() { fail TidyError.Cancelled }
+    core.catalog.ask { mut db => try record_step_outcome(mut db, step.id, outcome) }?
+    outcome is .Skipped { skip } && skip.stale
+}
+
+/// Applies a reviewed plan and answers how many steps found their file changed since the scan. AVIF
+/// encodes run several at once; every other step runs in order, so a folder's junk leaves before the
+/// folder does. Each step settles on its own, and a stopped run leaves the remaining steps pending
+/// and the plan `cancelled`.
+priv fn apply_plan(core: EngineCore, plan_id: i64) -> u64 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let subject = core.catalog.ask { mut db => try plan_subject(mut db, plan_id) }?
+    let kind: Option<PlanKind> = if subject is .Some(about) { .Some(about.kind) } else { .None }
+    let run = core.change_run(plan_id, kind, core.capabilities().video.av1)?
+    let steps = core.catalog.ask { mut db => try {
+        set_plan_status(mut db, plan_id, .Applying)?
+        load_steps(mut db, plan_id, .Pending, false)?
+    } }?
+    let ended = try run_steps(core, run, steps)
+    let stopped = is_stopped()
+    core.catalog.ask { mut db => try settle_plan(mut db, plan_id, ended is .Err(_) && stopped) }?
+    ended?
+}
+
+priv fn run_steps(core: EngineCore, run: ChangeRun, steps: [StepRecord]) -> u64 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let stale: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let total = steps.len()
+    // The first still of each set of copies encodes; the rest then take its result.
+    let seen: Map<str, bool> = Map.new()
+    let firsts: Vec<u64> = []
+    let copies: Vec<u64> = []
+    let others: Vec<u64> = []
+    for at in 0..total {
+        if steps[at].action != .ConvertAvif { others.push(at); continue }
+        if steps[at].source_sha256 is .Some(sha256) {
+            if seen.contains(sha256) { copies.push(at); continue }
+            seen.insert(sha256.clone(), true)
+        }
+        firsts.push(at)
+    }
+    Progress.phase(if total == 0 { "Changing files" } else { describe_action(steps[0].action, run.kind) }, total)
+    for stills in [firsts, copies] {
+        if stills.is_empty() { continue }
+        Progress.phase(describe_action(.ConvertAvif, run.kind), total)
+        run_concurrently(stills.len(), still_concurrency(), 1) { index, _ => try {
+            // A still's encode runs in this process, and a pause lets it finish.
+            Progress.runs_through_pause(true)
+            defer Progress.runs_through_pause(false)
+            if run_step(core, run, steps[stills[index]])? { let _ = stale.fetch_add(1, .AcqRel) }
+            Progress.done(done.fetch_add(1, .AcqRel) + 1)
+        } }?
+    }
+    let label: str = ""
+    for at in others {
+        progress_checkpoint()?
+        if run_step(core, run, steps[at])? { let _ = stale.fetch_add(1, .AcqRel) }
+        Progress.item(.None)
+        let now = describe_action(steps[at].action, run.kind)
+        if now != label {
+            Progress.phase(now, total)
+            label = now
+        }
+        Progress.done(done.fetch_add(1, .AcqRel) + 1)
+    }
+    stale.load(.Acquire)
+}

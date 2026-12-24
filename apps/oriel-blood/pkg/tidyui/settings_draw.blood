@@ -1,0 +1,165 @@
+/// Tidy's section of Settings, as titled cards of rows. Preferred folders and folder priority belong
+/// to the folder being tidied, so they show only once there is one.
+namespace oriel.tidyui
+
+const SPOT_WORDS: str = "Keep pictures that differ in one area, like a face, an outfit or a caption's language, and keep each picture's copy in the folder with the rest of its set"
+
+/// The settings page's part for this mode.
+pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let .Some(now) = s.settings else {
+        oriel.kit.text(mut v, "wait", if s.phase is .Failed { why } { why.clone() } else { "Starting…" }, oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
+        return
+    }
+    if s.root is .Some(_) && s.settings_page.read_for != s.order_key() { let _ = cx.picture(s.order_key()) }
+    duplicates_group(mut v, s, cx, now)
+    if s.root is .Some(_) { priority_group(mut v, s, cx) }
+    oriel.kit.settings_group(mut v, cx, "convert", "Convert") { mut v =>
+        let encoders = s.encoder_rows()
+        oriel.kit.settings_row(mut v, cx, "quality", "Video quality", "Used when a video has to be re-encoded. AV1 in Tidy up runs at CRF 40, 35 or 30", encoders.is_empty()) { mut v =>
+            let picked: u64 = match now.reencode_quality { .Medium => 0, .High => 1, .VeryHigh => 2 }
+            oriel.kit.segmented(mut v, cx, "choice", [oriel.kit.Segment { label: "Medium" }, oriel.kit.Segment { label: "High" }, oriel.kit.Segment { label: "Very high" }], picked, false) { i => settings_msg(.Quality { quality: i.to_u8() }) }
+        }
+        if !encoders.is_empty() { encoder_list(mut v, s, cx, encoders) }
+    }
+    oriel.kit.settings_group(mut v, cx, "background", "Background analysis") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "auto", "Find similar versions and measure soundtracks after each scan", "", true) { mut v =>
+            oriel.kit.switch(mut v, cx, "switch", "Background analysis", now.auto_analyze, settings_msg(.AutoAnalyze { on: !now.auto_analyze }))
+        }
+    }
+    if s.data.is_sandboxed() {
+        oriel.kit.settings_group(mut v, cx, "sandbox", "Sandbox") { mut v =>
+            oriel.kit.settings_row(mut v, cx, "rule", "Tidy changes files only in its sandbox", oriel.tidy.sandbox_rule(s.data), true) { mut _v => }
+        }
+    }
+}
+
+priv fn duplicates_group(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, now: oriel.tidy.Settings) {
+    let name = s.root_name()
+    oriel.kit.settings_group(mut v, cx, "duplicates", if s.root is .Some(_) { "Duplicates · for $name" } else { "Duplicates" }) { mut v =>
+        if s.root is .Some(root) {
+            oriel.kit.settings_row(mut v, cx, "preferred", "Preferred folders", "Review keeps the copy in these folders first. P on a version adds its folder.", false) { mut v =>
+                oriel.kit.button(mut v, cx, "add", oriel.kit.Button { label: "Add folder…" }, settings_msg(.AddPreferred))
+            }
+            for at in preferred_here(now, root) {
+                let dir = now.preferred_folders[at].dir
+                ruled_row(mut v, cx, "preferred-$at", 52.0) { mut v =>
+                    oriel.kit.icon(mut v, "icon", .Folder, 16.0, cx.p.muted)
+                    let font = oriel.kit.regular(oriel.kit.BODY)
+                    oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, if dir == "" { name.clone() } else { dir }, font, cx.settings_width() - 120.0, .Start), font, cx.p.foreground)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    oriel.kit.button(mut v, cx, "remove", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Stop preferring", tone: .Some(cx.p.muted) }, settings_msg(.RemovePreferred { at }))
+                }
+            }
+        }
+        oriel.kit.settings_row(mut v, cx, "similar", "Similar versions", "How alike two pictures or videos must look to count as one", false) { mut v =>
+            oriel.kit.segmented(mut v, cx, "choice", [oriel.kit.Segment { label: "Strict" }, oriel.kit.Segment { label: "Balanced" }, oriel.kit.Segment { label: "Loose" }], level_index(now.similarity), false) { i => settings_msg(.Similarity { level: i.to_u8() }) }
+        }
+        oriel.kit.settings_row(mut v, cx, "variants", "Spot variants", SPOT_WORDS, true) { mut v =>
+            oriel.kit.switch(mut v, cx, "switch", "Spot variants", now.spot_variants, settings_msg(.Variants { on: !now.spot_variants }))
+        }
+    }
+}
+
+/// A row of a settings card that lays its own things out, with a line under it.
+@inline
+fn ruled_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, high: f32, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Fixed { pt: high } }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: high - 1.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v => body(mut v) }
+        let st = v.style(ui.Style { bg: .Some(cx.p.card_border) })
+        v.rect("line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+fn folder_title(dir: str) -> str { if dir == "" { "The top folder" } else { dir.clone() } }
+
+priv fn priority_group(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let page = s.settings_page
+    oriel.kit.settings_group(mut v, cx, "priority", "Folder priority · for ${s.root_name()}") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "level", "Folders compared", "Learned from the duplicates you resolve. Move a folder up to keep its copies first.", false) { mut v =>
+            oriel.kit.segmented(mut v, cx, "choice", [oriel.kit.Segment { label: "Level 1" }, oriel.kit.Segment { label: "Level 2" }, oriel.kit.Segment { label: "Level 3" }], page.level - 1, false) { i => settings_msg(.Level { level: i.to_u8() + 1 }) }
+        }
+        let shown: Vec<u64> = []
+        if page.groups is .Some(groups) { for i in 0..groups.len() { if groups[i].depth == page.level && !groups[i].folders.is_empty() { shown.push(i) } } }
+        if shown.is_empty() {
+            v.row("nothing", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+                oriel.kit.text(mut v, "words", if page.groups is .Some(_) { "No duplicates resolved between folders at this level yet" } else { "Reading what you resolved…" }, oriel.kit.regular(oriel.kit.BODY), cx.p.muted)
+            }
+            return
+        }
+        let .Some(groups) = page.groups else { return }
+        let several = shown.len() > 1
+        for i in shown {
+            let g = groups[i]
+            let open = !several || page.open == group_key(g)
+            if several { group_opener(mut v, cx, g, i, open) }
+            if open { group_folders(mut v, cx, g, i) }
+        }
+    }
+}
+
+priv fn group_opener(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, g: oriel.tidy.FolderGroup, at: u64, open: bool) {
+    let p = cx.p
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.tint(p.card, 0.04)) })
+    v.row("group-$at", ui.Box { style: st, h: .Fixed { pt: 48.0 }, gap: 12.0, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+        v.on_click(settings_msg(.Group { at }))
+        v.describe(if open { ui.CHECKED } else { 0u8 }, folder_title(g.folders[0].dir))
+        oriel.kit.icon(mut v, "arrow", if open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted)
+        let font = oriel.kit.regular(oriel.kit.BODY)
+        oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, folder_title(g.folders[0].dir), font, cx.settings_width() - 200.0, .Start), font, p.foreground)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        caption(mut v, cx, "more", "+${g.folders.len() - 1}")
+        if g.ordered { oriel.kit.text(mut v, "ordered", "Your order", oriel.kit.regular(oriel.kit.CAPTION), p.primary) }
+    }
+}
+
+priv fn group_folders(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, g: oriel.tidy.FolderGroup, group: u64) {
+    if g.ordered {
+        ruled_row(mut v, cx, "ordered-$group", 44.0) { mut v =>
+            caption(mut v, cx, "words", "You set this order")
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.button(mut v, cx, "learned", oriel.kit.Button { label: "Use learned order", kind: .Ghost, size: .Row }, settings_msg(.Learned { group }))
+        }
+    }
+    let n = g.folders.len()
+    for at in 0..n {
+        let f = g.folders[at]
+        ruled_row(mut v, cx, "folder-$group-$at", 48.0) { mut v =>
+            v.row("place", ui.Box { w: .Fixed { pt: 24.0 } }) { mut v => oriel.kit.text(mut v, "number", "${at + 1}", oriel.kit.medium(oriel.kit.CAPTION), cx.p.muted) }
+            let font = oriel.kit.regular(oriel.kit.BODY)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, folder_title(f.dir), font, cx.settings_width() - 280.0, .Start), font, cx.p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            caption(mut v, cx, "record", "won ${f.won} · lost ${f.lost}")
+            v.row("movers", ui.Box { w: .Hug }) { mut v =>
+                oriel.kit.button(mut v, cx, "up", oriel.kit.Button { icon: .Some(.ChevronUp), kind: .Ghost, size: .Row, disabled: at == 0, tip: "Keep from it sooner" }, settings_msg(.Move { group, at, up: true }))
+                oriel.kit.button(mut v, cx, "down", oriel.kit.Button { icon: .Some(.ChevronDown), kind: .Ghost, size: .Row, disabled: at + 1 == n, tip: "Keep from it later" }, settings_msg(.Move { group, at, up: false }))
+            }
+        }
+    }
+}
+
+/// One row that lists the tools when pressed.
+priv fn encoder_list(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, rows: [(str, bool)]) {
+    let p = cx.p
+    let missing: u64 = 0
+    for each in rows { if !each.1 { missing += 1 } }
+    let open = s.encoders_open()
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.tint(p.card, 0.04)) })
+    v.row("encoders", ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+        v.on_click(settings_msg(.Encoders))
+        v.describe(if open { ui.CHECKED } else { 0u8 }, "Encoders")
+        oriel.kit.icon(mut v, "arrow", if open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted)
+        oriel.kit.text(mut v, "label", "Encoders", oriel.kit.regular(oriel.kit.BODY), p.foreground)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        oriel.kit.text(mut v, "status", if missing > 0 { "$missing of ${rows.len} missing" } else { "All ${rows.len} available" }, oriel.kit.regular(oriel.kit.CAPTION), if missing > 0 { p.warning } else { p.muted })
+    }
+    if !open { return }
+    for i in 0..rows.len {
+        let (label, found) = rows[i]
+        v.row("encoder-$i", ui.Box { h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 44.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.BODY), p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.icon(mut v, "mark", if found { .Check } else { .TriangleAlert }, 14.0, if found { p.success } else { p.warning })
+            caption(mut v, cx, "found", if found { "Available" } else { "Not found" })
+        }
+    }
+}

@@ -1,0 +1,14 @@
+/// The words History and the jobs use.
+namespace oriel.tidy
+
+test "titles and labels keep their wording" {
+    assert plan_title(PlanSubject { kind: .Optimize, count: 206 }) == "Converted 206 files"
+    assert plan_title(PlanSubject { kind: .ResolveDuplicates, count: 1 }) == "Resolved 1 duplicate set"
+    assert plan_title(PlanSubject { kind: .CleanJunk, count: 3 }) == "Moved 3 junk files to holding"
+    assert plan_title(PlanSubject { kind: .Rename, count: 1, single_name: .Some("IMG_1.png") }) == "Renamed IMG_1.png"
+    assert plan_title(PlanSubject { kind: .Optimize, count: 19, finished: .Some(5) }) == "Converted 5 of 19 files"
+    assert plan_title(PlanSubject { kind: .ShrinkVideos, count: 6, finished: .Some(0) }) == "Nothing shrunk"
+    assert apply_label(PlanSubject { kind: .ShrinkVideos, count: 2 }) == "Shrinking 2 videos"
+    assert undo_label(PlanSubject { kind: .Cleanup, count: 3 }) == "Undoing “Cleaned up 3 items”"
+    assert doing_label(.CleanJunk) == "Moving junk files to holding"
+}

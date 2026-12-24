@@ -1,0 +1,204 @@
+/// The loupe: one version large over the stage, on a near-black ground in either theme, fitted or at
+/// its actual size, with the others an arrow key away. Its videos play with sound.
+namespace oriel.tidyui
+
+const LOUPE_SURFACE: u32 = 0x09090b
+const LOUPE_TEXT: u32 = 0xf4f4f5
+/// The amber a loss reads in on it.
+const LOUPE_LOSS: u32 = 0xfcd34d
+/// The longest side a picture is decoded at for its actual size: Metal holds no larger texture.
+const MOST_PIXELS: f32 = 16384.0
+const LOUPE_HEAD: f32 = 64.0
+
+fn draw_loupe(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], stage: Stage) {
+    let d = s.duplicates
+    let at = d.focused()
+    if at >= view.rows.len() { return }
+    let file = view.rows[at].file
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(LOUPE_SURFACE, 1.0)) })
+    v.col("loupe", ui.Box { style: ground, w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h } }) { mut v =>
+        loupe_head(mut v, s, cx, view, kept, at, stage.w)
+        // The versions either side, so a flip finds its picture decoded.
+        if at > 0 { ask_picture(cx, view.rows[at - 1].file, LOOK_THUMB) }
+        if at + 1 < view.rows.len() { ask_picture(cx, view.rows[at + 1].file, LOOK_THUMB) }
+        let video = file.kind is .Video && file.probe_error is .None
+        let zoomed = d.zoomed && !video && shape_of(file) is .Some(_)
+        let (w, h) = if zoomed { (stage.w, stage.h - LOUPE_HEAD) } else { (stage.w - 40.0, stage.h - LOUPE_HEAD - 20.0) }
+        std.hot.with_box_mut<Layout, ()>(s.layout) { mut to => to.grid.loupe_w = stage.w; to.grid.loupe_h = stage.h - LOUPE_HEAD }
+        if zoomed { loupe_actual(mut v, s, cx, view, at, w, h); return }
+        v.row("fitted", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h - LOUPE_HEAD }, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+            v.stack("place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                let clip: Option<ClipView> = if video { d.videos.of(file.id) } else { .None }
+                set_picture(mut v, cx, "picture", file, clip, LOOK_THUMB, w, h)
+                if video { video_controls(mut v, s, cx, at, clip, w, h, "Play  Space") }
+            }
+            if !video { loupe_presses(mut v, s, fitted(w, h, shape_of(file) ?? w / h)) }
+        }
+    }
+}
+
+/// A press zooms to where it is, and the key to where the pointer last was.
+priv fn loupe_presses(mut v: ui.View<oriel.msg.Msg>, s: State, shown: (f32, f32)) {
+    let layout = s.layout
+    let (pw, ph) = shown
+    v.on_input { move e => {
+        let x = ui.clamp01((e.x - (e.rect.w - pw) / 2.0) / std.num.max<f32>(pw, 1.0))
+        let y = ui.clamp01((e.y - (e.rect.h - ph) / 2.0) / std.num.max<f32>(ph, 1.0))
+        match e.kind {
+            .Down { button: .Left, clicks } => if clicks > 1 { .Take } else { .Send(duplicates_msg(.Zoom { x, y })) }
+            .Move => { std.hot.with_box_mut<Layout, ()>(layout) { mut to => to.grid.point_x = x; to.grid.point_y = y }; .Pass }
+            _ => .Pass
+        }
+    } }
+}
+
+/// The picture at its actual size, moved by the wheel. Every version is drawn as wide as the
+/// largest, so the same part stays in view from one to the next.
+priv fn loupe_actual(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, at: u64, w: f32, h: f32) {
+    let file = view.rows[at].file
+    let (pw, ph) = view.actual(at)
+    let longest = std.num.clamp<f32>(std.num.max<f32>((file.width ?? 0).to_f32(), (file.height ?? 0).to_f32()), 1.0, MOST_PIXELS).to_u32()
+    // The fitted picture, decoded already, stands in until this one is.
+    let stand_in: Option<oriel.kit.Picture> = if thumb_key(file, LOOK_THUMB) is .Some(key) { cx.picture(key) } else { .None }
+    let own: Option<oriel.kit.Picture> = if thumb_key(file, longest) is .Some(key) { cx.picture(key) } else { .None }
+    let clip = v.style(ui.Style { clip_children: true })
+    // `ui` centres a picture larger than its place, so what shows is set by padding one side.
+    let (left, right) = aside(pw, w, s.duplicates.pan_x)
+    let (top, foot) = aside(ph, h, s.duplicates.pan_y)
+    v.row("actual", ui.Box { style: clip, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, pad: ui.Insets { left, top, right, bottom: foot } }) { mut v =>
+        let size = ui.Size { w: pw, h: ph }
+        if own is .Some(pic) { v.image_styled("picture", size, pic.id, ui.StyleId.none()) }
+        else if stand_in is .Some(pic) { v.image_styled("picture", size, pic.id, ui.StyleId.none()) }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => if clicks > 1 { .Take } else { .Send(duplicates_msg(.Zoom { x: 0.5, y: 0.5 })) }
+        .Wheel { dx, dy, .. } => .Send(duplicates_msg(.Pan { dx, dy }))
+        _ => .Pass
+    } }
+}
+
+/// The padding before and after that puts a picture `size` long, centred in `room`, `pan` points up
+/// or left of its place; one smaller than the room stays in the middle.
+priv fn aside(size: f32, room: f32, pan: f32) -> (f32, f32) {
+    if size <= room { return (0.0, 0.0) }
+    let more = size - room - 2.0 * pan
+    if more >= 0.0 { (more, 0.0) } else { (0.0, 0.0 - more) }
+}
+
+priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], at: u64, w: f32) {
+    let file = view.rows[at].file
+    let text = ui.Color.from_rgb(LOUPE_TEXT, 1.0)
+    let chip = text.with_alpha(0.1)
+    let is_kept = has(kept, file.id)
+    let close_call = view.close_call && !s.duplicates.chosen.contains(view.set.key)
+    let font = oriel.kit.medium(oriel.kit.BODY)
+    let small = oriel.kit.regular(oriel.kit.CAPTION)
+    let strong = oriel.kit.medium(oriel.kit.CAPTION)
+    let place = "${at + 1} of ${view.rows.len()}"
+    let badge_font = oriel.kit.medium(oriel.kit.SMALL)
+    let place_w = std.num.max<f32>(48.0, v.measure_text(place, badge_font) + 16.0)
+    let badge_w: f32 = if !is_kept { 0.0 } else if close_call { v.measure_text("Suggested", badge_font) + 28.0 } else { v.measure_text("Keep", badge_font) + 48.0 }
+    let room = w - 20.0 - place_w - 12.0 - badge_w - 144.0 - 12.0
+    v.row("head", ui.Box { h: .Fixed { pt: LOUPE_HEAD }, gap: 12.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(chip) })
+        v.row("place", ui.Box { style: st, w: .Fixed { pt: place_w }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", place, badge_font, text) }
+        if is_kept {
+            let ground = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(if close_call { chip } else { cx.p.button }) })
+            v.row("badge", ui.Box { style: ground, w: .Hug, h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+                if !close_call { oriel.kit.icon(mut v, "tick", .Check, 16.0, oriel.kit.white()) }
+                oriel.kit.text(mut v, "words", if close_call { "Suggested" } else { "Keep" }, badge_font, if close_call { text } else { oriel.kit.white() })
+            }
+        }
+        v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
+            oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, file.rel_path, font, room, .Start), font, text)
+            let dim = text.with_alpha(0.7)
+            let left = room
+            v.row("lanes", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+                // The tiles' facts on one line; a file without a value leaves its fact out.
+                let parts: Vec<(str, bool)> = []
+                for lane in facts_of(file, view.rows[keeper_at(view.set, view.rows, at, kept)].file, has_video(view.rows)) {
+                    if lane.value != NO_FACT { parts.push((lane.said_alone(), lane.standing is .Worse)) }
+                }
+                if !is_kept { parts.push(("Suggested: ${(view.rows.find_index({ r => has(kept, r.file.id) }) ?? 0) + 1}", false)) }
+                for i in 0..parts.len() {
+                    if i > 0 { oriel.kit.text(mut v, "dot-$i", " · ", small, dim) }
+                    let face = if parts[i].1 { strong } else { small }
+                    let wide = v.measure_text(parts[i].0, face)
+                    if wide > left { break }
+                    left -= wide + 12.0
+                    oriel.kit.text(mut v, "lane-$i", parts[i].0, face, if parts[i].1 { ui.Color.from_rgb(LOUPE_LOSS, 1.0) } else { dim })
+                }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        v.row("buttons", ui.Box { w: .Hug, align: .Center }) { mut v =>
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { icon: .Some(.FolderOpen), kind: .Stage, tip: oriel.kit.labelled("Show in Finder", "cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
+            oriel.kit.button(mut v, cx, "view", oriel.kit.Button { icon: .Some(.Images), kind: .Stage, tip: "Open in View" }, duplicates_msg(.Act { at, act: VersionAct.index(.OpenInView) }))
+            oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Stage, tip: "Back to the grid  Esc" }, duplicates_msg(.Close))
+        }
+    }
+}
+
+// The video with sound.
+
+priv const PLAYED: u32 = 0xa78bfa
+
+/// "Play" in the middle of a still, or the bar of the video that is open at its foot.
+fn video_controls(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64, clip: Option<ClipView>, w: f32, h: f32, tip: str) {
+    let .Some(c) = clip else {
+        v.row("play-place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+            oriel.kit.button(mut v, cx, "play", oriel.kit.Button { label: "Play", icon: .Some(.Play), size: .Page, tip: tip.clone() }, duplicates_msg(.Play { at }))
+        }
+        return
+    }
+    if c.failed != "" {
+        v.row("failed", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.65)) })
+            v.row("card", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, pad: insets(12.0, 0.0) }) { mut v => oriel.kit.text(mut v, "words", "This video can't be played", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white()) }
+        }
+        return
+    }
+    let (shown_w, shown_h) = if c.w > 0 && c.h > 0 { fitted(w, h, c.w.to_f32() / c.h.to_f32()) } else { (w, h) }
+    let foot = (h - shown_h) / 2.0
+    let bar_w = std.num.min<f32>(std.num.max<f32>(shown_w - 16.0, 240.0), w)
+    v.col("bar-place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: foot + 8.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.65)) })
+        v.row("bar", ui.Box { style: st, w: .Fixed { pt: bar_w }, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
+            oriel.kit.button(mut v, cx, "toggle", oriel.kit.Button { icon: .Some(if c.playing { .Pause } else { .Play }), kind: .Stage, tip: if c.playing { "Pause" } else { "Play" } }, duplicates_msg(.Play { at }))
+            let words = "${clock(c.position)} / ${clock(c.duration)}"
+            let font = oriel.kit.regular(oriel.kit.CAPTION)
+            let words_w = v.measure_text(clock(c.duration), font) * 2.0 + 16.0
+            v.row("time", ui.Box { w: .Fixed { pt: words_w } }) { mut v => oriel.kit.text(mut v, "words", words, font, oriel.kit.white()) }
+            seek_line(mut v, c, ui.nonneg_f32(bar_w - 8.0 - 80.0 - words_w - 24.0))
+            oriel.kit.button(mut v, cx, "sound", oriel.kit.Button { icon: .Some(if c.muted { .VolumeX } else { .Volume2 }), kind: .Stage, tip: if c.muted { "Sound on  M" } else { "Sound off  M" } }, duplicates_msg(.Mute))
+        }
+    }
+}
+
+priv fn clock(seconds: f64) -> str { oriel.domain.format.clock(std.num.max<f64>(seconds, 0.0).to_u64()) }
+
+priv fn seek_line(mut v: ui.View<oriel.msg.Msg>, c: ClipView, w: f32) {
+    if w < 24.0 { return }
+    let at: f32 = if c.held is .Some(ratio) { ratio } else if c.duration > 0.0 { ui.clamp01((c.position / c.duration).to_f32()) } else { 0.0 }
+    v.stack("line", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.on_click(.Shell(.None))
+        v.on_drag { e => match e.kind {
+            .Start | .Move => .Some(duplicates_msg(.Seek { ratio: e.ratio_x(), held: true }))
+            .End | .Cancel => .Some(duplicates_msg(.Seek { ratio: e.ratio_x(), held: false }))
+        } }
+        v.describe(0u8, "Seek")
+        let back = v.style(ui.Style { corners: .Capsule, bg: .Some(oriel.kit.white().with_alpha(0.25)) })
+        let front = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(PLAYED, 1.0)) })
+        v.row("back", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => v.rect("ink", ui.Box { style: back, w: .Fill, h: .Fixed { pt: 4.0 } }) }
+        v.row("front", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => v.rect("ink", ui.Box { style: front, w: .Fixed { pt: std.num.max<f32>(w * at, 4.0) }, h: .Fixed { pt: 4.0 } }) }
+        v.row("knob", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets { left: (w - 12.0) * at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(oriel.kit.white()) })
+            v.rect("thumb", ui.Box { style: st, w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 } })
+        }
+    }
+}
+
+/// An identical copy shown large, where the Rust app opens the system's Quick Look.
+fn look_at_file(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, file: oriel.tidy.FileRow, words: str, move close: oriel.msg.Msg) {
+    look_at_path(mut v, cx, file.abs_path, file.name, words, move close)
+}

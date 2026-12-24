@@ -1,0 +1,96 @@
+/// The top bar, and the bar that floats over the foot of the gallery with its sort menu.
+namespace oriel.view
+
+pub fn draw_top_bar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let narrow = cx.narrow_bar()
+    let open = s.folder != ""
+    let folders = s.folder_tiles()
+    let count = if s.comic() && !s.comics.is_empty() { oriel.domain.format.plural(s.comics.len(), "comic") } else { oriel.domain.format.plural(if s.comic() { 0 } else { s.items.len() }, "item") }
+    // The name gives way to what stands beside it.
+    let taken: f32 = if !open { 160.0 } else if narrow { 420.0 } else { 780.0 }
+    let title = oriel.kit.fit(mut v, if open { oriel.kit.file_name(s.folder) } else { "View" }, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.page_w() - taken, 90.0), .End)
+    oriel.kit.top_bar(mut v, cx, title, "", .Shell(.ToggleRail)) { mut v =>
+        if !open { return }
+        if s.problem != "" {
+            draw_pill(mut v, cx, "problem", oriel.kit.fit(mut v, s.problem, oriel.kit.regular(oriel.kit.CAPTION), if narrow { 120.0 } else { 300.0 }, .End))
+            cx.tip(v.scope_id().child("problem"), s.problem)
+        }
+        if folders > 0 { draw_pill(mut v, cx, "folders", oriel.domain.format.plural(folders, "folder")) }
+        draw_pill(mut v, cx, "count", count)
+        if s.tiles() > 0 { draw_pill(mut v, cx, "place", "${s.selected + 1}/${s.tiles()}") }
+        step_button(mut v, cx, "parent", "Parent", .ArrowUp, "Open the parent folder", s.parent() is .Some(_), .View(.Parent))
+        step_button(mut v, cx, "previous", "Previous folder", .ChevronLeft, "Open the previous sibling folder", s.sibling(false) is .Some(_), .View(.Sibling { next: false }))
+        step_button(mut v, cx, "next", "Next folder", .ChevronRight, "Open the next sibling folder", s.sibling(true) is .Some(_), .View(.Sibling { next: true }))
+    }
+}
+
+priv fn step_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, icon: oriel.kit.Icon, tip: str, on: bool, move msg: oriel.msg.Msg) {
+    oriel.kit.button(mut v, cx, key, oriel.kit.Button {
+        label: if cx.narrow_bar() { "" } else { label.clone() }, icon: .Some(icon), kind: .Ghost, disabled: !on, tip: tip.clone()
+    }, move msg)
+}
+
+pub fn draw_toolbar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let p = cx.p
+    let narrow = cx.narrow_bar()
+    let busy = s.phase is .Loading
+    let prefs = s.prefs()
+    let word = "A-Z"
+    for each in SORTS { if each.0 == s.settings.sort_mode { word = each.1.clone() } }
+    v.col("foot", ui.Box { w: .Fixed { pt: cx.page_w() }, h: .Fixed { pt: ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR) }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            radius: oriel.kit.RADIUS_LG, bg: .Some(p.popover), border_w: 1.0, border: .Some(p.popover_border)
+            shadow_blur: 15.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.4 } else { 0.14 }
+        })
+        v.row("toolbar", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, pad: ui.Insets.all(6.0) }) { mut v =>
+            tool(mut v, cx, "open", "Open", .FolderOpen, "Open a folder", false, false, .View(.ChooseFolder))
+            v.stack("folders", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 } }) { mut v =>
+                tool(mut v, cx, "button", if narrow { "" } else { "Folders" }, .Folders, if prefs.excluded.is_empty() { "Browse subfolders" } else { "Browse subfolders (some are excluded)" }, false, false, .View(.Browser(.Open)))
+                if !prefs.excluded.is_empty() {
+                    v.row("place", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.primary), blocks_input: false })
+                        v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+                    }
+                }
+            }
+            divider(mut v, "line-1", p.popover_border)
+            tool(mut v, cx, "recursive", if narrow { "" } else { "Recursive" }, .ListTree, "Recursive browsing", s.lists_all(), false, .View(.Recursive))
+            tool(mut v, cx, "comic", if narrow { "" } else { "Comic" }, .Image, "Comic grouping", prefs.comic_mode, false, .View(.Comic))
+            oriel.kit.button(mut v, cx, "sort", oriel.kit.Button {
+                label: word, icon: .Some(.ArrowUpDown), trailing: .Some(if s.sort_menu { .ChevronDown } else { .ChevronUp }), kind: .Ghost, tip: "Sort", selected: s.sort_menu
+            }, .View(.SortMenu { open: !s.sort_menu }))
+            cx.mark("view-sort", v.scope_id().child("sort"))
+            if s.settings.sort_mode is .Random { tool(mut v, cx, "shuffle", if narrow { "" } else { "Shuffle" }, .Shuffle, "Shuffle again", false, false, .View(.Shuffle)) }
+            divider(mut v, "line-2", p.popover_border)
+            tool(mut v, cx, "refresh", if narrow { "" } else if busy { "Refreshing" } else { "Refresh" }, .RefreshCcw, "Refresh", false, busy, .View(.Refresh))
+        }
+    }
+}
+
+priv fn tool(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, icon: oriel.kit.Icon, tip: str, on: bool, off: bool, move msg: oriel.msg.Msg) {
+    oriel.kit.button(mut v, cx, key, oriel.kit.Button { label: label.clone(), icon: .Some(icon), kind: .Ghost, tip: tip.clone(), selected: on, disabled: off }, move msg)
+}
+
+priv fn divider(mut v: ui.View<oriel.msg.Msg>, key: str, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, pad: across(2.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink) })
+        v.rect("ink", ui.Box { style: st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 24.0 } })
+    }
+}
+
+pub fn draw_sort_menu(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let p = cx.p
+    oriel.kit.hanging(mut v, cx, "sort-menu", "view-sort", 200.0, false, 4.0, .View(.SortMenu { open: false })) { mut v =>
+        for i in 0..5 {
+            let on = SORTS[i].0 == s.settings.sort_mode
+            let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.popover_hover), pressed_bg: .Some(p.active) })
+            v.row_ix(i, ui.Box { style: st, h: .Fixed { pt: oriel.kit.MENU_ROW }, align: .Center, pad: across(8.0) }) { mut v =>
+                v.on_click(.View(.Sort { at: i.to_u8() }))
+                v.describe(if on { ui.CHECKED } else { 0u8 }, SORTS[i].1)
+                oriel.kit.text(mut v, "label", SORTS[i].1, oriel.kit.regular(oriel.kit.BODY), p.foreground)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if on { oriel.kit.icon(mut v, "tick", .Check, 16.0, p.primary) }
+            }
+        }
+    }
+}

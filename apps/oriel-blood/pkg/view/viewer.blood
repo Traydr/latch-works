@@ -1,0 +1,337 @@
+/// What is open over the gallery and how it moves: the viewer with its video, a tile's preview,
+/// and the comic reader. At most one video is open at a time.
+namespace oriel.view
+
+/// How long the controls stay once the pointer rests.
+pub const CHROME_IDLE_MS: u32 = 2500
+/// How long the pointer rests on a video tile before it plays.
+pub const HOVER_DELAY_MS: u32 = 200
+/// The speeds of the player's menu, the fastest first.
+pub const SPEEDS: [f64; 6] = [2.0, 1.5, 1.25, 1.0, 0.75, 0.5]
+/// What the arrow buttons skip.
+pub const SKIP_SECONDS: f64 = 5.0
+
+/// One item of the listing it was opened from, full size.
+pub struct Viewer {
+    open: bool = false
+    items: Vec<MediaEntry> = []
+    at: u64 = 0
+    video: Video = Video {}
+    speed: f64 = 1.0
+}
+
+/// The viewer's video. Blood can't change what is inside an `Option` in place, so what may be
+/// missing here says so with a flag.
+pub struct Video {
+    on: bool = false
+    /// Its player's, 0 while there is none.
+    link: u64 = 0
+    state: oriel.media.VideoState = blank_state(PlayOptions {})
+    /// The texture its newest frame is in, 0 before the first.
+    slot: u8 = 0
+    /// The panel over the capsule: 0 none, 1 the volume, 2 the speeds.
+    panel: u8 = 0
+    /// Where a drag on the timeline is, and whether to play on after it.
+    scrub: Option<f64> = .None
+    resume: bool = false
+    /// The pointer over the timeline, from 0 to 1.
+    point: Option<f32> = .None
+    /// The key for twice the speed is down.
+    held: bool = false
+    /// An animated picture: it plays without a sound and without controls.
+    silent: bool = false
+}
+
+/// A comic, all its pages under each other.
+pub struct Reader {
+    open: bool = false
+    name: str = ""
+    pages: Vec<Page> = []
+}
+
+/// A page, with its height over its width: a guess until it is decoded.
+pub struct Page { id: str, name: str, aspect: f32 = PLACEHOLDER_ASPECT, failed: bool = false }
+
+pub const PLACEHOLDER_ASPECT: f32 = 1.4
+pub const FAILED_ASPECT: f32 = 0.5
+pub const PAGE_GAP: f32 = 12.0
+pub const MAX_PAGE_WIDTH: f32 = 980.0
+/// Pages decoded before and after the one being read.
+pub const PAGES_BEHIND: u64 = 1
+pub const PAGES_AHEAD: u64 = 3
+
+pub fn State.open_viewer(mut s: State, at: u64, mut out: Out) {
+    if at >= s.items.len() { return }
+    s.stop_preview(mut out)
+    s.close_viewer(mut out)
+    let items: Vec<MediaEntry> = Vec.with_capacity(s.items.len())
+    for each in s.items { items.push(each.clone()) }
+    s.viewer = Viewer { open: true, items, at }
+    s.start_video(mut out)
+    s.stir(0, mut out)
+    out.shell.push(.Focus { name: STAGE })
+}
+
+/// Plays the viewer's item, if it moves.
+pub fn State.start_video(mut s: State, mut out: Out) {
+    let item = s.viewer.items[s.viewer.at]
+    out.jobs.push(.Facts { id: item.id.clone(), video: item.is_video(), ffprobe: s.kit.ffprobe.clone() })
+    if item.kind is .Image { return }
+    let gif = item.kind is .Gif
+    let seen = s.seen_now()
+    let options = PlayOptions {
+        sound: !gif, autoplay: gif || s.settings.autoplay_videos, looping: gif || s.settings.loop_videos, muted: gif || s.muted
+        volume: s.volume, rate: if gif { 1.0 } else { s.viewer.speed }, max_side: device_side(std.num.max<f32>(seen.w, seen.h))
+    }
+    let path = item.path().to_owned()
+    let video = Video { on: true, state: blank_state(options), silent: gif }
+    match s.kit.mpv {
+        .Some(mpv) => {
+            video.link = Link.open()
+            out.jobs.push(.Play { mpv, path, options, link: video.link })
+        }
+        // A picture that can't move still shows; a video says why it doesn't play.
+        .None => {
+            if gif { return }
+            video.state.status = if s.equipped { .Failed { message: "libmpv is missing, so videos can't play" } } else { .Loading }
+        }
+    }
+    s.viewer.video = move video
+}
+
+/// `points` in the pixels of a 2× display.
+pub fn device_side(points: f32) -> u32 { std.f32.ceil(points * 2.0).to_u32() }
+
+pub fn blank_state(options: PlayOptions) -> oriel.media.VideoState {
+    oriel.media.VideoState {
+        status: .Loading, playing: options.autoplay, ended: false, seeking: false, position: 0.0, duration: .None, width: 0, height: 0
+        volume: options.volume, muted: options.muted, rate: options.rate, looping: options.looping, hardware: .None, tracks: []
+    }
+}
+
+/// Ends the videos that are open, for a quit, which waits for their thread.
+pub fn stop(s: State) needs { oriel.media.Native } {
+    let links: Vec<u64> = [s.viewer.video.link]
+    if s.preview is .Some(p) { links.push(p.link) }
+    for link in links { if link != 0 { steer(link, .Close); nudge(link) } }
+}
+
+priv fn close_link(link: u64, mut out: Out) {
+    if link == 0 { return }
+    steer(link, .Close)
+    out.jobs.push(.Nudge { link })
+}
+
+priv fn State.stop_video(mut s: State, mut out: Out) {
+    close_link(s.viewer.video.link, mut out)
+    s.viewer.video = Video {}
+}
+
+pub fn State.step(mut s: State, next: bool, mut out: Out) {
+    if !s.viewer.open { return }
+    let .Some(to) = stepped(s.viewer.at, next, s.viewer.items.len(), s.settings.loop_viewer_navigation) else { return }
+    s.stop_video(mut out)
+    s.viewer.at = to
+    s.start_video(mut out)
+    let key = s.viewer.items[to].id.clone()
+    if s.place_of(key) is .Some(at) { s.select(at, mut out) }
+}
+
+pub fn State.close_viewer(mut s: State, mut out: Out) {
+    if !s.viewer.open { return }
+    s.stop_video(mut out)
+    s.viewer = Viewer {}
+    s.fade.shown = true
+    s.reveal(mut out)
+    out.shell.push(.Focus { name: "" })
+}
+
+/// A paused video keeps the controls on screen.
+pub fn State.pinned(s: State) -> bool {
+    s.has_video() && !s.viewer.video.state.playing
+}
+
+/// The controls show, and go again once left alone.
+pub fn State.stir(mut s: State, ns: u64, mut out: Out) {
+    s.fade.shown = true
+    if ns > 0 { s.fade.stirred_ns = ns }
+    s.fade.ask = 0
+    if s.pinned() || !s.on_screen || !(s.viewer.open || s.reader.open) { return }
+    s.fade.ask = s.next_ask()
+    out.shell.push(.Wake { ask: s.fade.ask, ms: CHROME_IDLE_MS })
+}
+
+/// Sends the viewer's video a command.
+priv fn State.command(s: State, command: oriel.media.VideoCommand, mut out: Out) {
+    let link = s.viewer.video.link
+    if link == 0 { return }
+    steer(link, command)
+    out.jobs.push(.Nudge { link })
+}
+
+pub fn State.on_player(mut s: State, m: oriel.msg.PlayerMsg, mut out: Out) {
+    if !s.has_video() { return }
+    let video = s.viewer.video.clone()
+    match m {
+        .Toggle => {
+            if video.scrub is .None {
+                s.command(.TogglePlayback, mut out)
+                video.state.playing = !video.state.playing
+            }
+        }
+        .Skip { seconds } => {
+            let end = if video.state.duration is .Some(d) { std.num.max<f64>(d - 0.05, 0.0) } else { 1.0e9 }
+            let to = std.num.clamp(video.state.position + seconds, 0.0, end)
+            video.state.position = to
+            s.command(.Seek { seconds: to, mode: .Exact }, mut out)
+        }
+        .Scrub { ratio, held } => {
+            let .Some(duration) = video.state.duration else { return }
+            let to = ui.clamp01(ratio).to_f64() * duration
+            if video.scrub is .None && held {
+                video.resume = video.state.playing
+                if video.state.playing { s.command(.Pause, mut out) }
+            }
+            let began = video.scrub is .Some(_)
+            video.state.position = to
+            video.scrub = if held { .Some(to) } else { .None }
+            // The drag has the pointer to itself, so the time over it moves with the drag.
+            if held { video.point = .Some(ui.clamp01(ratio)) }
+            if held || began { s.command(.Seek { seconds: to, mode: if held { .Fast } else { .Exact } }, mut out) }
+            if !held && began && video.resume { s.command(.Play, mut out); video.state.playing = true }
+        }
+        .Point { ratio } => { video.point = if ratio < 0.0 { .None } else { .Some(ratio) } }
+        .Volume { gain, held } => {
+            s.volume = ui.clamp01(gain).to_f64()
+            s.command(.Volume(s.volume), mut out)
+            if s.muted && s.volume > 0.0 { s.mute(false, mut out) }
+            if !held { out.shell.push(.Prefer { key: VOLUME_KEY, value: "${s.volume}" }) }
+        }
+        .Mute => s.mute(!s.muted, mut out)
+        .Speed { rate } => {
+            s.viewer.speed = rate
+            video.panel = 0
+            s.command(.Rate(rate), mut out)
+        }
+        .Panel { which } => { video.panel = if video.panel == which { 0 } else { which } }
+        .Hold { on } => {
+            if on == video.held { return }
+            video.held = on
+            s.command(.Rate(if on { 2.0 } else { s.viewer.speed }), mut out)
+        }
+    }
+    s.viewer.video = move video
+}
+
+/// Ends twice the speed: a key came up, or the window lost the keyboard. `app` says so, since `ui`
+/// tells only the control that has the focus, which a press on the capsule moves. Any key counts:
+/// on some keyboards the one that types 4 has another name when it comes up.
+pub fn let_go(mut s: State, mut out: Out) { if s.viewer.video.held { s.on_player(.Hold { on: false }, mut out) } }
+
+priv fn State.mute(mut s: State, muted: bool, mut out: Out) {
+    s.muted = muted
+    s.command(.Mute(muted), mut out)
+    out.shell.push(.Prefer { key: MUTED_KEY, value: if muted { "1" } else { "0" } })
+}
+
+/// Pauses the viewer's video and stops a preview: View leaves the screen.
+pub fn State.pause_all(mut s: State, mut out: Out) {
+    s.stop_preview(mut out)
+    s.hovered = .None
+    if s.has_video() && s.viewer.video.state.playing { s.command(.Pause, mut out) }
+}
+
+/// What a player says of itself.
+pub fn State.playing(mut s: State, link: u64, move state: oriel.media.VideoState, mut out: Out) {
+    if link == 0 || s.viewer.video.link != link { return }
+    // The drag knows better where it is than the player that follows it.
+    if s.viewer.video.scrub is .Some(at) { state.position = at }
+    let was = s.viewer.video.state.playing
+    s.viewer.video.state = move state
+    if was != s.viewer.video.state.playing { s.stir(0, mut out) }
+}
+
+/// The slot after `slot`: the picture on screen is never written over.
+pub fn next_slot(slot: u8) -> u8 { if slot == 1 { 2 } else { 1 } }
+
+pub fn State.start_preview(mut s: State, at: u64, mut out: Out) {
+    let .Some(.Media { at: place }) = s.tile(at) else { return }
+    if !s.items[place].is_video() || !s.settings.autoplay_on_hover || !s.on_screen { return }
+    if s.viewer.open || s.reader.open || s.browser is .Some(_) { return }
+    let .Some(mpv) = s.kit.mpv else { return }
+    s.stop_preview(mut out)
+    let link = Link.open()
+    let sound = s.settings.preview_audio_enabled
+    let options = PlayOptions { sound, looping: s.settings.loop_videos, muted: !sound, max_side: device_side(s.grid().card_w * 1.4) }
+    out.jobs.push(.Play { mpv, path: s.items[place].path().to_owned(), options, link })
+    s.preview = .Some(Preview { at, link })
+}
+
+pub fn State.stop_preview(mut s: State, mut out: Out) {
+    if s.preview is .Some(p) { close_link(p.link, mut out) }
+    s.preview = .None
+}
+
+pub fn State.open_comic(mut s: State, at: u64, mut out: Out) {
+    if at >= s.comics.len() { return }
+    s.stop_preview(mut out)
+    let pages: Vec<Page> = []
+    for i in s.comics[at].pages {
+        pages.push(Page { id: s.items[i].id.clone(), name: s.items[i].name().to_owned() })
+    }
+    s.reader = Reader { open: true, name: s.comics[at].name.clone(), pages }
+    s.stir(0, mut out)
+    out.shell.push(.ScrollTo { list: PAGES, y: 0.0 })
+}
+
+pub fn State.close_reader(mut s: State, mut _out: Out) {
+    if !s.reader.open { return }
+    s.reader = Reader {}
+    s.fade.shown = true
+}
+
+/// How wide a page is in a window `w` wide.
+pub fn page_width(w: f32) -> f32 { std.num.clamp<f32>(w - 24.0, 120.0, MAX_PAGE_WIDTH) }
+
+/// Where page `at` starts, `width` wide, in the scrolled height; past the last page, their end.
+pub fn Reader.y_of(r: Reader, at: u64, width: f32) -> f32 {
+    let y = PAGE_GAP
+    for i in 0..std.num.min<u64>(at, r.pages.len()) { y += r.pages[i].aspect * width + PAGE_GAP }
+    y
+}
+
+/// The page at the top of a view scrolled `top` down.
+pub fn Reader.page_at(r: Reader, top: f32, width: f32) -> u64 {
+    let y = PAGE_GAP
+    for i in 0..r.pages.len() {
+        y += r.pages[i].aspect * width + PAGE_GAP
+        if y > top + PAGE_GAP + 1.0 { return i }
+    }
+    if r.pages.is_empty() { 0 } else { r.pages.len() - 1 }
+}
+
+pub fn State.turn_page(s: State, next: bool, mut out: Out) {
+    let r = s.reader
+    if r.pages.is_empty() { return }
+    let seen = s.seen_now()
+    let width = page_width(seen.w)
+    let at = r.page_at(seen.reader_top, width)
+    let to = if next { std.num.min<u64>(at + 1, r.pages.len() - 1) } else if at > 0 { at - 1 } else { 0 }
+    let y = r.y_of(to, width)
+    out.shell.push(.ScrollTo { list: PAGES, y: if to == 0 { 0.0 } else { y } })
+}
+
+/// A page turned out `aspect` high. What is on screen stays put when the page is above it.
+pub fn State.sized(mut s: State, id: str, aspect: f32, failed: bool, mut out: Out) {
+    let seen = s.seen_now()
+    let width = page_width(seen.w)
+    let top = s.reader.page_at(seen.reader_top, width)
+    for i in 0..s.reader.pages.len() {
+        if s.reader.pages[i].id != id { continue }
+        let more = (aspect - s.reader.pages[i].aspect) * width
+        s.reader.pages[i].aspect = aspect
+        s.reader.pages[i].failed = failed
+        if i < top && more != 0.0 { out.shell.push(.ScrollTo { list: PAGES, y: ui.nonneg_f32(seen.reader_top + more) }) }
+        return
+    }
+}

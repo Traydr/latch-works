@@ -1,0 +1,76 @@
+/// The gallery grid's geometry, from the page's width and the thumbnail size setting, and how the
+/// selection moves over it.
+namespace oriel.view
+
+/// The gap between tiles, across and down.
+pub const GRID_GAP: f32 = 10.0
+/// The gallery's inset at each side, within the width it is given.
+pub const GRID_INSET: f32 = 12.0
+pub const GRID_TOP: f32 = 16.0
+/// The room under the last row for the floating bar, which rows scroll through.
+pub const GRID_BOTTOM: f32 = 112.0
+/// Rows drawn past the window's edges, above and below.
+pub const OVERSCAN_ROWS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Grid { columns: u64, width: f32, card_w: f32, card_h: f32 }
+
+/// The grid in `room` points for tiles of about `size`: 16:9, or `tall` at 9:16 for comics.
+pub fn Grid.new(room: f32, size: f32, tall: bool) -> Grid {
+    let columns = std.num.clamp(std.f32.floor((room - 40.0) / (size + 20.0)), 2.0, 6.0)
+    let width = std.num.max<f32>(room - 2.0 * GRID_INSET, 240.0)
+    let card_w = std.num.max<f32>(std.f32.floor((width - GRID_GAP * (columns - 1.0)) / columns), 120.0)
+    let card_h = if tall { std.num.max<f32>(std.f32.floor(card_w * 16.0 / 9.0), 180.0) } else { std.num.max<f32>(std.f32.floor(card_w * 9.0 / 16.0), 110.0) }
+    Grid { columns: columns.to_u64(), width, card_w, card_h }
+}
+
+/// A row's height with the gap under it.
+pub fn Grid.stride(g: Grid) -> f32 { g.card_h + GRID_GAP }
+
+pub fn Grid.rows(g: Grid, items: u64) -> u64 { (items + g.columns - 1) / g.columns }
+
+/// The scrolled height of `items` tiles with the room above and below them.
+pub fn Grid.height(g: Grid, items: u64) -> f32 { GRID_TOP + g.rows(items).to_f32() * g.stride() + GRID_BOTTOM }
+
+/// Where the row of item `at` starts in the scrolled height.
+pub fn Grid.y_of(g: Grid, at: u64) -> f32 { GRID_TOP + (at / g.columns).to_f32() * g.stride() }
+
+/// The rows a list `height` tall shows when scrolled `top` down, first and one past the last.
+pub fn Grid.in_view(g: Grid, top: f32, height: f32, rows: u64) -> (u64, u64) {
+    if rows == 0 { return (0, 0) }
+    let first = ui.nonneg_f32(std.f32.floor((top - GRID_TOP) / g.stride())).to_u64()
+    let last = ui.nonneg_f32(std.f32.ceil((top + height - GRID_TOP) / g.stride())).to_u64()
+    (std.num.min<u64>(first, rows), std.num.min<u64>(last, rows))
+}
+
+/// Those rows with some to spare each way.
+pub fn widened(rows: (u64, u64), by: u64, all: u64) -> (u64, u64) {
+    (if rows.0 > by { rows.0 - by } else { 0 }, std.num.min<u64>(rows.1 + by, all))
+}
+
+/// The item `by` places on from `at` among `count`, around the ends.
+pub fn wrapped(at: u64, by: i64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let n = count.to_i64()
+    (((at.to_i64() + by) % n + n) % n).to_u64()
+}
+
+/// The item the viewer steps to from `at`; none at an end it does not go around.
+pub fn stepped(at: u64, next: bool, count: u64, around: bool) -> Option<u64> {
+    if count < 2 { return .None }
+    if !around && (if next { at + 1 >= count } else { at == 0 }) { return .None }
+    .Some(wrapped(at, if next { 1 } else { -1 }, count))
+}
+
+/// What the viewer decodes, soonest first: the item itself, two on and one back.
+pub fn neighbours(at: u64, count: u64, around: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at < count { out.push(at) }
+    for by in [1i64, 2, -1] {
+        let to = at.to_i64() + by
+        if !around && (to < 0 || to >= count.to_i64()) { continue }
+        let place = wrapped(at, by, count)
+        if count > 0 && !out.contains(place) { out.push(place) }
+    }
+    out
+}

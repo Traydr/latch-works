@@ -1,0 +1,164 @@
+/// The stills of the made-up archive: the Rust test archive's pictures, drawn the same way.
+namespace oriel.tidy
+
+struct Picture { rgb: Vec<u8> }
+
+const PICTURE_WIDTH: u64 = 640
+const PICTURE_HEIGHT: u64 = 480
+
+struct Colour { r: f64, g: f64, b: f64 }
+
+priv const WHITE: Colour = Colour { r: 255.0, g: 255.0, b: 255.0 }
+priv const BLACK: Colour = Colour { r: 0.0, g: 0.0, b: 0.0 }
+
+priv fn byte_of(value: f64) -> u8 { (value + 0.5).floor().clamp(0.0, 255.0).to_u8() }
+
+/// Source over an opaque pixel.
+priv fn Picture.blend(mut picture: Picture, x: u64, y: u64, colour: Colour, alpha: f64) {
+    let at = (y * PICTURE_WIDTH + x) * 3
+    picture.rgb[at] = byte_of(picture.rgb[at].to_f64() * (1.0 - alpha) + colour.r * alpha)
+    picture.rgb[at + 1] = byte_of(picture.rgb[at + 1].to_f64() * (1.0 - alpha) + colour.g * alpha)
+    picture.rgb[at + 2] = byte_of(picture.rgb[at + 2].to_f64() * (1.0 - alpha) + colour.b * alpha)
+}
+
+struct Box { left: f64, top: f64, right: f64, bottom: f64 }
+
+/// Lays `colour` over every pixel a shape covers, its edges smoothed by four by four samples.
+priv fn Picture.fill(mut picture: Picture, bounds: Box, colour: Colour, alpha: f64, inside: (f64, f64) -> bool from { inside }) {
+    let rows = bounds.top.floor().max(0.0).to_u64()..std.num.min(bounds.bottom.ceil().max(0.0).to_u64(), PICTURE_HEIGHT)
+    let first = bounds.left.floor().max(0.0).to_u64()
+    let end = std.num.min(bounds.right.ceil().max(0.0).to_u64(), PICTURE_WIDTH)
+    for y in rows {
+        for x in first..end {
+            let covered: u64 = 0
+            for sample in 0..16u64 {
+                let px = x.to_f64() + ((sample % 4).to_f64() + 0.5) / 4.0
+                let py = y.to_f64() + ((sample / 4).to_f64() + 0.5) / 4.0
+                if inside(px, py) { covered += 1 }
+            }
+            if covered > 0 { picture.blend(x, y, colour, alpha * covered.to_f64() / 16.0) }
+        }
+    }
+}
+
+priv fn Picture.fill_box(mut picture: Picture, bounds: Box, colour: Colour, alpha: f64) {
+    picture.fill(bounds, colour, alpha, { x, y => x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom })
+}
+
+priv fn Picture.fill_ellipse(mut picture: Picture, cx: f64, cy: f64, rx: f64, ry: f64, colour: Colour, alpha: f64) {
+    let bounds = Box { left: cx - rx, top: cy - ry, right: cx + rx, bottom: cy + ry }
+    picture.fill(bounds, colour, alpha, { x, y =>
+        let across = (x - cx) / rx
+        let down = (y - cy) / ry
+        across * across + down * down <= 1.0
+    })
+}
+
+/// CSS's `hsl()`.
+priv fn hsl(hue: f64, saturation: f64, lightness: f64) -> Colour {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation
+    let sector = (hue - (hue / 360.0).floor() * 360.0) / 60.0
+    let second = chroma * (1.0 - (sector - (sector / 2.0).floor() * 2.0 - 1.0).abs())
+    let lift = lightness - chroma / 2.0
+    let colour: (f64, f64, f64) = match sector.to_u64() {
+        0 => (chroma, second, 0.0)
+        1 => (second, chroma, 0.0)
+        2 => (0.0, chroma, second)
+        3 => (0.0, second, chroma)
+        4 => (second, 0.0, chroma)
+        _ => (chroma, 0.0, second)
+    }
+    Colour { r: ((colour.0 + lift) * 255.0).round(), g: ((colour.1 + lift) * 255.0).round(), b: ((colour.2 + lift) * 255.0).round() }
+}
+
+/// A fill, a translucent disc and a bar, each placed by `seed`.
+fn archive_picture(seed: u64) -> Picture {
+    let fill = hsl(seed.to_f64() * 47.0, 0.70, 0.45)
+    let picture = Picture { rgb: Vec.filled(PICTURE_WIDTH * PICTURE_HEIGHT * 3, 0u8) }
+    for y in 0..PICTURE_HEIGHT { for x in 0..PICTURE_WIDTH { picture.blend(x, y, fill, 1.0) } }
+    picture.fill_ellipse(100.0 + seed.to_f64() * 60.0, 200.0, 90.0, 90.0, WHITE, 0.6)
+    let left = seed.to_f64() * 40.0
+    picture.fill_box(Box { left, top: 320.0, right: left + 200.0, bottom: 400.0 }, BLACK, 0.5333)
+    picture
+}
+
+/// A diagonal gradient, a translucent disc, a bar and a dark curve, each placed by `seed`, with
+/// enough structure that a detail print tells an overlay apart.
+fn variant_picture(seed: u64) -> Picture {
+    let from = hsl((seed * 47 % 360).to_f64(), 0.70, 0.40)
+    let to = hsl(((seed * 47 + 160) % 360).to_f64(), 0.60, 0.70)
+    let picture = Picture { rgb: Vec.filled(PICTURE_WIDTH * PICTURE_HEIGHT * 3, 0u8) }
+    for y in 0..PICTURE_HEIGHT {
+        for x in 0..PICTURE_WIDTH {
+            let t = ((x.to_f64() + 0.5) / 640.0 + (y.to_f64() + 0.5) / 480.0) / 2.0
+            picture.blend(x, y, Colour { r: from.r + (to.r - from.r) * t, g: from.g + (to.g - from.g) * t, b: from.b + (to.b - from.b) * t }, 1.0)
+        }
+    }
+    let radius = 60.0 + (seed % 5).to_f64() * 20.0
+    picture.fill_ellipse(120.0 + (seed * 83 % 400).to_f64(), 100.0 + (seed * 61 % 280).to_f64(), radius, radius, WHITE, 0.5333)
+    let left = (seed * 37 % 500).to_f64()
+    picture.fill_box(Box { left, top: 300.0, right: left + 140.0, bottom: 340.0 + (seed % 3).to_f64() * 30.0 }, BLACK, 0.5333)
+    picture.curve(200.0 + (seed % 7).to_f64() * 20.0, if seed % 2 == 1 { 0.0 } else { 480.0 })
+    picture
+}
+
+/// Strokes a curve from the left edge at `start` to the right one, bent towards `bend`.
+priv fn Picture.curve(mut picture: Picture, start: f64, bend: f64) {
+    let coverage: Vec<f64> = Vec.filled(PICTURE_WIDTH * PICTURE_HEIGHT, 0.0)
+    for index in 0..1601u64 {
+        let t = index.to_f64() / 1600.0
+        let u = 1.0 - t
+        let cx = 2.0 * u * t * 320.0 + t * t * 640.0
+        let cy = u * u * start + 2.0 * u * t * bend + t * t * 240.0
+        let first_x = (cx - 10.0).floor().max(0.0).to_u64()
+        let first_y = (cy - 10.0).floor().max(0.0).to_u64()
+        for y in first_y..std.num.min((cy + 10.0).ceil().max(0.0).to_u64(), PICTURE_HEIGHT) {
+            for x in first_x..std.num.min((cx + 10.0).ceil().to_u64(), PICTURE_WIDTH) {
+                let across = x.to_f64() + 0.5 - cx
+                let down = y.to_f64() + 0.5 - cy
+                let covered = (9.5 - (across * across + down * down).sqrt()).clamp(0.0, 1.0)
+                let at = y * PICTURE_WIDTH + x
+                if covered > coverage[at] { coverage[at] = covered }
+            }
+        }
+    }
+    let ink = Colour { r: 34.0, g: 34.0, b: 34.0 }
+    for y in 0..PICTURE_HEIGHT {
+        for x in 0..PICTURE_WIDTH {
+            let covered = coverage[y * PICTURE_WIDTH + x]
+            if covered > 0.0 { picture.blend(x, y, ink, covered) }
+        }
+    }
+}
+
+/// The picture with a caption box in the top right, as a translated page adds.
+fn Picture.with_caption(picture: Picture) -> Picture {
+    let captioned = Picture { rgb: picture.rgb.clone() }
+    captioned.fill_box(Box { left: 530.0, top: 30.0, right: 600.0, bottom: 62.0 }, WHITE, 1.0)
+    captioned.fill_box(Box { left: 542.0, top: 42.0, right: 588.0, bottom: 50.0 }, Colour { r: 17.0, g: 17.0, b: 17.0 }, 1.0)
+    captioned
+}
+
+/// The picture with another face: a dark ellipse on the left.
+fn Picture.with_face(picture: Picture) -> Picture {
+    let faced = Picture { rgb: picture.rgb.clone() }
+    faced.fill_ellipse(150.0, 160.0, 30.0, 24.0, Colour { r: 17.0, g: 34.0, b: 51.0 }, 1.0)
+    faced
+}
+
+/// The picture as a binary PPM, which ffmpeg reads.
+fn Picture.ppm(picture: Picture) -> Vec<u8> {
+    let bytes: Vec<u8> = std.bytes.of_str("P6\n640 480\n255\n")
+    bytes.append_copy(picture.rgb)
+    bytes
+}
+
+/// The picture opaque, for libavif.
+fn Picture.still(picture: Picture) -> oriel.media.Still {
+    let rgba: Vec<u8> = Vec.with_capacity(PICTURE_WIDTH * PICTURE_HEIGHT * 4)
+    for at in 0..PICTURE_WIDTH * PICTURE_HEIGHT {
+        for channel in 0..3u64 { rgba.push(picture.rgb[at * 3 + channel]) }
+        rgba.push(255)
+    }
+    oriel.media.Still { width: 640, height: 480, rgba, opaque: true }
+}

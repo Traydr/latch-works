@@ -1,0 +1,124 @@
+/// The files in holding as tiles under the change that put them there.
+namespace oriel.tidyui
+
+pub fn draw_holding(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let h = s.holding
+    let total: i64 = if h.list.data is .Some(list) { list.total } else { 0 }
+    let note = if h.list.data is .Some(list) && total > 0 { "${oriel.domain.format.plural(total, "file")} · ${size_label(list.bytes)}" } else { "" }
+    let busy = s.is_moving_held()
+    oriel.kit.top_bar(mut v, cx, Page.label(.Holding), note, .Shell(.ToggleRail)) { mut v =>
+        if total > 0 { empty_button(mut v, cx, busy) }
+    }
+    let .Some(list) = h.list.data else {
+        if h.list.error != "" { oriel.kit.notice(mut v, cx, "error", .Archive, "Holding could not be read", h.list.error) { mut _v => } }
+        return
+    }
+    if total == 0 { oriel.kit.notice(mut v, cx, "empty", .Archive, "Holding is empty", "") { mut _v => }; return }
+    let w = cx.page_w()
+    let (per, tile) = oriel.kit.columns(w - HELD_PAD * 2.0, HELD_LEAST, HELD_GAP)
+    std.hot.with_box_mut<Layout, ()>(s.layout) { mut at => at.across = per }
+    let rows = held_rows(list.groups, per)
+    if list.items.len().to_i64() < total { rows.push(48.0, 0.0, 0, 0, HELD_MORE) }
+    // The selection's bar never covers the last line.
+    if !h.selection.is_empty() { rows.height += 64.0 }
+    oriel.kit.long_list(mut v, cx, HOLDING_LIST, rows, w, cx.h - oriel.kit.TOP_BAR, HELD_PAD, 0.0) { mut v, move row =>
+        match row.kind & 3 {
+            HELD_HEADING => v.row("heading", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+                let g = (row.kind / 4).to_u64()
+                let font = oriel.kit.medium(oriel.kit.CAPTION)
+                oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, list.groups[g].title, font, w - HELD_PAD * 2.0, .End), font, cx.p.muted)
+            }
+            HELD_MORE => v.row("more-place", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+                oriel.kit.button(mut v, cx, "more", oriel.kit.Button { label: "Show more", size: .Row }, holding_msg(.More))
+            }
+            _ => v.row("tiles", ui.Box { gap: HELD_GAP }) { mut v =>
+                for at in row.first.to_u64()..(row.first + row.count).to_u64() { held_tile(mut v, s, cx, list.items[at], at, tile, busy) }
+            }
+        }
+    }
+}
+
+/// Outlined in red: it takes something away, but only as far as the Trash.
+priv fn empty_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, busy: bool) {
+    let p = cx.p
+    let ground = if p.dark { p.background } else { p.popover }
+    let over = ui.Color.over_srgb(ground, p.danger, 0.1)
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(ui.Color.over_srgb(ground, p.danger, 0.6)), bg: .Some(ground), hover_bg: .Some(if busy { ground } else { over })
+        pressed_bg: .Some(ui.Color.over_srgb(ground, p.danger, 0.18)), opacity: if busy { p.unusable() } else { 1.0 }
+    })
+    v.row("empty", ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, pad: insets(12.0, 0.0) }) { mut v =>
+        if !busy { v.on_click(holding_msg(.Empty)) }
+        v.describe(if busy { ui.DISABLED } else { 0u8 }, "Empty to Trash")
+        oriel.kit.text(mut v, "label", "Empty to Trash", oriel.kit.regular(oriel.kit.LABEL), p.danger)
+    }
+    cx.tip(v.scope_id().child("empty"), oriel.kit.labelled("Empty to Trash", "cmd-shift-backspace"))
+}
+
+priv fn held_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, held: Held, at: u64, wide: f32, busy: bool) {
+    let p = cx.p
+    let picked = s.holding.selection.has(held.item.id)
+    let cursor = s.holding.cursor == .Some(at)
+    let edge = if cursor { p.ring } else if picked { p.primary } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS_LG, bg: .Some(if picked { p.selection } else { ui.Color.clear() }), hover_bg: .Some(if picked { p.selection } else { p.hover }), border_w: 2.0, border: .Some(edge)
+    })
+    let name = oriel.kit.file_name(held.path)
+    let inner = wide - 12.0
+    v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: wide }, h: .Fixed { pt: HELD_TILE }, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.describe(if picked { ui.SELECTED } else { 0u8 }, name)
+        v.stack("top", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: HELD_PICTURE } }) { mut v =>
+            path_thumb(mut v, cx, "picture", held.item.hold_path, HELD_THUMB, inner, HELD_PICTURE, oriel.kit.RADIUS)
+            if !busy {
+                let shade = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+                v.row("restore-place", ui.Box { style: shade, w: .Fixed { pt: inner }, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+                    oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore", size: .Row }, holding_msg(.Restore { at }))
+                }
+            }
+        }
+        v.col("words", ui.Box { gap: 1.0, pad: ui.Insets { left: 4.0, top: 6.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            let font = oriel.kit.regular(oriel.kit.BODY)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, inner - 8.0, .Middle), font, p.foreground)
+            caption(mut v, cx, "facts", "${size_label(held.item.size)} · ${held.time}")
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => .Send(holding_msg(.Press { at, command: e.mods.cmd, shift: e.mods.shift, twice: clicks >= 2 }))
+        _ => .Pass
+    } }
+    let why = held.item.reason
+    cx.tip(v.scope_id().index(at), if why == "" { held.path.clone() } else { "${held.path} · $why" })
+}
+
+pub fn draw_holding_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let h = s.holding
+    let n = h.selection.len()
+    if n > 0 {
+        let busy = s.is_moving_held()
+        selection_bar(mut v, cx, "holding-selection", 0.0) { mut v =>
+            oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore ${oriel.domain.format.count(n)}", kind: .Primary, disabled: busy, tip: oriel.kit.labelled("Restore", "cmd-backspace") }, holding_msg(.RestoreSelected))
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: "Show in Finder" }, holding_msg(.Reveal))
+            oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, tip: "Clear selection  Esc" }, holding_msg(.ClearSelection))
+        }
+    }
+    if h.look && h.item(h.cursor ?? h.count()) is .Some(held) {
+        look_at_path(mut v, cx, held.item.hold_path, oriel.kit.file_name(held.path), "${size_label(held.item.size)} · ${held.path}", holding_msg(.Look { open: false }))
+    }
+}
+
+/// A file known only by its path, shown large where the Rust app opens the system's Quick Look.
+fn look_at_path(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, path: str, name: str, words: str, move close: oriel.msg.Msg) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(cx.p.scrim.with_alpha(0.88)) })
+    let (w, h) = (std.num.max<f32>(cx.w - 160.0, 100.0), std.num.max<f32>(cx.h - 190.0, 100.0))
+    v.col("look", ui.Box { style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: 20.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(close.clone())
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.describe_dialog()
+        whole_path(mut v, cx, "picture", path, LOOK_THUMB, w, h)
+        v.row("foot", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, oriel.kit.medium(oriel.kit.BODY), w * 0.4, .Middle), oriel.kit.medium(oriel.kit.BODY), oriel.kit.white())
+            oriel.kit.text(mut v, "details", oriel.kit.fit(mut v, words, oriel.kit.regular(oriel.kit.BODY), w * 0.4, .Middle), oriel.kit.regular(oriel.kit.BODY), oriel.kit.white().with_alpha(0.7))
+            oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Stage, tip: "Close  Esc" }, close.clone())
+        }
+    }
+}

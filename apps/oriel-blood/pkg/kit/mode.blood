@@ -94,6 +94,12 @@ pub enum Lane {
     Sync
     /// One thread for whatever may block: listing a folder, reading a file.
     General
+    /// One thread for View's scans, which may take long on a slow disk.
+    Scan
+    /// One thread for the video that is open. A player keeps it until it is closed.
+    Play
+    /// The same for the videos of Tidy's duplicates: View's may stay open, paused, meanwhile.
+    TidyPlay
 }
 
 /// How `app` should run a job: each mode has `spec(j: Job) -> JobSpec`.
@@ -168,6 +174,6 @@ pub enum Notice {
     Shown { on: bool }
 }
 
-/// A folder chosen in the welcome, and what should be done with it.
-@derive(Eq, Show)
+/// A folder chosen in the welcome, and what should be done with it. Only Sync's has the token, and
+/// it has no `Show`, so the token can't end up in a log.
 pub struct FolderSetUp { folder: str, tidy: bool, sync: bool, api_url: str = "", token: str = "" }

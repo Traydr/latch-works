@@ -1,0 +1,386 @@
+/// Convert, Shrink, Strip audio and Tidy up on real files, with the results looked at again by the
+/// tools, and each Undo putting back the originals.
+namespace oriel.tidy
+
+/// Convert as the screen offers it.
+priv fn convert_all() -> Vec<OptimizeCategory> { [.StillToAvif, .AnimationToMp4, .VideoRemux, .VideoConvert] }
+
+/// Checks a conversion's finished steps: each original is in holding with its bytes, each result is
+/// in the archive, dated as the original was, and nothing else in the archive changed. The
+/// conversions, as `original > result`.
+priv fn check_converted(bench: Bench, plan_id: i64) -> Vec<str> needs { Works } fails { TidyError, std.sys.IoError } {
+    let now = Tree.of(bench.archive)?
+    let originals: Vec<str> = []
+    let results: Vec<str> = []
+    let converted: Vec<str> = []
+    for step in bench.steps(plan_id)? {
+        if step.status != .Done { continue }
+        let to = step.to.clone() ?? ""
+        bench.check_held(step.from)?
+        std.test.assert_eq("${step.from} keeps its date", now.file(to).mtime_ns / 1_000_000, bench.before.file(step.from).mtime_ns / 1_000_000)
+        let format = sniff_file("${bench.archive}/$to", now.file(to).size.to_i64())?
+        std.test.assert_eq("$to is what it says", format, if step.action == .ConvertAvif { FileFormat.Avif } else { FileFormat.Mp4 })
+        originals.push(step.from.clone())
+        results.push(to.clone())
+        converted.push("${step.from} > $to")
+    }
+    let none: Vec<str> = []
+    std.test.assert_eq("beside the conversions", bench.before.without(originals).differences(now.without(results)), none)
+    converted
+}
+
+/// The steps from these files ran one encode and shared it with the rest.
+priv fn check_one_encode(bench: Bench, plan_id: i64, copies: [str]) needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    let reused: u64 = 0
+    for rel in copies {
+        let step = bench.step_from(plan_id, rel)?
+        std.test.assert_eq("$rel", step.status, StepStatus.Done)
+        if step.message == .Some(SAME_RESULT) { reused += 1 }
+    }
+    std.test.assert_eq("one encode", reused, copies.len - 1)
+}
+
+test "convert makes AVIF and MP4, keeps dates and undoes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-convert")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Optimize { root_id: bench.root.id, categories: convert_all(), file_ids: .None })?
+        let converted = check_converted(bench, plan.id)?
+        for change in [
+            "extra/field.jpg > extra/field.avif", "extra/harbour.png > extra/harbour.avif", "clips/loop.gif > clips/loop.mp4"
+            "clips/odd.webm > clips/odd.mp4", "clips/scene.webm > clips/scene.mp4", "clips/talk.mov > clips/talk.mp4"
+            // Members of open duplicate sets are converted like any other file.
+            "photos/sunset.png > photos/sunset.avif", "photos/forest.png > photos/forest.avif", "pages/fanbox/101_jp.png > pages/fanbox/101_jp.avif"
+        ] { std.test.assert_eq(change, converted.contains(change), true) }
+        bench.check_holding()?
+        bench.undo_and_check([plan.id])?
+        // The results wait in holding, as an undone conversion's do.
+        for change in converted {
+            let result = change.split(" > ")[1].clone()
+            let held = bench.held_from(result)?
+            std.test.assert_eq(result, held is .Some(item) && item.reason == "Undone conversion", true)
+        }
+    } }
+}
+
+test "identical copies stay identical through convert with one encode" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-copies")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let originals: Vec<str> = ["photos/forest.png", "dup/forest (1).png", "photos/forest copy.png"]
+        let results: Vec<str> = ["photos/forest.avif", "dup/forest (1).avif", "photos/forest copy.avif"]
+        let before = bench.set_with(originals[0])?
+        assert before.kind == .Exact
+        let request = PlanRequest.Optimize { root_id: bench.root.id, categories: [.StillToAvif], file_ids: .None }
+        let plan = bench.perform(request)?
+        check_one_encode(bench, plan.id, originals)?
+        // Still one identical set, of the same files, with no scan since.
+        let after = bench.set_with(results[0])?
+        assert (after.kind, after.ids(), after.key.clone()) == (DuplicateKind.Exact, before.ids(), before.key.clone())
+        let now = Tree.of(bench.archive)?
+        for rel in results { assert now.file(rel).sha256 == now.file(results[0]).sha256 }
+        for rel in originals { bench.check_held(rel)? }
+        bench.undo_and_check([plan.id])?
+        let undone = bench.set_with(originals[0])?
+        assert (undone.kind, undone.ids()) == (DuplicateKind.Exact, before.ids())
+
+        // Changed again, the set can still be resolved, and that taken back too.
+        let again = bench.perform(request)?
+        let resolved = bench.perform(.ResolveDuplicates { groups: [bench.set_with(results[0])?.suggestion()] })?
+        let left = Tree.of(bench.archive)?
+        assert results.count({ rel => left.has(rel) }) == 1
+        bench.undo_and_check([again.id, resolved.id])?
+
+        // A set the owner dismissed stays dismissed through the change and its undo.
+        let set = bench.set_with(originals[0])?.ids()
+        let _ = bench.engine.dismiss_duplicate_set(set)?
+        let last = bench.perform(request)?
+        assert [set.ids() for set in bench.engine.duplicate_sets(set_request(bench.root.id, .All, true))?.sets] == [set.clone()]
+        bench.undo([last.id])?
+        assert [set.ids() for set in bench.engine.duplicate_sets(set_request(bench.root.id, .All, true))?.sets] == [set.clone()]
+    } }
+}
+
+test "removing a silent soundtrack keeps the picture and undoes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-silent")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        assert bench.engine.overview(bench.root.id)?.silent_tracks.files == 1
+        let rel = "clips/silent-track.mp4"
+        assert bench.video(rel)?.audio_streams == 1
+        let plan = bench.perform(.StripAudio { file_ids: [bench.id(rel)?] })?
+        assert bench.step_from(plan.id, rel)?.to == .Some(rel.clone())
+        bench.check_held(rel)?
+        let probe = bench.video(rel)?
+        assert probe.audio_streams == 0
+        assert (probe.width, probe.height) == (.Some(320), .Some(240))
+        assert probe.video_codec == .Some("h264")
+        let now = Tree.of(bench.archive)?
+        assert now.file(rel).mtime_ns / 1_000_000 == bench.before.file(rel).mtime_ns / 1_000_000
+        assert bench.before.without([rel.clone()]).differences(now.without([rel.clone()])).is_empty()
+        bench.undo_and_check([plan.id])?
+        assert bench.video(rel)?.audio_streams == 1
+    } }
+}
+
+test "tidy up runs every step but duplicates and one undo takes it back" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tidy-up")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let tidied = bench.tidy_up(TidyUpChoices.convert(convert_all()))?
+        assert [plan.kind for plan in tidied.plans] == [PlanKind.Cleanup, PlanKind.StripAudio, PlanKind.Optimize]
+        let now = Tree.of(bench.archive)?
+        // Duplicates are not a step: copies are converted, and every one of them stays.
+        for rel in ["photos/cover.avif", "extra/harbour.avif", "photos/forest copy.avif", "dup/forest (1).avif", "clips/talk.mp4", "dup/with-sound-copy.mp4"] {
+            std.test.assert_eq(rel, now.has(rel), true)
+        }
+        assert !now.has("._sunset.png") && !now.folders.contains("empty")
+        assert bench.set_with("photos/forest copy.avif")?.kind == .Exact
+        assert bench.video("clips/silent-track.mp4")?.audio_streams == 0
+        bench.check_holding()?
+        bench.undo_and_check(tidied.undoable())?
+    } }
+}
+
+test "tidy up with AV1 converts an animation once" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-animation")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let _ = bench.tidy_up(TidyUpChoices { categories: convert_all(), clean_up: false, silent: false, av1: true })?
+        assert Tree.of(bench.archive)?.has("clips/loop.mp4")
+        assert bench.held_from("clips/loop.gif")?.is_some()
+        assert bench.held_from("clips/loop.mp4")?.is_none()
+        bench.check_holding()?
+    } }
+}
+
+test "shrink re-encodes a busy video to AV1 and undoes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-shrink")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Shrink)?
+        defer bench.engine.close()
+        let plan = bench.perform(.ShrinkVideos { root_id: bench.root.id, limit_bytes: .Some(5_000_000_000.0) })?
+        // The noisy clip shrinks; the tiny one comes out larger, so the original is kept; the lean
+        // one is not worth offering.
+        for step in bench.steps(plan.id)? {
+            if step.from == "clips/busy.mp4" { assert step.status == .Done } else {
+                std.test.assert_eq("$step", step.from != "clips/lean.mp4" && step.status == .Skipped && (step.message.clone() ?? "").starts_with("Kept the original"), true)
+            }
+        }
+        let rel = "clips/busy.mp4"
+        let now = Tree.of(bench.archive)?
+        assert now.file(rel).size < bench.before.file(rel).size
+        assert now.file(rel).mtime_ns / 1_000_000 == bench.before.file(rel).mtime_ns / 1_000_000
+        assert bench.video(rel)?.video_codec == .Some("av1")
+        bench.check_held(rel)?
+        assert bench.before.without([rel.clone()]).differences(now.without([rel.clone()])).is_empty()
+        bench.undo_and_check([plan.id])?
+        assert bench.video(rel)?.video_codec == .Some("h264")
+    } }
+}
+
+test "identical copies stay identical through shrink with one encode" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-copies-shrink")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        let archive = temp.join("archive")?
+        put_archive(.Shrink, media, archive)?
+        std.sys.Fs.make_dir_all("$archive/copies")?
+        run_tool("/bin/cp", ["-p", "$archive/clips/busy.mp4", "$archive/copies/busy.mp4"])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$archive/clips/busy.mp4"), std.path.OsPath.from_str("$archive/clips/busy link.mp4"))?
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        let copies: Vec<str> = ["clips/busy.mp4", "copies/busy.mp4", "clips/busy link.mp4"]
+        let before = bench.set_with(copies[0])?
+        assert before.kind == .Exact
+        // Shrink counts one encode, and each file's bytes once.
+        let items = bench.engine.shrink_summary(bench.root.id)?.items.filter({ item => before.ids().contains(item.file_id) })
+        assert items.len() == 3
+        assert items.count({ item => item.encode_ms > 0.0 }) == 1
+        assert items.count({ item => item.copy_of.is_none() }) == 1
+        assert items.count({ item => item.bytes > 0 }) == 2
+        assert bench.engine.overview(bench.root.id)?.shrink.duplicate_saving == items[0].bytes - items[0].estimated_bytes
+
+        // One copy changed alone becomes a similar version, and the suggestion keeps the saving.
+        let first = bench.perform(.Reencode { file_ids: [bench.id(copies[1])?], codec: .Av1, quality: .High })?
+        let split = bench.set_with(copies[0])?
+        assert (split.kind, split.ids(), split.key.clone()) == (DuplicateKind.Similar, before.ids(), before.key.clone())
+        assert split.keep == [bench.id(copies[1])?]
+        assert split.keep_reason == .AlreadyReencoded
+
+        // The rest take that result in a later plan, encoding nothing, and the hard link is still
+        // one file with what it links to.
+        let rest = bench.perform(.ShrinkVideos { root_id: bench.root.id, limit_bytes: .None })?
+        for rel in ["clips/busy.mp4", "clips/busy link.mp4"] { assert bench.step_from(rest.id, rel)?.message == .Some(SAME_RESULT) }
+        let after = bench.set_with(copies[0])?
+        assert (after.kind, after.ids(), after.hard_linked_ids.len()) == (DuplicateKind.Exact, before.ids(), 2)
+        let now = Tree.of(bench.archive)?
+        for rel in copies { assert now.file(rel).sha256 == now.file(copies[0]).sha256 }
+        bench.undo_and_check([first.id, rest.id])?
+        let undone = bench.set_with(copies[0])?
+        assert (undone.kind, undone.ids(), undone.hard_linked_ids.len()) == (DuplicateKind.Exact, before.ids(), 2)
+    } }
+}
+
+test "a re-encode is preferred only while its original is held" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-rule")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        let archive = temp.join("archive")?
+        put_archive(.Shrink, media, archive)?
+        std.sys.Fs.make_dir_all("$archive/copies")?
+        run_tool("/bin/cp", ["-p", "$archive/clips/busy.mp4", "$archive/copies/busy.mp4"])?
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Reencode { file_ids: [bench.id("clips/busy.mp4")?], codec: .Av1, quality: .High })?
+        assert bench.steps(plan.id)?[0].status == .Done
+        let set = bench.set_with("copies/busy.mp4")?
+        assert (set.path_of(set.keep[0]), set.keep_reason) == ("clips/busy.mp4", KeepReason.AlreadyReencoded)
+        // With holding emptied, the other file is the last at full quality.
+        let _ = bench.empty_holding()?
+        let now = bench.set_with("copies/busy.mp4")?
+        assert (now.path_of(now.keep[0]), now.keep_reason) == ("copies/busy.mp4", KeepReason.LargerFile)
+    } }
+}
+
+test "tidy up with AV1 encodes a MOV once, straight to AV1 MP4" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-av1-mov")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        let archive = temp.join("archive")?
+        put_archive(.Shrink, media, archive)?
+        run_tool(media.ffmpeg.clone() ?? "ffmpeg", ["-y", "-loglevel", "error", "-i", "$archive/clips/busy.mp4", "-c", "copy", "$archive/clips/busy.mov"])?
+        std.sys.Fs.remove("$archive/clips/busy.mp4")?
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        let tidied = bench.tidy_up(TidyUpChoices { categories: convert_all(), clean_up: false, silent: false, av1: true })?
+        assert tidied.plans[0].kind == .ShrinkVideos
+        assert !Tree.of(bench.archive)?.has("clips/busy.mov")
+        assert bench.video("clips/busy.mp4")?.video_codec == .Some("av1")
+        assert bench.held_from("clips/busy.mov")?.is_some()
+        assert bench.held_from("clips/busy.mp4")?.is_none()
+        bench.check_holding()?
+        bench.undo_and_check(tidied.undoable())?
+    } }
+}
+
+test "a source changed during its conversion is left alone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-changed-during")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        let archive = temp.join("archive")?
+        put_archive(.Shrink, media, archive)?
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        // An ffmpeg that writes to its source the first time it is asked to encode.
+        let flag = temp.join("change-it-now")?
+        let shim = temp.join("ffmpeg-that-changes-its-source")?
+        let source = "${bench.archive}/clips/busy.mp4"
+        std.sys.Fs.write(flag, [])?
+        std.sys.Fs.write(shim, std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in *-c:v*) if [ -f '$flag' ]; then rm '$flag'; printf x >> '$source'; fi;; esac\nexec '${media.ffmpeg.clone() ?? ""}' \"$$@\"\n"))?
+        run_tool("/bin/chmod", ["755", shim.clone()])?
+        let id = bench.id("clips/busy.mp4")?
+        bench.engine.close()
+        bench.engine = open_engine(temp.path(), Media { ffmpeg: .Some(shim), ..media })?
+        let applied = bench.change(.Reencode { file_ids: [id], codec: .Av1, quality: .High })?
+        assert !std.sys.Fs.exists(flag)?
+        assert bench.steps(applied.plan.id)?[0].status == .Skipped
+        assert std.sys.Fs.read(source)?.len() == bench.before.file("clips/busy.mp4").size + 1
+        assert bench.held()?.is_empty()
+        // The wrong result would be taken by its copies.
+        assert bench.number("SELECT COUNT(*) FROM plan_steps WHERE output_sha256 IS NOT NULL")? == 0
+        assert Tree.of(bench.archive)?.files.len() == bench.before.files.len()
+    } }
+}
+
+test "a plan whose undo failed is not called undone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-undo-failed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Shrink)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Reencode { file_ids: [bench.id("clips/busy.mp4")?], codec: .Av1, quality: .High })?
+        let output = "${bench.archive}/clips/busy.mp4"
+        let converted = std.sys.Fs.read(output)?
+        let changed = converted.clone()
+        changed.append_copy(std.bytes.of_str("changed since"))
+        std.sys.Fs.write(output, changed.clone())?
+        let undone = bench.undo_once([plan.id])?
+        assert !undone.complete
+        assert (undone.message.clone() ?? "").contains("could not be put back")
+        let listed = bench.engine.get_plan(plan.id)?
+        assert listed.status != .Undone && listed.can_undo()
+        // Both files are there: what someone wrote over the result, and the original in holding.
+        assert std.sys.Fs.read(output)? == changed
+        bench.check_held("clips/busy.mp4")?
+        assert (bench.steps(plan.id)?[0].message.clone() ?? "").starts_with("Undo failed")
+        assert undone.follow_up.rescan == [bench.root.id]
+        // Put right, the undo goes through, and what it said about the first try is gone.
+        std.sys.Fs.write(output, converted.clone())?
+        let again = bench.undo_once([plan.id])?
+        assert again.complete
+        assert !(bench.steps(plan.id)?[0].message.clone() ?? "").starts_with("Undo failed")
+        assert state_at(output)? == bench.before.file("clips/busy.mp4")
+    } }
+}
+
+/// Changes the attributes of a folder's videos, and so their change times, as each phase starts and
+/// as each result is checked: what a sync client does to files it sees arrive.
+priv layer Tagging(folder: str): Progress needs { Progress, std.sys.Process, oriel.runtime.Sys } {
+    fn phase(label: str, total: u64) {
+        tag_all(folder)
+        Progress.phase(label, total)
+    }
+    fn stage(part: Option<ProgressPart>) {
+        if part is .Some(named) && named.name == "Checking the result" { tag_all(folder) }
+        Progress.stage(part)
+    }
+    ..
+}
+
+priv fn tag_all(folder: str) needs { std.sys.Process, oriel.runtime.Sys } {
+    let _ = oriel.runtime.CancelToken.new().sleep(5_000_000)
+    let _ = try oriel.tools.ToolRun.new("/bin/sh", ["-c", "chmod 644 '$folder'/*"], oriel.tools.SECOND_NS * 20).run()
+}
+
+/// The tags on a file Tidy has just written, and on the one being encoded, do not leave it for a
+/// second Tidy up; and a video AV1 cannot shrink is not offered again for its tag either.
+test "tidy up finishes a video a sync client tags on the way" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tidy-up-tagged")?
+        defer std.r#test.TempDir.close(move temp)?
+        let media = Media.locate()
+        let clips = temp.join("archive/clips")?
+        put_archive(.Shrink, media, temp.join("archive")?)?
+        run_tool(media.ffmpeg.clone() ?? "", ["-y", "-loglevel", "error", "-i", "$clips/busy.mp4", "-c:v", "copy", "-af", "volume=0", "-c:a", "aac", "$clips/silent.mp4"])?
+        std.sys.Fs.rename("$clips/silent.mp4", "$clips/busy.mp4")?
+        run_tool("/bin/sh", ["-c", "chmod 644 '$clips'/*"])?
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        let tidied = provide { Tagging("${bench.archive}/clips") } { bench.tidy_up(TidyUpChoices { categories: convert_all(), clean_up: false, silent: true, av1: true })? }
+        assert [plan.kind for plan in tidied.plans] == [PlanKind.StripAudio, PlanKind.ShrinkVideos]
+        let shrink = tidied.plans[1].id
+        assert bench.step_from(shrink, "clips/busy.mp4")?.status == .Done
+        assert bench.step_from(shrink, "clips/tiny.mp4")?.status == .Skipped
+        let probe = bench.video("clips/busy.mp4")?
+        assert (probe.video_codec.clone(), probe.audio_streams) == (.Some("av1"), 0)
+        bench.scan()?
+        assert bench.engine.overview(bench.root.id)?.shrink.files == 0
+        bench.undo_and_check(tidied.undoable())?
+    } }
+}

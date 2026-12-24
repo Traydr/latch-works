@@ -6,8 +6,11 @@
 /// again if they come back on screen.
 namespace oriel.kit
 
-/// 384 MiB of RGBA: over a thousand thumbnails, or a few whole photos.
+/// 384 MiB of RGBA: a few whole photos.
 pub const PICTURE_BUDGET: u64 = 402_653_184
+
+/// A window of `ui` has 256 image slots and refuses an upload past them. A few are left spare.
+pub const MOST_PICTURES: u64 = 248
 
 @derive(Copy, Eq, Show)
 pub enum SlotState { Waiting, Ready, Failed }
@@ -23,6 +26,11 @@ pub struct Textures {
     priv slots: Map<str, Slot> = Map.new<str, Slot>()
     priv bytes: u64 = 0
     priv budget: u64 = PICTURE_BUDGET
+    /// How many are `Ready`.
+    priv ready: u64 = 0
+    /// Refused because every slot held a picture the last draw wanted; asked for again once one
+    /// is let go.
+    priv crowded: Vec<str> = []
     /// Counts draws, so the oldest drawn picture can be told.
     priv clock: u64 = 1
 }
@@ -55,7 +63,7 @@ pub fn Textures.show(mut t: Textures, key: str) -> Option<Picture> {
 /// Marks a picture as asked for; false when it already is, or is here, or can't be made.
 pub fn Textures.wait(mut t: Textures, key: str) -> bool {
     if t.slots.lookup(key) is .Some(s) {
-        if s.state is .Waiting { t.slots.insert(key.clone(), Slot { used: t.clock, ..s }) }
+        if s.used < t.clock && !(s.state is .Failed) { t.slots.insert(key.clone(), Slot { used: t.clock, ..s }) }
         return false
     }
     t.slots.insert(key.clone(), Slot { state: .Waiting, id: ui.ImageId.none(), used: t.clock })
@@ -72,9 +80,11 @@ pub fn Textures.put(mut t: Textures, mut sh: ui.Window, key: str, rgba: [u8], w:
     if rgba.len != w.to_u64() * h.to_u64() * 4 || rgba.len == 0 { t.fail(key); return }
     t.release(mut sh, key)
     t.make_room(mut sh, rgba.len)
+    if t.ready >= MOST_PICTURES { t.fail(key); t.crowded.push(key.clone()); return }
     let id = sh.upload_image(rgba, w.to_u64(), h.to_u64())
     if id.is_none() { t.fail(key); return }
     t.bytes += rgba.len
+    t.ready += 1
     t.slots.insert(key.clone(), Slot { state: .Ready, id, w, h, used: t.clock })
 }
 
@@ -87,6 +97,7 @@ pub fn Textures.fail(mut t: Textures, key: str) {
 pub fn Textures.release(mut t: Textures, mut sh: ui.Window, key: str) needs { ui.WindowHost } {
     if t.slots.remove(key) is .Some(s) && s.state is .Ready {
         t.bytes -= s.bytes()
+        t.ready -= 1
         sh.release_image(s.id)
     }
 }
@@ -97,22 +108,28 @@ pub fn Textures.release_all(mut t: Textures, mut sh: ui.Window) needs { ui.Windo
     for k in keys { t.release(mut sh, k) }
 }
 
-/// Lets go of the pictures drawn longest ago until `incoming` fits. What the last draw showed
+/// Lets go of the pictures drawn longest ago until `incoming` bytes and one more slot fit. What the last draw showed
 /// stays, over budget or not, or the screen would ask for the same pictures for ever.
 priv fn Textures.make_room(mut t: Textures, mut sh: ui.Window, incoming: u64) needs { ui.WindowHost } {
-    if t.bytes + incoming <= t.budget { return }
-    for key in t.oldest(t.bytes + incoming - t.budget) { t.release(mut sh, key) }
+    let over = if t.bytes + incoming > t.budget { t.bytes + incoming - t.budget } else { 0 }
+    let extra = if t.ready >= MOST_PICTURES { t.ready + 1 - MOST_PICTURES } else { 0 }
+    if over == 0 && extra == 0 { return }
+    let going = t.oldest(over, extra)
+    if going.len() == 0 { return }
+    for key in going { t.release(mut sh, key) }
+    for key in t.crowded { let _ = t.slots.remove(key) }
+    t.crowded.clear()
 }
 
-/// The names of the pictures to let go to free `over` bytes, oldest first.
-priv fn Textures.oldest(t: Textures, over: u64) -> Vec<str> {
+/// The names of the pictures to let go to free `over` bytes and `extra` slots, oldest first.
+priv fn Textures.oldest(t: Textures, over: u64, extra: u64) -> Vec<str> {
     let aged: Vec<(u64, str, u64)> = []
     t.slots.for_each { key, s => if s.state is .Ready && s.used < t.clock { aged.push((s.used, key.clone(), s.bytes())) } }
     aged.sort_by { a, b => a.0.cmp(b.0) }
     let freed: u64 = 0
     let out: Vec<str> = []
     for each in aged {
-        if freed >= over { break }
+        if freed >= over && out.len() >= extra { break }
         freed += each.2
         out.push(each.1.clone())
     }

@@ -1,0 +1,79 @@
+/// Tidy's part of the window: which page is drawn, what floats over it, and the page's foot.
+namespace oriel.tidyui
+
+pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.root is .None || !s.is_ready() { draw_start(mut v, s, cx); return }
+    match s.page {
+        .Overview => draw_overview(s, cx, mut v)
+        .Library => draw_library(s, cx, mut v)
+        .Duplicates => draw_duplicates(s, cx, mut v)
+        .History => draw_history(s, cx, mut v)
+        .Holding => draw_holding(s, cx, mut v)
+    }
+}
+
+/// Before there is a folder to show.
+priv fn draw_start(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut _v => }
+    match s.phase {
+        .Starting => v.row("starting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            oriel.kit.text(mut v, "words", "Starting…", oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
+        }
+        .Failed { why } => oriel.kit.notice(mut v, cx, "failed", .TriangleAlert, "Tidy's catalog did not open", why) { mut _v => }
+        .Ready => oriel.kit.notice(
+            mut v, cx, "welcome", .WandSparkles, "Choose your media archive"
+            "Tidy finds duplicates, converts files to AVIF and MP4, and cleans up junk. Every change can be undone."
+        ) { mut v =>
+            v.col("choices", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                oriel.kit.button(mut v, cx, "add", oriel.kit.Button { label: "Choose folder…", kind: .Primary, size: .Page }, .Tidy(.AddFolder))
+                oriel.kit.offered_folders(mut v, cx, "offered", s.offered_folders()) { i => .Tidy(.Offered { at: i }) }
+            }
+        }
+    }
+}
+
+/// What floats over the page.
+pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.locations { draw_locations(s, cx, mut v) }
+    if s.is_ready() && s.root is .Some(_) {
+        match s.page {
+            .Library => draw_library_overlay(s, cx, mut v)
+            .Duplicates => draw_duplicates_overlay(s, cx, mut v)
+            .History => draw_history_overlay(s, cx, mut v)
+            .Holding => draw_holding_overlay(s, cx, mut v)
+            .Overview => {}
+        }
+    }
+    if s.picker is .Some(p) { draw_picker(p, cx, mut v) }
+    match s.question {
+        .Some(.Forget { root: _, name }) => oriel.kit.confirm(mut v, cx, "forget", oriel.kit.Question {
+            title: "Forget “$name”?", act: "Forget folder", danger: true
+            words: "Tidy forgets this folder's catalog and undo history, and moves what it holds for this folder to the Trash. The folder itself is not touched."
+        }, .Tidy(.Forget { yes: true }), .Tidy(.Forget { yes: false }))
+        .Some(.Take { path, why }) => {
+            let name = oriel.kit.file_name(path)
+            oriel.kit.confirm(mut v, cx, "take", oriel.kit.Question {
+                title: "Tidy “$name”?", act: "Tidy it"
+                words: "${why}Tidy adds $path and scans it; nothing in it changes until you ask."
+            }, .Tidy(.TakeFolder { yes: true }), .Tidy(.TakeFolder { yes: false }))
+        }
+        .None => {}
+    }
+}
+
+/// What floats over Tidy's section of Settings: choosing a folder to prefer.
+pub fn draw_over_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.picker is .Some(p) && p.purpose is .Prefer { .. } { draw_picker(p, cx, mut v) }
+}
+
+/// How much of the page's foot the mode's own bar takes.
+pub fn foot(s: State, cx: oriel.kit.Look) -> oriel.kit.Foot {
+    if !s.is_ready() || s.root is .None { return oriel.kit.Foot {} }
+    match s.page {
+        .Library => library_foot(s, cx)
+        .Duplicates => duplicates_foot(s, cx)
+        .History => history_foot(s, cx)
+        .Holding => holding_foot(s, cx)
+        .Overview => oriel.kit.Foot {}
+    }
+}

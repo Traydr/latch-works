@@ -1,0 +1,305 @@
+/// Holding: the files Tidy's changes put aside, by the change that did, to put back or to send to
+/// the Trash. `holding_draw.blood` draws it.
+namespace oriel.tidyui
+
+pub const HOLDING_LIST: str = "tidy-holding"
+/// How many files are read at first, and how many more "Show more" adds.
+const HOLDING_PAGE: u64 = 300
+const HOLDING_SOURCE: str = "holding"
+
+const HELD_LEAST: f32 = 216.0
+const HELD_GAP: f32 = 12.0
+const HELD_PAD: f32 = 20.0
+const HELD_PICTURE: f32 = 168.0
+
+/// A file in holding, with its path inside the folder and the hour it was put there.
+pub struct Held { item: oriel.tidy.HoldingItem, path: str, time: str }
+
+/// The files one change put aside: `count` of them from `first`.
+pub struct HeldGroup { title: str, first: u64, count: u64 }
+
+pub struct HeldList { total: i64, bytes: i64, items: Vec<Held> = [], groups: Vec<HeldGroup> = [] }
+
+/// What the page keeps between draws. It is `State.holding`.
+pub struct HoldingPage {
+    list: Loaded<HeldList> = nothing_read<HeldList>()
+    wanted: u64 = 300
+    selection: Selection = Selection {}
+    cursor: Option<u64> = .None
+    look: bool = false
+}
+
+/// The page's reads, and their answers. Restoring and emptying are the queue's (`What.Restore` and
+/// `What.Empty`), and end in `holding_reported`.
+pub enum HoldingWork { List { stamp: u64, root: i64, folder: str, wanted: u64 } }
+pub enum HoldingEvent { List { stamp: u64, answer: Answer<HeldList> } }
+
+pub fn holding_msg(move m: oriel.msg.TidyHoldingMsg) -> oriel.msg.Msg { .Tidy(.Holding(move m)) }
+
+/// The page came on screen, or the catalog moved while it was.
+pub fn holding_shown(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let stamp = s.holding.list.ask()
+    s.ask(mut out, .Holding(.List { stamp, root, folder: s.root_path(), wanted: s.holding.wanted }))
+}
+
+/// Another folder is on screen: what was read holds no more.
+pub fn holding_root_changed(mut s: State) {
+    let asked = s.holding.list.asked + 1
+    s.holding = HoldingPage {}
+    s.holding.list.asked = asked
+}
+
+/// Says how a restore or an emptying went.
+pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out: Out) {
+    s.holding.selection.clear()
+    match move outcome {
+        .Restored { files, refused, follow } => {
+            s.follow_up(follow, mut out)
+            let words = "Restored ${oriel.domain.format.plural(files, "file")}"
+            if refused.is_empty() { out.shell.push(.Toast(oriel.kit.Toast.done(words))) }
+            else { out.shell.push(.Toast(oriel.kit.Toast.fault("$words; ${oriel.domain.format.count(refused.len())} could not go back", refused[0]))) }
+        }
+        .Emptied { files, refused } => {
+            if refused.is_empty() {
+                let bytes = if s.holding.list.data is .Some(list) { list.bytes } else { 0 }
+                out.shell.push(.Toast(oriel.kit.Toast {
+                    text: "Moved ${oriel.domain.format.plural(files, "file")} to the Trash"
+                    detail: if bytes > 0 { "${size_label(bytes)} freed once the Trash is emptied" } else { "" }
+                }))
+            } else {
+                out.shell.push(.Toast(oriel.kit.Toast.fault("${oriel.domain.format.plural_as(refused.len(), "batch", "batches")} stayed in holding", refused[0])))
+            }
+        }
+        .Failed { why, .. } => out.shell.push(.Toast(oriel.kit.Toast.fault(if item.what is .Empty { .. } { "Couldn't empty holding" } else { "Couldn't restore the files" }, why)))
+        _ => {}
+    }
+}
+
+fn HoldingPage.count(h: HoldingPage) -> u64 { if h.list.data is .Some(list) { list.items.len() } else { 0 } }
+
+fn HoldingPage.item(h: HoldingPage, at: u64) -> Option<Held> {
+    let .Some(list) = h.list.data else { return .None }
+    if at < list.items.len() { .Some(list.items[at].clone()) } else { .None }
+}
+
+fn HoldingPage.id_at(h: HoldingPage, at: u64) -> Option<i64> {
+    let .Some(list) = h.list.data else { return .None }
+    if at < list.items.len() { .Some(list.items[at].item.id) } else { .None }
+}
+
+/// The files selected, in the page's order.
+fn HoldingPage.chosen(h: HoldingPage) -> Vec<Held> {
+    let out: Vec<Held> = []
+    if h.selection.is_empty() { return out }
+    if h.list.data is .Some(list) { for x in list.items { if h.selection.has(x.item.id) { out.push(x.clone()) } } }
+    out
+}
+
+/// Whether files are being put back or emptied now.
+fn State.is_moving_held(s: State) -> bool { s.queue.status(HOLDING_SOURCE) != .Idle }
+
+pub fn State.on_holding(mut s: State, m: oriel.msg.TidyHoldingMsg, mut out: Out) {
+    match m {
+        .Press { at, command, shift, twice } => {
+            s.pick_held(at, command, shift)
+            if twice && !command && !shift { s.holding.look = true }
+        }
+        .Restore { at } => if s.holding.id_at(at) is .Some(id) { s.restore_held([id], mut out) }
+        .RestoreSelected => s.restore_selected(mut out)
+        .Reveal => { let chosen = s.holding.chosen(); if !chosen.is_empty() { out.shell.push(.ShowInFinder { path: chosen[0].item.hold_path.clone() }) } }
+        .ClearSelection => { s.holding.selection.clear(); s.holding.cursor = .None }
+        .Empty => s.empty_holding(mut out)
+        .More => { s.holding.wanted += HOLDING_PAGE; holding_shown(mut s, mut out) }
+        .Look { open } => { s.holding.look = open }
+    }
+}
+
+priv fn State.pick_held(mut s: State, at: u64, command: bool, shift: bool) {
+    let picked = std.mem.take(mut s.holding.selection)
+    picked.press(at, command, shift) { i => s.holding.id_at(i) }
+    s.holding.selection = move picked
+    s.holding.cursor = .Some(at)
+}
+
+priv fn State.restore_selected(mut s: State, mut out: Out) {
+    let ids: Vec<i64> = []
+    for x in s.holding.chosen() { ids.push(x.item.id) }
+    s.restore_held(move ids, mut out)
+}
+
+priv fn State.restore_held(mut s: State, move ids: Vec<i64>, mut out: Out) {
+    if ids.is_empty() || s.is_moving_held() { return }
+    s.enqueue(.Change, "Restore", s.root ?? 0, .Restore { items: move ids }, Options { source: HOLDING_SOURCE }, false, mut out)
+}
+
+/// The Trash can put a file back, so nothing is asked first.
+priv fn State.empty_holding(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let .Some(list) = s.holding.list.data else { return }
+    if list.total == 0 || s.is_moving_held() { return }
+    s.enqueue(.Change, "Empty holding", root, .Empty { root }, Options { source: HOLDING_SOURCE }, false, mut out)
+}
+
+pub fn State.take_holding(mut s: State, move e: HoldingEvent, mut _out: Out) {
+    match move e {
+        .List { stamp, answer } => {
+            if !s.holding.list.land(stamp, move answer) { return }
+            // What has left holding is no longer selected.
+            let gone: Vec<i64> = []
+            for id in s.holding.selection.list() { gone.push(id) }
+            if s.holding.list.data is .Some(list) { for x in list.items { if gone.find_index({ id => id == x.item.id }) is .Some(i) { let _ = gone.remove(i) catch { _ => return } } } }
+            for id in gone { let _ = s.holding.selection.ids.remove(id) }
+            let n = s.holding.count()
+            if s.holding.cursor is .Some(at) && at >= n { s.holding.cursor = .None }
+            if n == 0 { s.holding.look = false }
+        }
+    }
+}
+
+/// The page's keys. All names start with `holding::`.
+pub fn holding_commands() -> Vec<oriel.kit.Command> {
+    [
+        holding_command("Restore", "cmd-backspace", "Restore"), holding_command("Empty", "cmd-shift-backspace", "Empty to Trash")
+        holding_command("SelectAll", "cmd-a", "Select all"), holding_command("Look", "space", ""), holding_command("Clear", "escape", "")
+        holding_command("Up", "up", ""), holding_command("Down", "down", ""), holding_command("Left", "left", ""), holding_command("Right", "right", "")
+        holding_command("ExtendUp", "shift-up", ""), holding_command("ExtendDown", "shift-down", "")
+        holding_command("ExtendLeft", "shift-left", ""), holding_command("ExtendRight", "shift-right", "")
+    ]
+}
+
+priv fn holding_command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
+    oriel.kit.Command { name: "holding::$name", keys: keys.clone(), sheet: sheet.clone(), group: if sheet == "" { "" } else { "Holding" } }
+}
+
+pub fn holding_enabled(s: State, name: str) -> bool {
+    if s.holding.count() == 0 { return false }
+    match name {
+        "holding::Restore" => !s.holding.selection.is_empty()
+        "holding::Look" => s.holding.look || s.holding.cursor is .Some(_)
+        "holding::Clear" => s.holding.look || !s.holding.selection.is_empty()
+        "holding::Empty" | "holding::SelectAll" => !s.holding.look
+        _ => true
+    }
+}
+
+pub fn State.holding_command(mut s: State, name: str, mut out: Out) {
+    match name {
+        "holding::Restore" => { s.holding.look = false; s.restore_selected(mut out) }
+        "holding::Empty" => s.empty_holding(mut out)
+        "holding::SelectAll" => {
+            let ids: Vec<i64> = []
+            if s.holding.list.data is .Some(list) { for x in list.items { ids.push(x.item.id) } }
+            s.holding.selection.replace(ids)
+        }
+        "holding::Look" => { s.holding.look = !s.holding.look }
+        "holding::Clear" => if s.holding.look { s.holding.look = false } else { s.holding.selection.clear(); s.holding.cursor = .None }
+        "holding::Up" => s.step_held(0, -1, false, mut out)
+        "holding::Down" => s.step_held(0, 1, false, mut out)
+        "holding::Left" => s.step_held(-1, 0, false, mut out)
+        "holding::Right" => s.step_held(1, 0, false, mut out)
+        "holding::ExtendUp" => s.step_held(0, -1, true, mut out)
+        "holding::ExtendDown" => s.step_held(0, 1, true, mut out)
+        "holding::ExtendLeft" => s.step_held(-1, 0, true, mut out)
+        "holding::ExtendRight" => s.step_held(1, 0, true, mut out)
+        _ => {}
+    }
+}
+
+/// Moves the cursor as the tiles stand: a line starts afresh at each change, so up and down keep
+/// the column rather than a count.
+priv fn State.step_held(mut s: State, across: i64, down: i64, extend: bool, mut out: Out) {
+    let .Some(list) = s.holding.list.data else { return }
+    let per = std.num.max<u64>(s.across().to_u64(), 1)
+    let from = s.holding.cursor
+    let next = if from is .Some(at) { if down == 0 { std.num.clamp<i64>(at.to_i64() + across, 0, list.items.len().to_i64() - 1).to_u64() } else { line_step(list.groups, at, per, down > 0) } } else { 0u64 }
+    if extend && s.holding.selection.anchor is .None { s.holding.selection.anchor = from }
+    let rows = held_rows(list.groups, per)
+    if rows.holding(next) is .Some(i) { out.shell.push(.Reveal { list: HOLDING_LIST, y: rows.rows[i].y, h: rows.rows[i].h }) }
+    s.pick_held(next, false, extend)
+}
+
+/// The file above or below `at` with `per` files to a line, in the next change's lines at the end
+/// of this one's.
+pub fn line_step(groups: [HeldGroup], at: u64, per: u64, down: bool) -> u64 {
+    for g in 0..groups.len {
+        let here = groups[g]
+        if at < here.first || at >= here.first + here.count { continue }
+        let place = at - here.first
+        let (line, column) = (place / per, place % per)
+        let last = (here.count - 1) / per
+        if down {
+            if line < last { return here.first + std.num.min<u64>((line + 1) * per + column, here.count - 1) }
+            if g + 1 >= groups.len { return at }
+            return groups[g + 1].first + std.num.min<u64>(column, groups[g + 1].count - 1)
+        }
+        if line > 0 { return at - per }
+        if g == 0 { return at }
+        let above = groups[g - 1]
+        return above.first + std.num.min<u64>(((above.count - 1) / per) * per + column, above.count - 1)
+    }
+    at
+}
+
+const HELD_HEADING: u32 = 1
+const HELD_LINE_KIND: u32 = 0
+const HELD_MORE: u32 = 2
+/// A tile: its frame, the picture and two lines of words.
+const HELD_TILE: f32 = 232.0
+
+/// A heading and lines of tiles for each change. `first` of a heading is its group.
+fn held_rows(groups: [HeldGroup], per: u64) -> oriel.kit.Rows {
+    let rows = oriel.kit.Rows {}
+    for g in 0..groups.len {
+        rows.push(44.0, 4.0, groups[g].first, 0, HELD_HEADING + (g.to_u32() * 4))
+        let at: u64 = 0
+        while at < groups[g].count {
+            let n = std.num.min<u64>(per, groups[g].count - at)
+            let end = at + n >= groups[g].count
+            rows.push(HELD_TILE, if end { 24.0 } else { 16.0 }, groups[g].first + at, n, HELD_LINE_KIND)
+            at += n
+        }
+    }
+    rows
+}
+
+pub fn holding_foot(s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot { height: if s.holding.selection.is_empty() { 0.0 } else { bar_foot() } } }
+
+// On a worker.
+
+priv fn run_holding(e: oriel.tidy.TidyEngine, move w: HoldingWork, post: oriel.kit.Post<Event>) needs { std.sys.Clock, std.sys.Fs, oriel.kit.Waker } {
+    let event: HoldingEvent = match move w { .List { stamp, root, folder, wanted } => .List { stamp, answer: answer_of(try read_holding(e, root, folder, wanted)) } }
+    let _ = post.send(.Holding(move event))
+}
+
+priv fn read_holding(e: oriel.tidy.TidyEngine, root: i64, folder: str, wanted: u64) -> HeldList needs { std.sys.Clock, std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let items: Vec<oriel.tidy.HoldingItem> = []
+    let out = HeldList { total: 0, bytes: 0 }
+    while items.len() < wanted {
+        let limit = std.num.min<i64>((wanted - items.len()).to_i64(), oriel.tidy.MAX_HISTORY_ROWS)
+        let page = e.list_holding(oriel.tidy.HoldingRequest { root_id: root, offset: items.len().to_i64(), limit })?
+        out.total = page.total
+        out.bytes = page.total_bytes
+        for item in page.items { items.push(item.clone()) }
+        if page.items.len().to_i64() < limit { break }
+    }
+    if items.is_empty() { return out }
+    let titles: Map<i64, str> = Map.new<i64, str>()
+    for p in e.list_plans(oriel.tidy.PlanListRequest { root_id: .Some(root), offset: 0, limit: oriel.tidy.MAX_HISTORY_ROWS })? { titles.insert(p.id, p.title.clone()) }
+    let now = oriel.domain.format.now_ms()
+    // In the order of each change's newest file.
+    let order: Vec<i64> = []
+    for item in items { let id = item.plan_id ?? 0; if !order.contains(id) { order.push(id) } }
+    for id in order {
+        let first = out.items.len()
+        let when: i64 = 0
+        for item in items {
+            if (item.plan_id ?? 0) != id { continue }
+            when = std.num.max<i64>(when, item.held_at)
+            out.items.push(Held { path: inside(folder, item.original_path), time: oriel.domain.format.time(item.held_at), item: item.clone() })
+        }
+        let title = if id == 0 { "Moved to holding" } else { titles.lookup(id) ?? "Earlier change" }
+        out.groups.push(HeldGroup { title: "$title · ${oriel.domain.format.day(when, now)} ${oriel.domain.format.time(when)}", first, count: out.items.len() - first })
+    }
+    out
+}

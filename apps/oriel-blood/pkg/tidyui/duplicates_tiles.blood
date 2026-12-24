@@ -1,0 +1,316 @@
+/// The versions of a set as tiles, each with its picture, what happens to it, its folder and its
+/// facts against the version kept. `duplicates_grid.blood` works out how they fill the stage.
+namespace oriel.tidyui
+
+const GRID_GAP: f32 = 16.0
+const GRID_SIDE: f32 = 20.0
+const GRID_TOP: f32 = 16.0
+/// What a tile takes around its picture: its 2 pt edge and 4 pt padding.
+const TILE_INSET: f32 = 12.0
+const FACT_LINE: f32 = 18.0
+const FACT_LABEL: f32 = 80.0
+/// About how wide a letter is in a tile's folder and in its facts: enough to tell what fits before
+/// it is drawn.
+const FOLDER_LETTER: f32 = 7.2
+const FACT_LETTER: f32 = 6.8
+
+/// The lines every tile of a set carries, so the pictures over them stay one height.
+struct TileLines {
+    /// The file's name, when two versions share a folder.
+    names: bool
+    notes: bool
+    video: bool
+    folder_lines: u64 = 2
+    labelled: bool = true
+    /// The facts that every version shares, by place, which no tile repeats.
+    shared: Vec<bool>
+    /// Those said on a line in each tile, when the line over the stage has no room.
+    common: str
+    /// The facts in their short form: one tile's value too long for its room is enough, so the
+    /// versions still read alike.
+    compact: Vec<bool>
+    w: f32 = 0.0
+    place_w: f32 = 0.0
+    place_h: f32 = 0.0
+}
+
+/// What a tile takes under its picture and around it.
+priv fn TileLines.height(t: TileLines) -> f32 {
+    let lanes: f32 = if t.common != "" { 1.0 } else { 0.0 }
+    for shared in t.shared { if !shared { lanes += 1.0 } }
+    TILE_INSET + 48.0 + t.folder_lines.to_f32() * 20.0 + lanes * FACT_LINE + (if t.names { FACT_LINE + 4.0 } else { 0.0 }) + (if t.notes { FACT_LINE + 4.0 } else { 0.0 })
+}
+
+/// Which facts take their short form at this width.
+priv fn compact_lanes(view: SetView, kept: [i64], t: TileLines) -> Vec<bool> {
+    let label = if t.labelled { FACT_LABEL + 8.0 } else { 0.0 }
+    let room = ui.nonneg_f32(std.f32.floor((t.w - TILE_INSET - 16.0 - label) / FACT_LETTER)).to_u64()
+    let out: Vec<bool> = [false for _ in t.shared]
+    for i in 0..view.rows.len() {
+        let lanes = facts_of(view.rows[i].file, view.rows[keeper_at(view.set, view.rows, i, kept)].file, t.video)
+        for n in 0..lanes.len() { if !t.shared[n] && lanes[n].overflows(room, t.labelled) { out[n] = true } }
+    }
+    out
+}
+
+priv fn plan_tiles(view: SetView, kept: [i64], common: str, stage: Stage) -> (TileLines, GridPlan) {
+    let rows = view.rows
+    let video = has_video(rows)
+    let names = false
+    let notes = false
+    let longest: u64 = 0
+    let shapes: Vec<f32> = []
+    for i in 0..rows.len() {
+        for k in 0..i { if rows[k].file.dir == rows[i].file.dir { names = true } }
+        if tile_notes(view.set, rows[i], i) != "" { notes = true }
+        longest = std.num.max<u64>(longest, letters(rows[i].file.dir))
+        if shape_of(rows[i].file) is .Some(shape) { shapes.push(shape) }
+    }
+    shapes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let aspect: f32 = if shapes.is_empty() { 4.0 / 3.0 } else { shapes[shapes.len() / 2] }
+    let t = TileLines { names, notes, video, shared: shared_lanes(view.set, rows, kept, video), common: common.clone(), compact: [] }
+    let width = stage.w - GRID_SIDE * 2.0
+    let plan = t.plan(rows.len(), aspect, stage)
+    // A folder takes one line when each fits on one, in the tile the plan drew.
+    if longest.to_f32() * FOLDER_LETTER < plan.tile(width) - TILE_INSET - 16.0 { t.folder_lines = 1; plan = t.plan(rows.len(), aspect, stage) }
+    // A narrow tile's facts are shorter without their labels, which leaves its picture more.
+    if plan.tile(width) < 272.0 { t.labelled = false; plan = t.plan(rows.len(), aspect, stage) }
+    t.w = plan.tile(width)
+    t.compact = compact_lanes(view, kept, t)
+    t.place_w = std.num.max<f32>(t.w - TILE_INSET, 1.0)
+    t.place_h = std.num.max<f32>(plan.line - t.height(), 1.0)
+    (t, plan)
+}
+
+priv fn GridPlan.tile(p: GridPlan, width: f32) -> f32 { std.f32.floor((width - GRID_GAP * (p.columns - 1).to_f32()) / p.columns.to_f32()) }
+
+priv fn TileLines.plan(t: TileLines, count: u64, aspect: f32, stage: Stage) -> GridPlan {
+    let g = GridInput {
+        width: stage.w - GRID_SIDE * 2.0, height: stage.h - GRID_TOP * 2.0, gap: GRID_GAP, count, aspect, facts: t.height(), inset: TILE_INSET
+        least_tile: 176.0, least_picture: 96.0, good_side: if aspect < 1.0 { 320.0 } else { 224.0 }, peek: if stage.h < 544.0 { 64.0 } else { 100.0 }
+    }
+    g.plan()
+}
+
+/// The stage's lines, of tiles or of identical copies, and what is on screen of them.
+@derive(Copy)
+struct Lines { count: u64, lines: u64, plan: GridPlan, gap: f32, pad: f32, w: f32, h: f32 }
+
+priv fn Lines.pitch(l: Lines) -> f32 { l.plan.line + l.gap }
+
+/// The lines to draw: those on screen and one either side. Writes down what shows, for the keys and
+/// the bar, and says how far the stage may scroll before that changes.
+fn Lines.look(l: Lines, s: State, cx: oriel.kit.Look, id: ui.Id) -> (u64, u64) {
+    cx.mark(VERSION_LIST, id)
+    let pitch = l.pitch()
+    let content = l.lines.to_f32() * pitch - l.gap + l.pad * 2.0
+    let at = if l.plan.scrolls { std.num.clamp<f32>(cx.scrolled(id), 0.0, ui.nonneg_f32(content - l.h)) } else { 0.0 }
+    let top = at - l.pad
+    let view = in_view(l.plan, l.lines, top, l.h, l.gap)
+    let first = std.num.min<u64>(ui.nonneg_f32(std.f32.floor(top / pitch)).to_u64(), l.lines)
+    let last = std.num.clamp<u64>(ui.nonneg_f32(std.f32.ceil((top + l.h) / pitch)).to_u64(), first, l.lines)
+    let from = if first > 0 { first - 1 } else { 0 }
+    let to = std.num.min<u64>(last + 1, l.lines)
+    let columns = l.plan.columns
+    let shown = std.num.min<u64>(view.end * columns, l.count)
+    std.hot.with_box_mut<Layout, ()>(s.layout) { mut to_keep =>
+        to_keep.grid = GridSeen {
+            columns, pitch, pad: l.pad, scrolls: l.plan.scrolls, above: std.num.min<u64>(view.first * columns, l.count), shown, below: l.count - shown, end: view.end
+            from: from * columns, to: std.num.min<u64>(to * columns, l.count), loupe_w: to_keep.grid.loupe_w, loupe_h: to_keep.grid.loupe_h, point_x: 0.5, point_y: 0.5
+        }
+    }
+    if !l.plan.scrolls { return (0, l.lines) }
+    // The nearest places above and below where a line comes whole into view, or leaves it.
+    let (lo, hi): (f32, f32) = (-1.0e9, 1.0e9)
+    if at <= 0.5 { hi = 0.5 } else { lo = 0.5 }
+    for edge in [l.pad + 0.5, l.pad - l.h - 0.5 - l.gap] {
+        let below = edge + std.f32.floor((at - edge) / pitch) * pitch
+        if below > 0.5 { lo = std.num.max<f32>(lo, below) }
+        hi = std.num.min<f32>(hi, below + pitch)
+    }
+    cx.holds(id, lo - 0.01, hi + 0.01)
+    (from, to)
+}
+
+/// The scroller itself. `line` draws one line, by its place.
+@inline
+fn draw_lines(mut v: ui.View<oriel.msg.Msg>, key: str, l: Lines, from: u64, to: u64, side: f32, line: |mut ui.View<oriel.msg.Msg>, u64| -> ()) {
+    v.scroll(key, ui.Box { w: .Fixed { pt: l.w }, h: .Fixed { pt: l.h } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: l.pad + from.to_f32() * l.pitch() })
+        for i in from..to { v.row_ix(i, ui.Box { h: .Fixed { pt: l.pitch() }, gap: 0.0, pad: insets(side, 0.0) }) { mut v => line(mut v, i) } }
+        v.spacer("below", .Fill, .Fixed { pt: (l.lines - to).to_f32() * l.pitch() + ui.nonneg_f32(l.pad - l.gap) })
+    }
+}
+
+fn draw_grid_of(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], close_call: bool, common: str, stage: Stage) {
+    let count = view.rows.len()
+    if count == 0 { return }
+    let (t, plan) = plan_tiles(view, kept, common, stage)
+    let l = Lines { count, lines: plan.lines(count), plan, gap: GRID_GAP, pad: GRID_TOP, w: stage.w, h: stage.h }
+    v.stack("grid", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h } }) { mut v =>
+        // By the set, so that a new one starts at its top.
+        let key = "versions-${view.set.key}"
+        let (from, to) = l.look(s, cx, v.scope_id().child(key))
+        for i in to * plan.columns..std.num.min<u64>((to + 1) * plan.columns, count) { ask_picture(cx, view.rows[i].file, TILE_PICTURE) }
+        draw_lines(mut v, key, l, from, to, GRID_SIDE - 2.0) { mut v, line =>
+            for at in line * plan.columns..std.num.min<u64>((line + 1) * plan.columns, count) {
+                draw_version(mut v, s, cx, view, kept, close_call, t, plan.line, at)
+                v.spacer("gap-$at", .Fixed { pt: GRID_GAP - 4.0 }, .Fixed { pt: 1.0 })
+            }
+        }
+        let seen = s.grid_seen()
+        // What has scrolled up goes under a fade, and what is below comes out of one.
+        if plan.scrolls && (seen.above > 0 || cx.scrolled(v.scope_id().child(key)) > 0.5) { fade(mut v, "fade-top", cx.p.background, stage.w, stage.h, 32.0, false) }
+        if plan.scrolls && seen.below > 0 { fade(mut v, "fade-foot", cx.p.background, stage.w, stage.h, 48.0, true) }
+    }
+}
+
+/// Where the arrow keys are is a line outside the tile's edge, which says what is kept.
+priv fn draw_version(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], close_call: bool, t: TileLines, line: f32, at: u64) {
+    let on = s.duplicates.keyboard && s.duplicates.focused() == at
+    let ring = v.style(ui.Style { radius: 16.0, border_w: 2.0, border: .Some(if on { cx.p.foreground } else { ui.Color.clear() }) })
+    v.col_ix(at, ui.Box { style: ring, w: .Fixed { pt: t.w + 4.0 }, h: .Fixed { pt: line + 4.0 }, pad: ui.Insets.all(2.0) }) { mut v => draw_set_tile(mut v, s, cx, view, kept, close_call, t, line, at) }
+}
+
+/// What a press on a version does, and the pointer over it. On a video's picture a press plays or
+/// pauses instead, `picture_h` points down from the tile's top.
+fn version_presses(mut v: ui.View<oriel.msg.Msg>, s: State, at: u64, picture_h: f32) {
+    let d = s.duplicates
+    let here = d.hover == .Some(at)
+    let was_on = d.on_picture
+    let keyboard = d.keyboard
+    v.on_input { move e => {
+        let on = e.y < picture_h
+        match e.kind {
+            .Down { button: .Left, clicks } => if clicks > 1 { .Take } else if on { .Send(duplicates_msg(.Play { at })) } else if e.mods.shift { .Send(duplicates_msg(.Tick { at })) } else { .Send(duplicates_msg(.Tile { at })) }
+            .Move => if here && was_on == on && !keyboard { .Pass } else { .Send(duplicates_msg(.Over { at, on: true, picture: on })) }
+            .Leave => .Send(duplicates_msg(.Over { at, on: false, picture: false }))
+            _ => .Pass
+        }
+    } }
+}
+
+priv fn draw_set_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], close_call: bool, t: TileLines, line: f32, at: u64) {
+    let p = cx.p
+    let d = s.duplicates
+    let file = view.rows[at].file
+    let is_kept = has(kept, file.id)
+    let suggested = close_call && is_kept
+    let video = file.kind is .Video && file.probe_error is .None
+    let edge = if !is_kept { p.border } else if suggested { ui.Color.over_srgb(p.background, p.primary, 0.45) } else { p.primary }
+    let st = v.style(ui.Style { radius: 14.0, bg: .Some(p.card), border_w: 2.0, border: .Some(edge), hover_border: .Some(if is_kept { edge } else { p.muted }) })
+    v.col("tile", ui.Box { style: st, w: .Fixed { pt: t.w }, h: .Fixed { pt: line }, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.describe(if is_kept { ui.SELECTED } else { 0u8 }, file.name)
+        tile_picture(mut v, s, cx, view, t, at, is_kept, kept.len > 1, video)
+        v.col("facts", ui.Box { gap: 4.0, pad: insets(8.0, 4.0) }) { mut v =>
+            let about_to_keep = d.hover == .Some(at) && !d.keyboard && !(video && d.on_picture)
+            let words = if about_to_keep { "Keep only this" } else if suggested { "Suggested" } else if is_kept { "Keep" } else { "To holding" }
+            let strong = about_to_keep || is_kept
+            v.row("fate", ui.Box { h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center }) { mut v =>
+                let ink = if strong { p.foreground } else { p.muted }
+                oriel.kit.icon(mut v, "icon", if strong { .Check } else { .Archive }, 16.0, ink)
+                oriel.kit.text(mut v, "words", words, if strong { oriel.kit.medium(oriel.kit.SMALL) } else { oriel.kit.regular(oriel.kit.SMALL) }, ink)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                version_menu_button(mut v, s, cx, at)
+            }
+            tile_words(mut v, cx, view, kept, t, at)
+        }
+    }
+    version_presses(mut v, s, at, if video { t.place_h + 6.0 } else { -1.0 })
+}
+
+/// The picture with its chip, its folder's number and a video's sign.
+priv fn tile_picture(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, t: TileLines, at: u64, is_kept: bool, several: bool, video: bool) {
+    let file = view.rows[at].file
+    let (w, h) = (t.place_w, t.place_h)
+    let clip: Option<ClipView> = if video { s.duplicates.videos.of(file.id) } else { .None }
+    // Its video plays while the tile is on screen, unless the owner paused it.
+    if video && clip is .None && !s.duplicates.videos.paused.contains(file.id) { let _ = cx.picture(clip_key(file.id)) }
+    let playing = if clip is .Some(c) { c.playing } else { false }
+    let (shown_w, shown_h) = fitted(w, h, shape_of(file) ?? w / h)
+    // The chip sits on the picture's own corner, or beside a narrow picture, where it covers less.
+    let (side, over) = ((w - shown_w) / 2.0, (h - shown_h) / 2.0)
+    let chip: f32 = if at < 9 { 47.0 } else { 56.0 }
+    let beside = side >= chip / 2.0 || over >= 36.0
+    let (x, y) = if beside { (2.0f32, 2.0f32) } else { (side + 6.0, over + 6.0) }
+    v.stack("place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        set_picture(mut v, cx, "picture", file, clip, TILE_PICTURE, w, h)
+        if video {
+            // "Play" while it stands, "pause" under the pointer while it plays.
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) })
+            if !playing || (s.duplicates.hover == .Some(at) && s.duplicates.on_picture) {
+                v.row("sign", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+                    v.row("disc", ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
+                        oriel.kit.icon(mut v, "icon", if playing { .Pause } else { .Play }, 24.0, oriel.kit.white())
+                    }
+                }
+            }
+        }
+        let folder: Option<u64> = if view.set.folders.len() > 1 { folder_index(view.set, file) } else { .None }
+        v.row("chips", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: insets(x, y) }) { mut v =>
+            keep_chip(mut v, cx, at, chip, is_kept, several)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if folder is .Some(n) {
+                v.col("folder", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    folder_badge(mut v, "badge", n + 1, ui.Color.from_rgb(0x000000, 0.55), oriel.kit.white())
+                }
+            }
+        }
+    }
+}
+
+/// The box and its number share one see-through chip, so as little of the picture as can be is
+/// hidden. The whole chip ticks the box.
+priv fn keep_chip(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, w: f32, on: bool, several: bool) {
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.55)), hover_bg: .Some(ui.Color.from_rgb(0x000000, 0.75)) })
+    v.row("chip", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(duplicates_msg(.Tick { at }))
+        v.describe(if on { ui.CHECKED } else { 0u8 }, "Keep version ${at + 1}")
+        let box = v.style(ui.Style {
+            radius: 4.0, bg: .Some(if on { cx.p.button } else { ui.Color.clear() }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(oriel.kit.white().with_alpha(0.8))
+        })
+        v.row("box", ui.Box { style: box, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+            if on { oriel.kit.icon(mut v, "tick", .Check, 14.0, oriel.kit.white()) }
+        }
+        oriel.kit.text(mut v, "number", "${at + 1}", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white())
+    }
+    let tip = if on && !several { "Kept. Check another to keep more than one" }
+        else { oriel.kit.labelled(if on { "Don't keep this one" } else { "Keep this one as well" }, "shift-${at + 1}") }
+    cx.tip(v.scope_id().child("chip"), tip)
+}
+
+/// The version's folder, name, facts and notes, one line each.
+priv fn tile_words(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, view: SetView, kept: [i64], t: TileLines, at: u64) {
+    let p = cx.p
+    let row = view.rows[at]
+    let room = t.w - TILE_INSET - 16.0
+    let body = oriel.kit.regular(oriel.kit.SMALL)
+    let small = oriel.kit.regular(oriel.kit.CAPTION)
+    v.col("folder", ui.Box { h: .Fixed { pt: 20.0 * t.folder_lines.to_f32() } }) { mut v =>
+        let dir = folder_title(row.file.dir)
+        let (first, second) = if t.folder_lines == 1 { (oriel.kit.fit(mut v, dir, body, room, .Start), "") } else { two_lines(mut v, dir, body, room) }
+        tile_line(mut v, "first", first, body, p.foreground, 20.0)
+        if second != "" { tile_line(mut v, "second", second, body, p.foreground, 20.0) }
+    }
+    cx.tip(v.scope_id().child("folder"), row.file.rel_path)
+    if t.names { tile_line(mut v, "name", oriel.kit.fit(mut v, row.file.name, small, room, .End), small, p.muted, FACT_LINE) }
+    let lanes = facts_of(row.file, view.rows[keeper_at(view.set, view.rows, at, kept)].file, t.video)
+    v.col("lanes", ui.Box { h: .Hug }) { mut v =>
+        if t.common != "" { tile_line(mut v, "common", oriel.kit.fit(mut v, t.common, small, room, .End), small, p.muted, FACT_LINE) }
+        for n in 0..lanes.len() {
+            if t.shared[n] { continue }
+            v.row_ix(n, ui.Box { h: .Fixed { pt: FACT_LINE }, gap: 8.0, align: .Center }) { mut v =>
+                if t.labelled { v.row("label", ui.Box { w: .Fixed { pt: FACT_LABEL } }) { mut v => oriel.kit.text(mut v, "words", lanes[n].label, small, p.muted) } }
+                let font = if lanes[n].standing is .Worse { oriel.kit.medium(oriel.kit.CAPTION) } else { small }
+                let ink = match lanes[n].standing { .Worse => p.warning, .Same => p.muted, .Plain => p.foreground }
+                let left = room - (if t.labelled { FACT_LABEL + 8.0 } else { 0.0 })
+                oriel.kit.text(mut v, "value", oriel.kit.fit(mut v, lanes[n].shown(t.compact[n], t.labelled), font, left, .End), font, ink)
+            }
+        }
+    }
+    if t.notes { tile_line(mut v, "notes", oriel.kit.fit(mut v, tile_notes(view.set, row, at), small, room, .End), small, p.muted, FACT_LINE) }
+}
+
+priv fn tile_line(mut v: ui.View<oriel.msg.Msg>, key: str, words: str, font: ui.Font, ink: ui.Color, high: f32) {
+    v.row(key, ui.Box { h: .Fixed { pt: high }, align: .Center }) { mut v => if words != "" { oriel.kit.text(mut v, "words", words, font, ink) } }
+}

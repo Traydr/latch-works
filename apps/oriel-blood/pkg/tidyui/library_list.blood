@@ -1,0 +1,224 @@
+/// The Library's files as a list with columns, or as a grid of tiles.
+namespace oriel.tidyui
+
+const HEADER: f32 = 40.0
+const ROW: f32 = 56.0
+const SCROLLBAR: f32 = 16.0
+const SELECT_WIDTH: f32 = 52.0
+
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Format, Dimensions, Size, Modified }
+
+pub fn Column.index(c: Column) -> u8 { match c { .Name => 0, .Format => 1, .Dimensions => 2, .Size => 3, .Modified => 4 } }
+priv fn Column.label(c: Column) -> str { match c { .Name => "Name", .Format => "Format", .Dimensions => "Dimensions", .Size => "Size", .Modified => "Modified" } }
+
+/// The columns a list `width` wide has room for, with each one's width: the date goes first, then
+/// the dimensions, and the name takes what is left.
+pub fn columns_for(width: f32) -> Vec<(Column, f32)> {
+    let rest: Vec<(Column, f32)> = [(.Format, 124.0f32)]
+    if width >= 640.0 { rest.push((.Dimensions, 136.0f32)) }
+    rest.push((.Size, 108.0f32))
+    if width >= 780.0 { rest.push((.Modified, 148.0f32)) }
+    let taken = SELECT_WIDTH + SCROLLBAR
+    for each in rest { taken += each.1 }
+    let out: Vec<(Column, f32)> = [(.Name, std.num.max<f32>(width - taken, 200.0))]
+    for each in rest { out.push(each) }
+    out
+}
+
+fn draw_list(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, w: f32, h: f32) {
+    let l = s.library
+    let total = l.total ?? 0
+    let cols = columns_for(w)
+    list_header(mut v, s, cx, cols)
+    let list = EvenList { lines: total, line: ROW, width: w, height: ui.nonneg_f32(h - HEADER), bottom: library_clear(s, cx) }
+    std.hot.with_box_mut<Layout, ()>(s.layout) { mut at => at.across = 1; at.line = ROW; at.top = 0.0 }
+    let (from, to) = list.shown(cx, v.scope_id().child(LIBRARY_LIST))
+    l.want(cx, from, to)
+    even_list(mut v, cx, LIBRARY_LIST, list) { mut v, at => list_row(mut v, s, cx, cols, at) }
+}
+
+priv fn list_header(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, cols: [(Column, f32)]) {
+    let l = s.library
+    let p = cx.p
+    let n = l.selection.len()
+    v.col("header", ui.Box { h: .Fixed { pt: HEADER } }) { mut v =>
+        v.row("cells", ui.Box { h: .Fixed { pt: HEADER - 1.0 }, align: .Center }) { mut v =>
+            v.row("select", ui.Box { w: .Fixed { pt: SELECT_WIDTH }, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.checkbox(mut v, cx, "all", "", l.total is .Some(t) && t > 0 && n >= t, n > 0, library_msg(.TickAll))
+                cx.tip(v.scope_id().child("all"), oriel.kit.labelled("Select every matching file", "cmd-a"))
+            }
+            for (col, width) in cols {
+                let sorted = l.sort == column_sort(col.index()) || (col is .Name && l.sort is .Path)
+                let right = col is .Size | .Modified
+                let ink = if sorted { p.foreground } else { p.head_ink }
+                v.row(col.label(), ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, gap: 4.0, align: .Center, justify: if right { .End } else { .Start }, pad: insets(8.0, 0.0) }) { mut v =>
+                    v.on_click(library_msg(.Sort { column: col.index() }))
+                    v.describe(0u8, col.label())
+                    let words = v.style(ui.Style { font: oriel.kit.medium(oriel.kit.CAPTION), color: .Some(ink), hover_color: .Some(p.foreground), inherit_hover: true })
+                    v.text("words", col.label(), words)
+                    if sorted && !(l.sort is .Path) { oriel.kit.icon(mut v, "order", if l.descending { .ChevronDown } else { .ChevronUp }, 14.0, p.muted) }
+                }
+            }
+        }
+        let line = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+/// What a press on a file sends, with the keys held and whether it is the second of two.
+@inline
+fn presses(mut v: ui.View<oriel.msg.Msg>, at: u64) {
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => .Send(library_msg(.Press { at, command: e.mods.cmd, shift: e.mods.shift, twice: clicks >= 2 }))
+        _ => .Pass
+    } }
+}
+
+priv fn list_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, cols: [(Column, f32)], at: u64) {
+    let l = s.library
+    let p = cx.p
+    let held = l.row(at)
+    let picked = if held is .Some(r) { l.selection.has(r.file.id) } else { false }
+    let cursor = l.cursor == .Some(at) && !l.resting
+    let ground = if picked { p.selection } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(ground), hover_bg: .Some(if picked { p.selection } else { p.hover })
+        border_w: if cursor { 1.0 } else { 0.0 }, border: if cursor { .Some(p.ring) } else { .None }
+    })
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW - 1.0 }, align: .Center }) { mut v =>
+        if held is .Some(r) {
+            v.describe(if picked { ui.SELECTED } else { 0u8 }, r.file.name)
+            v.row("select", ui.Box { w: .Fixed { pt: SELECT_WIDTH }, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.checkbox(mut v, cx, "box", "", picked, false, library_msg(.Tick { at }))
+            }
+            for (col, width) in cols { list_cell(mut v, s, cx, r, col, width) }
+        } else {
+            // Not read yet: a quiet placeholder.
+            v.spacer("select", .Fixed { pt: SELECT_WIDTH }, .Fixed { pt: 1.0 })
+            for (col, width) in cols {
+                v.row(col.label(), ui.Box { w: .Fixed { pt: width }, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+                    let bar = v.style(ui.Style { corners: .Capsule, bg: .Some(p.well) })
+                    v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: if col is .Name { 160.0 } else { 40.0 } }, h: .Fixed { pt: 10.0 } })
+                }
+            }
+        }
+    }
+    presses(mut v, at)
+    let line = v.style(ui.Style { bg: .Some(p.row_border) })
+    v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+priv fn list_cell(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, r: LibraryRow, col: Column, width: f32) {
+    let p = cx.p
+    let file = r.file
+    let body = oriel.kit.regular(oriel.kit.BODY)
+    let right = col is .Size | .Modified
+    v.row(col.label(), ui.Box { w: .Fixed { pt: width }, gap: 6.0, align: .Center, justify: if right { .End } else { .Start }, pad: insets(8.0, 0.0) }) { mut v =>
+        match col {
+            .Name => name_cell(mut v, s, cx, file, width - 16.0)
+            .Format => {
+                let name = format_label(file.format)
+                oriel.kit.text(mut v, "format", name, body, p.foreground)
+                if file.extension_mismatch {
+                    oriel.kit.text(mut v, "extension", ".${file.ext}", body, p.warning)
+                    cx.tip(v.scope_id().child("extension"), "The file is $name but its extension is .${file.ext}")
+                }
+            }
+            .Dimensions => oriel.kit.text(mut v, "words", dimensions_text(file), body, p.muted)
+            .Size => oriel.kit.text(mut v, "words", size_label(file.size), body, p.foreground)
+            .Modified => oriel.kit.text(mut v, "words", r.date, body, p.muted)
+        }
+    }
+}
+
+/// The field a file is renamed in, or its name.
+priv fn name_or_field(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, file: oriel.tidy.FileRow, font: ui.Font, room: f32) -> bool {
+    if s.library.renaming is .Some(r) && r.id == file.id {
+        v.col("rename-place", ui.Box { w: .Fixed { pt: room } }) { mut v =>
+            oriel.kit.field(mut v, cx, "rename", "New name", r.text, "") { move text => library_msg(.Rename { text }) }
+            cx.mark(RENAME_FIELD, v.scope_id().child("rename"))
+        }
+        v.key(.Enter, ui.Mods {}, library_msg(.RenameDone { keep: true }))
+        v.key(.Escape, ui.Mods {}, library_msg(.RenameDone { keep: false }))
+        return true
+    }
+    oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, file.name, font, room, .Middle), font, cx.p.foreground)
+    false
+}
+
+priv fn name_cell(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, file: oriel.tidy.FileRow, room: f32) {
+    let mute = is_mute_video(file)
+    let words = room - 52.0 - (if mute { 22.0 } else { 0.0 })
+    v.row("cell", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        thumb(mut v, cx, "picture", file, LIST_THUMB, 40.0, 40.0, 6.0)
+        v.col("words", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            if name_or_field(mut v, s, cx, file, oriel.kit.regular(oriel.kit.BODY), words) { return }
+            let small = oriel.kit.regular(oriel.kit.CAPTION)
+            let place = if file.dir == "" { s.root_name() } else { file.dir.clone() }
+            oriel.kit.text(mut v, "place", oriel.kit.fit(mut v, place, small, words, .Start), small, cx.p.muted)
+        }
+        if mute { oriel.kit.icon(mut v, "mute", .VolumeX, 16.0, cx.p.muted) }
+    }
+}
+
+// The grid.
+
+const TILE_LEAST: f32 = 220.0
+const TILE_GAP: f32 = 12.0
+const GRID_PAD: f32 = 20.0
+
+fn draw_grid(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, w: f32, h: f32) {
+    let l = s.library
+    let total = l.total ?? 0
+    let (across, tile) = oriel.kit.columns(w - GRID_PAD * 2.0, TILE_LEAST, TILE_GAP)
+    let high = tile - 8.0 + 72.0
+    let list = EvenList {
+        lines: (total + across - 1) / across, line: high + TILE_GAP, width: w, height: h, pad_x: GRID_PAD, top: 16.0, bottom: library_clear(s, cx)
+    }
+    std.hot.with_box_mut<Layout, ()>(s.layout) { mut at => at.across = across; at.line = high + TILE_GAP; at.top = 16.0 }
+    let (from, to) = list.shown(cx, v.scope_id().child(LIBRARY_LIST))
+    l.want(cx, from * across, std.num.min<u64>(to * across, total))
+    even_list(mut v, cx, LIBRARY_LIST, list) { mut v, line =>
+        v.row("tiles", ui.Box { gap: TILE_GAP }) { mut v =>
+            for at in line * across..std.num.min<u64>((line + 1) * across, total) { draw_tile(mut v, s, cx, at, tile, high) }
+        }
+    }
+}
+
+priv fn draw_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64, side: f32, high: f32) {
+    let l = s.library
+    let p = cx.p
+    let held = l.row(at)
+    let picked = if held is .Some(r) { l.selection.has(r.file.id) } else { false }
+    let cursor = l.cursor == .Some(at) && !l.resting
+    let edge = if cursor { p.ring } else if picked { p.primary } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS_LG, bg: .Some(if held is .None { p.well } else if picked { p.selection } else { p.card }), border_w: 2.0, border: .Some(edge)
+    })
+    v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: high }, pad: ui.Insets.all(6.0) }) { mut v =>
+        let .Some(r) = held else { return }
+        let inner = side - 12.0
+        v.describe(if picked { ui.SELECTED } else { 0u8 }, r.file.name)
+        v.stack("top", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: inner } }) { mut v =>
+            thumb(mut v, cx, "picture", r.file, GRID_THUMB, inner, inner, oriel.kit.RADIUS)
+            // The boxes show under the pointer, and on every tile once one is ticked.
+            let choosing = !l.selection.is_empty()
+            let shade = v.style(ui.Style { opacity: if choosing { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+            v.row("tick-place", ui.Box { style: shade, w: .Hug, pad: ui.Insets.all(8.0) }) { mut v =>
+                let ground = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.popover.with_alpha(0.8)) })
+                v.row("ground", ui.Box { style: ground, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                    oriel.kit.checkbox(mut v, cx, "tick", "", picked, false, library_msg(.Tick { at }))
+                }
+            }
+        }
+        v.col("words", ui.Box { gap: 2.0, pad: insets(6.0, 6.0) }) { mut v =>
+            if name_or_field(mut v, s, cx, r.file, oriel.kit.medium(oriel.kit.SMALL), inner - 12.0) { return }
+            v.row("facts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                caption(mut v, cx, "size", size_label(r.file.size))
+                if is_mute_video(r.file) { oriel.kit.icon(mut v, "mute", .VolumeX, 14.0, p.muted) }
+            }
+        }
+    }
+    presses(mut v, at)
+}

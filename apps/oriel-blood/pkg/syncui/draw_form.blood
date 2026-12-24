@@ -1,0 +1,92 @@
+/// The form for a profile, and what the page says before there is one.
+namespace oriel.syncui
+
+fn draw_welcome(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let p = cx.p
+    oriel.kit.top_bar(mut v, cx, "Sync", "", .Shell(.ToggleRail)) { mut _v => }
+    let _ = draw_error(s, cx, mut v)
+    let offered = s.offered()
+    v.col("welcome", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { left: 40.0, top: 40.0, right: 40.0, bottom: 100.0 } }) { mut v =>
+        oriel.kit.icon(mut v, "icon", .RefreshCw, 48.0, p.primary)
+        v.spacer("under-icon", .Fixed { pt: 1.0 }, .Fixed { pt: 0.0 })
+        oriel.kit.text(mut v, "title", "Sync a folder to Pane View", oriel.kit.semibold(oriel.kit.TITLE), p.foreground)
+        oriel.kit.text(mut v, "words", "Nothing changes on the server until you push.", oriel.kit.regular(oriel.kit.SMALL), p.muted)
+        v.row("add", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.button(mut v, cx, "button", oriel.kit.Button { label: "Add a profile", kind: .Primary, size: .Page }, .Sync(.NewProfile))
+        }
+        oriel.kit.offered_folders(mut v, cx, "offered", offered) { i => .Sync(.SyncFolder { path: offered[i].path.clone() }) }
+    }
+}
+
+/// A field under its label.
+@inline
+fn labelled(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        oriel.kit.text(mut v, "label", label, oriel.kit.medium(oriel.kit.BODY), cx.p.foreground)
+        body(mut v)
+    }
+}
+
+fn draw_form(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, editing: Option<str>) {
+    let p = cx.p
+    let profile: Option<Profile> = match editing { .Some(id) => s.profile(id), .None => .None }
+    let old = profile is .Some(_)
+    let token: oriel.sync.TokenState = match profile { .Some(each) => each.token, .None => .None }
+    let saved = !(token is .None)
+    let f = s.form
+    oriel.kit.top_bar(mut v, cx, if old { "Edit profile" } else { "New profile" }, "", .Shell(.ToggleRail)) { mut _v => }
+    let banner = draw_error(s, cx, mut v)
+    let wide = std.num.min<f32>(560.0, cx.page_w()) - 48.0
+    v.scroll("form-scroll", ui.Box { h: .Fixed { pt: ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR - banner) } }) { mut v =>
+        v.col("middle", ui.Box { align: .Center }) { mut v =>
+            v.col("form", ui.Box { w: .Fixed { pt: wide }, gap: 16.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 64.0 } }) { mut v =>
+                if old {
+                    v.col("warning", ui.Box { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                        oriel.kit.paragraph(mut v, "words", "Changing the source folder or the API URL clears this profile's plan and last run.", oriel.kit.regular(oriel.kit.CAPTION), p.muted, wide - 8.0)
+                    }
+                }
+                let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border) })
+                v.col("card", ui.Box { style: st, gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    v.row("first", ui.Box { gap: 16.0 }) { mut v =>
+                        labelled(mut v, cx, "name", "Profile name") { mut v =>
+                            oriel.kit.field(mut v, cx, "field", "Profile name", f.name, "Local archive") { move text => .Sync(.FormText { field: 0, text }) }
+                        }
+                        labelled(mut v, cx, "url", "Pane View API URL") { mut v =>
+                            oriel.kit.field(mut v, cx, "field", "Pane View API URL", f.api_url, "http://localhost:3000") { move text => .Sync(.FormText { field: 1, text }) }
+                        }
+                    }
+                    labelled(mut v, cx, "source", "Source folder") { mut v =>
+                        v.row("line", ui.Box { gap: 8.0 }) { mut v =>
+                            v.col("wide", ui.Box {}) { mut v =>
+                                oriel.kit.field(mut v, cx, "field", "Source folder", f.source_root, "/path/to/archive") { move text => .Sync(.FormText { field: 2, text }) }
+                            }
+                            oriel.kit.button(mut v, cx, "choose", oriel.kit.Button { label: "Choose…", icon: .Some(.FolderOpen) }, .Sync(.ChooseFolder))
+                        }
+                    }
+                    labelled(mut v, cx, "token", "Sync API token") { mut v =>
+                        let prompt = if f.clear_token { "The saved token will be forgotten" } else if saved { "Leave blank to keep the saved token" } else { TOKEN_PROMPT }
+                        if f.clear_token { still_field(mut v, cx, prompt) }
+                        else { oriel.kit.secret_field(mut v, cx, "field", "Sync API token", f.token, prompt) { move change => .Sync(.FormToken(token_edit(move change))) } }
+                        let hint = token_hint(token)
+                        if hint != "" { oriel.kit.paragraph(mut v, "hint", hint, oriel.kit.regular(oriel.kit.CAPTION), p.muted, wide - 40.0) }
+                        if saved { oriel.kit.checkbox(mut v, cx, "forget", "Forget the saved token", f.clear_token, false, .Sync(.ForgetToken { on: !f.clear_token })) }
+                    }
+                }
+                v.row("foot", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    oriel.kit.button(mut v, cx, "cancel", oriel.kit.Button { label: "Cancel" }, .Sync(.CloseForm))
+                    oriel.kit.button(mut v, cx, "save", oriel.kit.Button { label: if old { "Save changes" } else { "Save profile" }, kind: .Primary, disabled: s.busy() }, .Sync(.SaveProfile))
+                }
+            }
+        }
+    }
+}
+
+/// A field that takes nothing now.
+fn still_field(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, words: str) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.input_border), bg: .Some(p.background), opacity: 0.5 })
+    v.row("still", ui.Box { style: st, h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.describe(ui.DISABLED, "Sync API token")
+        oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.BODY), p.muted)
+    }
+}

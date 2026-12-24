@@ -11,6 +11,12 @@ pub enum TidyError {
     /// It may not be done, in words for the owner.
     Refused { reason: str }
     Catalog { error: bsqlite.Error }
+    /// The request names nothing there is anything to do for, such as a Tidy up step whose files
+    /// went in an earlier step.
+    NothingToDo
+    /// A change failed part way: some of its steps may have run, which Undo takes back. `plan` is
+    /// as the failure left it.
+    PlanFailed { plan: PlanSummary, reason: str }
 }
 
 impl std.Show for TidyError {
@@ -19,6 +25,8 @@ impl std.Show for TidyError {
             .Cancelled => out.push("Cancelled.")
             .Refused { reason } => out.push(reason)
             .Catalog { error } => out.push("Tidy's catalog failed: $error")
+            .NothingToDo => out.push("There is nothing to do for this selection.")
+            .PlanFailed { reason, .. } => out.push(reason)
         }
     }
 }
@@ -33,6 +41,25 @@ pub fn Catalog.ask<R>(catalog: Catalog, body: (mut bsqlite.Database) -> Result<R
         .Some(.Ok(value)) => value
         .Some(.Err(error)) => fail TidyError.Catalog { error }
         .None => fail TidyError.Catalog { error: .Usage }
+    }
+}
+
+/// `Catalog.ask` for a body that can also be refused, such as a plan's drafting.
+fn Catalog.work<R>(catalog: Catalog, body: (mut bsqlite.Database) -> Result<R, TidyError> from {}) -> R from {} fails { TidyError } {
+    let answer: Option<Result<R, TidyError>> = .None
+    catalog.with { mut db => answer = .Some(body(mut db)) }
+    match move answer {
+        .Some(.Ok(value)) => value
+        .Some(.Err(error)) => fail error
+        .None => fail TidyError.Catalog { error: .Usage }
+    }
+}
+
+/// A catalog answer among the engine's own errors: `stored(try list_roots(mut db))?`.
+priv fn stored<R>(move answer: Result<R, bsqlite.Error>) -> R fails { TidyError } {
+    match move answer {
+        .Ok(value) => value
+        .Err(error) => fail TidyError.Catalog { error }
     }
 }
 
@@ -65,6 +92,11 @@ pub shareable service Progress {
     /// The token the owner pauses the work with. Its cancel token stops the work and kills its
     /// tools.
     fn pause_token() -> oriel.runtime.PauseToken;
+    /// Whether work with a better claim waits for the turn this work holds. Only the engine's own
+    /// layer (`engine_turn.blood`) says so: a layer that shows progress leaves both as they are.
+    fn turn_wanted() -> bool { false }
+    /// Gives the turn up and waits to have it back.
+    fn give_turn() fails { TidyError } {}
 }
 
 /// Progress nobody watches, for tests and one-off runs: it only pauses and stops.
@@ -90,24 +122,34 @@ pub fn progress_check() needs { Progress, oriel.runtime.Sys } fails { TidyError 
 }
 
 /// Whether the work should come to `progress_checkpoint` before its next item: it was stopped or
-/// paused.
+/// paused, or other work wants its turn.
 pub fn progress_wants_checkpoint() -> bool needs { Progress, oriel.runtime.Sys } {
     let pause = Progress.pause_token()
-    pause.is_paused() || pause.cancel_token().is_cancelled()
+    pause.is_paused() || pause.cancel_token().is_cancelled() || Progress.turn_wanted()
 }
 
-/// Between items, with nothing in flight: waits while the work is paused, and fails once it is
-/// cancelled, paused or not.
+/// Between items, with nothing in flight: gives the turn up while other work wants it, waits while
+/// the work is paused, and fails once it is cancelled, paused or not.
 pub fn progress_checkpoint() needs { Progress, oriel.runtime.Sys } fails { TidyError } {
     let pause = Progress.pause_token()
-    if pause.is_paused() {
+    loop {
+        progress_check()?
+        if Progress.turn_wanted() {
+            Progress.give_turn()?
+            continue
+        }
+        if !pause.is_paused() { return }
         Progress.paused_here(true)
-        let waited = try pause.wait()
+        // In slices: nothing wakes a paused thread for a cancel or for work that wants its turn.
+        while pause.is_paused() && !Progress.turn_wanted() {
+            if pause.cancel_token().sleep(WAIT_SLICE_NS) { break }
+        }
         Progress.paused_here(false)
-        if waited.is_err() { fail TidyError.Cancelled }
     }
-    progress_check()?
 }
+
+/// How long a thread that waits sleeps before it looks again.
+priv const WAIT_SLICE_NS: u64 = 10_000_000
 
 /// The native tools the passes run: libvips in process, ffmpeg and ffprobe as child processes.
 /// Each is optional: a pass that needs one that is missing leaves its files for later rather than

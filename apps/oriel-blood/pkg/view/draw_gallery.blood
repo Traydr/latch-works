@@ -1,0 +1,191 @@
+/// The gallery: a grid of tiles of one size, of which only the rows on screen and a few around
+/// them are drawn. Rows are worked out from their number, so 20,000 files cost what 60 do.
+namespace oriel.view
+
+/// Draws the grid, or says why there is none.
+pub fn draw_gallery(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let width = cx.page_w()
+    let height = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR)
+    let count = s.tiles()
+    if count == 0 {
+        v.col("empty", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            oriel.kit.paragraph(mut v, "message", empty_message(s), ui.Font.aligned(oriel.kit.BODY, ui.FACE_REGULAR, .Center), cx.p.muted, std.num.min<f32>(520.0, width - 48.0))
+        }
+        return
+    }
+    let g = Grid.new(width, s.settings.thumbnail_size.to_f32(), s.comic())
+    let rows = g.rows(count)
+    let id = v.scope_id().child(GALLERY)
+    cx.mark(GALLERY, id)
+    let top = std.num.min<f32>(cx.scrolled(id), ui.nonneg_f32(g.height(count) - height))
+    let seen = g.in_view(top, height, rows)
+    // The viewer and the reader cover the grid: only its height is kept, for the way back.
+    let covered = s.viewer.open || s.reader.open
+    let drawn = if covered { (0u64, 0u64) } else { widened(seen, OVERSCAN_ROWS, rows) }
+    if !covered {
+        let spare = g.stride() * (OVERSCAN_ROWS - 1).to_f32()
+        cx.holds(id, if drawn.0 == 0 { -1.0e9 } else { top - spare }, if drawn.1 >= rows { 1.0e9 } else { top + spare })
+        ask_in_order(s, cx, g, seen, drawn, count)
+    }
+    v.scroll(GALLERY, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: GRID_TOP + drawn.0.to_f32() * g.stride() })
+        for row in drawn.0..drawn.1 {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: g.stride() }, gap: GRID_GAP, pad: across(GRID_INSET) }) { mut v =>
+                for at in row * g.columns..std.num.min<u64>((row + 1) * g.columns, count) { draw_tile(s, cx, mut v, at, g) }
+            }
+        }
+        v.spacer("below", .Fill, .Fixed { pt: (rows - drawn.1).to_f32() * g.stride() + GRID_BOTTOM })
+    }
+}
+
+priv fn empty_message(s: State) -> str {
+    if s.phase is .Loading || !s.looked { return "Checking folder contents..." }
+    let name = oriel.kit.file_name(s.folder)
+    if s.comic() { "No comics found in $name." } else { "No media or subfolders found in $name." }
+}
+
+/// The thumbnail of a tile, or none for a folder.
+priv fn thumbnail_of(s: State, at: u64) -> Option<str> {
+    let pixels = request_size(s.settings.thumbnail_size)
+    match s.tile(at)? {
+        .Folder { .. } => .None
+        .Media { at } => .Some(picture_key(.Thumbnail, pixels, s.items[at].id))
+        .Comic { at } => .Some(picture_key(.Thumbnail, pixels, s.items[s.comics[at].cover].id))
+    }
+}
+
+/// Asks for the thumbnails in the order that has the ones on screen made first, from the top. The
+/// decoders take what was asked for last, so the rows around the screen come before them.
+priv fn ask_in_order(s: State, cx: oriel.kit.Look, g: Grid, seen: (u64, u64), drawn: (u64, u64), count: u64) {
+    for row in drawn.0..drawn.1 { if row < seen.0 || row >= seen.1 { ask_row(s, cx, g, row, count) } }
+    let row = seen.1
+    while row > seen.0 {
+        row -= 1
+        ask_row(s, cx, g, row, count)
+    }
+}
+
+priv fn ask_row(s: State, cx: oriel.kit.Look, g: Grid, row: u64, count: u64) {
+    let at = std.num.min<u64>((row + 1) * g.columns, count)
+    while at > row * g.columns {
+        at -= 1
+        if thumbnail_of(s, at) is .Some(key) { let _ = cx.picture(key) }
+    }
+}
+
+priv fn draw_tile(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, at: u64, g: Grid) {
+    let .Some(tile) = s.tile(at) else { return }
+    let p = cx.p
+    let size = ui.Size { w: g.card_w, h: g.card_h }
+    let folder = tile is .Folder { .. }
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS_LG, bg: .Some(if folder { p.background } else { p.well }), clip_children: true })
+    let name = match tile { .Folder { at } => s.children[at].name.clone(), .Media { at } => s.items[at].name().to_owned(), .Comic { at } => s.comics[at].name.clone() }
+    let over = s.hovered == .Some(at)
+    v.stack_ix(at, ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        v.describe(if s.selected == at { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+        match tile {
+            .Folder { .. } => draw_folder_tile(cx, mut v, name, size)
+            .Comic { at } => {
+                draw_thumbnail(s, cx, mut v, at + s.folder_tiles(), size)
+                draw_caption(mut v, name, "${s.comics[at].pages.len()} pages", size)
+            }
+            .Media { at: place } => {
+                draw_thumbnail(s, cx, mut v, at, size)
+                if s.preview is .Some(pre) && pre.at == at && pre.slot > 0 {
+                    draw_covering(mut v, "preview", ui.ImageId.external(ui.ExternalSlot { raw: pre.slot.to_u32() }), pre.w, pre.h, size, false)
+                }
+                if over { draw_caption(mut v, name, hover_detail(s, place), size) }
+                if s.items[place].is_video() { draw_badge(mut v, size) }
+            }
+        }
+        // Over what the tile shows, not on the tile, whose content it would push in.
+        if s.selected == at || folder {
+            let on = s.selected == at
+            let ring = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.ring } else { p.border }), blocks_input: false })
+            v.rect("ring", ui.Box { style: ring, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: _, clicks } => .Send(.View(if clicks >= 2 { .Activate { at } } else { .Select { at } }))
+        .Move => if over { .Pass } else { .Send(.View(.Hover { at, on: true })) }
+        .Leave => if over { .Send(.View(.Hover { at, on: false })) } else { .Pass }
+        _ => .Pass
+    } }
+    if tile is .Folder { at: child } { cx.tip(v.scope_id().index(at), s.children[child].path) }
+    if tile is .Comic { at: comic } { cx.tip(v.scope_id().index(at), s.comics[comic].folder_path) }
+}
+
+/// A file's size, and its picture's once it has been read.
+priv fn hover_detail(s: State, place: u64) -> str {
+    let item = s.items[place]
+    let out = oriel.domain.format.bytes(item.size)
+    if s.facts.get_view(item.id) is .Some(f) && f.w > 0 { out.push(" · ${f.w}×${f.h}") }
+    out
+}
+
+priv fn draw_thumbnail(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, at: u64, size: ui.Size) {
+    let .Some(key) = thumbnail_of(s, at) else { return }
+    if cx.picture(key) is .Some(pic) { draw_covering(mut v, "picture", pic.id, pic.w, pic.h, size, true) }
+}
+
+/// A picture over all of `size`, its longer side cut evenly.
+priv fn draw_covering(mut v: ui.View<oriel.msg.Msg>, key: str, id: ui.ImageId, w: u32, h: u32, size: ui.Size, fades: bool) {
+    if w == 0 || h == 0 { return }
+    let k = std.num.max<f32>(size.w / w.to_f32(), size.h / h.to_f32())
+    let clip = v.style(ui.Style { clip_children: true, radius: oriel.kit.RADIUS_LG, blocks_input: false })
+    v.row(key, ui.Box { style: clip, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { fade_enter: fades, blocks_input: false })
+        v.image_styled("picture", ui.Size { w: w.to_f32() * k, h: h.to_f32() * k }, id, st)
+    }
+}
+
+/// A name and a line under it over the bottom of a tile, on a shade.
+priv fn draw_caption(mut v: ui.View<oriel.msg.Msg>, name: str, detail: str, size: ui.Size) {
+    let white = oriel.kit.white()
+    v.col("caption", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, justify: .End }) { mut v =>
+        let deep = size.h * 0.6
+        let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: shade(0.0), to: shade(0.75), vertical: true }), blocks_input: false })
+        v.col("shade", ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: deep }, gap: 2.0, justify: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+            let font = oriel.kit.semibold(oriel.kit.SMALL)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, size.w - 26.0, .Middle), font, white)
+            oriel.kit.text(mut v, "detail", detail, oriel.kit.regular(oriel.kit.CAPTION), pale(0.9))
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_badge(mut v: ui.View<oriel.msg.Msg>, size: ui.Size) {
+    v.row("badge", ui.Box { w: .Fixed { pt: size.w }, justify: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(shade(0.5)), blocks_input: false })
+        v.row("pill", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: across(8.0) }) { mut v =>
+            oriel.kit.text(mut v, "words", "VIDEO", oriel.kit.medium(oriel.kit.CAPTION), oriel.kit.white())
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_folder_tile(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, name: str, size: ui.Size) {
+    let p = cx.p
+    v.col("folder", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("head", ui.Box {}) { mut v =>
+            oriel.kit.icon(mut v, "icon", .Folder, 36.0, ui.Color.from_rgb(FOLDER_INK, 1.0))
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            draw_pill(mut v, cx, "kind", "Folder")
+        }
+        v.spacer("air", .Fixed { pt: 1.0 }, .Fill)
+        let font = oriel.kit.semibold(oriel.kit.BODY)
+        let room = size.w - 34.0
+        // Two lines at most: a name longer than that is cut.
+        let shown = if v.measure_text(name, font) > room * 1.8 { oriel.kit.fit(mut v, name, font, room * 1.7, .End) } else { name.clone() }
+        oriel.kit.paragraph(mut v, "name", shown, font, p.foreground, room)
+    }
+}
+
+/// A quiet word or count in a capsule.
+pub fn draw_pill(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.well) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 25.0 }, align: .Center, pad: across(8.0) }) { mut v =>
+        oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
+    }
+}

@@ -1,0 +1,119 @@
+/// What the engine's operations are, and what each gives back.
+namespace oriel.tidy
+
+/// Work the engine queues, in the order it is asked for: a plain value a job can carry. The UI
+/// gives it to `TidyEngine.ask` and a worker runs what comes back with `TidyEngine.run`.
+@derive(Eq, Show)
+pub enum Operation {
+    /// Walks a root, identifies formats, reads media details and hashes what could be a duplicate.
+    Scan { root_id: i64 }
+    /// Fingerprints, the detail prints Spot variants needs, and loudness.
+    Analyze { root_id: i64, kind: AnalysisKind }
+    /// Drafts a request once its turn comes, so it sees what the changes before it did, and
+    /// applies it at once.
+    Perform { request: PlanRequest }
+    /// Undoes plans as one change, newest (last) first, stopping at the first that does not finish.
+    Undo { plan_ids: Vec<i64> }
+    /// Undoes what queued work made, by its ticket, chosen once its turn comes: an Undo asked for
+    /// while the change it takes back still runs.
+    UndoWork { tickets: Vec<u64> }
+    /// Several plans as one change, each drafted once the one before has finished.
+    PerformSteps { steps: Vec<TidyStep> }
+    /// Tidy up: every step there is work for, as one change.
+    TidyUp { root_id: i64, choices: TidyUpChoices }
+    /// Moves held files back where they came from.
+    RestoreHolding { ids: Vec<i64> }
+    /// Empties a root's holding into the Trash.
+    EmptyHolding { root_id: i64 }
+    /// What a change left to do; see `FollowUp`.
+    FollowUp { follow_up: FollowUp }
+}
+
+/// What an operation did.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// It joined work of the same kind that already waited, which does it.
+    Joined
+    Scanned(ScanReport)
+    Analyzed(AnalysisReport)
+    Performed(Performed)
+    Undone(Undone)
+    TidiedUp(TidiedUp)
+    Restored(Restored)
+    Emptied(EmptyHoldingResult)
+    FollowedUp(FollowUpReport)
+}
+
+/// Why an analysis runs, which says when it runs and whether it has anything to do.
+@derive(Copy, Eq, Ord, Show)
+pub enum AnalysisKind {
+    /// After a change or a setting: in the background, when work is left.
+    AfterChange
+    /// Tidy started or a scan ended: in the background, when analysis is due, which also asks
+    /// again about pairs it could not read. It does all `AfterChange` does.
+    CatchingUp
+    /// The owner asked ("Check now"): it runs, as asked-for work.
+    AskedFor
+}
+
+/// One step of several plans run as one change.
+@derive(Eq, Show)
+pub enum TidyStep {
+    Plan { request: PlanRequest }
+    /// Every video of the root measured as silent, listed once the steps before have run.
+    SilentVideos { root_id: i64 }
+}
+
+/// Settings after a change, and whether the roots need analysing again for it: background analysis
+/// turned on, or Spot variants or the similarity level changed, which makes new sets.
+@derive(Eq, Show)
+pub struct SettingsUpdate { settings: Settings, analyze: bool }
+
+/// Work a change leaves for the engine: scans of roots whose files changed under the plan (or came
+/// back with an undo), and the analysis new files need. The caller asks for it as an operation of
+/// its own, so the change ends when the change does.
+@derive(Eq, Show)
+pub struct FollowUp { rescan: Vec<i64> = [], analyze: Vec<i64> = [] }
+
+pub fn FollowUp.is_empty(work: FollowUp) -> bool { work.rescan.is_empty() && work.analyze.is_empty() }
+
+fn FollowUp.merge(mut work: FollowUp, other: FollowUp) {
+    push_unique(mut work.rescan, other.rescan)
+    push_unique(mut work.analyze, other.analyze)
+}
+
+priv fn push_unique(mut ids: Vec<i64>, more: [i64]) {
+    for id in more { if !ids.contains(id) { ids.push(id) } }
+}
+
+/// What applying a plan did. A stopped apply still finishes with this, its plan `Cancelled`, so the
+/// owner can be told how far it got and undo it.
+@derive(Eq, Show)
+pub struct Applied { plan: PlanSummary, follow_up: FollowUp }
+
+/// What `Perform` did: the plan as drafted, then as applied.
+@derive(Eq, Show)
+pub struct Performed { preview: PlanPreview, applied: Applied }
+
+/// What undoing did. `complete` is false when a step could not be undone yet (a file another
+/// program holds open) or the undo was stopped part way, with `message` saying so; the plan stays
+/// undoable then.
+@derive(Eq, Show)
+pub struct Undone { plans: Vec<PlanSummary> = [], complete: bool = true, message: Option<str> = .None, follow_up: FollowUp = FollowUp {} }
+
+/// What Tidy up did: the plans that changed something, in the order they ran, and notes on what
+/// stopped or failed.
+@derive(Eq, Show)
+pub struct TidiedUp { plans: Vec<PlanSummary> = [], notes: Vec<str> = [], follow_up: FollowUp = FollowUp {} }
+
+/// The plans one Undo takes back, newest last.
+pub fn TidiedUp.undoable(tidied: TidiedUp) -> Vec<i64> { [plan.id for plan in tidied.plans if plan.can_undo()] }
+
+/// What restoring held files did: how many came back, why the others did not, and the scans of the
+/// roots they came back into.
+@derive(Eq, Show)
+pub struct Restored { restored: i64 = 0, failed: Vec<str> = [], follow_up: FollowUp = FollowUp {} }
+
+/// What a follow-up did.
+@derive(Eq, Show)
+pub struct FollowUpReport { scanned: Vec<i64> = [], analyzed: Vec<i64> = [] }

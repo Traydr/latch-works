@@ -11,6 +11,9 @@ pub struct ScanReport {
     skipped_entries: u64 = 0
     /// Files the catalog had that the walk did not see again.
     removed: u64 = 0
+    /// Background analysis is due after the scan, for the caller to run as `Operation.Analyze` with
+    /// `AnalysisKind.CatchingUp`. Set by `TidyEngine.run`.
+    analysis_due: bool = false
 }
 
 /// Resolves a folder the owner chose and makes it a root, or says why it cannot be one.

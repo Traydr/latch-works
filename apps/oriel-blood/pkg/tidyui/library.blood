@@ -1,0 +1,295 @@
+/// The Library's state: what it is asked to show, the rows read so far, the cursor and the files
+/// at hand. `library_acts.blood` does what its controls ask, the `library_*` files draw it.
+///
+/// Rows are read in pages as they come on screen. Asking anew keeps the rows on screen until the
+/// new first page lands, so neither typing nor a scan makes the list blink.
+namespace oriel.tidyui
+
+/// Rows read at once.
+pub const PAGE_ROWS: u64 = 200
+
+/// Whether the inspector is open, and list or grid, under Electron Oriel's keys.
+const INSPECTOR_KEY: str = "glazier.library.inspector"
+const GRID_KEY: str = "glazier.library.mode"
+
+/// Everything that narrows the files but the search.
+@derive(Eq)
+pub struct Filters {
+    kinds: Vec<oriel.tidy.FileKind> = []
+    formats: Vec<oriel.tidy.FileFormat> = []
+    audio_states: Vec<oriel.tidy.AudioState> = []
+    flags: Vec<oriel.tidy.FileFlag> = []
+    /// Only what is under this folder of the root; "" is its top.
+    dir: Option<str> = .None
+}
+
+pub fn Filters.active(f: Filters) -> u64 {
+    f.kinds.len() + f.formats.len() + f.audio_states.len() + f.flags.len() + (if f.dir is .Some(_) { 1u64 } else { 0u64 })
+}
+
+/// A file with its date in words, which takes a clock no draw has.
+pub struct LibraryRow { file: oriel.tidy.FileRow, date: str }
+
+pub struct RowPage { total: u64, bytes: i64, rows: Vec<LibraryRow> }
+
+/// What the files at hand hold, and the first few of them. `changed` is the first one's date and
+/// time.
+pub struct Targets { summary: oriel.tidy.SelectionSummary, sample: Vec<oriel.tidy.FileRow>, changed: str }
+
+/// A page as it was read for question `stamp`; an older one stays on screen until its own is.
+priv struct HeldPage { stamp: u64, rows: Vec<LibraryRow> }
+
+pub struct Renaming { id: i64, at: u64, text: str, before: str }
+
+pub struct Library {
+    grid: bool = false
+    /// None until the owner chose: open when the window has room for it.
+    inspector: Option<bool> = .None
+    /// The search as typed, and as the rows are filtered by, a moment later.
+    search: str = ""
+    applied: str = ""
+    search_wakes: u32 = 0
+    /// The search field has the keyboard, as far as can be told: `Return` and the arrows are its.
+    typing: bool = false
+    filters: Filters = Filters {}
+    sort: oriel.tidy.FileSortColumn = .Path
+    descending: bool = false
+    /// Counts what was asked for; answers to an older question only fill what nothing newer has.
+    stamp: u64 = 0
+    /// The catalog's version the rows were read at.
+    version: u64 = 0
+    total: Option<u64> = .None
+    bytes: i64 = 0
+    priv pages: Map<u64, HeldPage> = Map.new<u64, HeldPage>()
+    error: str = ""
+    facets: Loaded<oriel.tidy.FileFacets> = nothing_read<oriel.tidy.FileFacets>()
+    folders: Loaded<Vec<str>> = nothing_read<Vec<str>>()
+    find_folder: str = ""
+    filter_open: bool = false
+    more_open: bool = false
+    /// The menu's Re-encode choices are open.
+    reencode_open: bool = false
+    selection: Selection = Selection {}
+    cursor: Option<u64> = .None
+    /// After a command the cursor keeps its place but shows no file as chosen.
+    resting: bool = false
+    targets: Loaded<Targets> = nothing_read<Targets>()
+    priv target_ids: Vec<i64> = []
+    summary_wakes: u32 = 0
+    renaming: Option<Renaming> = .None
+    /// The file at the cursor is shown large.
+    look: bool = false
+    /// What the folder picker moves once a folder is chosen.
+    moving: Vec<i64> = []
+}
+
+pub fn Library.new(prefs: oriel.kit.Prefs) -> Library {
+    let inspector: Option<bool> = match prefs.get(INSPECTOR_KEY) ?? "" { "open" => .Some(true), "closed" => .Some(false), _ => .None }
+    Library { grid: prefs.get(GRID_KEY) == .Some("grid"), inspector }
+}
+
+/// Narrower than this the inspector waits to be asked for.
+pub fn Library.shows_inspector(l: Library, cx: oriel.kit.Look) -> bool { l.inspector ?? (cx.w >= 1440.0) }
+
+pub fn Library.is_filtered(l: Library) -> bool { l.filters.active() > 0 || l.applied != "" }
+
+/// The row at a place in the list, or none while it is not read.
+pub fn Library.row(l: Library, at: u64) -> Option<LibraryRow> {
+    if l.pages.get_view(at / PAGE_ROWS) is .Some(page) {
+        let i = at % PAGE_ROWS
+        if i < page.rows.len() { return .Some(page.rows[i].clone()) }
+    }
+    .None
+}
+
+pub fn Library.id_at(l: Library, at: u64) -> Option<i64> {
+    if l.pages.get_view(at / PAGE_ROWS) is .Some(page) {
+        let i = at % PAGE_ROWS
+        if i < page.rows.len() { return .Some(page.rows[i].file.id) }
+    }
+    .None
+}
+
+/// Has the pages the rows from `from` to `to` are in read, if they are missing or older than the
+/// question. Called while drawing: the want goes out as a picture's does, once for each key.
+pub fn Library.want(l: Library, cx: oriel.kit.Look, from: u64, to: u64) {
+    if to <= from { return }
+    let stamp = l.stamp
+    for page in from / PAGE_ROWS..(to - 1) / PAGE_ROWS + 1 {
+        if l.pages.get_view(page) is .Some(held) && held.stamp == stamp { continue }
+        // The first page is asked for with the question.
+        if page > 0 { let _ = cx.picture("rows:$stamp:$page") }
+    }
+}
+
+/// The question and page a wanted key names.
+pub fn parse_rows_key(key: str) -> Option<(u64, u64)> {
+    if !key.starts_with("rows:") { return .None }
+    let parts = key.split(":")
+    if parts.len() != 3 { return .None }
+    let stamp = std.text.parse_u64(parts[1]) catch { _ => return .None }
+    let page = std.text.parse_u64(parts[2]) catch { _ => return .None }
+    .Some((stamp, page))
+}
+
+/// The files the inspector and the commands act on: the selection, or else the cursor's.
+pub fn Library.at_hand(l: Library) -> Vec<i64> {
+    if !l.selection.is_empty() { return l.selection.list() }
+    if l.resting { return [] }
+    if l.cursor is .Some(at) { if l.id_at(at) is .Some(id) { return [id] } }
+    []
+}
+
+pub fn Library.cursor_row(l: Library) -> Option<oriel.tidy.FileRow> {
+    if l.resting { return .None }
+    let at = l.cursor?
+    if l.row(at) is .Some(row) { .Some(row.file.clone()) } else { .None }
+}
+
+/// The one file at hand: the cursor's without a selection, or the only one selected.
+pub fn Library.single(l: Library) -> Option<oriel.tidy.FileRow> {
+    if l.selection.is_empty() { return l.cursor_row() }
+    if l.selection.len() != 1 { return .None }
+    let ids = l.selection.list()
+    let id = ids[0]
+    if l.cursor_row() is .Some(row) && row.id == id { return .Some(row.clone()) }
+    if l.targets.data is .Some(t) { for row in t.sample { if row.id == id { return .Some(row.clone()) } } }
+    .None
+}
+
+/// The first file at hand, for what takes one of several.
+pub fn Library.first(l: Library) -> Option<oriel.tidy.FileRow> {
+    if l.single() is .Some(row) { return .Some(row.clone()) }
+    if l.targets.data is .Some(t) && !t.sample.is_empty() && !l.selection.is_empty() { return .Some(t.sample[0].clone()) }
+    .None
+}
+
+// Reading.
+
+pub fn State.library_filter(s: State, root: i64) -> oriel.tidy.FileFilter {
+    let f = s.library.filters
+    oriel.tidy.FileFilter {
+        root_id: .Some(root), search: s.library.applied.clone(), kinds: f.kinds.clone(), formats: f.formats.clone()
+        audio_states: f.audio_states.clone(), flags: f.flags.clone(), dir: f.dir.clone()
+    }
+}
+
+/// The page came on screen, or the catalog moved while it was.
+pub fn library_shown(mut s: State, mut out: Out) {
+    if s.library.version == s.version && s.library.stamp > 0 { return }
+    s.read_library(false, mut out)
+}
+
+/// Another folder: nothing that was read or chosen holds for it, but the filters do.
+pub fn library_root_changed(mut s: State) {
+    s.library.filters.dir = .None
+    s.library.total = .None
+    s.library.pages.clear()
+    s.library.version = 0
+    s.library.stamp += 1
+    s.library.facets.clear()
+    s.library.folders.clear()
+    s.library.targets.clear()
+    s.library.target_ids.clear()
+    s.library.selection.clear()
+    s.library.cursor = .None
+    s.library.resting = false
+    s.library.renaming = .None
+    s.library.look = false
+}
+
+/// Reads the rows, the filter's counts and the folders. `anew` is for another question, whose rows
+/// have nothing to do with those on screen: the cursor goes and the list starts at its top.
+pub fn State.read_library(mut s: State, anew: bool, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    s.library.version = s.version
+    s.library.stamp += 1
+    if anew {
+        s.library.cursor = .None
+        s.library.resting = false
+        out.shell.push(.ScrollTo { list: LIBRARY_LIST, y: 0.0 })
+    }
+    s.ask_rows(0, mut out)
+    let filter = s.library_filter(root)
+    let facets = s.library.facets.ask()
+    s.ask(mut out, .Facets { stamp: facets, filter })
+    let folders = s.library.folders.ask()
+    s.ask(mut out, .Folders { stamp: folders, root })
+    s.library.target_ids.clear()
+    s.targets_changed(mut out)
+}
+
+pub fn State.ask_rows(mut s: State, page: u64, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    s.ask(mut out, .Rows {
+        stamp: s.library.stamp, page
+        query: oriel.tidy.FileQuery {
+            filter: s.library_filter(root), sort: s.library.sort, descending: s.library.descending, offset: page * PAGE_ROWS, limit: PAGE_ROWS
+        }
+    })
+}
+
+pub fn State.take_rows(mut s: State, stamp: u64, page: u64, move answer: Answer<RowPage>, mut out: Out) {
+    if stamp != s.library.stamp { return }
+    match move answer {
+        .Failed { why } => { s.library.error = why }
+        .Got { value } => {
+            let RowPage { total, bytes, rows } = move value
+            s.library.error = ""
+            if s.library.total is .Some(before) && page == 0 && before != total { s.library.drop_past(total) }
+            s.library.total = .Some(total)
+            s.library.bytes = bytes
+            s.library.pages.insert(page, HeldPage { stamp, rows: move rows })
+            if s.library.cursor is .Some(at) && at >= total { s.library.cursor = if total == 0 { .None } else { .Some(total - 1) } }
+            // A cursor whose row had not been read names its file now.
+            if s.library.selection.is_empty() { s.targets_changed(mut out) }
+        }
+    }
+}
+
+/// Forgets the pages past the end, so rows that are gone don't come back when the list grows.
+priv fn Library.drop_past(mut l: Library, total: u64) {
+    let gone: Vec<u64> = []
+    for page in l.pages.keys_view() { if page * PAGE_ROWS >= total { gone.push(page) } }
+    for page in gone { let _ = l.pages.remove(page) }
+}
+
+/// Asks what the files at hand hold, a moment after they last changed, so holding an arrow key
+/// down asks once.
+pub fn State.targets_changed(mut s: State, mut out: Out) {
+    let ids = s.library.at_hand()
+    if ids == s.library.target_ids { return }
+    s.library.target_ids = ids.clone()
+    if ids.is_empty() { s.library.targets.clear(); return }
+    s.library.summary_wakes += 1
+    out.shell.push(.Wake { ask: ASK_SUMMARY, ms: 80 })
+}
+
+pub fn State.summary_due(mut s: State, mut out: Out) {
+    if s.library.summary_wakes > 0 { s.library.summary_wakes -= 1 }
+    if s.library.summary_wakes > 0 || s.library.target_ids.is_empty() { return }
+    let ids: Vec<i64> = []
+    for id in s.library.target_ids { if ids.len() < oriel.tidy.MAX_BULK_FILES { ids.push(id) } }
+    let stamp = s.library.targets.ask()
+    s.ask(mut out, .Summary { stamp, ids })
+}
+
+/// The search is applied once typing rests for a moment.
+pub fn State.search_due(mut s: State, mut out: Out) {
+    if s.library.search_wakes > 0 { s.library.search_wakes -= 1 }
+    if s.library.search_wakes > 0 || s.library.applied == s.library.search { return }
+    s.library.applied = s.library.search.clone()
+    s.read_library(true, mut out)
+}
+
+/// Shows the Library narrowed to `filters` and `search`, as links on other pages do.
+pub fn open_library(mut s: State, move filters: Filters, search: str, mut out: Out) {
+    s.library.filters = move filters
+    s.library.search = search.clone()
+    s.library.applied = search.clone()
+    s.library.selection.clear()
+    s.library.renaming = .None
+    s.page = .Library
+    out.shell.push(.Prefer { key: PAGE_KEY, value: Page.Library.key() })
+    s.read_library(true, mut out)
+}

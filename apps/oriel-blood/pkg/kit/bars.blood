@@ -24,7 +24,7 @@ pub fn nav_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: NavItem, mov
         bg: .Some(if item.current { p.sidebar_active } else { ui.Color.clear() })
         hover_bg: .Some(if item.current || item.disabled { if item.current { p.sidebar_active } else { ui.Color.clear() } } else { p.sidebar_hover })
         pressed_bg: .Some(p.sidebar_active)
-        opacity: if item.disabled { 0.5 } else { 1.0 }
+        opacity: if item.disabled { p.unusable() } else { 1.0 }
     })
     let mark = if item.current { p.foreground } else { p.muted }
     if cx.rail {

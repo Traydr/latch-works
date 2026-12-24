@@ -1,0 +1,24 @@
+/// Sync's section of Settings: the profiles, each opening the form, and where their tokens are.
+namespace oriel.syncui
+
+pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let p = cx.p
+    let busy = s.busy()
+    let none = s.known.profiles.is_empty()
+    oriel.kit.settings_group(mut v, cx, "profiles", "Profiles") { mut v =>
+        for i in 0..s.known.profiles.len() {
+            let each = s.known.profiles[i]
+            oriel.kit.settings_row(mut v, cx, "profile-$i", each.name, "${each.source_root} → ${each.api_url}", false) { mut v =>
+                let broken = each.token is .Unreadable | .KeyUnreadable
+                oriel.kit.text(mut v, "token", token_words(each.token), oriel.kit.regular(oriel.kit.CAPTION), if broken { p.danger } else { p.muted })
+                oriel.kit.button(mut v, cx, "edit", oriel.kit.Button { label: "Edit…", disabled: busy }, .Sync(.EditProfile { id: each.id.clone() }))
+            }
+        }
+        oriel.kit.settings_row(mut v, cx, "new", if none { "No profiles yet" } else { "New profile" }, "", true) { mut v =>
+            oriel.kit.button(mut v, cx, "add", oriel.kit.Button { label: "Add profile", icon: .Some(.Plus), disabled: busy }, .Sync(.NewProfile))
+        }
+    }
+    oriel.kit.settings_group(mut v, cx, "tokens", "Tokens") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "place", "Saved in ${s.data.sync()}", "Encrypted with a key there that only your user account can read.", true) { mut _v => }
+    }
+}

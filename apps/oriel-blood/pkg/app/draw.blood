@@ -25,6 +25,8 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
                 .Tidy => oriel.tidyui.draw_overlay(a.tidy, cx, mut v)
                 .Sync => oriel.syncui.draw_overlay(a.sync, cx, mut v)
             }
+        } else if a.settings == .Some(2) {
+            oriel.tidyui.draw_over_settings(a.tidy, cx, mut v)
         }
         draw_corner(mut v, a, cx)
         match a.dialog {
@@ -92,7 +94,8 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
         }
     }
     v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
-        v.col("items", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        // As high as its place, so a mode can stand an item at the foot of it with a filling spacer.
+        v.col("items", ui.Box { gap: 2.0, align, min_h: nav_room(cx), pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 8.0 } }) { mut v =>
             match a.mode {
                 .View => oriel.view.draw_sidebar(a.view, cx, mut v)
                 .Tidy => oriel.tidyui.draw_sidebar(a.tidy, cx, mut v)
@@ -106,6 +109,12 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
             label: "Settings", icon: .Settings, tip: oriel.kit.labelled("Settings", oriel.kit.SETTINGS_KEYS)
         }, .Shell(.OpenSettings { section: a.mode.index() + 1 }))
     }
+}
+
+/// What the strip, the switcher and Settings leave of the sidebar's height.
+priv fn nav_room(cx: oriel.kit.Look) -> f32 {
+    let taken: f32 = if !cx.rail { 60.0 + 48.0 + 20.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 60.0 + 153.0 + 8.0 + 36.0 } else { 60.0 + 201.0 + 20.0 + 48.0 }
+    ui.nonneg_f32(cx.h - taken)
 }
 
 /// The mark on the switcher: only for a mode that is not on screen.

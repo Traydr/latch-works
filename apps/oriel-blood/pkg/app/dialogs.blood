@@ -2,9 +2,9 @@
 namespace oriel.app
 
 /// What the app is made with, and under which licence.
-priv const PARTS: [(str, str); 8] = [
+priv const PARTS: [(str, str); 9] = [
     ("Blood and its ui package", "MIT"), ("Lucide icons", "ISC"), ("SQLite", "Public domain"), ("libvips", "LGPL-2.1-or-later")
-    ("libavif", "BSD-2-Clause"), ("libaom", "BSD-2-Clause"), ("mpv", "LGPL-2.1-or-later"), ("FFmpeg", "LGPL-2.1-or-later")
+    ("libavif", "BSD-2-Clause"), ("libaom", "BSD-2-Clause"), ("mpv", "LGPL-2.1-or-later"), ("FFmpeg, inside mpv", "LGPL-2.1-or-later"), ("ffmpeg and ffprobe", "GPL-3.0-or-later")
 ]
 
 pub fn draw_about(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
@@ -130,7 +130,11 @@ pub fn draw_welcome(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
             if w.sync {
                 v.col("api", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 } }) { mut v =>
                     oriel.kit.field(mut v, cx, "url", "API URL", w.api_url, "https://pane.example.com") { move text => .Shell(.WelcomeUrl { text }) }
-                    oriel.kit.field(mut v, cx, "token", "API token", w.token, "API token") { move text => .Shell(.WelcomeToken { text }) }
+                    oriel.kit.secret_field(mut v, cx, "token", "API token", w.token, "API token") { move c =>
+                        .Shell(.WelcomeToken(oriel.msg.TokenEdit {
+                            op: oriel.kit.change_code(c.operation), anchor: c.selection.anchor, caret: c.selection.caret, text: c.text, time_ns: c.time_ns, basis: c.basis
+                        }))
+                    }
                 }
             }
         }

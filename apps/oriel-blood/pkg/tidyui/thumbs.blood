@@ -1,0 +1,148 @@
+/// The pictures of files on Tidy's pages: a still decoded at the size asked for, a video's frame
+/// from the pinned ffmpeg. They live in the window's textures only; see `oriel.kit`'s
+/// `textures.blood`.
+///
+/// A picture's key holds all its worker needs: `t|<pixels>|<i or v>|<mtime>|<path>`. The time makes a
+/// changed file a new picture.
+namespace oriel.tidyui
+
+/// The sizes pictures are asked for at, twice what they are drawn at.
+pub const LIST_THUMB: u32 = 64
+pub const STACK_THUMB: u32 = 96
+pub const GRID_THUMB: u32 = 384
+/// The smallest that keeps its shape.
+pub const HELD_THUMB: u32 = 448
+pub const INSPECTOR_THUMB: u32 = 640
+pub const LOOK_THUMB: u32 = 2048
+
+/// The key of a file's picture; none for one that has no picture to show.
+pub fn thumb_key(row: oriel.tidy.FileRow, pixels: u32) -> Option<str> {
+    if row.probe_error is .Some(_) || row.size == 0 { return .None }
+    let kind = match row.kind { .Image => "i", .Video => "v", _ => return .None }
+    let at = row.mtime_ms.to_i64()
+    .Some(std.text.join(["t|$pixels|$kind|$at|", row.abs_path.clone()], ""))
+}
+
+/// The size, whether it is a video, and the path in a key.
+pub fn parse_thumb_key(key: str) -> Option<(u32, bool, str)> {
+    if !key.starts_with("t|") { return .None }
+    let cuts: Vec<u64> = []
+    for i in 0..key.len() { if key.byte(i) == '|' && cuts.len() < 4 { cuts.push(i) } }
+    if cuts.len() < 4 { return .None }
+    let pixels = std.text.parse_u64(key[cuts[0] + 1..cuts[1]]) catch { _ => return .None }
+    .Some((pixels.to_u32(), key.byte(cuts[1] + 1) == 'v', key[cuts[3] + 1..key.len()].clone()))
+}
+
+pub fn kind_icon(row: oriel.tidy.FileRow) -> oriel.kit.Icon {
+    match row.kind { .Image => .Image, .Video => .Film, .Audio => .Volume2, .Pdf => .FileText, .Other | .Junk => .File }
+}
+
+/// A file's picture in a box `w` by `h`. The sizes for tiles come as squares and fill a square box;
+/// the others keep their shape, whole in the box. Its ground until it is decoded, and the kind's
+/// icon when it can't be.
+pub fn thumb(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, row: oriel.tidy.FileRow, pixels: u32, w: f32, h: f32, radius: f32) {
+    let p = cx.p
+    let ground = v.style(ui.Style { bg: .Some(if pixels > GRID_THUMB { ui.Color.clear() } else { p.well }), radius, clip_children: true })
+    let icon = std.num.min<f32>(48.0, std.num.max<f32>(16.0, std.num.min<f32>(w, h) * 0.4))
+    v.row(key, ui.Box { style: ground, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+        let .Some(name) = thumb_key(row, pixels) else { oriel.kit.icon(mut v, "kind", kind_icon(row), icon, p.muted); return }
+        if cx.picture(name) is .Some(pic) {
+            let k = std.num.min<f32>(w / pic.w.to_f32(), h / pic.h.to_f32())
+            let st = v.style(ui.Style { radius })
+            v.image_styled("picture", ui.Size { w: pic.w.to_f32() * k, h: pic.h.to_f32() * k }, pic.id, st)
+        } else if cx.failed(name) {
+            oriel.kit.icon(mut v, "kind", kind_icon(row), icon, p.muted)
+        }
+    }
+    v.decorative()
+}
+
+/// The picture of a file known only by its path: one in holding, or one a past change names.
+pub fn path_thumb(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, path: str, pixels: u32, w: f32, h: f32, radius: f32) {
+    let p = cx.p
+    let video = oriel.domain.detect_media_type(oriel.kit.file_name(path)) is .Video
+    let kind = if video { "v" } else { "i" }
+    let name = "t|$pixels|$kind|0|$path"
+    let ground = v.style(ui.Style { bg: .Some(p.well), radius, clip_children: true })
+    v.row(key, ui.Box { style: ground, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+        if path != "" && cx.picture(name) is .Some(pic) {
+            let (across, down) = (pic.w.to_f32(), pic.h.to_f32())
+            // Fills its box, but for a strip, of which only a middle slice would show.
+            let whole = down > across * 1.6 && pixels > GRID_THUMB
+            let k = if whole { std.num.min<f32>(w / across, h / down) } else { std.num.max<f32>(w / across, h / down) }
+            let st = v.style(ui.Style { radius: if whole { 0.0 } else { radius } })
+            v.image_styled("picture", ui.Size { w: across * k, h: down * k }, pic.id, st)
+        } else if path == "" || cx.failed(name) {
+            oriel.kit.icon(mut v, "kind", if video { .Film } else { .File }, std.num.min<f32>(48.0, std.num.max<f32>(16.0, std.num.min<f32>(w, h) * 0.4)), p.muted)
+        }
+    }
+    v.decorative()
+}
+
+/// The same picture whole, in a place `w` by `h`.
+fn whole_path(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, path: str, pixels: u32, w: f32, h: f32) {
+    let video = oriel.domain.detect_media_type(oriel.kit.file_name(path)) is .Video
+    let kind = if video { "v" } else { "i" }
+    let name = "t|$pixels|$kind|0|$path"
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+        if cx.picture(name) is .Some(pic) {
+            let k = std.num.min<f32>(w / pic.w.to_f32(), h / pic.h.to_f32())
+            let st = v.style(ui.Style { radius: 4.0 })
+            v.image_styled("picture", ui.Size { w: pic.w.to_f32() * k, h: pic.h.to_f32() * k }, pic.id, st)
+        } else if cx.failed(name) { oriel.kit.icon(mut v, "kind", if video { .Film } else { .File }, 48.0, oriel.kit.white()) }
+    }
+    v.decorative()
+}
+
+/// Decodes the picture `key` names and hands it to the window.
+priv fn make_picture(key: str, ffmpeg: str, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) needs {
+    oriel.kit.Waker, oriel.media.Native, oriel.runtime.Sys, std.sys.Process
+} {
+    let .Some((pixels, video, path)) = parse_thumb_key(key) else { let _ = post.send(.NoPicture { key: key.clone() }); return }
+    if cancel.is_cancelled() { return }
+    let made: Option<oriel.media.Still> = try {
+        // A tile's square is cut from a picture half as large again, so most shapes stay sharp.
+        let side = if pixels <= GRID_THUMB { pixels * 3 / 2 } else { pixels }
+        Option.Some(if video { oriel.media.decode_bytes(video_frame(ffmpeg, path)?, side)? } else { oriel.media.decode(path, side)? })
+    } catch { _ => Option.None }
+    match move made {
+        .Some(still) => {
+            if pixels <= GRID_THUMB { still = middle_square(move still) }
+            let _ = post.send(.Picture { key: key.clone(), w: still.width, h: still.height, rgba: std.mem.take(mut still.rgba) })
+        }
+        .None => { let _ = post.send(.NoPicture { key: key.clone() }) }
+    }
+}
+
+/// A frame of a video, a second in or its first, as PNG.
+priv fn video_frame(ffmpeg: str, path: str) -> Vec<u8> needs { std.sys.Process } fails { oriel.media.Error } {
+    if ffmpeg != "" {
+        for start in ["00:00:01", "00:00:00"] {
+            let c = std.sys.command(ffmpeg)
+            c.args = [
+                "-hide_banner", "-loglevel", "error", "-ss", start.clone(), "-i", path.clone(), "-frames:v", "1", "-f", "image2pipe"
+                "-vcodec", "png", "-compression_level", "1", "pipe:1"
+            ]
+            let got = std.sys.run_capture_batch([c], 1) catch { _ => continue }
+            if !got.is_empty() && !got[0].stdout.is_empty() { return got[0].stdout.clone() }
+        }
+    }
+    fail oriel.media.Error { message: "No frame could be read." }
+}
+
+/// The square in a picture's middle.
+priv fn middle_square(move s: oriel.media.Still) -> oriel.media.Still {
+    let side = std.num.min<u32>(s.width, s.height)
+    if s.width == s.height || side == 0 { return s }
+    let (left, top) = (((s.width - side) / 2).to_u64(), ((s.height - side) / 2).to_u64())
+    let (n, stride) = (side.to_u64() * 4, s.width.to_u64() * 4)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * side.to_u64())
+    for y in top..top + side.to_u64() {
+        let from = y * stride + left * 4
+        for i in from..from + n { out.push(s.rgba[i]) }
+    }
+    s.width = side
+    s.height = side
+    s.rgba = move out
+    s
+}

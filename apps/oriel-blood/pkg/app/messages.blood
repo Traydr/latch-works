@@ -28,7 +28,8 @@ priv fn App.on_shell(mut a: App, move m: oriel.msg.ShellMsg) {
         .OpenSettings { section } => a.open_settings(section)
         .CloseSettings => { a.settings = .None }
         .Theme { choice } => a.set_theme(match choice { 1 => .Light, 2 => .Dark, _ => .System })
-        .Command { name } => { let _ = a.command(name) }
+        // A key held down moves and scrolls, but never decides one set after another.
+        .Command { name } => if !(a.held && oriel.tidyui.decides(name)) { let _ = a.command(name) }
         .ToastAction => a.press_toast()
         .ToastClose => { a.toast = .None }
         .Panel { open } => {
@@ -43,8 +44,12 @@ priv fn App.on_shell(mut a: App, move m: oriel.msg.ShellMsg) {
         .WelcomeTidy { on } => { a.welcome.tidy = on }
         .WelcomeSync { on } => { a.welcome.sync = on }
         .WelcomeUrl { text } => { a.welcome.api_url = text; a.welcome.problem = "" }
-        .WelcomeToken { text } => { a.welcome.token = text; a.welcome.problem = "" }
-        .WelcomeSkip => { a.dialog = .None; a.todo.push(.MarkWelcomed) }
+        .WelcomeToken(e) => {
+            let oriel.msg.TokenEdit { op, anchor, caret, text, time_ns, basis } = move e
+            a.welcome.token.apply(oriel.kit.field_change(op, anchor, caret, move text, time_ns, basis))
+            a.welcome.problem = ""
+        }
+        .WelcomeSkip => { a.dialog = .None; a.welcome.token.clear(); a.todo.push(.MarkWelcomed) }
         .WelcomeStart => a.start_welcomed()
         .None | .Redraw | .Focus { .. } | .FullScreen => {}
     }
@@ -68,11 +73,13 @@ priv fn App.ask_job(mut a: App, place: u64, ask: u8) {
 priv fn App.start_welcomed(mut a: App) {
     let problem = a.welcome.problem_with()
     if problem != "" { a.welcome.problem = problem; return }
-    let w = a.welcome.clone()
+    let w = std.mem.replace(mut a.welcome, Welcome {})
     a.dialog = .None
     a.todo.push(.MarkWelcomed)
-    let set_up = oriel.kit.FolderSetUp { folder: w.folder, tidy: w.tidy, sync: w.sync, api_url: w.api_url, token: w.token }
-    for m in oriel.kit.ModeId.all() { a.tell(m, .SetUp(set_up.clone())) }
+    let set_up = oriel.kit.FolderSetUp { folder: w.folder.clone(), tidy: w.tidy, sync: w.sync, api_url: w.api_url.clone() }
+    a.tell(.View, .SetUp(set_up.clone()))
+    a.tell(.Tidy, .SetUp(set_up.clone()))
+    a.tell(.Sync, .SetUp(oriel.kit.FolderSetUp { token: w.token.reveal().trim().clone(), ..set_up }))
     a.go(if w.tidy { .Tidy } else { .View })
 }
 

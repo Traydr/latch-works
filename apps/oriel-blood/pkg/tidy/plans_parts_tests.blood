@@ -1,0 +1,109 @@
+/// The parts a change is made of: names, places in holding, the stored steps, and moving one file.
+namespace oriel.tidy
+
+test "a root's holding folder is named after it" {
+    assert root_folder_name(12, "/a/Photos") == "12-Photos"
+    assert root_folder_name(3, "/a/My: Pics?!") == "3-My_ Pics_"
+    assert root_folder_name(4, "/") == "4-root"
+    assert root_folder_name(5, "/a/Ünï 2024") == "5-Ünï 2024"
+}
+
+test "steps are stored in the Rust app's JSON" {
+    let video = StepSpec.ConvertVideo { video: .Encode { codec: .Av1 }, audio: .Copy, quality: .High, require_smaller: true }
+    assert video.to_text() == "{\"kind\":\"convert-video\",\"video\":{\"action\":\"encode\",\"codec\":\"av1\"},\"audio\":{\"action\":\"copy\"},\"quality\":\"high\",\"requireSmaller\":true}"
+    let hold = StepSpec.Hold { reason: "System junk", keepers: [], suggested: [] }
+    assert hold.to_text() == "{\"kind\":\"hold\",\"reason\":\"System junk\"}"
+    assert StepSpec.RemoveFolder.to_text() == "{\"kind\":\"remove-folder\"}"
+    assert StepSpec.ConvertAnimation { mime_type: .Gif }.to_text() == "{\"kind\":\"convert-animation\",\"mimeType\":\"image/gif\"}"
+    let keeping = StepSpec.Hold { reason: "Duplicate of a.png", keepers: [Keeper { path: "/r/a.png", size: 3, mtime_ms: 1.5, ctime_ms: 2.0, sha256: .None }], suggested: ["a.png"] }
+    for spec in [video, hold.clone(), keeping, .Move, .Rename, .ConvertAvif] { assert StepSpec.parse(spec.to_text()) == .Some(spec.clone()) }
+    // A hold recorded before steps kept their keepers still reads.
+    assert StepSpec.parse("{\"kind\":\"hold\",\"reason\":\"System junk\"}") == .Some(hold)
+    assert StepSpec.parse("{\"kind\":\"shred\"}") == .None
+}
+
+test "file names are checked" {
+    assert is_plain_file_name("cover.avif")
+    for name in ["", ".", "..", "a/b", "x".repeat(256)] { std.test.assert_eq(name, is_plain_file_name(name), false) }
+}
+
+test "a taken name gets a number" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-free")?
+        defer std.r#test.TempDir.close(move temp)?
+        let target = temp.join("a.tar.gz")?
+        assert free_path(target) == target
+        for name in ["a.tar.gz", "a.tar (2).gz", ".DS_Store"] { std.sys.Fs.write(temp.join(name)?, [1])? }
+        assert free_path(target) == temp.join("a.tar (3).gz")?
+        assert free_path(temp.join(".DS_Store")?) == temp.join(".DS_Store (2)")?
+    }
+}
+
+/// The rule behind Restore, Undo and Empty Holding: only this app's own holding.
+test "only Tidy's holding folders are held places" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-holds")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = oriel.paths.DataRoot.under_home(temp.join("home")?)?
+        let batch = "${data.tidy_holding()}/1-Photos/2026-10-31_000000-manual"
+        std.sys.Fs.make_dir_all(batch)?
+        let other = temp.join("home/.latch-works/oriel/tidy/holding/1-Photos/b")?
+        std.sys.Fs.make_dir_all(other)?
+        let fake = temp.join("Volumes/X/.latch-works/oriel-blood/holding/1-Photos/b")?
+        std.sys.Fs.make_dir_all(fake)?
+        std.sys.Fs.symlink(other, "${data.tidy_holding()}/2-Linked")?
+        let places = HoldingPlaces { data: data.clone() }
+        assert places.holds(batch)
+        assert places.holds("$batch/a.jpg")
+        for path in [
+            data.tidy_holding(), data.tidy_catalog(), "$batch/../../../catalog.sqlite", "holding/1-Photos/b", other
+            "/Volumes/Photos/.latch-works/oriel/holding/1-Photos/b", fake, "${data.tidy_holding()}/2-Linked/a.jpg"
+        ] { std.test.assert_eq(path, places.holds(path), false) }
+        // The owner's Trash is for their own run alone.
+        let sandboxed = HoldingPlaces { data: oriel.paths.DataRoot.at(temp.join("run")?)? }
+        assert !sandboxed.uses_system_trash() && !places.uses_system_trash()
+    }
+}
+
+test "held files keep their place when the data folder moves" {
+    provide { std.sys.Host } {
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+        follow_data_folder(mut db, "/old/tidy")?
+        let _ = db.exec("INSERT INTO holding (root_id, original_rel, hold_rel, batch, hold_path, batch_path, size, held_at, reason, state)
+          VALUES (1, 'a', 'b/a', 'b', '/old/tidy/holding/1-r/b/a', '/old/tidy/holding/1-r/b', 1, 0, 'x', 'held'), (1, 'c', 'c', 'b', '/old/tidying/c', NULL, 1, 0, 'x', 'held')")?
+        follow_data_folder(mut db, "/new/tidy")?
+        let rows = db.query("SELECT hold_path, batch_path FROM holding ORDER BY id")?
+        assert cell_text(rows.rows[0], 0)? == "/new/tidy/holding/1-r/b/a"
+        assert cell_text(rows.rows[0], 1)? == "/new/tidy/holding/1-r/b"
+        assert cell_text(rows.rows[1], 0)? == "/old/tidying/c"
+    }
+}
+
+test "a file moves by a rename or a checked copy and never over another" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-move")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)
+        std.sys.Fs.write(source, Vec.filled(3_000_000, 7u8))?
+        oriel.runtime.set_modified(source, ORIGINAL_NS + 123_456_789)?
+        let before = state_at(source)?
+        move_file(source, target)?
+        assert !path_exists(source)
+        assert state_at(target)? == before
+        // Across volumes, as it would be: a copy, checked, whose source goes last.
+        move_across(target, source)?
+        assert !path_exists(target)
+        assert state_at(source)? == before
+
+        std.sys.Fs.write(target, std.bytes.of_str("someone else's"))?
+        let by_rename: Option<()> = try move_file(source, target)
+        let by_copy: Option<()> = try move_across(source, target)
+        assert by_rename.is_none() && by_copy.is_none()
+        assert state_at(source)? == before
+        assert std.sys.Fs.read_text(target)? == "someone else's"
+        // And nothing half-made is left beside it.
+        assert std.sys.Fs.list(temp.join("there")?)?.len() == 1
+    }
+}

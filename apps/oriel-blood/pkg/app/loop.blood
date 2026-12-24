@@ -10,6 +10,7 @@ namespace oriel.app
 struct Loop {
     crew: Crew = Crew {}
     player: Player
+    meter: Meter
     /// The control under the pointer, and when its tooltip is due.
     hovered: u64 = 0
     tip_at: Option<u64> = .None
@@ -31,16 +32,17 @@ pub fn run_loop(
     mut sh: ui.Window, mut a: App, l: Lanes, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
     from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
 ) needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker
+    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
 } {
     let w = ui.Scene.new<oriel.msg.Msg>(a.w, a.h)
-    let s = Loop { player: Player.new(std.mem.take(mut a.launch.script)) }
+    let s = Loop { player: Player.new(std.mem.take(mut a.launch.script)), meter: Meter.new() }
     if sh.window_display() is .Some(d) { if d.is_primary() { s.main_h = d.frame_rect().h } }
     s.saved = WindowState.read(a.launch.data.window_state())
     // Offscreen, the host only waits for events once it has been sent one.
     oriel.kit.wake(sh.host_handle())
     let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
     loop {
+        let (began, shown) = (ui.WindowHost.now_ns(), s.player.drawn)
         a.now_ms = now_ms()
         let next = a.due()
         take_answers(mut a, mut s, mut sh, from_view, from_tidy, from_sync, ended)
@@ -49,21 +51,31 @@ pub fn run_loop(
         if s.done { break }
         s.crew.feed(l, a.look(), mut sh)
         draw_frame(mut a, mut s, mut sh, mut w)
+        if s.player.drawn > shown { s.meter.frames.push((ui.WindowHost.now_ns() - began) / 1000) }
         ask_for_pictures(mut a)
         let typing = w.field_route(w.focused()) is .Some(_)
         if typing != a.typing { a.typing = typing; a.dirty = true }
         if !a.todo.is_empty() { continue }
         next = s.own_deadlines(mut a, w, sh, next)
         let wait = play_step(mut a, mut s, mut sh, w, next)
+        if s.meter.due != "" { s.meter.print() }
         if s.done { break }
         if s.player.resized is .Some(e) { s.player.resized = .None; take_event(mut a, mut s, mut sh, mut w, e); continue }
         let n = sh.poll_window(wait, mut events[..], mut w, ui.OutlineText {}, false)
         for i in 0..n { take_event(mut a, mut s, mut sh, mut w, events[i]) }
+        if !a.launch.headless { note_full_screen(mut a) }
         // Offscreen there is no display to beat time for what moves.
         if a.launch.headless && w.wants_frame_now() { let _ = sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
     }
     s.crew.stop_all()
+    oriel.view.stop(a.view)
     save_window(a, mut s, sh)
+}
+
+/// Keeps View's word on full screen, which its viewer draws, the window's own.
+priv fn note_full_screen(mut a: App) needs { ObjC } {
+    let full = is_full_screen()
+    if full != a.view.full { a.view.full = full; a.dirty = true }
 }
 
 /// Every answer the workers have queued, in order.
@@ -135,7 +147,8 @@ priv fn redraw(a: App, mut w: ui.Scene<oriel.msg.Msg>) {
 priv fn ask_for_pictures(mut a: App) {
     let keys = a.look().take_wanted()
     if keys.is_empty() { return }
-    let mode = a.mode
+    // Settings shows a mode's section over whichever mode is on screen.
+    let mode = if a.settings is .Some(section) && section > 0 { oriel.kit.ModeId.at(section - 1) } else { a.mode }
     let was = a.dirty
     a.tell(mode, .Wanted { keys })
     // Asking changes nothing on screen.
@@ -182,11 +195,17 @@ priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
         return
     }
     if e.kind == oriel.kit.WAKE_EVENT { return }
+    a.held = (e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT) && (e.mods & ui.engine.MOD_REPEAT) != 0
     if e.kind == ui.engine.EV_RESIZE {
         a.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
         s.save_at = .Some(a.now_ms + 250)
     }
     if e.kind == ui.engine.EV_BLUR { s.save_at = .Some(a.now_ms + 250) }
+    if (e.kind == ui.engine.EV_KEY_UP || e.kind == ui.engine.EV_BLUR) && a.mode is .View {
+        let out = oriel.view.Out {}
+        oriel.view.let_go(mut a.view, mut out)
+        if !out.jobs.is_empty() { a.take_view(move out) }
+    }
     if e.kind == ui.engine.EV_FOCUS && a.theme is .System { note_system_theme(mut a) }
     if e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_SCROLL {
         a.look().set_tip(0)
@@ -222,7 +241,7 @@ pub fn system_is_dark() -> bool needs { std.sys.Process } {
 /// Keeps where the window is, once it has a place worth keeping.
 pub fn save_window(a: App, mut s: Loop, sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     s.save_at = .None
-    if a.launch.headless { return }
+    if a.launch.headless || a.view.full { return }
     let .Some(now) = WindowState.of(sh, a.w, a.h, s.main_h) else { return }
     if now.maximized { now.bounds = s.normal ?? now.bounds } else { s.normal = .Some(now.bounds) }
     if s.saved == .Some(now) { return }

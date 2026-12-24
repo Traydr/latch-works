@@ -231,6 +231,13 @@ pub fn catalog_migrations() -> Vec<str> {
     DELETE FROM file_comparisons WHERE left_id = NEW.id OR right_id = NEW.id;
   END;
         "
+        // Beyond the Rust app's catalog: when a step and its undo began and which file a conversion
+        // wrote, each recorded before a file moves, so a crash halfway can be put right.
+        r"
+  ALTER TABLE plan_steps ADD COLUMN started_at INTEGER;
+  ALTER TABLE plan_steps ADD COLUMN undo_started_at INTEGER;
+  ALTER TABLE plan_steps ADD COLUMN output_inode TEXT;
+        "
     ]
 }
 

@@ -1,0 +1,187 @@
+/// The journal: every plan with its steps as History lists them, and what each plan is about.
+/// `plans_recovery.blood` puts right what a crash left half done.
+namespace oriel.tidy
+
+/// A stored step with its root's path, as the executor reads it.
+struct StepRecord {
+    id: i64
+    plan_id: i64
+    action: PlanStepAction
+    root_id: i64
+    root_path: str
+    from_rel: str
+    to_abs: Option<str>
+    spec: StepSpec
+    expected_size: i64
+    expected_mtime_ms: f64
+    expected_ctime_ms: f64
+    status: StepStatus
+    message: Option<str>
+    bytes_before: i64
+    bytes_after: Option<i64>
+    holding_id: Option<i64>
+    /// A conversion's source as the catalog hashed it when the plan was drafted.
+    source_sha256: Option<str>
+    /// The result's hash. Recorded before the result is put in place, so a crash can be told from
+    /// a file someone else put there.
+    output_sha256: Option<str>
+}
+
+/// Where the step's file is.
+fn StepRecord.source_path(step: StepRecord) -> str { to_absolute_path(step.root_path, step.from_rel) }
+
+priv const STEP_COLUMNS: str = "s.id, s.plan_id, s.action, s.root_id, r.path AS root_path, s.from_rel, s.to_abs, s.spec, s.expected_size, s.expected_mtime_ms, s.expected_ctime_ms, s.status, s.message, s.bytes_before, s.bytes_after, s.holding_id, s.source_sha256, s.output_sha256"
+
+priv fn step_record(row: bsqlite.OutRow) -> StepRecord fails { bsqlite.Error } {
+    let .Some(action) = PlanStepAction.parse(cell_text(row, 2)?) else { fail bsqlite.Error.Mismatch }
+    let .Some(spec) = StepSpec.parse(cell_text(row, 7)?) else { fail bsqlite.Error.Mismatch }
+    let .Some(status) = StepStatus.parse(cell_text(row, 11)?) else { fail bsqlite.Error.Mismatch }
+    StepRecord {
+        id: cell_int(row, 0)?
+        plan_id: cell_int(row, 1)?
+        action
+        root_id: cell_int(row, 3)?
+        root_path: cell_text(row, 4)?
+        from_rel: cell_text(row, 5)?
+        to_abs: cell_opt_text(row, 6)?
+        spec
+        expected_size: cell_int(row, 8)?
+        expected_mtime_ms: cell_real(row, 9)?
+        expected_ctime_ms: cell_real(row, 10)?
+        status
+        message: cell_opt_text(row, 12)?
+        bytes_before: cell_int(row, 13)?
+        bytes_after: cell_opt_int(row, 14)?
+        holding_id: cell_opt_int(row, 15)?
+        source_sha256: cell_opt_text(row, 16)?
+        output_sha256: cell_opt_text(row, 17)?
+    }
+}
+
+/// A plan's steps in one status, in the order planned, or newest first.
+priv fn load_steps(mut db: bsqlite.Database, plan_id: i64, status: StepStatus, newest_first: bool) -> Vec<StepRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let order = if newest_first { "DESC" } else { "ASC" }
+    let rows = db.query_params("SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
+      WHERE s.plan_id = ?1 AND s.status = ?2 ORDER BY s.id $order", [.Int(plan_id), bsqlite.OwnedVal.text(status.as_str())])?
+    let steps: Vec<StepRecord> = []
+    for row in rows.rows { steps.push(step_record(row)?) }
+    steps
+}
+
+priv const PLAN_SUMMARY_SQL: str = "SELECT p.id, p.kind, p.created_at, p.status, p.count,
+    COUNT(s.id), SUM(s.status = 'done'), SUM(s.status = 'skipped'),
+    SUM(s.status = 'failed'), SUM(s.status = 'undone'),
+    SUM(CASE WHEN s.status = 'done' THEN s.bytes_before ELSE 0 END),
+    SUM(CASE WHEN s.status = 'done' THEN COALESCE(s.bytes_after, 0) ELSE 0 END),
+    SUM(s.status = 'done' AND s.holding_id IS NOT NULL),
+    SUM(CASE WHEN s.status = 'done' AND s.holding_id IS NOT NULL THEN s.bytes_before ELSE 0 END),
+    MIN(s.from_rel),
+    SUM(s.status = 'skipped' AND s.reason IN ('kept-file-changed', 'kept-file-gone'))
+  FROM plans p LEFT JOIN plan_steps s ON s.plan_id = p.id"
+
+/// Plan kinds whose `count` is their steps, so a partial run can say how many finished.
+priv fn counts_steps(kind: PlanKind) -> bool { !(kind is .ResolveDuplicates | .RemoveEmptyFolders) }
+
+/// What a plan is about, from how far its steps went. `finished` counts undone steps too: they were
+/// finished, and taken back, and the title says what the plan did.
+priv fn subject_of(kind: PlanKind, count: i64, first_from: Option<str>, status: PlanStatus, steps: i64, finished: i64) -> PlanSubject {
+    let ended = !(status is .Draft | .Applying)
+    // Steps left alone count against the title as much as steps that failed: a Shrink that skipped
+    // 2 of 6 shrank 4. Where `count` is not the steps, only none at all can be said.
+    let fell_short = if counts_steps(kind) { finished < count } else { finished == 0 && steps > 0 }
+    PlanSubject {
+        kind, count
+        single_name: if first_from is .Some(from) { .Some(name_of(from)) } else { .None }
+        finished: if ended && fell_short { .Some(finished) } else { .None }
+    }
+}
+
+priv fn plan_summary(row: bsqlite.OutRow) -> PlanSummary fails { bsqlite.Error } {
+    let .Some(kind) = PlanKind.parse(cell_text(row, 1)?) else { fail bsqlite.Error.Mismatch }
+    let .Some(status) = PlanStatus.parse(cell_text(row, 3)?) else { fail bsqlite.Error.Mismatch }
+    let (count, steps, done, undone) = (cell_int(row, 4)?, cell_int(row, 5)?, cell_sum(row, 6)?, cell_sum(row, 9)?)
+    PlanSummary {
+        id: cell_int(row, 0)?
+        kind
+        created_at: cell_int(row, 2)?
+        status
+        title: plan_title(subject_of(kind, count, cell_opt_text(row, 14)?, status, steps, done + undone))
+        count, steps, done
+        skipped: cell_sum(row, 7)?
+        skipped_for_kept_file: cell_sum(row, 15)?
+        failed: cell_sum(row, 8)?
+        undone
+        bytes_before: cell_sum(row, 10)?
+        bytes_after: cell_sum(row, 11)?
+        held: HeldCount { files: cell_sum(row, 12)?, bytes: cell_sum(row, 13)? }
+    }
+}
+
+/// Every plan but drafts, newest first, of a root (any plan with a step in it) or of every root.
+pub fn list_plans(mut db: bsqlite.Database, request: PlanListRequest) -> Vec<PlanSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(request.limit), .Int(request.offset)]
+    let of_root = ""
+    if request.root_id is .Some(root_id) {
+        params.push(.Int(root_id))
+        of_root = "AND p.id IN (SELECT plan_id FROM plan_steps WHERE root_id = ?3)"
+    }
+    let rows = db.query_params("$PLAN_SUMMARY_SQL WHERE p.status != 'draft' $of_root
+      GROUP BY p.id ORDER BY p.created_at DESC, p.id DESC LIMIT ?1 OFFSET ?2", params)?
+    let plans: Vec<PlanSummary> = []
+    for row in rows.rows { plans.push(plan_summary(row)?) }
+    plans
+}
+
+/// One plan, whatever its status, or `.None` when there is no such plan.
+pub fn get_plan(mut db: bsqlite.Database, plan_id: i64) -> Option<PlanSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("$PLAN_SUMMARY_SQL WHERE p.id = ?1 GROUP BY p.id", [.Int(plan_id)])?
+    if rows.is_empty() { .None } else { .Some(plan_summary(rows.rows[0])?) }
+}
+
+/// What a plan is about, for its title and job labels.
+pub fn plan_subject(mut db: bsqlite.Database, plan_id: i64) -> Option<PlanSubject> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT p.kind, p.count, p.status, MIN(s.from_rel), SUM(s.status IN ('done', 'undone')), COUNT(s.id)
+        FROM plans p LEFT JOIN plan_steps s ON s.plan_id = p.id WHERE p.id = ?1 GROUP BY p.id", [.Int(plan_id)])?
+    if rows.is_empty() { return .None }
+    let row = rows.rows[0]
+    let .Some(kind) = PlanKind.parse(cell_text(row, 0)?) else { return .None }
+    let .Some(status) = PlanStatus.parse(cell_text(row, 2)?) else { return .None }
+    .Some(subject_of(kind, cell_int(row, 1)?, cell_opt_text(row, 3)?, status, cell_int(row, 5)?, cell_sum(row, 4)?))
+}
+
+/// One page of a plan's steps, in the order they were planned.
+pub fn list_plan_steps(mut db: bsqlite.Database, request: PlanStepsRequest) -> PlanStepPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = cell_int(db.query_params("SELECT COUNT(*) FROM plan_steps WHERE plan_id = ?1", [.Int(request.plan_id)])?.rows[0], 0)?
+    let rows = db.query_params("SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
+      WHERE s.plan_id = ?1 ORDER BY s.id LIMIT ?2 OFFSET ?3", [.Int(request.plan_id), .Int(request.limit), .Int(request.offset)])?
+    let steps: Vec<PlanStep> = []
+    for row in rows.rows {
+        let step = step_record(row)?
+        steps.push(PlanStep {
+            id: step.id, action: step.action, from_path: step.source_path(), to_path: step.to_abs.clone()
+            status: step.status, message: step.message.clone(), bytes_before: step.bytes_before, bytes_after: step.bytes_after
+        })
+    }
+    PlanStepPage { total, steps }
+}
+
+/// The roots a plan has steps in.
+pub fn plan_root_ids(mut db: bsqlite.Database, plan_id: i64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ids_of(db.query_params("SELECT DISTINCT root_id FROM plan_steps WHERE plan_id = ?1", [.Int(plan_id)])?)?
+}
+
+/// The temp file a conversion writes beside its target before it is checked and put in place.
+pub fn temp_path_of(target: str) -> str { "$target.glazier-tmp" }
+
+/// A plan with steps and none of them done cannot be undone, so what it would have marked could
+/// never be taken back, and could later hide a set. Keep all has no steps, and stays.
+priv fn forget_dismissals_of_idle_plan(mut db: bsqlite.Database, plan_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM duplicate_dismissals WHERE plan_id = ?1
+           AND EXISTS (SELECT 1 FROM plan_steps WHERE plan_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM plan_steps WHERE plan_id = ?1 AND status = 'done')", [.Int(plan_id)])?
+}
+
+/// Moves a plan on to a status.
+priv fn set_plan_status(mut db: bsqlite.Database, plan_id: i64, status: PlanStatus) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE plans SET status = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(status.as_str()), .Int(plan_id)])?
+}

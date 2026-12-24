@@ -2,10 +2,13 @@
 namespace oriel.app
 
 fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>, l: Lanes) needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys
+    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.media.Native
 } {
     for each in move std.mem.take(mut a.todo) {
         match move each {
+            // A word to the open player, which is at its own work on its own thread.
+            .Run { job: .View { job: .Nudge { link } } } => oriel.view.nudge(link)
+            .Run { job: .Tidy { job: oriel.tidyui.Job { work: .Duplicates(.Nudge { reel }), .. } } } => oriel.tidyui.nudge(reel)
             .Run { job } => s.crew.start(l, move job)
             .Cancel { mode, key } => s.crew.cancel(mode, key)
             .Pause { mode, key, paused } => s.crew.pause(mode, key, paused)
@@ -81,8 +84,9 @@ priv fn scroll_to(mut a: App, mut w: ui.Scene<oriel.msg.Msg>, id: ui.Id, y: f32)
 }
 
 /// The system's picker. It holds the window until it is answered; none chosen gives an empty list.
-/// A headless run has nobody to answer it.
+/// A script can answer it first, and a headless run has nobody else to.
 priv fn pick(mut a: App, prompt: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host } {
+    if std.mem.take(mut a.picks) is .Some(path) { return [path] }
     if a.launch.headless { return [] }
     let kinds: Vec<str> = []
     for each in extensions { kinds.push(each.clone()) }

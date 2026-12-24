@@ -1,7 +1,95 @@
 namespace oriel.msg
 
-/// What Tidy's controls send. A placeholder: Tidy's own messages replace these.
+/// What Tidy's controls send. Pages, rows and filter values are their places in the lists
+/// `oriel.tidyui` keeps, and files and folders their ids in the catalog.
 pub enum TidyMsg {
-    /// A folder the other modes use was picked, by its place in the list.
+    /// Shows a page, by its place in the sidebar.
+    Page { page: u8 }
+    /// The menu under the folder's name at the top of the sidebar.
+    Locations { open: bool }
+    Root { id: i64 }
+    /// A folder another mode uses, by its place among those offered.
     Offered { at: u64 }
+    AddFolder
+    Rescan
+    RevealRoot
+    /// Asks before a folder is forgotten, then does it or not.
+    AskForget
+    Forget { yes: bool }
+    /// Whether the folder of a file handed over should become one of Tidy's.
+    TakeFolder { yes: bool }
+    OpenInView
+    SyncFolder
+    UndoLast
+    /// The Tidy page.
+    Plan(TidyPlanMsg)
+    Library(TidyLibraryMsg)
+    Picker(TidyPickerMsg)
+    /// The pages in `tidy_pages.blood`.
+    Duplicates(TidyDuplicatesMsg)
+    History(TidyHistoryMsg)
+    Holding(TidyHoldingMsg)
+    Settings(TidySettingsMsg)
+}
+
+/// The Tidy page. A row is its place in the plan: videos, pictures, animations, silent
+/// soundtracks, clean-up.
+pub enum TidyPlanMsg {
+    Switch { row: u8, on: bool }
+    Av1 { on: bool }
+    /// Opens or closes a row's details.
+    Expand { row: u8, open: bool }
+    /// The list of why files are left as they are.
+    Skipped { open: bool }
+    TidyUp
+    CheckNow
+    /// Duplicates, at the similar versions or at the identical copies.
+    Review { similar: bool }
+    /// The Library, showing one kind of file.
+    Show { what: u8 }
+}
+
+pub enum TidyLibraryMsg {
+    Search { text: str }
+    Grid { on: bool }
+    Inspector { open: bool }
+    /// Sorts by a column, or turns the order around when it is sorted by it.
+    Sort { column: u8 }
+    Filter { open: bool }
+    /// Turns one filter value on or off. `kind` is 0 for kinds, 1 formats, 2 sound, 3 issues.
+    Facet { kind: u8, at: u8 }
+    /// Only this folder; all of them when `all`.
+    Folder { all: bool, dir: str }
+    FindFolder { text: str }
+    /// The search goes too when `search`.
+    ClearFilters { search: bool }
+    /// A press on a file, with the keys held.
+    Press { at: u64, command: bool, shift: bool, twice: bool }
+    Tick { at: u64 }
+    TickAll
+    ClearSelection
+    More { open: bool }
+    /// What the menu, the selection bar or the inspector asks for; see `Act` in `oriel.tidyui`.
+    Act { act: u8 }
+    Rename { text: str }
+    RenameDone { keep: bool }
+    /// Shows the file the cursor is on, large; `step` goes on to another.
+    Look { open: bool }
+    LookStep { step: i8 }
+}
+
+/// Tidy's own folder picker.
+pub enum TidyPickerMsg {
+    Text { text: str }
+    /// Goes into a folder of the list.
+    Enter { at: u64 }
+    /// Marks one without going into it.
+    Mark { at: u64 }
+    Place { at: u64 }
+    Up
+    Step { step: i8 }
+    /// Return: the marked folder, or the one shown.
+    Return
+    Choose
+    Close
 }

@@ -1,0 +1,261 @@
+/// Does Tidy's work on a worker. Every read and every change goes through the engine.
+namespace oriel.tidyui
+
+/// Runs one job. `post` queues an event and wakes the window.
+pub fn run(
+    move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
+) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.domain.Unicode, oriel.kit.Waker, oriel.media.Native, oriel.runtime.Sys
+} {
+    let Job { engine, work } = move j
+    match move work {
+        .Open { data } => { let _ = post.send(.Opened { answer: answer_of(try open(data)) }); return }
+        .Places { data } => { let _ = post.send(.Places { groups: find_places(data) }); return }
+        .ListFolder { stamp, path, data } => { let _ = post.send(.FolderListed { stamp, answer: list_folder(path, data), path }); return }
+        .Picture { key, ffmpeg } => { make_picture(key, ffmpeg, post, cancel); return }
+        .Duplicates(.Reel { reel }) => { run_reel(reel, post, cancel); return }
+        work => {
+            // The rest is only asked for once the engine is open.
+            let .Some(e) = engine else { return }
+            run_on_engine(e, move work, post, cancel, pause)
+        }
+    }
+}
+
+priv fn run_on_engine(
+    e: oriel.tidy.TidyEngine, move work: Work, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
+) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.domain.Unicode, oriel.kit.Waker, oriel.media.Native, oriel.runtime.Sys
+} {
+    let event: Event = match move work {
+        .Overview { stamp, root } => .Overview { stamp, answer: answer_of(try read_overview(e, root)) }
+        .Due { roots } => .Due { roots: due(e, roots) }
+        .Estimate { root, category } => .Estimated { root, category, worked: estimated(e, root, category, pause) }
+        .Capabilities => .Capabilities { found: try { e.capabilities()? } catch { _ => return } }
+        .Roots => .Roots { roots: try { e.roots()? } catch { _ => return } }
+        .AddRoot { folder, at_launch } => .AddedRoot { answer: answer_of(try add_root(e, folder)), folder, at_launch }
+        .LastPlan { root } => .LastPlan { plan: last_plan(e, root) }
+        .SaveSettings { settings } => .SavedSettings { answer: answer_of(try e.update_settings(settings)) }
+        .Rows { stamp, page, query } => .Rows { stamp, page, answer: answer_of(try read_rows(e, query)) }
+        .Facets { stamp, filter } => .Facets { stamp, answer: answer_of(try e.file_facets(filter)) }
+        .Folders { stamp, root } => .Folders { stamp, answer: answer_of(try e.list_folders(root)) }
+        .AllIds { stamp, filter } => .AllIds { stamp, answer: answer_of(try e.list_file_ids(filter)) }
+        .Summary { stamp, ids } => .Summary { stamp, answer: answer_of(try read_targets(e, ids)) }
+        .Queued { id, key: _, board, what } => .Ended { id, outcome: carry_out(e, board, move what, pause) }
+        .Duplicates(w) => { run_duplicates(e, move w, post); return }
+        .History(w) => { run_history(e, move w, post); return }
+        .Holding(w) => { run_holding(e, move w, post); return }
+        .Settings(w) => { run_settings(e, move w, post); return }
+        .Open { .. } | .Places { .. } | .ListFolder { .. } | .Picture { .. } => return
+    }
+    let _ = post.send(move event)
+}
+
+/// Whether an estimate was made, which the engine keeps and Overview read again carries.
+priv fn estimated(e: oriel.tidy.TidyEngine, root: i64, category: oriel.tidy.OptimizeCategory, pause: oriel.runtime.PauseToken) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
+} {
+    let got = provide { oriel.tidy.Progress.Quiet(pause) } { try e.estimate_optimize(root, category) }
+    got is .Ok(_)
+}
+
+/// An engine's answer as the pages take it: the value, or why there is none, in words.
+pub fn answer_of<T>(move got: std.Result<T, oriel.tidy.TidyError>) -> Answer<T> {
+    match move got { .Ok(value) => .Got { value }, .Err(error) => .Failed { why: "$error" } }
+}
+
+priv fn open(data: oriel.paths.DataRoot) -> Opened needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
+} fails { oriel.tidy.TidyError } {
+    let media = oriel.tidy.Media.locate()
+    let libavif: Option<oriel.media.Libavif> = try { Option.Some(oriel.media.open_libavif()?) } catch { _ => Option.None }
+    let e = oriel.tidy.TidyEngine.open_with(data, data.tidy_catalog(), media, libavif)?
+    let settings = e.settings()?
+    let roots = e.roots()?
+    Opened { engine: e, ffmpeg: media.ffmpeg ?? "", roots, settings }
+}
+
+/// Those that can't be told are left for their next scan to ask.
+priv fn due(e: oriel.tidy.TidyEngine, roots: [i64]) -> Vec<i64> needs { std.sys.Fs, oriel.domain.Unicode } {
+    let out: Vec<i64> = []
+    for root in roots { if try { e.analysis_due(root)? } catch { _ => false } { out.push(root) } }
+    out
+}
+
+/// Up to this many keepers stand for the similar sets on Overview's card.
+priv const STACK: u64 = 5
+
+priv fn read_overview(e: oriel.tidy.TidyEngine, root: i64) -> Overview needs { std.sys.Clock, std.sys.Fs, oriel.domain.Unicode } fails { oriel.tidy.TidyError } {
+    let tidy = e.overview(root)?
+    let held = e.list_holding(oriel.tidy.HoldingRequest { root_id: root, offset: 0, limit: 1 })?
+    let keepers: Vec<oriel.tidy.FileRow> = []
+    if tidy.duplicates.similar.sets > 0 {
+        let page = e.duplicate_sets(oriel.tidy.DuplicateSetRequest {
+            root_id: .Some(root), offset: 0, limit: STACK, level: e.settings()?.similarity, scope: .Similar, dismissed: false
+        })?
+        for set in page.sets { if keeper_of(set) is .Some(row) { keepers.push(row) } }
+    }
+    let scanned = if tidy.last_scan_at is .Some(at) { oriel.domain.format.relative(.Some(at.to_f64()), oriel.domain.format.now_ms()) } else { "" }
+    Overview { tidy, scanned, held_files: held.total, held_bytes: held.total_bytes, keepers }
+}
+
+priv fn keeper_of(set: oriel.tidy.DuplicateSet) -> Option<oriel.tidy.FileRow> {
+    let first: Option<oriel.tidy.FileRow> = .None
+    for version in set.versions {
+        for file in version.files {
+            if set.keep.contains(file.id) { return .Some(file.clone()) }
+            if first is .None { first = .Some(file.clone()) }
+        }
+    }
+    first
+}
+
+/// Adds a folder, or finds the one of Tidy's it is, so a launch may name either.
+priv fn add_root(e: oriel.tidy.TidyEngine, folder: str) -> AddedRoot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { oriel.tidy.TidyError } {
+    let real = std.sys.Fs.resolve(folder) catch { _ => folder.clone() }
+    let roots = e.roots()?
+    for r in roots { if r.path == folder || r.path == real { let id = r.id; return AddedRoot { id, new: false, roots } } }
+    let added = e.add_root(folder)?
+    AddedRoot { id: added.id, new: true, roots: e.roots()? }
+}
+
+priv fn last_plan(e: oriel.tidy.TidyEngine, root: i64) -> Option<oriel.tidy.PlanSummary> needs { std.sys.Fs } {
+    let plans: Vec<oriel.tidy.PlanSummary> = try { e.list_plans(oriel.tidy.PlanListRequest { root_id: .Some(root), offset: 0, limit: 50 })? } catch { _ => return .None }
+    for p in plans { if p.can_undo() { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn read_rows(e: oriel.tidy.TidyEngine, query: oriel.tidy.FileQuery) -> RowPage needs { std.sys.Clock, std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let page = e.list_files(query)?
+    let rows: Vec<LibraryRow> = []
+    for file in page.rows { rows.push(LibraryRow { file: file.clone(), date: oriel.domain.format.date(file.mtime_ms) }) }
+    RowPage { total: page.total.to_u64(), bytes: page.total_bytes, rows }
+}
+
+priv fn read_targets(e: oriel.tidy.TidyEngine, ids: [i64]) -> Targets needs { std.sys.Clock, std.sys.Fs } fails { oriel.tidy.TidyError } {
+    let summary = e.selection_summary(ids)?
+    let few: Vec<i64> = []
+    for i in 0..std.num.min<u64>(ids.len, 3) { few.push(ids[i]) }
+    let sample = e.get_files(few)?
+    let changed = if sample.is_empty() { "" } else { oriel.domain.format.date_time(sample[0].mtime_ms) }
+    Targets { summary, sample, changed }
+}
+
+// The queue's work.
+
+/// A box with a `Progress`, which a worker writes and the window reads while the work runs.
+pub fn new_board() -> u64 { match std.hot.try_box_new_shared<Progress>(Progress {}) { .Ok(home) => home, .Err(_) => 0 } }
+
+/// Puts a board away once its work has ended.
+pub fn drop_board(board: u64) { if board != 0 { let _ = std.hot.try_box_into_inner<Progress>(board) } }
+
+/// What a board says, unless its worker is writing on it this instant.
+pub fn read_board(board: u64) -> Option<Progress> {
+    if board == 0 { return .None }
+    match std.hot.try_box_claim<Progress>(board) {
+        .Claimed(claimed) => {
+            let copy = claimed.clone()
+            std.hot.box_put<Progress>(board, move claimed)
+            .Some(copy)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+priv fn note(board: u64, change: (mut Progress) -> () from {}) {
+    if board == 0 { return }
+    loop {
+        match std.hot.try_box_claim<Progress>(board) {
+            .Claimed(claimed) => {
+                let p = move claimed
+                change(mut p)
+                std.hot.box_put<Progress>(board, move p)
+                return
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+}
+
+/// Writes how far a piece of work has got on its board. Several threads may do so at once, which
+/// is why it holds no channel: a layer of a shareable service can't.
+priv layer Reporting(board: u64, pause: oriel.runtime.PauseToken): oriel.tidy.Progress {
+    fn phase(label: str, total: u64) { note(board) { mut p => p.phase = label.clone(); p.total = total; p.done = 0 } }
+    fn done(count: u64) { note(board) { mut p => p.done = count } }
+    fn item(part: Option<oriel.tidy.ProgressPart>) {
+        note(board) { mut p =>
+            // Another file, or none, starts afresh: its parts are its own.
+            let name = if part is .Some(x) { x.name.clone() } else { "" }
+            if name != p.item { p.stage = ""; p.stage_share = -1.0 }
+            p.item = name
+            p.item_share = if part is .Some(x) { x.share ?? -1.0 } else { -1.0 }
+        }
+    }
+    fn stage(part: Option<oriel.tidy.ProgressPart>) { note(board) { mut p => if part is .Some(x) { p.stage = x.name.clone(); p.stage_share = x.share ?? -1.0 } else { p.stage = ""; p.stage_share = -1.0 } } }
+    fn paused_here(here: bool) { note(board) { mut p => p.rests = here } }
+    fn runs_through_pause(on: bool) { note(board) { mut p => p.runs_on += if on { 1 } else { -1 } } }
+    fn waiting(on: bool) { note(board) { mut p => p.waiting = on } }
+    fn background(on: bool) { note(board) { mut p => p.background = on } }
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+/// Runs a piece of the queue's work through the engine, and says how it ended.
+priv fn carry_out(e: oriel.tidy.TidyEngine, board: u64, move what: What, pause: oriel.runtime.PauseToken) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
+} {
+    let got: std.Result<Outcome, oriel.tidy.TidyError> = provide { Reporting(board, pause) } { try operate(e, what) }
+    match move got {
+        .Ok(outcome) => outcome
+        .Err(.Cancelled) => .Stopped
+        .Err(.PlanFailed { plan, reason }) => .Failed { why: reason, refused: false, plan: .Some(plan) }
+        .Err(.Refused { reason }) => .Failed { why: reason, refused: true, plan: .None }
+        .Err(.NothingToDo) => .Failed { why: "$NOTHING", refused: true, plan: .None }
+        .Err(error) => .Failed { why: "$error", refused: false, plan: .None }
+    }
+}
+
+/// The engine's operation for a piece of work, run at once: the queue the owner sees is the window's,
+/// so only one ever stands in the engine's.
+priv fn operate(e: oriel.tidy.TidyEngine, move what: What) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.tidy.Progress, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
+} fails { oriel.tidy.TidyError } {
+    let operation: oriel.tidy.Operation = match move what {
+        .Perform { request } => .Perform { request }
+        .TidyUp { root, choices } => .TidyUp { root_id: root, choices }
+        .Undo { entry } => .Undo { plan_ids: plan_ids(entry) }
+        // The queue has put an Undo in its place by now.
+        .UndoLast { .. } => return .Stopped
+        .Forget { root, .. } => return forget_folder(e, root)?
+        .Scan { root } => .Scan { root_id: root }
+        .Analyse { root, kind } => .Analyze { root_id: root, kind }
+        .Restore { items } => .RestoreHolding { ids: items }
+        .Empty { root } => .EmptyHolding { root_id: root }
+    }
+    outcome_of(e.run(e.ask(operation))?)
+}
+
+priv fn outcome_of(move o: oriel.tidy.Outcome) -> Outcome {
+    match move o {
+        .Performed(p) => .Performed { plan: p.applied.plan.clone(), warnings: p.preview.warnings.clone(), follow: p.applied.follow_up.clone() }
+        .TidiedUp(t) => .TidiedUp { plans: t.plans.clone(), notes: t.notes.clone(), follow: t.follow_up.clone() }
+        .Undone(u) => .Undone { complete: u.complete, why: u.message ?? "", follow: u.follow_up.clone() }
+        .Restored(r) => .Restored { files: r.restored, refused: r.failed.clone(), follow: r.follow_up.clone() }
+        .Emptied(x) => .Emptied { files: x.emptied, refused: x.failed.clone() }
+        .Scanned(r) => .Scanned { analysis_due: r.analysis_due }
+        .Analyzed(_) | .FollowedUp(_) | .Joined => .Analysed
+    }
+}
+
+/// What is held for a folder goes to the Trash first, and the folder stays with Tidy if any of it
+/// can't.
+priv fn forget_folder(e: oriel.tidy.TidyEngine, root: i64) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.tidy.Progress, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
+} fails { oriel.tidy.TidyError } {
+    e.check_root_removable(root)?
+    if e.run(e.ask(.EmptyHolding { root_id: root }))? is .Emptied(x) && !x.failed.is_empty() { return .Forgot { refused: x.failed.clone() } }
+    let _ = e.remove_root(root)?
+    .Forgot { refused: [] }
+}
+
+priv const NOTHING: str = "There is nothing to do for this selection."

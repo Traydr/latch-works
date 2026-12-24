@@ -1,0 +1,145 @@
+/// What a change, an undo and a recovery leave alone because it is not what Tidy left there.
+namespace oriel.tidy
+
+/// A bench over three small texts, which need no media tools.
+priv fn text_bench(folder: str) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
+    std.sys.Fs.make_dir_all("$folder/archive")?
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std.sys.Fs.write("$folder/archive/$name", std.bytes.of_str("text of $name"))?
+        oriel.runtime.set_modified("$folder/archive/$name", ORIGINAL_NS)?
+    }
+    Bench.over(folder, Media {})?
+}
+
+priv fn reopen(mut bench: Bench) needs { Works } fails { TidyError, oriel.paths.RootError } {
+    bench.engine.close()
+    bench.engine = open_engine(bench.folder, bench.media)?
+}
+
+test "a move half done on another disk keeps both files unless they are the same" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-both")?
+        defer std.r#test.TempDir.close(move temp)?
+        for state in ["moving", "restoring"] { for same in [true, false] {
+            let folder = temp.join("$state-$same")?
+            let bench = text_bench(folder)?
+            let _ = bench.perform(.Hold { file_ids: [bench.id("a.txt")?] })?
+            let held = bench.held()?[0].hold_path.clone()
+            let original = "${bench.archive}/a.txt"
+            // As a crash between the copy and the removal leaves it, or with someone's own file there.
+            run_tool("/bin/cp", ["-p", held.clone(), original.clone()])?
+            if !same { std.sys.Fs.write(original, std.bytes.of_str("TEXT OF a.txt"))? }
+            bench.sql("UPDATE holding SET state = '$state'")?
+            reopen(mut bench)?
+            std.test.assert_eq("$state $same, the held file", path_exists(held), !same)
+            std.test.assert_eq("$state $same, the original's place", std.sys.Fs.read_text(original)?, if same { "text of a.txt" } else { "TEXT OF a.txt" })
+            assert bench.held_paths()?.len() == (if same { 0 } else { 1 })
+            bench.engine.close()
+        } }
+    } }
+}
+
+test "a batch with a file left halfway is not emptied" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-halfway")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = text_bench(temp.path())?
+        let _ = bench.perform(.Hold { file_ids: [bench.id("a.txt")?, bench.id("b.txt")?] })?
+        let kept = bench.held_from("a.txt")?
+        // Neither end of b's move can be seen, so nothing settles it.
+        let b = bench.held_from("b.txt")?
+        let .Some(gone) = b else { fail TidyError.Refused { reason: "b is not held" } }
+        std.sys.Fs.rename(gone.hold_path, temp.join("aside")?)?
+        bench.sql("UPDATE holding SET state = 'restoring' WHERE id = ${gone.id}")?
+        reopen(mut bench)?
+        defer bench.engine.close()
+        let emptied = bench.empty_holding()?
+        assert (emptied.emptied, emptied.failed.len()) == (0, 1)
+        assert emptied.failed[0].contains("halfway")
+        assert kept is .Some(item) && path_exists(item.hold_path)
+    } }
+}
+
+test "a moved file that changed since is not moved back" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-moved-changed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = text_bench(temp.path())?
+        defer bench.engine.close()
+        let plan = bench.perform(.Rename { renames: [Rename { file_id: bench.id("a.txt")?, name: "z.txt" }] })?
+        std.sys.Fs.write("${bench.archive}/z.txt", std.bytes.of_str("written over since"))?
+        assert !bench.undo_once([plan.id])?.complete
+        assert std.sys.Fs.read_text("${bench.archive}/z.txt")? == "written over since"
+        assert !path_exists("${bench.archive}/a.txt")
+    } }
+}
+
+test "a plan's steps are undone newest first" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-order")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = text_bench(temp.path())?
+        defer bench.engine.close()
+        let first = bench.perform(.Rename { renames: [Rename { file_id: bench.id("a.txt")?, name: "y.txt" }] })?
+        let second = bench.perform(.Rename { renames: [Rename { file_id: bench.id("y.txt")?, name: "z.txt" }] })?
+        // One plan that renamed a file twice.
+        bench.sql("UPDATE plan_steps SET plan_id = ${first.id} WHERE plan_id = ${second.id}")?
+        bench.undo([first.id])?
+        bench.check_tree(bench.before)?
+    } }
+}
+
+test "a file written in place since the scan is not converted" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-written")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        bench.engine = open_engine(bench.folder, bench.media)?
+        defer bench.engine.close()
+        // The same file by its inode, with no hash to tell: only its size and date do.
+        let source = "${bench.archive}/clips/talk.mov"
+        run_tool("/bin/sh", ["-c", "printf x >> '$source'"])?
+        let applied = bench.change(request_for(bench, .Remux)?)?
+        assert (applied.plan.done, applied.plan.skipped) == (0, 1)
+        assert applied.follow_up.rescan == [bench.root.id]
+        assert std.sys.Fs.read(source)?.len() == bench.before.file("clips/talk.mov").size + 1
+    } }
+}
+
+test "a result that is too short is not kept" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-short")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        // An ffmpeg that stops early and says it went well.
+        let shim = temp.join("ffmpeg-that-stops-early")?
+        std.sys.Fs.write(shim, std.bytes.of_str("#!/bin/sh\nexec '${bench.media.ffmpeg.clone() ?? ""}' -t 0.3 \"$$@\"\n"))?
+        run_tool("/bin/chmod", ["755", shim.clone()])?
+        bench.engine = open_engine(bench.folder, Media { ffmpeg: .Some(shim), ..bench.media.clone() })?
+        defer bench.engine.close()
+        let applied = bench.change(request_for(bench, .Remux)?)?
+        assert (applied.plan.done, applied.plan.failed) == (0, 1)
+        assert (bench.steps(applied.plan.id)?[0].message.clone() ?? "").contains("lasts")
+        bench.check_tree(bench.before)?
+        assert bench.held()?.is_empty()
+    } }
+}
+
+test "a file a sync client tagged since the scan still converts, and is held when its hash stands" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tagged")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // Attributes move the change time alone. The MOV has no hash, and the copy of a PNG has one.
+        for rel in ["clips/talk.mov", "photos/forest.png", "notes.txt"] { run_tool("/usr/bin/xattr", ["-w", "com.example.sync", "seen", "${bench.archive}/$rel"])? }
+        let converted = bench.change(request_for(bench, .Remux)?)?
+        assert (converted.plan.done, converted.plan.skipped) == (1, 0)
+        let held = bench.change(.Hold { file_ids: [bench.id("photos/forest.png")?, bench.id("notes.txt")?] })?
+        assert bench.held_from("photos/forest.png")?.is_some()
+        // Nothing tells the text from one written over with its date put back.
+        assert bench.held_from("notes.txt")?.is_none()
+        assert (held.plan.done, held.plan.skipped) == (1, 1)
+        bench.undo_and_check([converted.plan.id, held.plan.id])?
+    } }
+}

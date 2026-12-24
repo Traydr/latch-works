@@ -1,0 +1,191 @@
+/// Roots on another disk: a small disk image, mounted in the test's own folder. No rename reaches
+/// from one to the other, so what is held, restored or moved away is copied, checked, and only then
+/// removed.
+namespace oriel.tidy
+
+/// Attaches a new disk image at `folder/disk`. `detach_disk` must follow.
+fn attach_disk(folder: str, megabytes: u64) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let (image, mount) = ("$folder/disk.sparseimage", "$folder/disk")
+    std.sys.Fs.make_dir_all(mount)?
+    run_tool("/usr/bin/hdiutil", ["create", "-quiet", "-size", "${megabytes}m", "-fs", "APFS", "-volname", "oriel-tidy-test", "-type", "SPARSE", image.clone()])?
+    run_tool("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", mount.clone(), image.clone()])?
+    // A failed assertion ends the process without its `defer`s, so something else sees to it then.
+    let pid = std.sys.Process.pid()
+    run_tool("/bin/sh", ["-c", "(while kill -0 $pid; do sleep 1; done; hdiutil detach -quiet -force '$mount') >/dev/null 2>&1 &"])?
+    std.test.assert_eq("the image is another volume", volume_of(folder) == volume_of(mount), false)
+    // The bench's archive is on it, reached through a link.
+    std.sys.Fs.make_dir_all("$mount/archive")?
+    std.sys.Fs.symlink("$mount/archive", "$folder/archive")?
+}
+
+fn detach_disk(folder: str) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    run_tool("/usr/bin/hdiutil", ["detach", "-quiet", "-force", "$folder/disk"])?
+}
+
+test "changes on another disk are copied across and undone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-volume")?
+        defer std.r#test.TempDir.close(move temp)?
+        attach_disk(temp.path(), 64)?
+        defer detach_disk(temp.path())?
+        let bench = small_bench(temp.path())?
+        bench.engine = open_engine(bench.folder, bench.media)?
+        defer bench.engine.close()
+        assert volume_of(bench.archive) != volume_of(bench.holding())
+        for kind in [KillCase.Cleanup, .Move, .Remux, .Strip] {
+            let plan = bench.perform(request_for(bench, kind)?)?
+            bench.check_holding()?
+            bench.undo([plan.id])?
+            if kind is .Move { std.sys.Fs.remove("${bench.archive}/moved")? }
+            bench.check_tree(bench.before)?
+            bench.scan()?
+        }
+    } }
+}
+
+test "a change and an undo on another disk killed at any point lose nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-volume")?
+        defer std.r#test.TempDir.close(move temp)?
+        attach_disk(temp.path(), 64)?
+        defer detach_disk(temp.path())?
+        let bench = small_bench(temp.path())?
+        let points = kill_everywhere(mut bench, [], .Cleanup)?
+        let converted = kill_everywhere(mut bench, [], .Strip)?
+        bench.engine.close()
+        assert points > 40 && converted > 20
+    } }
+}
+
+test "files moved to another disk and killed at any point are whole in one place or both" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-across")?
+        defer std.r#test.TempDir.close(move temp)?
+        attach_disk(temp.path(), 64)?
+        defer detach_disk(temp.path())?
+        let bench = small_bench(temp.path())?
+        let there = "${bench.folder}/there"
+        let (at, both): (u64, u64) = (1, 0)
+        loop {
+            bench.engine = open_engine(bench.folder, bench.media)?
+            let request = PlanRequest.Move { file_ids: [bench.id(TWO[0])?, bench.id(TWO[1])?], target_dir: there.clone() }
+            bench.engine.close()
+            let end = in_a_child(bench.folder, .Run { operation: .Perform { request } }, at)
+            std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+            bench.engine = open_engine(bench.folder, bench.media)?
+            let doubled: Vec<str> = []
+            for rel in TWO {
+                let (source, target) = ("${bench.archive}/$rel", "$there/${name_of(rel)}")
+                let (stayed, arrived) = (path_exists(source), path_exists(target))
+                std.test.assert_eq("at $at, $rel is somewhere", stayed || arrived, true)
+                if stayed { std.test.assert_eq("at $at, $rel as it was", state_at(source)?, bench.before.file(rel)) }
+                if arrived { std.test.assert_eq("at $at, $rel moved whole", state_at(target)?, bench.before.file(rel)) }
+                if stayed && arrived { doubled.push(target) }
+            }
+            for name in Tree.of(there)?.files.keys_view() { std.test.assert_eq("at $at, $name is whole", name.contains("glazier-tmp"), false) }
+            // Nothing tells such a copy from a file that was there before, so Tidy leaves both.
+            both += doubled.len()
+            for target in doubled { std.sys.Fs.remove(target)? }
+            for plan in bench.engine.list_plans(PlanListRequest { root_id: .None, offset: 0, limit: 1 })? {
+                if plan.can_undo() {
+                    let undone = bench.undo_once([plan.id])?
+                    std.test.assert_eq("at $at, the undo is whole", undone.complete, true)
+                }
+            }
+            bench.check_tree(bench.before)?
+            bench.scan()?
+            assert Tree.of(there)?.files.is_empty()
+            bench.engine.close()
+            if end == .Finished { break }
+            at += 1
+        }
+        assert at > 20 && both > 0
+    } }
+}
+
+priv fn why_not_across(source: str, target: str) -> str needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } {
+    try {
+        move_across(source, target)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => io_words(kind, path)
+        error => "$error"
+    }
+}
+
+/// Changes a copy between its writing and its check, as a failing disk would, or its source's date,
+/// as another program that saved it would.
+priv enum Harm { Copy, Source { path: str } }
+
+priv layer Harming(harm: Harm): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == .Read && path.ends_with(".glazier-tmp") {
+            match harm {
+                .Copy => {
+                    let bytes = std.sys.Fs.read(path)?
+                    bytes[0] = bytes[0] ^ 1
+                    std.sys.Fs.write(path, bytes)?
+                }
+                .Source { path: source } => oriel.runtime.set_modified(source, COPIED_NS)?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a copy that came out different, or whose source changed meanwhile, replaces nothing" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-harm")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)
+        std.sys.Fs.make_dir_all(temp.join("there")?)?
+        std.sys.Fs.write(source, Vec.filled(200_000, 7u8))?
+        oriel.runtime.set_modified(source, ORIGINAL_NS)?
+        let before = state_at(source)?
+        let refused = provide { Harming(.Copy) } { why_not_across(source, target) }
+        assert refused.contains("came out different")
+        assert state_at(source)? == before
+        assert std.sys.Fs.list(temp.join("there")?)?.is_empty()
+
+        let changed = provide { Harming(.Source { path: source.clone() }) } { why_not_across(source, target) }
+        assert changed.contains("changed while")
+        assert std.sys.Fs.read(source)?.len() == 200_000
+        assert std.sys.Fs.list(temp.join("there")?)?.is_empty()
+    }
+}
+
+test "an undo to a full disk leaves the files held, and works once there is room" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-full")?
+        defer std.r#test.TempDir.close(move temp)?
+        attach_disk(temp.path(), 32)?
+        defer detach_disk(temp.path())?
+        let big = temp.join("archive/big.bin")?
+        std.sys.Fs.write(big, Vec.filled(8_000_000, 7u8))?
+        oriel.runtime.set_modified(big, ORIGINAL_NS)?
+        let bench = Bench.over(temp.path(), Media {})?
+        defer bench.engine.close()
+        let plan = bench.perform(.Hold { file_ids: [bench.id("big.bin")?] })?
+        // Whatever fits, until under 4 MB is left.
+        let filler = temp.join("disk/filler")?
+        let filled: u64 = 0
+        for size in [8_000_000u64, 4_000_000] {
+            loop {
+                let piece = "$filler-$filled"
+                let written: Option<()> = try std.sys.Fs.write(piece, Vec.filled(size, 1u8))
+                if written.is_none() { discard(piece); break }
+                filled += 1
+            }
+        }
+        assert filled > 0
+        let refused = bench.undo_once([plan.id])?
+        assert !refused.complete
+        assert !path_exists(big)
+        assert bench.held_paths()? == ["big.bin"]
+        assert std.sys.Fs.list(bench.archive)?.is_empty()
+        for at in 0..filled { std.sys.Fs.remove("$filler-$at")? }
+        bench.undo([plan.id])?
+        bench.check_tree(bench.before)?
+    } }
+}

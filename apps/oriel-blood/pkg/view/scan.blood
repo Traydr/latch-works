@@ -1,0 +1,129 @@
+/// View's scan of a folder: the media the gallery shows, found breadth first and streamed to it in
+/// batches while the scan goes on. Items carry absolute paths, a scan lists only the folder's own
+/// files unless it is recursive, the root's excluded children are not entered, and what can't be
+/// read is reported and passed over. Symlinks are never followed.
+namespace oriel.view
+
+/// Items sent to the gallery at a time.
+priv const BATCH: u64 = 300
+/// The least time between two reports of how far the scan is.
+priv const REPORT_NS: u64 = 80_000_000
+
+/// One scan of a folder. Its root is absolute and canonical.
+pub struct ScanAsk {
+    /// Which scan this is, so answers of an older one are told apart.
+    pub round: u32
+    pub root: str
+    pub recursive: bool
+    pub comic: bool
+    pub filters: Filters
+    pub excluded: Vec<str>
+    pub sort: oriel.domain.GallerySortMode
+    pub seed: i64
+}
+
+/// What the whole listing comes to, in the order asked for.
+pub struct Listed {
+    pub items: Vec<MediaEntry>
+    pub comics: Vec<oriel.domain.ComicEntry>
+}
+
+/// The folders in and beside a folder, for its tiles, the sidebar and the sibling steps.
+pub struct Around {
+    pub path: str
+    pub children: Vec<oriel.domain.FolderNode>
+    /// The children's places in the gallery's order, which counts numbers as such.
+    pub ordered: Vec<u64>
+    pub siblings: Vec<oriel.domain.FolderNode>
+    pub problem: str = ""
+}
+
+/// Runs a scan to its end, or its cancel, which fails.
+pub fn scan(ask: ScanAsk, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) -> Listed needs {
+    oriel.runtime.Sys, oriel.kit.Waker, std.sys.Fs, oriel.domain.Unicode
+} fails { oriel.runtime.Cancelled } {
+    let round = ask.round
+    let found: Vec<MediaEntry> = []
+    let sent: u64 = 0
+    let folders: Vec<str> = [ask.root.clone()]
+    let told: u64 = 0
+    let at: u64 = 0
+    while at < folders.len() {
+        cancel.check()?
+        let folder = std.mem.take(mut folders[at])
+        at += 1
+        let listing = oriel.runtime.read_folder(folder) catch { e => {
+            let _ = post.send(.ScanProblem { round, message: "Unable to access directory: $folder" })
+            let _ = e
+            continue
+        } }
+        for entry in listing.entries {
+            if entry.facts.is_folder() {
+                if !ask.recursive || oriel.domain.is_system_junk_directory(entry.name) { continue }
+                let path = std.path.join(folder, entry.name)
+                if at == 1 && ask.excluded.contains(path) { continue }
+                folders.push(path)
+                continue
+            }
+            if !entry.facts.is_file() { continue }
+            if ask.filters.classify(entry.name) is .Some(kind) {
+                found.push(MediaEntry.new(folder, entry.name, kind, entry.facts.size, entry.facts.modified_ms()))
+                if found.len() - sent >= BATCH { send_from(found, mut sent, round, post) }
+            }
+        }
+        if listing.skipped > 0 { let _ = post.send(.ScanProblem { round, message: "${listing.skipped} names in $folder could not be read" }) }
+        let now = oriel.runtime.uptime_ns()
+        if now - told >= REPORT_NS {
+            told = now
+            send_from(found, mut sent, round, post)
+        }
+    }
+    cancel.check()?
+    send_from(found, mut sent, round, post)
+    let listed = arrange(move found, ask.root, ask.comic, ask.sort, ask.seed)
+    cancel.check()?
+    listed
+}
+
+priv fn send_from(found: Vec<MediaEntry>, mut sent: u64, round: u32, post: oriel.kit.Post<Event>) needs { oriel.kit.Waker } {
+    if sent == found.len() { return }
+    let items: Vec<MediaEntry> = Vec.with_capacity(found.len() - sent)
+    for i in sent..found.len() { items.push(found[i].clone()) }
+    sent = found.len()
+    let _ = post.send(.Found { round, items })
+}
+
+/// Sorts the items and, for comic mode, makes and sorts the comics.
+pub fn arrange(move items: Vec<MediaEntry>, root: str, comic: bool, sort: oriel.domain.GallerySortMode, seed: i64) -> Listed needs { oriel.domain.Unicode } {
+    let items = oriel.domain.sort_media_items(move items, sort, seed)
+    if !comic { return Listed { items, comics: [] } }
+    let made = oriel.domain.build_comic_entries(items, .Some(root.clone()), oriel.domain.ComicOptions { paths: .Absolute })
+    let order = oriel.domain.sort_comic_entries(made, items, sort, seed)
+    let comics: Vec<oriel.domain.ComicEntry> = []
+    for i in order { comics.push(made[i].clone()) }
+    Listed { items, comics }
+}
+
+/// Every folder in `path`, hidden ones too, symlinks left out, in the order the sidebar lists them.
+pub fn list_children(path: str) -> Vec<oriel.domain.FolderNode> needs { oriel.runtime.Sys, std.sys.Fs, oriel.domain.Unicode } fails { std.sys.IoError } {
+    let listing = oriel.runtime.read_folder(path)?
+    let names: Vec<str> = []
+    for entry in listing.entries {
+        if entry.facts.is_folder() { names.push(entry.name.clone()) }
+    }
+    let out: Vec<oriel.domain.FolderNode> = []
+    for i in oriel.domain.Collation.Base.order(names) {
+        out.push(oriel.domain.FolderNode { path: std.path.join(path, names[i]), name: names[i].clone() })
+    }
+    out
+}
+
+pub fn look_around(path: str) -> Around needs { oriel.runtime.Sys, std.sys.Fs, oriel.domain.Unicode } {
+    let problem = ""
+    let children: Vec<oriel.domain.FolderNode> = list_children(path) catch { _ => { problem = "Unable to list subfolders: $path"; [] } }
+    let siblings: Vec<oriel.domain.FolderNode> = []
+    let above = std.path.parent(path) catch { _ => "" }
+    if above != "" { siblings = list_children(above) ?? [] }
+    let names: Vec<str> = [each.name.clone() for each in children]
+    Around { path: path.clone(), ordered: oriel.domain.Collation.Natural.order(names), children, siblings, problem }
+}

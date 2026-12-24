@@ -1,0 +1,309 @@
+/// An engine over a freshly copied, scanned and analysed archive, and what the round trips ask of it.
+namespace oriel.tidy
+
+/// One file's bytes and its modification time, to the nanosecond.
+@derive(Eq, Show)
+struct FileState { sha256: str, size: u64, mtime_ns: i64 }
+
+/// Every file under a folder, by its path in it, and every folder.
+struct Tree { files: Map<str, FileState>, folders: Vec<str> }
+
+fn state_at(path: str) -> FileState needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    let facts = oriel.runtime.facts(path)?
+    FileState { sha256: hex_digest(std.crypto.sha256(std.sys.Fs.read(path)?)), size: facts.size, mtime_ns: facts.mtime_ns }
+}
+
+fn Tree.of(folder: str) -> Tree needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    let tree = Tree { files: Map.new(), folders: [] }
+    if !path_exists(folder) { return tree }
+    let waiting: Vec<str> = [""]
+    while waiting.try_pop() is .Some(within) {
+        for entry in oriel.runtime.read_folder("$folder/$within")?.entries {
+            let rel = if within.is_empty() { entry.name.clone() } else { "$within/${entry.name}" }
+            if entry.facts.is_folder() {
+                tree.folders.push(rel.clone())
+                waiting.push(rel)
+            } else {
+                tree.files.insert(rel.clone(), state_at("$folder/$rel")?)
+            }
+        }
+    }
+    tree.folders.sort()
+    tree
+}
+
+fn Tree.has(tree: Tree, rel: str) -> bool { tree.files.contains(rel) }
+
+fn Tree.file(tree: Tree, rel: str) -> FileState needs { std.test.Asserts } {
+    std.test.assert_eq("$rel is in the tree", tree.has(rel), true)
+    tree.files.get_cloned(rel) ?? FileState { sha256: "", size: 0, mtime_ns: 0 }
+}
+
+/// The tree with these files gone.
+fn Tree.without(tree: Tree, rels: Vec<str>) -> Tree {
+    let left = Tree { files: Map.new(), folders: tree.folders.clone() }
+    for rel in tree.files.keys_view() { if !rels.contains(rel) { if tree.files.get_cloned(rel) is .Some(state) { left.files.insert(rel.clone(), state.clone()) } } }
+    left
+}
+
+/// The tree with a file at one more place.
+fn Tree.with_file(mut tree: Tree, rel: str, state: FileState) { tree.files.insert(rel.clone(), state.clone()) }
+
+/// Every way two trees differ, one line each.
+fn Tree.differences(tree: Tree, now: Tree) -> Vec<str> {
+    let found: Vec<str> = []
+    for rel in tree.files.keys_view() {
+        match (tree.files.get_cloned(rel), now.files.get_cloned(rel)) {
+            (.Some(was), .Some(is_now)) => if was != is_now { found.push("$rel: $was became $is_now") }
+            _ => found.push("$rel: gone")
+        }
+    }
+    for rel in now.files.keys_view() { if !tree.has(rel) { found.push("$rel: appeared") } }
+    for folder in tree.folders { if !now.folders.contains(folder) { found.push("$folder/: gone") } }
+    for folder in now.folders { if !tree.folders.contains(folder) { found.push("$folder/: appeared") } }
+    found
+}
+
+/// One step, with its paths in the root.
+@derive(Eq, Show)
+struct StepSeen { action: PlanStepAction, from: str, to: Option<str>, status: StepStatus, message: Option<str> }
+
+struct Bench {
+    engine: TidyEngine
+    media: Media
+    /// The scratch folder all of it is in.
+    folder: str
+    root: Root
+    archive: str
+    /// The archive as the scan saw it.
+    before: Tree
+}
+
+bundle Machine = { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live }
+
+fn unwatched() -> oriel.runtime.PauseToken needs { oriel.runtime.Sys } { oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new()) }
+
+fn bench_data(folder: str) -> oriel.paths.DataRoot fails { oriel.paths.RootError } { oriel.paths.DataRoot.at("$folder/data")? }
+
+fn open_engine(folder: str, media: Media) -> TidyEngine needs { Works } fails { TidyError, oriel.paths.RootError } {
+    let data = bench_data(folder)?
+    TidyEngine.open_with(data, data.tidy_catalog(), media, (try oriel.media.open_libavif()).ok())?
+}
+
+/// A bench over a copy of that archive.
+fn Bench.open(folder: str, kind: ArchiveKind) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error, oriel.paths.RootError } {
+    let media = Media.locate()
+    std.test.assert_eq("the media tools are fetched", media.vips.is_some() && media.ffmpeg.is_some() && media.ffprobe.is_some(), true)
+    put_archive(kind, media, "$folder/archive")?
+    Bench.over(folder, media)?
+}
+
+/// A bench over the archive already in `folder`, with it added, scanned and analysed.
+fn Bench.over(folder: str, media: Media) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
+    let engine = open_engine(folder, media)?
+    errdefer engine.close()
+    let root = engine.add_root("$folder/archive")?
+    let bench = Bench { engine, media: media.clone(), folder: folder.clone(), root: root.clone(), archive: root.path.clone(), before: Tree.of(root.path)? }
+    bench.scan()?
+    std.test.assert_eq("nothing is held yet", bench.held()?.len(), 0)
+    bench
+}
+
+fn Bench.run(bench: Bench, operation: Operation) -> Outcome needs { Works } fails { TidyError } { bench.engine.run(bench.engine.ask(operation))? }
+
+fn Bench.scan(bench: Bench) needs { Works } fails { TidyError } {
+    let scanned = bench.run(.Scan { root_id: bench.root.id })?
+    if scanned is .Scanned(report) && report.analysis_due { let _ = bench.run(.Analyze { root_id: bench.root.id, kind: .CatchingUp })? }
+}
+
+fn Bench.id(bench: Bench, rel: str) -> i64 needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    let page = bench.engine.list_files(FileQuery { filter: FileFilter.root(.Some(bench.root.id)), sort: .Path, descending: false, offset: 0, limit: 500 })?
+    for row in page.rows { if row.rel_path == rel { return row.id } }
+    std.test.assert_eq("$rel is in the catalog", false, true)
+    0
+}
+
+/// Makes a change as the app does, without what it leaves for after.
+fn Bench.change(bench: Bench, request: PlanRequest) -> Applied needs { Works } fails { TidyError } {
+    let .Performed(performed) = bench.run(.Perform { request: request.clone() })? else { fail TidyError.Refused { reason: "not a change" } }
+    performed.applied.clone()
+}
+
+/// Makes a change with what it leaves for the engine to do after; every step must work.
+fn Bench.perform(bench: Bench, request: PlanRequest) -> PlanSummary needs { Works } fails { TidyError } {
+    let applied = bench.change(request)?
+    bench.follow_up(applied.follow_up)?
+    std.test.assert_eq("the change applied: ${applied.plan}", applied.plan.status, PlanStatus.Applied)
+    std.test.assert_eq("nothing failed: ${applied.plan}", applied.plan.failed, 0)
+    applied.plan.clone()
+}
+
+fn Bench.follow_up(bench: Bench, follow_up: FollowUp) needs { Works } fails { TidyError } { let _ = bench.run(.FollowUp { follow_up: follow_up.clone() })? }
+
+fn Bench.undo_once(bench: Bench, plans: [i64]) -> Undone needs { Works } fails { TidyError } {
+    let .Undone(undone) = bench.run(.Undo { plan_ids: [id for id in plans] })? else { fail TidyError.Refused { reason: "not an undo" } }
+    undone.clone()
+}
+
+/// Undoes plans as one Undo does; every step must come back.
+fn Bench.undo(bench: Bench, plans: [i64]) needs { Works } fails { TidyError } {
+    let undone = bench.undo_once(plans)?
+    std.test.assert_eq("the undo finished", undone.message, .None)
+    std.test.assert_eq("the undo is whole", undone.complete, true)
+    bench.follow_up(undone.follow_up)?
+    for plan in undone.plans { std.test.assert_eq("$plan", (plan.status, plan.can_undo()), (PlanStatus.Undone, false)) }
+    for plan in plans { for step in bench.steps(plan)? { std.test.assert_eq("$step was undone", step.status == .Done, false) } }
+}
+
+/// Undoes plans and checks that the archive is as the scan saw it, file for file.
+fn Bench.undo_and_check(bench: Bench, plans: [i64]) needs { Works } fails { TidyError, std.sys.IoError } {
+    bench.undo(plans)?
+    bench.check_tree(bench.before)?
+    bench.check_holding()?
+}
+
+/// The archive holds exactly this.
+fn Bench.check_tree(bench: Bench, expected: Tree) needs { std.sys.Fs, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError } {
+    let none: Vec<str> = []
+    std.test.assert_eq("the archive", expected.differences(Tree.of(bench.archive)?), none)
+}
+
+fn Bench.rel(bench: Bench, path: str) -> str needs { std.test.Asserts } {
+    std.test.assert_eq("$path is in the root", path.starts_with("${bench.archive}/"), true)
+    path[bench.archive.len() + 1..path.len()].clone()
+}
+
+/// A plan's steps, by action and path.
+fn Bench.steps(bench: Bench, plan_id: i64) -> Vec<StepSeen> needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    let steps: Vec<StepSeen> = []
+    for step in bench.engine.plan_steps(PlanStepsRequest { plan_id, offset: 0, limit: 500 })?.steps {
+        let to: Option<str> = .None
+        if step.to_path is .Some(path) { to = .Some(bench.rel(path)) }
+        steps.push(StepSeen { action: step.action, from: bench.rel(step.from_path), to, status: step.status, message: step.message.clone() })
+    }
+    steps.sort_by { a, b => "${a.action} ${a.from}".cmp("${b.action} ${b.from}") }
+    steps
+}
+
+fn Bench.step_from(bench: Bench, plan_id: i64, rel: str) -> StepSeen needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    for step in bench.steps(plan_id)? { if step.from == rel { return step.clone() } }
+    std.test.assert_eq("a step is about $rel", false, true)
+    StepSeen { action: .Hold, from: "", to: .None, status: .Pending, message: .None }
+}
+
+fn Bench.held(bench: Bench) -> Vec<HoldingItem> needs { std.sys.Fs } fails { TidyError } {
+    bench.engine.list_holding(HoldingRequest { root_id: bench.root.id, offset: 0, limit: 500 })?.items.clone()
+}
+
+/// What was in holding for the file that was at `rel`.
+fn Bench.held_from(bench: Bench, rel: str) -> Option<HoldingItem> needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    for item in bench.held()? { if bench.rel(item.original_path) == rel { return .Some(item.clone()) } }
+    .None
+}
+
+/// The originals of what holding holds, in order.
+fn Bench.held_paths(bench: Bench) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } fails { TidyError } {
+    let paths = [bench.rel(item.original_path) for item in bench.held()?]
+    paths.sort()
+    paths
+}
+
+/// Holding has the file that was at `rel` as it was before.
+fn Bench.check_held(bench: Bench, rel: str) needs { std.sys.Fs, oriel.runtime.Sys, std.test.Asserts } fails { TidyError, std.sys.IoError } {
+    let held = bench.held_from(rel)?
+    std.test.assert_eq("$rel is held", held.is_some(), true)
+    if held is .Some(item) { std.test.assert_eq("$rel in holding", state_at(item.hold_path)?, bench.before.file(rel)) }
+}
+
+fn Bench.holding(bench: Bench) -> str { "${bench.folder}/data/tidy/holding" }
+
+/// Holding's rows and holding's folder agree: every held row's file is there, at its size, inside
+/// Tidy's data folder and outside the archive, and every file there is a held row's.
+fn Bench.check_holding(bench: Bench) needs { std.sys.Fs, oriel.runtime.Sys, std.test.Asserts } fails { TidyError, std.sys.IoError } {
+    let holding = std.sys.Fs.resolve(bench.holding())?
+    let rows: Vec<str> = []
+    for item in bench.held()? {
+        let path = std.sys.Fs.resolve(item.hold_path)?
+        std.test.assert_eq("$path is in holding", path.starts_with("$holding/") && !path.starts_with("${bench.archive}/"), true)
+        std.test.assert_eq("$path has its size", oriel.runtime.facts(path)?.size.to_i64(), item.size)
+        rows.push(path[holding.len() + 1..path.len()].clone())
+    }
+    rows.sort()
+    let files = Tree.of(holding)?.files.keys()
+    files.sort()
+    std.test.assert_eq("holding's rows and its files", rows, files)
+}
+
+fn Bench.sets(bench: Bench, scope: DuplicateScope) -> Vec<DuplicateSet> needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    bench.engine.duplicate_sets(set_request(bench.root.id, scope, false))?.sets.clone()
+}
+
+fn set_request(root_id: i64, scope: DuplicateScope, dismissed: bool) -> DuplicateSetRequest {
+    DuplicateSetRequest { root_id: .Some(root_id), offset: 0, limit: 100, level: .Balanced, scope, dismissed }
+}
+
+/// The open set that holds `rel`.
+fn Bench.set_with(bench: Bench, rel: str) -> DuplicateSet needs { std.sys.Fs, oriel.domain.Unicode, std.test.Asserts } fails { TidyError } {
+    // One that keeps every version is only among the variants.
+    for scope in [DuplicateScope.All, DuplicateScope.Variants] { for set in bench.sets(scope)? { if set.holds(rel) { return set.clone() } } }
+    std.test.assert_eq("an open set holds $rel", false, true)
+    fail TidyError.Refused { reason: "no set" }
+}
+
+/// The first set of byte-identical files.
+fn Bench.exact_set(bench: Bench) -> DuplicateSet needs { std.sys.Fs, oriel.domain.Unicode, std.test.Asserts } fails { TidyError } { bench.set_with("photos/forest.png")? }
+
+fn DuplicateSet.members(set: DuplicateSet) -> Vec<FileRow> {
+    let files: Vec<FileRow> = []
+    for version in set.versions { for file in version.files { files.push(file.clone()) } }
+    files
+}
+
+fn DuplicateSet.holds(set: DuplicateSet, rel: str) -> bool { set.members().any({ file => file.rel_path == rel }) }
+
+fn DuplicateSet.ids(set: DuplicateSet) -> Vec<i64> { sorted_ids([file.id for file in set.members()]) }
+
+fn DuplicateSet.path_of(set: DuplicateSet, id: i64) -> str {
+    for file in set.members() { if file.id == id { return file.rel_path.clone() } }
+    ""
+}
+
+/// What the set suggests, as a decision: keep what it keeps, hold the rest.
+fn DuplicateSet.suggestion(set: DuplicateSet) -> ResolveGroup {
+    ResolveGroup.of_set(set, set.keep.clone(), [file.id for file in set.members() if !set.keep.contains(file.id)])
+}
+
+fn Bench.video(bench: Bench, rel: str) -> oriel.tools.VideoProbe needs { std.sys.Process, oriel.runtime.Sys } fails { oriel.tools.ToolError } {
+    oriel.tools.probe_video(bench.media.ffprobe.clone() ?? "ffprobe", "${bench.archive}/$rel", .None)?
+}
+
+/// One number from the catalog, past the engine.
+fn Bench.number(bench: Bench, sql: str) -> i64 needs { std.sys.Fs } fails { TidyError } {
+    bench.engine.query { mut db => try { cell_int(db.query(sql)?.rows[0], 0)? } }?
+}
+
+/// Changes the catalog, past the engine.
+fn Bench.sql(bench: Bench, sql: str) needs { std.sys.Fs } fails { TidyError } {
+    bench.engine.query { mut db => try { let _ = db.exec(sql)? } }?
+}
+
+/// Restores what holding has from `rel`.
+fn Bench.restore(bench: Bench, rel: str) -> Restored needs { Works } fails { TidyError } {
+    let ids: Vec<i64> = []
+    if bench.held_from(rel)? is .Some(item) { ids.push(item.id) }
+    let .Restored(restored) = bench.run(.RestoreHolding { ids })? else { fail TidyError.Refused { reason: "not a restore" } }
+    restored.clone()
+}
+
+fn Bench.empty_holding(bench: Bench) -> EmptyHoldingResult needs { Works } fails { TidyError } {
+    let .Emptied(emptied) = bench.run(.EmptyHolding { root_id: bench.root.id })? else { fail TidyError.Refused { reason: "not emptied" } }
+    emptied.clone()
+}
+
+fn Bench.tidy_up(bench: Bench, choices: TidyUpChoices) -> TidiedUp needs { Works } fails { TidyError } {
+    let .TidiedUp(tidied) = bench.run(.TidyUp { root_id: bench.root.id, choices: choices.clone() })? else { fail TidyError.Refused { reason: "not a tidy up" } }
+    bench.follow_up(tidied.follow_up)?
+    let none: Vec<str> = []
+    std.test.assert_eq("nothing stopped it", tidied.notes, none)
+    tidied.clone()
+}

@@ -1,0 +1,101 @@
+/// The page's safety rules, from the buttons to the orders they make.
+namespace oriel.syncui
+
+priv fn profile(id: str) -> Profile {
+    Profile { id: id.clone(), name: id.clone(), api_url: "http://127.0.0.1:9", source_root: "/tmp/$id", token: .Saved }
+}
+
+/// A page with two profiles, the first active, and nothing under way.
+priv fn page() -> State fails { oriel.paths.RootError } {
+    let s = State { data: oriel.paths.DataRoot.at("/tmp/oriel-syncui-tests")?, tree: PlanTree.default(), loaded: true }
+    s.known = Known { profiles: [profile("one"), profile("two")], active: .Some("one") }
+    s
+}
+
+/// Shows a plan with an upload and a delete.
+priv fn planned(mut s: State, id: str, mut out: Out) needs { oriel.domain.Unicode } {
+    let remote = oriel.sync.RemoteEntrySnapshot { path: "gone.jpg", size: 1 }
+    let items: Vec<oriel.sync.SyncPlanItem> = [
+        oriel.sync.SyncPlanItem { action: .Delete, path: "gone.jpg", remote: .Some(remote.clone()) }
+        oriel.sync.SyncPlanItem { action: .Upload, path: "new.jpg", remote: .Some(remote) }
+    ]
+    let facts = PlanFacts.of(items)
+    let plan = oriel.sync.LockstepPlan { counts: oriel.sync.PlanCounts.of(items), items, skipped_entries: [], source_root: "/tmp/one", total_bytes: 1, total_files: 1 }
+    let p = profile("one")
+    let reviewed = Reviewed { id: id.clone(), plan, profile_id: p.id, api_url: p.api_url, source_root: p.source_root, planned_at: 1, date: "" }
+    s.heard(.Planned { reviewed, facts, at: 1 }, mut out)
+}
+
+priv fn pushed(mut s: State, status: oriel.sync.RunStatus, mut out: Out) {
+    s.heard(.Began { kind: .Push, at: 2 }, mut out)
+    s.heard(.Pushed { summary: oriel.sync.RunSummary { action: .Push, completed_at: 0, status }, at: 3 }, mut out)
+}
+
+/// The id of the plan each Prune asked for was given.
+priv fn prunes(out: Out) -> Vec<str> {
+    let ids: Vec<str> = []
+    for job in out.jobs {
+        if job is .Run { order, .. } { if order.kind is .Prune { ids.push(match order.reviewed { .Some(r) => r.id.clone(), .None => "no plan" }) } }
+    }
+    ids
+}
+
+test "a second run is refused, and a run keeps the profile it began with" {
+    let s = page()?
+    let out = Out {}
+    on(mut s, .Plan, mut out)
+    on(mut s, .Plan, mut out)
+    on(mut s, .Push, mut out)
+    on(mut s, .Choose { id: "two" }, mut out)
+    on(mut s, .AskDelete { id: "one" }, mut out)
+    assert out.jobs.len() == 1 && s.question is .None
+    s.heard(.Began { kind: .Plan, at: 1 }, mut out)
+    on(mut s, .Push, mut out)
+    on(mut s, .Choose { id: "two" }, mut out)
+    on(mut s, .EditProfile { id: "one" }, mut out)
+    assert out.jobs.len() == 1 && s.screen is .Workspace
+    assert out.jobs[0] is .Run { order, .. } && order.profile_id == "one"
+    s.heard(.Cancelled { at: 2 }, mut out)
+    on(mut s, .Choose { id: "two" }, mut out)
+    assert out.jobs.len() == 2
+}
+
+test "prune is refused after a failed push, then takes the plan on screen once" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let s = page()?
+        let out = Out {}
+        planned(mut s, "first", mut out)
+        on(mut s, .AskPrune, mut out)
+        assert s.question is .None
+        pushed(mut s, .Failed, mut out)
+        on(mut s, .AskPrune, mut out)
+        assert s.question is .None
+        pushed(mut s, .Completed, mut out)
+        on(mut s, .AskPrune, mut out)
+        on(mut s, .Answer { yes: false }, mut out)
+        assert prunes(out).is_empty()
+        on(mut s, .AskPrune, mut out)
+        on(mut s, .Answer { yes: true }, mut out)
+        std.r#test.assert_eq("asked for", prunes(out), ["first"])
+        // However it ends, the same plan is not used again.
+        s.heard(.Began { kind: .Prune, at: 4 }, mut out)
+        s.heard(.Failed { error: "The server went away", at: 5 }, mut out)
+        on(mut s, .AskPrune, mut out)
+        on(mut s, .Answer { yes: true }, mut out)
+        std.r#test.assert_eq("still", prunes(out), ["first"])
+    }
+}
+
+test "a yes counts only for the plan it was asked about" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let s = page()?
+        let out = Out {}
+        planned(mut s, "first", mut out)
+        pushed(mut s, .Completed, mut out)
+        on(mut s, .AskPrune, mut out)
+        planned(mut s, "second", mut out)
+        s.push_completed = true
+        on(mut s, .Answer { yes: true }, mut out)
+        assert prunes(out).is_empty() && s.error == .Some(PLAN_GONE)
+    }
+}

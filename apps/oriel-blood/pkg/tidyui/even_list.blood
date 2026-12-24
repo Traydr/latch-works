@@ -1,0 +1,44 @@
+/// A long list whose lines are all as high: 100,000 files cost what 60 do, since no line but those
+/// on screen is worked out. `oriel.kit.long_list` is for lines of different heights.
+namespace oriel.tidyui
+
+@derive(Copy)
+pub struct EvenList {
+    lines: u64
+    /// A line's height with the gap under it.
+    line: f32
+    width: f32
+    height: f32
+    pad_x: f32 = 0.0
+    top: f32 = 0.0
+    bottom: f32 = 0.0
+}
+
+/// The lines to draw: those on screen and three quarters of a screen around them. Tells the shell
+/// how far the list may scroll before others are needed.
+fn EvenList.shown(l: EvenList, cx: oriel.kit.Look, id: ui.Id) -> (u64, u64) {
+    if l.lines == 0 || l.line <= 0.0 { return (0, 0) }
+    let most = ui.nonneg_f32(l.lines.to_f32() * l.line + l.top + l.bottom - l.height)
+    let at = std.num.min<f32>(cx.scrolled(id), most)
+    let around = l.height * 0.75
+    let from = std.f32.floor(ui.nonneg_f32(at - l.top - around) / l.line).to_u64()
+    let to = std.num.min<u64>(l.lines, std.f32.ceil(ui.nonneg_f32(at - l.top + l.height + around) / l.line).to_u64())
+    cx.holds(id, if from == 0 { -1.0e9 } else { at - around }, if to >= l.lines { 1.0e9 } else { at + around })
+    (std.num.min<u64>(from, to), to)
+}
+
+/// Draws the list in a scroller called `name`, which `Request.Reveal` knows it by. `line` draws one
+/// line, by its place.
+@inline
+fn even_list(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, name: str, l: EvenList, line: |mut ui.View<oriel.msg.Msg>, u64| -> ()) {
+    let id = v.scope_id().child(name)
+    cx.mark(name, id)
+    let (from, to) = l.shown(cx, id)
+    v.scroll(name, ui.Box { w: .Fixed { pt: l.width }, h: .Fixed { pt: l.height } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: l.top + from.to_f32() * l.line })
+        for i in from..to {
+            v.col_ix(i, ui.Box { h: .Fixed { pt: l.line }, pad: insets(l.pad_x, 0.0) }) { mut v => line(mut v, i) }
+        }
+        v.spacer("below", .Fill, .Fixed { pt: (l.lines - to).to_f32() * l.line + l.bottom })
+    }
+}

@@ -1,0 +1,260 @@
+/// Decisions on duplicates: a copy goes only while what the owner decided about still holds, and
+/// changes and undos that are stopped part way say so and can be finished.
+namespace oriel.tidy
+
+/// Stops the work once `after` of its steps are done.
+priv layer StopsAfter(after: u64): Progress needs { Progress, oriel.runtime.Sys } {
+    fn done(count: u64) {
+        Progress.done(count)
+        if count >= after { Progress.pause_token().cancel_token().cancel() }
+    }
+    ..
+}
+
+/// What a decision came to when it is refused, or "" when it went ahead.
+priv fn refusal(bench: Bench, group: ResolveGroup) -> str needs { Works } {
+    match try bench.change(.ResolveDuplicates { groups: [group.clone()] }) {
+        .Ok(_) => ""
+        .Err(error) => "$error"
+    }
+}
+
+/// Writes other bytes of the same size and date over a file.
+priv fn change_unseen(path: str) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    let facts = oriel.runtime.facts(path)?
+    let bytes = std.sys.Fs.read(path)?
+    bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 255
+    std.sys.Fs.write(path, bytes)?
+    oriel.runtime.set_modified(path, facts.mtime_ns)?
+}
+
+test "a copy goes only while the file kept is as the scan saw it" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kept")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let group = bench.exact_set()?.suggestion()
+        let kept = "${bench.archive}/photos/forest.png"
+        let aside = "$kept.aside"
+        for change in ["overwritten", "overwritten with the same size and date", "deleted", "replaced by a link"] {
+            copy_tree(kept, aside)?
+            match change {
+                "overwritten" => std.sys.Fs.write(kept, std.bytes.of_str("something else"))?
+                "deleted" => std.sys.Fs.remove(kept)?
+                "replaced by a link" => { std.sys.Fs.remove(kept)?; std.sys.Fs.symlink("${bench.archive}/dup/forest (1).png", kept)? }
+                _ => change_unseen(kept)?
+            }
+            let applied = bench.change(.ResolveDuplicates { groups: [group.clone()] })?
+            // It says so and claims nothing: every step went for the file kept, and none was done.
+            std.test.assert_eq(change, (applied.plan.done, applied.plan.skipped, applied.plan.skipped_for_kept_file), (0, 2, 2))
+            assert applied.plan.title == "Nothing resolved"
+            assert applied.follow_up.rescan == [bench.root.id]
+            assert bench.held()?.is_empty()
+            for rel in ["dup/forest (1).png", "photos/forest copy.png"] { assert state_at("${bench.archive}/$rel")? == bench.before.file(rel) }
+            if std.sys.Fs.exists(kept)? { std.sys.Fs.remove(kept)? }
+            std.sys.Fs.rename(aside, kept)?
+        }
+        // One only touched, as a sync client tags a file, holds what it held: the removal goes ahead.
+        run_tool("/bin/chmod", ["600", kept.clone()])?
+        let plan = bench.perform(.ResolveDuplicates { groups: [group] })?
+        assert plan.done == 2
+    } }
+}
+
+test "a copy stays when any file kept with it has changed and nothing is marked" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-keepers")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let set = bench.set_with("pages/fanbox/101_jp.png")?
+        assert set.keep.len() == 3
+        let last = set.path_of(set.keep[2])
+        std.sys.Fs.write("${bench.archive}/$last", std.bytes.of_str("something else"))?
+        let applied = bench.change(.ResolveDuplicates { groups: [set.suggestion()] })?
+        assert applied.plan.done == 0
+        assert bench.held()?.is_empty()
+        // A plan that left every copy alone cannot be undone, so no mark of it may hide the set.
+        assert bench.number("SELECT COUNT(*) FROM duplicate_dismissals")? == 0
+    } }
+}
+
+test "a decision on a page gone stale moves nothing" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-stale")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // A scan has caught the catalog up by the time the owner acts on a page read before it.
+        let exact = bench.exact_set()?
+        let clips = bench.set_with("clips/with-sound.mp4")?
+        std.sys.Fs.write("${bench.archive}/photos/forest.png", std.bytes.of_str("something else"))?
+        bench.scan()?
+        assert refusal(bench, exact.suggestion()).contains("changed since")
+        assert bench.held()?.is_empty()
+        // Of several decisions, only those about what changed are left out, and the owner is told.
+        let request = PlanRequest.ResolveDuplicates { groups: [exact.suggestion(), clips.suggestion()] }
+        assert bench.engine.preview_plan(request)?.warnings == ["1 set has changed since you saw it and stays as it is. Look at it again."]
+        assert bench.perform(request)?.held.files == 2
+        // A file going, changed, stops its decision too.
+        let page = bench.set_with("pages/fanbox/101_jp.png")?
+        std.sys.Fs.write("${bench.archive}/pages/pixiv/900_p0.jpg", std.bytes.of_str("something else"))?
+        bench.scan()?
+        assert refusal(bench, page.suggestion()).contains("changed since")
+    } }
+}
+
+test "a decision goes by the hash the page showed" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-seen")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let group = bench.exact_set()?.suggestion()
+        let kept = group.keep[0]
+        let hash = group.seen[0].sha256.clone() ?? ""
+        assert !hash.is_empty()
+        // The bytes differ, with the same size and date.
+        bench.sql("UPDATE files SET sha256 = 'other bytes' WHERE id = $kept")?
+        assert refusal(bench, group).contains("changed since")
+        // A scan saw it change, and has not read it again.
+        bench.sql("UPDATE files SET sha256 = NULL WHERE id = $kept")?
+        assert refusal(bench, group).contains("changed since")
+        assert bench.held()?.is_empty()
+        bench.sql("UPDATE files SET sha256 = '$hash' WHERE id = $kept")?
+        // No hash on the page, and the file replaced by one of the same size and date since.
+        let unseen = ResolveGroup { seen: group.seen.map { file => SeenFile { sha256: .None, ..file.clone() } }, ..group.clone() }
+        let path = "${bench.archive}/photos/forest.png"
+        copy_tree(path, "$path.aside")?
+        change_unseen(path)?
+        bench.scan()?
+        assert refusal(bench, unseen).contains("changed since")
+        assert bench.held()?.is_empty()
+    } }
+}
+
+test "a page without hashes still decides" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-no-hash")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // None then and one now says nothing of a change.
+        let group = bench.exact_set()?.suggestion()
+        let unseen = ResolveGroup { seen: group.seen.map { file => SeenFile { sha256: .None, ..file.clone() } }, ..group.clone() }
+        assert bench.perform(.ResolveDuplicates { groups: [unseen] })?.done == 2
+    } }
+}
+
+test "a stopped change and a stopped undo keep what they did and ask for a scan" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-stopped")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let groups: Vec<ResolveGroup> = [bench.exact_set()?.suggestion(), bench.set_with("clips/with-sound.mp4")?.suggestion()]
+        provide { Progress.Quiet(unwatched()) } { provide { StopsAfter(1) } {
+            let applied = bench.change(.ResolveDuplicates { groups: groups.clone() })?
+            assert (applied.plan.status, applied.plan.done) == (PlanStatus.Cancelled, 1)
+            assert applied.plan.can_undo()
+            assert applied.follow_up.rescan == [bench.root.id]
+            assert bench.held()?.len() == 1
+            bench.check_holding()?
+        } }
+        let first = bench.engine.list_plans(PlanListRequest { root_id: .Some(bench.root.id), offset: 0, limit: 5 })?[0].id
+        bench.undo_and_check([first])?
+        bench.scan()?
+
+        let again: Vec<ResolveGroup> = [bench.exact_set()?.suggestion(), bench.set_with("clips/with-sound.mp4")?.suggestion()]
+        let plan = bench.perform(.ResolveDuplicates { groups: again })?
+        assert bench.held()?.len() == 4
+        provide { Progress.Quiet(unwatched()) } { provide { StopsAfter(1) } {
+            let undone = bench.undo_once([plan.id])?
+            assert !undone.complete
+            assert (undone.message.clone() ?? "").contains("Stopped")
+            assert undone.follow_up.rescan == [bench.root.id]
+            assert bench.held()?.len() == 3
+        } }
+        bench.undo_and_check([plan.id])?
+        assert bench.held()?.is_empty()
+    } }
+}
+
+test "a plan quit with nothing done leaves no mark" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-quit-mark")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let set = bench.set_with("pages/fanbox/101_jp.png")?
+        let preview = bench.engine.preview_plan(.ResolveDuplicates { groups: [set.suggestion()] })?
+        let marks = "SELECT COUNT(*) FROM duplicate_dismissals WHERE plan_id = ${preview.plan_id}"
+        assert bench.number(marks)? == 1
+        bench.sql("UPDATE plans SET status = 'applying' WHERE id = ${preview.plan_id}")?
+        bench.engine.close()
+        bench.engine = open_engine(temp.path(), bench.media)?
+        assert bench.number(marks)? == 0
+        assert bench.engine.get_plan(preview.plan_id)?.status == .Cancelled
+    } }
+}
+
+test "the folder kept from is suggested next until undone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-folders")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // Two pictures, each in the same two folders, and nothing else of the archive.
+        for site in ["site-a/artist", "site-b/artist"] {
+            std.sys.Fs.make_dir_all("${bench.archive}/$site")?
+            for name in ["harbour.png", "field.jpg"] {
+                std.sys.Fs.write("${bench.archive}/$site/$name", std.sys.Fs.read("${bench.archive}/extra/$name")?)?
+                oriel.runtime.set_modified("${bench.archive}/$site/$name", ORIGINAL_NS)?
+            }
+        }
+        std.sys.Fs.remove_tree("${bench.archive}/extra")?
+        bench.scan()?
+        let (a, b) = ("site-a/artist/field.jpg", "site-b/artist/field.jpg")
+        let harbour = bench.set_with("site-a/artist/harbour.png")?
+        assert harbour.path_of(harbour.keep[0]) == "site-a/artist/harbour.png"
+        let field = bench.set_with(a)?
+        assert field.path_of(field.keep[0]) == a
+        let keep: Vec<i64> = [bench.id("site-b/artist/harbour.png")?]
+        let remove: Vec<i64> = [bench.id("site-a/artist/harbour.png")?]
+        let plan = bench.perform(.ResolveDuplicates { groups: [ResolveGroup.of_set(harbour, move keep, move remove)] })?
+        let taught = bench.set_with(a)?
+        assert (taught.path_of(taught.keep[0]), taught.keep_reason) == (b, KeepReason.FolderPriority)
+        // The owner's order beats what they did.
+        let settings = bench.engine.settings()?
+        settings.folder_orders = [FolderOrder { root_id: bench.root.id, depth: 2, folders: ["site-a/artist", "site-b/artist"] }]
+        let _ = bench.engine.update_settings(settings)?
+        let ordered = bench.set_with(a)?
+        assert (ordered.path_of(ordered.keep[0]), ordered.keep_reason) == (a.clone(), KeepReason.FolderPriority)
+        settings.folder_orders = []
+        let _ = bench.engine.update_settings(settings)?
+        // An Undo takes the lesson back.
+        bench.undo([plan.id])?
+        let forgotten = bench.set_with(a)?
+        assert forgotten.path_of(forgotten.keep[0]) == a
+        assert forgotten.keep_reason != .FolderPriority
+    } }
+}
+
+test "converting a variant holds its set until it has a print" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-variant")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let (a, b) = (bench.id("alt/outfit-a.png")?, bench.id("alt/outfit-b.png")?)
+        assert bench.set_with("alt/outfit-a.png")?.keep.len() == 2
+        let applied = bench.change(.Optimize { root_id: bench.root.id, categories: [.StillToAvif], file_ids: .Some([b]) })?
+        // Before the analysis the change asks for: in no queue, offering nothing.
+        let page = bench.engine.duplicate_sets(set_request(bench.root.id, .All, false))?
+        assert !page.sets.any({ set => set.ids().contains(a) })
+        assert page.counts.checking > 0
+        bench.follow_up(applied.follow_up)?
+        assert bench.set_with("alt/outfit-a.png")?.keep.len() == 2
+    } }
+}

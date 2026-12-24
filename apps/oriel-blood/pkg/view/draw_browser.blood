@@ -1,0 +1,126 @@
+/// The folder browser over the gallery: the folders inside the one on screen, to look through, to
+/// open, and to leave out of recursive listings.
+namespace oriel.view
+
+pub fn draw_browser(s: State, b: Browser, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let p = cx.p
+    let width = std.num.min<f32>(768.0, cx.w - 48.0)
+    let most = cx.h * 0.72
+    let whole = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("folder-browser", ui.Box { style: whole, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(shade(0.35)) })
+        v.rect("backdrop", ui.Box { style: back, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } })
+        v.on_click(.View(.Browser(.Close)))
+        v.decorative()
+        // Keys bound at the window don't reach past a dialog, so Escape is bound here as well.
+        v.key(.Escape, ui.Mods {}, .View(.Browser(.Close)))
+        v.col("place", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style {
+                overlay: true, blocks_input: true, radius: oriel.kit.RADIUS_LG, bg: .Some(p.popover), border_w: 1.0, border: .Some(p.border)
+                shadow_blur: 24.0, shadow_dy: 14.0, shadow_alpha: if p.dark { 0.5 } else { 0.22 }, clip_children: true, fade_enter: true
+            })
+            v.col("panel", ui.Box { style: card, w: .Fixed { pt: width } }) { mut v =>
+                v.describe_dialog()
+                draw_browser_head(s, b, cx, mut v, width)
+                rule(mut v, "line-1", p.border)
+                v.col("body", ui.Box {}) { mut v => draw_browser_body(s, b, cx, mut v, width, most - 100.0) }
+                v.on_input { move e => match e.kind { .Down { .. } => .Send(.View(.Browser(.Tap { path: "", ns: e.time_ns }))), _ => .Pass } }
+                rule(mut v, "line-2", p.border)
+                v.row("foot", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, pad: across(20.0) }) { mut v =>
+                    oriel.kit.text(mut v, "words", "Double-click to open", oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn rule(mut v: ui.View<oriel.msg.Msg>, key: str, ink: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(ink) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+/// The folders from the one on screen down to the browser's.
+pub fn crumbs(root: str, path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    let at = path.clone()
+    while at != root {
+        let up = std.path.parent(at) catch { _ => break }
+        if up == at { break }
+        at = up
+        out.push(at.clone())
+    }
+    out.reverse()
+    out
+}
+
+priv fn draw_browser_head(s: State, b: Browser, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, width: f32) {
+    let p = cx.p
+    let trail = crumbs(s.folder, b.path)
+    // What the buttons leave, shared between the names.
+    let room = (width - 330.0) / trail.len().to_f32() - 16.0
+    v.row("head", ui.Box { h: .Fixed { pt: 60.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.icon(mut v, "icon", .Folder, 20.0, ui.Color.from_rgb(FOLDER_INK, 1.0))
+        for i in 0..trail.len() {
+            let last = i + 1 == trail.len()
+            if i > 0 { oriel.kit.text(mut v, "slash-$i", "/", oriel.kit.regular(oriel.kit.BODY), p.muted) }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+                v.on_click(.View(.Browser(.Into { path: trail[i].clone() })))
+                v.describe(0u8, "Browse ${oriel.kit.file_name(trail[i])}")
+                let font = if last { oriel.kit.medium(oriel.kit.BODY) } else { oriel.kit.regular(oriel.kit.BODY) }
+                oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, oriel.kit.file_name(trail[i]), font, std.num.max<f32>(room, 40.0), .End), font, if last { p.foreground } else { p.muted })
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        oriel.kit.button(mut v, cx, "back", oriel.kit.Button { label: "Back", icon: .Some(.ChevronLeft), kind: .Ghost, tip: "Back to the parent folder", disabled: b.path == s.folder }, .View(.Browser(.Back)))
+        oriel.kit.button(mut v, cx, "open", oriel.kit.Button { label: "Open", icon: .Some(.FolderOpen), tip: "Open and scan this folder" }, .View(.Browser(.Show { path: b.path.clone() })))
+        oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, tip: "Close" }, .View(.Browser(.Close)))
+    }
+}
+
+priv fn draw_browser_body(s: State, b: Browser, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, width: f32, most: f32) {
+    let p = cx.p
+    let .Some(folders) = b.folders else { quiet(mut v, "loading", "Loading…", p.muted); return }
+    if folders.is_empty() {
+        v.col("none", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 64.0, right: 0.0, bottom: 64.0 } }) { mut v =>
+            oriel.kit.text(mut v, "words", "No subfolders", oriel.kit.regular(oriel.kit.BODY), p.muted)
+            oriel.kit.button(mut v, cx, "open", oriel.kit.Button { label: "Open this folder" }, .View(.Browser(.Show { path: b.path.clone() })))
+        }
+        return
+    }
+    let root = b.path == s.folder
+    let excluded = s.prefs().excluded
+    let card_w = std.f32.floor((width - 34.0 - 36.0) / 4.0)
+    let card_h: f32 = if root { 148.0 } else { 100.0 }
+    let rows = oriel.kit.Rows.grid(folders.len(), 4, card_h, 12.0)
+    let height = std.num.min<f32>(rows.height + 20.0, most)
+    oriel.kit.long_list(mut v, cx, "browser-list", rows, width - 2.0, height, 16.0, 16.0) { mut v, move at =>
+        v.row("cards", ui.Box { h: .Fixed { pt: at.h }, gap: 12.0 }) { mut v =>
+            for i in at.first..at.first + at.count { draw_card(cx, mut v, folders[i.to_u64()], card_w, card_h, root, root && excluded.contains(folders[i.to_u64()].path), i.to_u64()) }
+        }
+    }
+}
+
+priv fn quiet(mut v: ui.View<oriel.msg.Msg>, key: str, words: str, ink: ui.Color) {
+    v.row(key, ui.Box { h: .Fixed { pt: 144.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.BODY), ink) }
+}
+
+priv fn draw_card(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, f: oriel.domain.FolderNode, w: f32, h: f32, root: bool, out: bool, at: u64) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.background), border_w: 1.0, border: .Some(p.border) })
+    v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("folder", ui.Box { h: .Fixed { pt: 74.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.describe(0u8, f.name)
+            oriel.kit.icon(mut v, "icon", .Folder, 32.0, if out { p.muted } else { ui.Color.from_rgb(FOLDER_INK, 1.0) })
+            let font = oriel.kit.medium(oriel.kit.BODY)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, f.name, font, w - 28.0, .End), font, if out { p.muted } else { p.foreground })
+        }
+        v.on_input { move e => match e.kind {
+            .Down { .. } => .Send(.View(.Browser(.Tap { path: f.path.clone(), ns: e.time_ns })))
+            _ => .Pass
+        } }
+        cx.tip(v.scope_id().child("folder"), f.path)
+        if root {
+            oriel.kit.button(mut v, cx, "exclude", oriel.kit.Button { label: if out { "Excluded" } else { "Included" }, fill: true }, .View(.Browser(.Exclude { path: f.path.clone() })))
+        }
+    }
+}

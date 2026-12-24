@@ -1,0 +1,240 @@
+/// Every change Tidy offers, made for real on a copy of the archive, and its Undo, which must put
+/// back every file: bytes, names and dates.
+namespace oriel.tidy
+
+test "clean up holds junk, fixes an extension, removes empty folders and undoes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-cleanup")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Cleanup { root_id: bench.root.id })?
+        assert plan.title == "Cleaned up 4 items"
+        assert bench.steps(plan.id)? == [
+            StepSeen { action: .Hold, from: "._sunset.png", to: .None, status: .Done, message: .None }
+            StepSeen { action: .RemoveFolder, from: "empty", to: .None, status: .Done, message: .None }
+            StepSeen { action: .RemoveFolder, from: "stale", to: .None, status: .Done, message: .None }
+            StepSeen { action: .Rename, from: "photos/cover.jpg", to: .Some("photos/cover.avif"), status: .Done, message: .None }
+        ]
+        // The junk, and what Finder and Explorer left in the folder that held nothing else, are held
+        // with their bytes; the `.DS_Store` beside media stays.
+        let held = [("${bench.rel(item.original_path)}", item.reason.clone()) for item in bench.held()?]
+        held.sort_by { a, b => a.0.cmp(b.0) }
+        assert held == [
+            ("._sunset.png", "System junk"), ("stale/.DS_Store", "Left by Finder or Explorer in an empty folder")
+            ("stale/Thumbs.db", "Left by Finder or Explorer in an empty folder")
+        ]
+        for file in held { bench.check_held(file.0)? }
+        let expected = bench.before.without(["._sunset.png", "stale/.DS_Store", "stale/Thumbs.db", "photos/cover.jpg"])
+        expected.with_file("photos/cover.avif", bench.before.file("photos/cover.jpg"))
+        expected.folders.retain { folder => folder != "empty" && folder != "stale" }
+        bench.check_tree(expected)?
+        bench.check_holding()?
+        bench.undo_and_check([plan.id])?
+        assert bench.held()?.is_empty()
+    } }
+}
+
+test "a restored file stays put when its change is undone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-restore")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Cleanup { root_id: bench.root.id })?
+        // Holding's Restore puts the junk back on its own.
+        let restored = bench.restore("._sunset.png")?
+        assert (restored.restored, restored.failed.len()) == (1, 0)
+        assert state_at("${bench.archive}/._sunset.png")? == bench.before.file("._sunset.png")
+        assert restored.follow_up.rescan == [bench.root.id]
+        bench.follow_up(restored.follow_up)?
+        bench.check_holding()?
+
+        // The Undo reverses the rest, and its step for the junk counts as undone: that file is back.
+        let undone = bench.undo_once([plan.id])?
+        bench.follow_up(undone.follow_up)?
+        let hold = bench.step_from(plan.id, "._sunset.png")?
+        assert (hold.status, hold.message.clone()) == (StepStatus.Undone, .None)
+        assert undone.plans[0].undone == 4
+        assert undone.complete
+        bench.check_tree(bench.before)?
+        bench.check_holding()?
+    } }
+}
+
+test "a duplicate decision holds the copies and undoes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-duplicates")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // The zero-byte files are nobody's duplicates.
+        for set in bench.sets(.All)? { for file in set.members() { assert file.size > 0 } }
+        // The copy-style names lose to the original; the video with more pixels is kept over the
+        // smaller re-encode and the exact copy.
+        let forest = bench.set_with("photos/forest.png")?
+        assert forest.keep == [bench.id("photos/forest.png")?]
+        let clips = bench.set_with("clips/with-sound.mp4")?
+        assert clips.keep == [bench.id("clips/with-sound.mp4")?]
+        let plan = bench.perform(.ResolveDuplicates { groups: [forest.suggestion(), clips.suggestion()] })?
+        let expected: Vec<str> = ["clips/with-sound-small.mp4", "dup/forest (1).png", "dup/with-sound-copy.mp4", "photos/forest copy.png"]
+        assert plan.held.files == 4
+        assert bench.held_paths()? == expected
+        for rel in expected { bench.check_held(rel)? }
+        for item in bench.held()? { assert item.reason.starts_with("Duplicate of ") }
+        bench.check_tree(bench.before.without(expected))?
+        for step in bench.steps(plan.id)? { assert (step.action, step.status) == (PlanStepAction.Hold, StepStatus.Done) }
+        bench.undo_and_check([plan.id])?
+        // The set is back in review.
+        assert bench.set_with("photos/forest.png")?.keep == forest.keep
+    } }
+}
+
+test "a held copy names the kept copy of its picture" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kept-for")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let pages = bench.set_with("pages/pixiv/900_p1.png")?
+        let keep: Vec<i64> = [bench.id("pages/fanbox/101_clean.png")?, bench.id("pages/pixiv/900_p0.jpg")?, bench.id("pages/pixiv/900_p1.png")?]
+        let remove: Vec<i64> = [bench.id("pages/fanbox/101_jp.png")?, bench.id("pages/fanbox/101_en.png")?]
+        let plan = bench.perform(.ResolveDuplicates { groups: [ResolveGroup.of_set(pages, move keep, move remove)] })?
+        let reasons: Vec<str> = []
+        for rel in ["pages/fanbox/101_jp.png", "pages/fanbox/101_en.png"] { if bench.held_from(rel)? is .Some(item) { reasons.push(item.reason.clone()) } }
+        assert reasons == ["Duplicate of pages/pixiv/900_p0.jpg", "Duplicate of pages/pixiv/900_p1.png"]
+        bench.undo_and_check([plan.id])?
+    } }
+}
+
+test "keeping several versions remembers them until undone" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-variants")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // A resized and recompressed copy is one picture with its original, however hard its edges.
+        let sunset = bench.set_with("photos/sunset.png")?
+        assert sunset.pictures == .Some([0, 0])
+        assert sunset.keep.len() == 1
+        // One copy of each of the page's three pictures, from the folder that holds all of them.
+        let page = bench.set_with("pages/fanbox/101_jp.png")?
+        let kept = [page.path_of(id) for id in page.keep]
+        kept.sort()
+        assert kept == ["pages/fanbox/101_clean.png", "pages/fanbox/101_en.png", "pages/fanbox/101_jp.png"]
+        let plan = bench.perform(.ResolveDuplicates { groups: [page.suggestion()] })?
+        bench.check_tree(bench.before.without(["pages/pixiv/900_p0.jpg", "pages/pixiv/900_p1.png"]))?
+        assert bench.engine.duplicate_sets(set_request(bench.root.id, .All, true))?.counts.dismissed == 1
+        assert bench.number("SELECT COUNT(*) FROM duplicate_dismissals WHERE plan_id = ${plan.id}")? == 1
+        bench.undo_and_check([plan.id])?
+        assert bench.engine.duplicate_sets(set_request(bench.root.id, .All, true))?.counts.dismissed == 0
+    } }
+}
+
+test "a rename, a move and a hold come back with one undo" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-library")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let rename = bench.perform(.Rename { renames: [Rename { file_id: bench.id("photos/sunset-small.jpg")?, name: "sunset-thumb.jpg" }] })?
+        let moved = bench.perform(.Move { file_ids: [bench.id("notes.txt")?], target_dir: "${bench.archive}/moved" })?
+        let hold = bench.perform(.Hold { file_ids: [bench.id("alt/outfit-a.png")?] })?
+        bench.check_held("alt/outfit-a.png")?
+        let expected = bench.before.without(["photos/sunset-small.jpg", "notes.txt", "alt/outfit-a.png"])
+        expected.with_file("photos/sunset-thumb.jpg", bench.before.file("photos/sunset-small.jpg"))
+        expected.with_file("moved/notes.txt", bench.before.file("notes.txt"))
+        expected.folders.push("moved")
+        bench.check_tree(expected)?
+
+        // One Undo of all three, newest first. The folder the move made stays, empty.
+        bench.undo([rename.id, moved.id, hold.id])?
+        let after = bench.before.without([])
+        after.folders.push("moved")
+        bench.check_tree(after)?
+        bench.check_holding()?
+    } }
+}
+
+test "a move and an undo never replace a file that took the place" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-taken")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let someone = std.bytes.of_str("someone else's")
+        std.sys.Fs.make_dir_all("${bench.archive}/moved")?
+        std.sys.Fs.write("${bench.archive}/moved/notes.txt", someone.clone())?
+        std.sys.Fs.write("${bench.archive}/photos/taken.png", someone.clone())?
+        let moved = bench.change(.Move { file_ids: [bench.id("notes.txt")?], target_dir: "${bench.archive}/moved" })?
+        let renamed = bench.change(.Rename { renames: [Rename { file_id: bench.id("photos/sunset.png")?, name: "taken.png" }] })?
+        assert (moved.plan.done, renamed.plan.done) == (0, 0)
+        for rel in ["moved/notes.txt", "photos/taken.png"] { assert std.sys.Fs.read("${bench.archive}/$rel")? == someone }
+        for rel in ["notes.txt", "photos/sunset.png"] { assert state_at("${bench.archive}/$rel")? == bench.before.file(rel) }
+
+        // A file someone puts where a held one was stays, and the held one stays held.
+        let hold = bench.perform(.Hold { file_ids: [bench.id("extra/harbour.png")?] })?
+        std.sys.Fs.write("${bench.archive}/extra/harbour.png", someone.clone())?
+        let undone = bench.undo_once([hold.id])?
+        assert !undone.complete
+        assert std.sys.Fs.read("${bench.archive}/extra/harbour.png")? == someone
+        bench.check_held("extra/harbour.png")?
+        // With the place free again the same Undo goes through.
+        std.sys.Fs.remove("${bench.archive}/extra/harbour.png")?
+        bench.undo([hold.id])?
+        assert state_at("${bench.archive}/extra/harbour.png")? == bench.before.file("extra/harbour.png")
+    } }
+}
+
+test "a file changed since the scan is left where it is" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-changed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let ids: Vec<i64> = [bench.id("notes.txt")?, bench.id("photos/sunset.png")?, bench.id("extra/field.jpg")?, bench.id("clips/talk.mov")?]
+        std.sys.Fs.write("${bench.archive}/notes.txt", std.bytes.of_str("other media"))?
+        // The same size and date: only the change time and the bytes tell.
+        let still = "${bench.archive}/photos/sunset.png"
+        let bytes = std.sys.Fs.read(still)?
+        bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 255
+        std.sys.Fs.write(still, bytes)?
+        oriel.runtime.set_modified(still, ORIGINAL_NS)?
+        std.sys.Fs.remove("${bench.archive}/extra/field.jpg")?
+        let applied = bench.change(.Hold { file_ids: ids.clone() })?
+        assert (applied.plan.done, applied.plan.skipped) == (1, 3)
+        assert bench.held_paths()? == ["clips/talk.mov"]
+        assert applied.follow_up.rescan == [bench.root.id]
+        let now = bench.change(.Optimize { root_id: bench.root.id, categories: [.StillToAvif], file_ids: .Some([ids[1]]) })?
+        assert now.plan.done == 0
+        assert std.sys.Fs.read(still)? == bytes
+    } }
+}
+
+test "a sandboxed run empties holding into its own trash and nothing emptied comes back" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-empty")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Cleanup { root_id: bench.root.id })?
+        assert bench.held()?.len() == 3
+        let emptied = bench.empty_holding()?
+        assert (emptied.emptied, emptied.failed.len()) == (3, 0)
+        assert bench.held()?.is_empty()
+        assert Tree.of(bench.holding())?.files.is_empty()
+        // One change is one batch folder, which went as it was.
+        let trash = Tree.of("${bench.folder}/data/sandbox-trash")?
+        assert trash.files.len() == 3
+        assert trash.folders.count({ folder => !folder.contains("/") }) == 1
+        for rel in ["._sunset.png", "stale/.DS_Store", "stale/Thumbs.db"] {
+            assert trash.files.values().contains(bench.before.file(rel))
+        }
+
+        // The rest of the change still undoes.
+        let undone = bench.undo_once([plan.id])?
+        bench.follow_up(undone.follow_up)?
+        let expected = bench.before.without(["._sunset.png", "stale/.DS_Store", "stale/Thumbs.db"])
+        bench.check_tree(expected)?
+    } }
+}

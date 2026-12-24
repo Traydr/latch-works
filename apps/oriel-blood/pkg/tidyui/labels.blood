@@ -1,0 +1,156 @@
+/// The names Tidy gives the catalog's values, folders and paths. Numbers, sizes and dates are
+/// `oriel.domain`'s.
+namespace oriel.tidyui
+
+/// A format's name as people write it.
+pub fn format_label(format: Option<oriel.tidy.FileFormat>) -> str {
+    let .Some(f) = format else { return "Unread" }
+    match f {
+        .Jpeg => "JPEG"
+        .Webp => "WebP"
+        .Matroska => "MKV"
+        .Webm => "WebM"
+        .Mpegts => "MPEG-TS"
+        .Asf => "WMV"
+        .Ogg => "Ogg"
+        .SevenZ => "7z"
+        .Empty => "Empty"
+        .Unknown => "Other"
+        _ => std.text.ascii_upper_str(f.as_str())
+    }
+}
+
+pub fn kind_label(kind: oriel.tidy.FileKind) -> str {
+    match kind {
+        .Image => "Images"
+        .Video => "Videos"
+        .Audio => "Audio"
+        .Pdf => "PDFs"
+        .Other => "Other"
+        .Junk => "System junk"
+    }
+}
+
+/// What a file's sound is, in words.
+pub fn audio_label(state: oriel.tidy.AudioState) -> str {
+    match state {
+        .None => "No audio track"
+        .Silent => "Silent track"
+        .Sound => "Has sound"
+        .Unmeasured => "Not measured yet"
+    }
+}
+
+pub fn flag_label(flag: oriel.tidy.FileFlag) -> str {
+    match flag {
+        .Duplicate => "Duplicates"
+        .Convertible => "Can be converted"
+        .ExtensionMismatch => "Wrong extension"
+        .Undecodable => "Won't open"
+        .ZeroByte => "Empty files"
+        .Animated => "Animated"
+        .Unsupported => "No app shows these"
+        .Junk => "System junk"
+    }
+}
+
+/// Why Convert or Shrink left files as they are, after their count: "3 came out no smaller",
+/// "1 video is already AV1". `one` and `many` name what is counted; empty, the count stands alone.
+pub fn skip_reason(reason: oriel.tidy.SkipReason, files: i64, one: str, many: str) -> str {
+    let counted = if one == "" { oriel.domain.format.count(files) } else { oriel.domain.format.plural_as(files, one, many) }
+    let single = files == 1
+    let is = if single { "is" } else { "are" }
+    let words = match reason {
+        .NotSmaller => "came out no smaller"
+        .NotSmallerAsAv1 => "came out no smaller as AV1"
+        .WontDecode => "won't open"
+        .NameTaken => "would take a name already in use"
+        .StillKept { format } => {
+            let name = format_label(.Some(format))
+            if single { "is a $name still, left as it is" } else { "are $name stills, left as they are" }
+        }
+        .AlreadyAv1 => "$is already AV1"
+        .AlreadyCompact => "$is already compact, so AV1 would save little"
+        .CannotReencode => "can't be re-encoded"
+        .SizeUnknown => if single { "has no known size or bitrate" } else { "have no known size or bitrate" }
+        // The archive policy's own words.
+        .Unsupported { reason: why } => { return "$counted: $why" }
+    }
+    "$counted $words"
+}
+
+/// The flags the filter's Issues group offers; junk is a kind.
+pub fn issue_flags() -> [oriel.tidy.FileFlag; 7] {
+    [oriel.tidy.FileFlag.ExtensionMismatch, oriel.tidy.FileFlag.Undecodable, oriel.tidy.FileFlag.ZeroByte, oriel.tidy.FileFlag.Animated, oriel.tidy.FileFlag.Duplicate, oriel.tidy.FileFlag.Unsupported, oriel.tidy.FileFlag.Convertible]
+}
+
+/// A video nobody can hear.
+pub fn is_mute_video(row: oriel.tidy.FileRow) -> bool {
+    if !(row.kind is .Video) { return false }
+    match row.audio_state { .Some(.None) | .Some(.Silent) => true, _ => false }
+}
+
+/// What the Convert button says Convert does to one file.
+pub fn convert_as(category: oriel.tidy.OptimizeCategory) -> str {
+    match category {
+        .StillToAvif => "Convert to AVIF"
+        .AnimationToMp4 | .VideoRemux | .VideoConvert => "Convert to MP4"
+        .RenameAvif => "Rename to .avif"
+        .RenameMp4 => "Rename to .mp4"
+    }
+}
+
+/// "Convert 3", or "Convert 1 of 3".
+pub fn convert_label(convertible: i64, files: i64) -> str {
+    let n = oriel.domain.format.count(convertible)
+    let all = oriel.domain.format.count(files)
+    if convertible < files { "Convert $n of $all" } else { "Convert $n" }
+}
+
+/// Pixels as "640×480", when known.
+pub fn dimensions(row: oriel.tidy.FileRow) -> str {
+    let .Some(w) = row.width else { return "" }
+    let .Some(h) = row.height else { return "" }
+    "$w×$h"
+}
+
+/// Pixels for pictures, the length for videos, and why a file shows nothing.
+pub fn dimensions_text(row: oriel.tidy.FileRow) -> str {
+    if row.probe_error is .Some(_) { return "Won't open" }
+    if row.kind is .Video && row.duration_ms is .Some(_) { return oriel.domain.format.duration(row.duration_ms) }
+    dimensions(row)
+}
+
+/// A file's pixels, codec and length, or its frames.
+pub fn details(row: oriel.tidy.FileRow) -> str {
+    let parts: Vec<str> = []
+    let size = dimensions(row)
+    if size != "" { parts.push(size) }
+    if row.kind is .Video {
+        let codec = codec_label(row.video_codec ?? "")
+        if codec != "" { parts.push(codec) }
+        if row.duration_ms is .Some(_) { parts.push(oriel.domain.format.duration(row.duration_ms)) }
+    } else {
+        let frames = row.frames ?? 1
+        if frames > 1 { parts.push("$frames frames") }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// A codec's name as people write it, from ffprobe's.
+pub fn codec_label(codec: str) -> str {
+    match codec {
+        "h264" => "H.264"
+        "prores" => "ProRes"
+        "mpeg4" => "MPEG-4"
+        "opus" => "Opus"
+        "vorbis" => "Vorbis"
+        _ => std.text.ascii_upper_str(codec)
+    }
+}
+
+/// A folder inside the root as the pages name it: its path, or "the top folder" for the root.
+pub fn folder_label(dir: str) -> str { if dir == "" { "the top folder" } else { dir.clone() } }
+
+/// The rounded size, "1.7 MB".
+pub fn size_label(bytes: i64) -> str { oriel.domain.format.bytes(bytes) }

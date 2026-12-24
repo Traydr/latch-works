@@ -1,0 +1,278 @@
+/// Beside and over the Library's files: the inspector, the filter, the menu of commands and a file
+/// shown large.
+namespace oriel.tidyui
+
+fn draw_inspector(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, h: f32) {
+    let l = s.library
+    let p = cx.p
+    let n = l.at_hand().len()
+    v.row("inspector", ui.Box { w: .Fixed { pt: INSPECTOR_WIDTH }, h: .Fixed { pt: h } }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("line", ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h } })
+        if n == 0 {
+            v.col("nothing", ui.Box { h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 64.0 } }) { mut v =>
+                oriel.kit.icon(mut v, "icon", .MousePointerClick, 32.0, p.muted)
+                caption(mut v, cx, "words", "Select a file to see it here")
+            }
+            return
+        }
+        v.scroll("facts", ui.Box { w: .Fixed { pt: INSPECTOR_WIDTH - 1.0 }, h: .Fixed { pt: h } }) { mut v =>
+            v.col("body", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+                let one = l.single()
+                if n == 1 { if one is .Some(file) { inspector_picture(mut v, cx, file) } }
+                else {
+                    let words = oriel.domain.format.plural(n, "file")
+                    if l.targets.data is .Some(t) { words = "$words · ${size_label(t.summary.bytes)}" }
+                    v.row("several", ui.Box { justify: .Center, pad: insets(0.0, 12.0) }) { mut v => oriel.kit.text(mut v, "words", words, oriel.kit.medium(oriel.kit.BODY), p.foreground) }
+                }
+                inspector_actions(mut v, s, cx, n)
+                if n == 1 && one is .Some(file) { file_facts(mut v, cx, file, if l.targets.data is .Some(t) { t.changed.clone() } else { "" }) }
+            }
+        }
+    }
+}
+
+priv fn inspector_picture(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, file: oriel.tidy.FileRow) {
+    let (w, h) = ((file.width ?? 16).to_f32(), (file.height ?? 9).to_f32())
+    let k = std.num.min<f32>(288.0 / std.num.max<f32>(w, 1.0), 288.0 / std.num.max<f32>(h, 1.0))
+    v.row("picture-place", ui.Box { justify: .Center }) { mut v =>
+        thumb(mut v, cx, "picture", file, INSPECTOR_THUMB, std.f32.round(w * k), std.f32.round(h * k), oriel.kit.RADIUS_LG)
+    }
+}
+
+priv fn inspector_actions(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, n: u64) {
+    let l = s.library
+    let several = n > 1
+    v.col("actions", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if l.targets.data is .Some(t) && t.summary.convertible.files > 0 {
+            let label = if several { convert_label(t.summary.convertible.files, t.summary.files) } else if t.summary.convert_as is .Some(c) { convert_as(c) } else { "Convert" }
+            oriel.kit.button(mut v, cx, "convert", oriel.kit.Button { label, kind: .Primary, fill: true }, act_msg(.Convert))
+        }
+        v.row("change", ui.Box { gap: 8.0 }) { mut v =>
+            oriel.kit.button(mut v, cx, "hold", oriel.kit.Button { label: "Move to holding", fill: true, tip: oriel.kit.labelled("Move to holding", "cmd-backspace") }, act_msg(.Hold))
+            oriel.kit.button(mut v, cx, "move", oriel.kit.Button { label: "Move to…", fill: true, tip: oriel.kit.labelled("Move to…", "cmd-shift-m") }, act_msg(.Move))
+        }
+        v.row("show", ui.Box { gap: 8.0 }) { mut v =>
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: "Show in Finder", fill: true, tip: oriel.kit.labelled(if several { "Show the first file in Finder" } else { "Show in Finder" }, "cmd-shift-r") }, act_msg(.Reveal))
+            oriel.kit.button(mut v, cx, "view", oriel.kit.Button { label: "Open in View", fill: true, tip: if several { "Open the first file in View" } else { "Open in View" } }, act_msg(.OpenInView))
+        }
+        // Without a selection the menu still has the cursor's file to act on.
+        v.row("selection", ui.Box { gap: 8.0 }) { mut v =>
+            if l.selection.is_empty() { oriel.kit.button(mut v, cx, "rename", oriel.kit.Button { label: "Rename", fill: true, tip: "Rename  ↩" }, act_msg(.Rename)) }
+            else { oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { label: "Clear selection", fill: true, tip: "Clear selection  Esc" }, library_msg(.ClearSelection)) }
+            more_button(mut v, s, cx, .Outline)
+        }
+    }
+}
+
+priv fn file_facts(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, file: oriel.tidy.FileRow, changed: str) {
+    let p = cx.p
+    let facts: Vec<(str, str)> = [("Path", file.rel_path.clone()), ("Format", "${format_label(file.format)} · ${kind_label(file.kind)}")]
+    if file.width is .Some(w) && file.height is .Some(h) {
+        let frames = file.frames ?? 1
+        facts.push(("Dimensions", if frames > 1 { "$w×$h · ${oriel.domain.format.plural(frames, "frame")}" } else { "$w × $h" }))
+    }
+    if file.kind is .Video {
+        if file.duration_ms is .Some(_) { facts.push(("Duration", oriel.domain.format.duration(file.duration_ms))) }
+        if file.audio_state is .Some(a) { facts.push(("Sound", audio_label(a))) }
+    }
+    facts.push(("Size", size_label(file.size)))
+    if changed != "" { facts.push(("Modified", changed.clone())) }
+    let issues: Vec<str> = []
+    if file.probe_error is .Some(_) { issues.push("Won't open") }
+    if file.size == 0 { issues.push("Empty file") }
+    if file.extension_mismatch { issues.push("Wrong extension (.${file.ext})") }
+    if file.kind is .Junk { issues.push("System junk") }
+    if !issues.is_empty() { facts.push(("Issues", std.text.join(issues, " · "))) }
+    v.col("details", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.line(mut v, "line", 0.0, p.border, 0.0)
+        for i in 0..facts.len() {
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                caption(mut v, cx, "label", facts[i].0)
+                oriel.kit.paragraph(mut v, "value", facts[i].1, oriel.kit.regular(oriel.kit.BODY), if facts[i].0 == "Issues" { p.warning } else { p.foreground }, INSPECTOR_WIDTH - 34.0)
+            }
+        }
+    }
+}
+
+// The filter.
+
+const FILTER_WIDTH: f32 = 520.0
+/// How many folders the filter lists at once; its field narrows them.
+const FOLDERS_SHOWN: u64 = 200
+
+fn draw_filter(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let l = s.library
+    let p = cx.p
+    let half = (FILTER_WIDTH - 18.0 - 16.0) / 2.0
+    oriel.kit.hanging(mut v, cx, "library-filter", FILTER_BUTTON, FILTER_WIDTH, true, 8.0, library_msg(.Filter { open: false })) { mut v =>
+        v.scroll("choices", ui.Box { max_h: std.num.min<f32>(622.0, cx.h - 100.0) }) { mut v =>
+            v.row("groups", ui.Box { gap: 16.0 }) { mut v =>
+                v.col("left", ui.Box { w: .Fixed { pt: half } }) { mut v =>
+                    facet_group(mut v, s, cx, 0, "Kind")
+                    facet_group(mut v, s, cx, 2, "Sound")
+                }
+                v.col("right", ui.Box { w: .Fixed { pt: half } }) { mut v =>
+                    facet_group(mut v, s, cx, 1, "Format")
+                    facet_group(mut v, s, cx, 3, "Issues")
+                }
+            }
+            let folders: Vec<str> = if l.folders.data is .Some(f) { f.clone() } else { [] }
+            if folders.is_empty() { return }
+            oriel.kit.line(mut v, "line", 0.0, p.popover_border, 6.0)
+            oriel.kit.menu_heading(mut v, cx, "folder", "Folder")
+            if folders.len() > 8 {
+                v.col("find-place", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+                    oriel.kit.field(mut v, cx, "find", "Find a folder", l.find_folder, "Find a folder") { move text => library_msg(.FindFolder { text }) }
+                }
+            }
+            let wanted = oriel.domain.lowercase(l.find_folder.trim().clone())
+            if wanted == "" { choice_row(mut v, cx, "all", "All of ${s.root_name()}", -1, l.filters.dir is .None, library_msg(.Folder { all: true, dir: "" })) }
+            let shown: u64 = 0
+            for i in 0..folders.len() {
+                if shown >= FOLDERS_SHOWN { break }
+                let dir = folders[i]
+                if dir == "" || (wanted != "" && !oriel.domain.lowercase(dir).contains(wanted)) { continue }
+                shown += 1
+                choice_row(mut v, cx, "dir-$i", dir, -1, l.filters.dir == .Some(dir.clone()), library_msg(.Folder { all: false, dir: dir.clone() }))
+            }
+        }
+    }
+}
+
+/// One value of the filter: its tick, its name and how many files it would show, negative for none.
+priv fn choice_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, files: i64, on: bool, move msg: oriel.msg.Msg) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.popover_hover) })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: oriel.kit.MENU_ROW }, gap: 8.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0u8 }, label)
+        if on { oriel.kit.icon(mut v, "tick", .Check, 16.0, p.primary) } else { v.spacer("tick", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }) }
+        oriel.kit.text(mut v, "label", oriel.kit.fit(mut v, label, oriel.kit.regular(oriel.kit.BODY), if files < 0 { FILTER_WIDTH - 70.0 } else { 150.0 }, .Middle), oriel.kit.regular(oriel.kit.BODY), p.foreground)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if files >= 0 { caption(mut v, cx, "files", oriel.domain.format.count(files)) }
+    }
+}
+
+/// A group of the filter, by the number `Facet` has for it: the values some file has, or that are on.
+priv fn facet_group(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, kind: u8, title: str) {
+    let f = s.library.filters
+    let facets = s.library.facets.data.clone()
+    let rows: Vec<(u64, str, i64, bool)> = []
+    match kind {
+        0 => { let all = oriel.tidy.FileKind.all(); for i in 0..all.len() {
+            let files: i64 = 0
+            if facets is .Some(x) { for each in x.kinds { if each.value == all[i] { files = each.files } } }
+            rows.push((i, kind_label(all[i]), files, f.kinds.contains(all[i])))
+        } }
+        1 => { let all = oriel.tidy.FileFormat.all(); for i in 0..all.len() {
+            let files: i64 = 0
+            if facets is .Some(x) { for each in x.formats { if each.value == .Some(all[i]) { files = each.files } } }
+            rows.push((i, format_label(.Some(all[i])), files, f.formats.contains(all[i])))
+        } }
+        2 => { let all = oriel.tidy.AudioState.all(); for i in 0..all.len() {
+            let files: i64 = 0
+            if facets is .Some(x) { for each in x.audio_states { if each.value == all[i] { files = each.files } } }
+            rows.push((i, audio_label(all[i]), files, f.audio_states.contains(all[i])))
+        } }
+        _ => { let all = oriel.tidy.FileFlag.all(); let offered = issue_flags(); for i in 0..all.len() {
+            // Junk is a kind of its own here.
+            let listed = f.flags.contains(all[i])
+            for flag in offered { if flag == all[i] { listed = true } }
+            if !listed { continue }
+            let files: i64 = 0
+            if facets is .Some(x) { for each in x.flags { if each.value == all[i] { files = each.files } } }
+            rows.push((i, flag_label(all[i]), files, f.flags.contains(all[i])))
+        } }
+    }
+    // The commonest formats first; the other groups keep their own order.
+    if kind == 1 { rows.sort_by { a, b => b.2.cmp(a.2) } }
+    let any = false
+    for each in rows { if each.2 > 0 || each.3 { any = true } }
+    if !any { return }
+    v.col(title, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        oriel.kit.menu_heading(mut v, cx, "title", title)
+        for each in rows {
+            if each.2 == 0 && !each.3 { continue }
+            choice_row(mut v, cx, "value-${each.0}", each.1, each.2, each.3, library_msg(.Facet { kind, at: each.0.to_u8() }))
+        }
+    }
+}
+
+// The menu.
+
+priv fn act_item(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, act: Act, label: str, note: str) {
+    oriel.kit.menu_item(mut v, cx, "act-${act.index()}", oriel.kit.MenuItem { label: label.clone(), note: note.clone() }, act_msg(act))
+}
+
+fn draw_menu(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let l = s.library
+    let one = l.single()
+    let line = cx.p.popover_border
+    oriel.kit.hanging(mut v, cx, "library-menu", MORE_BUTTON, 336.0, true, 4.0, library_msg(.More { open: false })) { mut v =>
+        v.scroll("rows", ui.Box { max_h: cx.h - 40.0 }) { mut v =>
+            if one is .Some(_) {
+                act_item(mut v, cx, .Look, "Quick Look", "Space")
+                act_item(mut v, cx, .Open, "Open", "")
+                act_item(mut v, cx, .OpenInView, "Open in View", "")
+                act_item(mut v, cx, .Reveal, "Show in Finder", oriel.kit.display("cmd-shift-r"))
+                oriel.kit.line(mut v, "line-open", 0.0, line, 4.0)
+            }
+            if l.targets.data is .Some(t) {
+                let sum = t.summary
+                if sum.convertible.files > 0 { act_item(mut v, cx, .Convert, "Convert ${oriel.domain.format.count(sum.convertible.files)} to AVIF or MP4", "") }
+                if sum.videos > 0 {
+                    act_item(mut v, cx, .Reencode, "Re-encode ${oriel.domain.format.plural(sum.videos, "video")} as", if l.reencode_open { "Less" } else { "More" })
+                    if l.reencode_open { reencode_items(mut v, s, cx) }
+                }
+                if sum.with_audio > 0 { act_item(mut v, cx, .StripAudio, "Remove the audio track from ${oriel.domain.format.plural(sum.with_audio, "video")}", "") }
+                if sum.extension_mismatches > 0 { act_item(mut v, cx, .FixExtension, "Fix ${oriel.domain.format.plural(sum.extension_mismatches, "extension")}", "") }
+            }
+            if one is .Some(file) {
+                let dir = if file.dir == "" { "the top folder" } else { oriel.kit.file_name(file.dir) }
+                let short = oriel.kit.fit(mut v, dir, oriel.kit.regular(oriel.kit.BODY), 150.0, .Middle)
+                act_item(mut v, cx, .Rename, "Rename", "↩")
+                oriel.kit.line(mut v, "line-folder", 0.0, line, 4.0)
+                act_item(mut v, cx, .Prefer, "Prefer $short for duplicates", "")
+                act_item(mut v, cx, .ShowOnly, "Show only $short", "")
+            }
+            oriel.kit.line(mut v, "line-move", 0.0, line, 4.0)
+            act_item(mut v, cx, .Move, "Move to…", oriel.kit.display("cmd-shift-m"))
+            act_item(mut v, cx, .Hold, "Move to holding", oriel.kit.display("cmd-backspace"))
+        }
+    }
+}
+
+/// A codec no encoder here writes can't be chosen.
+priv fn reencode_items(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let (hevc, av1, avc) = if s.capabilities is .Some(c) { (c.video.hevc, c.video.av1 || c.svt_av1, c.video.avc) } else { (true, true, true) }
+    v.col("reencode", ui.Box { pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for (act, label, can) in [(Act.ReencodeHevc, "HEVC", hevc), (Act.ReencodeAv1, "AV1 · Older devices can't play AV1", av1), (Act.ReencodeAvc, "H.264", avc)] {
+            oriel.kit.menu_item(mut v, cx, "act-${act.index()}", oriel.kit.MenuItem { label: label.clone(), disabled: !can }, act_msg(act))
+        }
+    }
+}
+
+// A file shown large, where the Rust app opens the system's Quick Look.
+
+fn draw_look(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let .Some(file) = s.library.single() else { return }
+    let p = cx.p
+    let close = library_msg(.Look { open: false })
+    let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim.with_alpha(0.88)) })
+    let room = ui.Size { w: std.num.max<f32>(cx.w - 160.0, 100.0), h: std.num.max<f32>(cx.h - 190.0, 100.0) }
+    let (w, h) = ((file.width ?? 16).to_f32(), (file.height ?? 9).to_f32())
+    let k = std.num.min<f32>(std.num.min<f32>(room.w / std.num.max<f32>(w, 1.0), room.h / std.num.max<f32>(h, 1.0)), 4.0)
+    v.col("look", ui.Box { style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: 20.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(close.clone())
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.describe_dialog()
+        thumb(mut v, cx, "picture", file, LOOK_THUMB, std.f32.round(w * k), std.f32.round(h * k), 4.0)
+        v.row("foot", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, file.name, oriel.kit.medium(oriel.kit.BODY), room.w * 0.5, .Middle), oriel.kit.medium(oriel.kit.BODY), oriel.kit.white())
+            oriel.kit.text(mut v, "details", "${details(file)} · ${size_label(file.size)}", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white().with_alpha(0.7))
+            oriel.kit.button(mut v, cx, "open", oriel.kit.Button { label: "Open", kind: .Stage }, act_msg(.Open))
+            oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Stage, tip: "Close  Esc" }, close.clone())
+        }
+    }
+}

@@ -1,0 +1,91 @@
+/// Tidy's work on the workers, and its answers. A page asks with a `Work` and takes the `Event` in
+/// through `messages.blood`; `run.blood` does the work.
+namespace oriel.tidyui
+
+pub struct Job {
+    /// None only for the work that opens it.
+    engine: Option<oriel.tidy.TidyEngine>
+    work: Work
+}
+
+pub enum Work {
+    /// Opens the engine and reads what every page needs.
+    Open { data: oriel.paths.DataRoot }
+    Overview { stamp: u64, root: i64 }
+    /// Which of the roots have analysis to catch up on, such as prints an older version made.
+    Due { roots: Vec<i64> }
+    Estimate { root: i64, category: oriel.tidy.OptimizeCategory }
+    Capabilities
+    Roots
+    /// Adds a folder, or finds it among Tidy's.
+    AddRoot { folder: str, at_launch: bool }
+    /// The journal's newest plan that can be undone.
+    LastPlan { root: i64 }
+    SaveSettings { settings: oriel.tidy.Settings }
+    /// A piece of the queue's work; see `queue.blood`.
+    /// How far it gets is written on `board` (`run.blood`).
+    Queued { id: u64, key: str, board: u64, what: What }
+    Rows { stamp: u64, page: u64, query: oriel.tidy.FileQuery }
+    Facets { stamp: u64, filter: oriel.tidy.FileFilter }
+    Folders { stamp: u64, root: i64 }
+    AllIds { stamp: u64, filter: oriel.tidy.FileFilter }
+    Summary { stamp: u64, ids: Vec<i64> }
+    Places { data: oriel.paths.DataRoot }
+    ListFolder { stamp: u64, path: str, data: Option<oriel.paths.DataRoot> }
+    /// Makes the picture a draw wanted; its key says of what (`thumbs.blood`).
+    Picture { key: str, ffmpeg: str }
+    Duplicates(DuplicatesWork)
+    History(HistoryWork)
+    Holding(HoldingWork)
+    Settings(SettingsWork)
+}
+
+/// What opening the engine found.
+pub struct Opened {
+    engine: oriel.tidy.TidyEngine
+    ffmpeg: str = ""
+    roots: Vec<oriel.tidy.Root> = []
+    settings: oriel.tidy.Settings
+}
+
+/// A folder added, or one of Tidy's already.
+pub struct AddedRoot { id: i64, new: bool, roots: Vec<oriel.tidy.Root> }
+
+pub enum Event {
+    Opened { answer: Answer<Opened> }
+    Overview { stamp: u64, answer: Answer<Overview> }
+    Due { roots: Vec<i64> }
+    Estimated { root: i64, category: oriel.tidy.OptimizeCategory, worked: bool }
+    Capabilities { found: oriel.tidy.EncoderCapabilities }
+    Roots { roots: Vec<oriel.tidy.Root> }
+    AddedRoot { folder: str, at_launch: bool, answer: Answer<AddedRoot> }
+    LastPlan { plan: Option<oriel.tidy.PlanSummary> }
+    SavedSettings { answer: Answer<oriel.tidy.SettingsUpdate> }
+    Ended { id: u64, outcome: Outcome }
+    Rows { stamp: u64, page: u64, answer: Answer<RowPage> }
+    Facets { stamp: u64, answer: Answer<oriel.tidy.FileFacets> }
+    Folders { stamp: u64, answer: Answer<Vec<str>> }
+    AllIds { stamp: u64, answer: Answer<oriel.tidy.FileIdList> }
+    Summary { stamp: u64, answer: Answer<Targets> }
+    Places { groups: Vec<PlaceGroup> }
+    FolderListed { stamp: u64, path: str, answer: Answer<Listing> }
+    Picture { key: str, w: u32, h: u32, rgba: Vec<u8> }
+    NoPicture { key: str }
+    Duplicates(DuplicatesEvent)
+    History(HistoryEvent)
+    Holding(HoldingEvent)
+    Settings(SettingsEvent)
+}
+
+/// Where a job runs, and what it is called there.
+pub fn spec(j: Job) -> oriel.kit.JobSpec {
+    match j.work {
+        // One at a time, on Tidy's own worker.
+        .Queued { key, .. } => oriel.kit.JobSpec { lane: .Tidy, key: key.clone() }
+        // Slow samples must hold neither the reads nor the changes.
+        .Estimate { .. } => oriel.kit.JobSpec { lane: .Decode, key: "estimate" }
+        .Picture { key, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+        .Duplicates(.Reel { .. }) => oriel.kit.JobSpec { lane: .TidyPlay }
+        _ => oriel.kit.JobSpec { lane: .General }
+    }
+}

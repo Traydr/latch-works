@@ -67,7 +67,7 @@ pub fn menu_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: MenuItem, m
     let p = cx.p
     let st = v.style(ui.Style {
         radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if item.disabled { ui.Color.clear() } else { p.popover_hover })
-        pressed_bg: .Some(p.active), opacity: if item.disabled { 0.5 } else { 1.0 }
+        pressed_bg: .Some(p.active), opacity: if item.disabled { p.unusable() } else { 1.0 }
     })
     let ink = if item.danger { p.danger } else { p.foreground }
     v.row(key, ui.Box { style: st, h: .Fixed { pt: MENU_ROW }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>

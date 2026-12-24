@@ -91,7 +91,7 @@ pub fn button<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, b: Button, move msg:
         hover_bg: .Some(if b.disabled { c.bg } else { c.over })
         pressed_bg: .Some(if b.disabled { c.bg } else { c.down })
         border: if edged { .Some(c.edge) } else { .None }
-        opacity: if b.disabled { 0.5 } else { 1.0 }
+        opacity: if b.disabled { cx.p.unusable() } else { 1.0 }
         shadow_blur: if edged && !cx.p.dark { 2.0 } else { 0.0 }
         shadow_dy: if edged && !cx.p.dark { 1.0 } else { 0.0 }
         shadow_alpha: if edged && !cx.p.dark { 0.06 } else { 0.0 }

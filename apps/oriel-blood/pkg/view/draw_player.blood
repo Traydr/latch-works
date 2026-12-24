@@ -1,0 +1,185 @@
+/// The capsule player: play and skip, the timeline, the volume and the speed, in one bar over the
+/// foot of a video. Its panels open above their buttons.
+namespace oriel.view
+
+priv const CAPSULE_INK: u32 = 0x18181b
+priv const PLAYED_INK: u32 = 0xa78bfa
+priv const ACTIVE_INK: u32 = 0xc4b5fd
+priv const BAND: f32 = 32.0
+
+/// The capsule's right side: the volume's and the speed's buttons with the gap between.
+priv const RIGHT: f32 = 48.0 + 2.0 + 56.0
+priv const LEFT: f32 = 48.0 + 2.0 + 56.0 + 2.0 + 48.0
+
+pub fn draw_player(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, shown: bool) {
+    let video = s.viewer.video
+    if video.held {
+        v.row("held", ui.Box { w: .Fixed { pt: cx.w }, justify: .Center, pad: ui.Insets { left: 0.0, top: 80.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(dim(CAPSULE_INK, 0.65)), blocks_input: false })
+            v.row("pill", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, pad: across(14.0) }) { mut v =>
+                oriel.kit.text(mut v, "words", "2×", oriel.kit.semibold(oriel.kit.BODY), oriel.kit.white())
+            }
+        }
+        v.decorative()
+    }
+    if !shown || video.state.status is .Failed { .. } { return }
+    let width = std.num.min<f32>(896.0, cx.w - 32.0)
+    let edge = (cx.w - width) / 2.0
+    if video.panel != 0 {
+        v.rect("panel-backdrop", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } })
+        v.on_click(.View(.Player(.Panel { which: video.panel })))
+        v.decorative()
+    }
+    v.col("player", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: 12.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+        if video.panel == 1 { draw_volume_panel(s, cx, mut v, edge + 13.0 + 58.0 + 24.0 - 32.0) }
+        if video.panel == 2 { draw_speed_panel(s, mut v, edge + 13.0 + 28.0 - 48.0) }
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(dim(CAPSULE_INK, 0.65)), border_w: 1.0, border: .Some(oriel.kit.white().with_alpha(0.02)), shadow_blur: 18.0, shadow_dy: 8.0, shadow_alpha: 0.4 })
+        v.row("capsule", ui.Box { style: st, w: .Fixed { pt: width }, h: .Fixed { pt: 64.0 }, gap: 2.0, align: .Center, pad: across(12.0) }) { mut v =>
+            round_button(mut v, cx, "back", .RotateCcw, "5", 48.0, 26.0, "Back 5 seconds", .View(.Player(.Skip { seconds: -SKIP_SECONDS })))
+            round_button(mut v, cx, "play", if video.state.playing { .Pause } else { .Play }, "", 56.0, 30.0, if video.state.playing { "Pause" } else { "Play" }, .View(.Player(.Toggle)))
+            round_button(mut v, cx, "forward", .RotateCw, "5", 48.0, 26.0, "Forward 5 seconds", .View(.Player(.Skip { seconds: SKIP_SECONDS })))
+            draw_timeline(s, mut v, width - 24.0 - LEFT - RIGHT - 4.0)
+            let quiet = s.muted || s.volume == 0.0
+            round_button(mut v, cx, "volume", if quiet { .VolumeX } else if s.volume < 0.5 { .Volume1 } else { .Volume2 }, "", 48.0, 24.0, "Volume", .View(.Player(.Panel { which: 1 })))
+            let rate = if video.held { 2.0 } else { s.viewer.speed }
+            let fast = rate != 1.0 || video.panel == 2
+            let word = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.clear()), hover_bg: .Some(oriel.kit.white().with_alpha(0.06)) })
+            v.row("speed", ui.Box { style: word, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.View(.Player(.Panel { which: 2 })))
+                v.describe(0u8, "Playback speed")
+                oriel.kit.text(mut v, "words", speed_word(rate), oriel.kit.semibold(oriel.kit.BODY), if fast { ui.Color.from_rgb(ACTIVE_INK, 1.0) } else { oriel.kit.white() })
+            }
+            cx.tip(v.scope_id().child("speed"), "Playback speed")
+        }
+    }
+}
+
+/// A round button of the capsule; `inner` stands inside its icon.
+priv fn round_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, icon: oriel.kit.Icon, inner: str, size: f32, mark: f32, tip: str, move msg: oriel.msg.Msg) {
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(oriel.kit.white().with_alpha(0.06)), pressed_bg: .Some(oriel.kit.white().with_alpha(0.1)) })
+    v.stack(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, tip)
+        v.row("mark", ui.Box { h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", icon, mark, oriel.kit.white()) }
+        if inner != "" {
+            v.row("inner", ui.Box { h: .Fixed { pt: size + 1.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", inner, ui.Font.sized(10.0, ui.FACE_SEMIBOLD), oriel.kit.white()) }
+        }
+    }
+    cx.tip(v.scope_id().child(key), tip)
+}
+
+/// "1×", "1.25×".
+priv fn speed_word(rate: f64) -> str {
+    let words = "$rate"
+    if words.ends_with(".0") { words = words[0..words.len() - 2].clone() }
+    "$words×"
+}
+
+priv fn time_of(seconds: f64) -> str { oriel.domain.format.clock(std.num.max<f64>(seconds, 0.0).to_u64()) }
+
+priv fn draw_timeline(s: State, mut v: ui.View<oriel.msg.Msg>, width: f32) {
+    let state = s.viewer.video.state
+    let track = width - 8.0 - 120.0 - 16.0
+    let known = state.duration ?? 0.0
+    let at: f32 = if known > 0.0 { ui.clamp01((state.position / known).to_f32()) } else { 0.0 }
+    v.row("timeline", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 64.0 }, gap: 8.0, align: .Center, pad: across(4.0) }) { mut v =>
+        draw_time(mut v, "now", time_of(state.position), false)
+        v.stack("band", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: BAND } }) { mut v =>
+            let back = v.style(ui.Style { corners: .Capsule, bg: .Some(oriel.kit.white().with_alpha(0.12)) })
+            let front = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(PLAYED_INK, 1.0)) })
+            v.row("back", ui.Box { h: .Fixed { pt: BAND }, align: .Center }) { mut v => v.rect("ink", ui.Box { style: back, h: .Fixed { pt: 6.0 } }) }
+            v.row("front", ui.Box { h: .Fixed { pt: BAND }, align: .Center }) { mut v => v.rect("ink", ui.Box { style: front, w: .Fixed { pt: std.num.max<f32>(track * at, 6.0) }, h: .Fixed { pt: 6.0 } }) }
+            v.row("knob", ui.Box { h: .Fixed { pt: BAND }, align: .Center, pad: ui.Insets { left: (track - 16.0) * at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let st = v.style(ui.Style { corners: .Circle, bg: .Some(oriel.kit.white()), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.4 })
+                v.rect("thumb", ui.Box { style: st, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } })
+            }
+            if s.viewer.video.point is .Some(ratio) && known > 0.0 { draw_bubble(mut v, time_of(known * ratio.to_f64()), track * ratio, track) }
+            // The pointer and the drag are told apart by who asks, so each has its own node.
+            v.stack("press", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: BAND } }) { mut v =>
+                v.on_click(.Shell(.None))
+                v.on_drag { e => match e.kind {
+                    .Start | .Move => .Some(.View(.Player(.Scrub { ratio: e.ratio_x(), held: true })))
+                    .End | .Cancel => .Some(.View(.Player(.Scrub { ratio: e.ratio_x(), held: false })))
+                } }
+                v.describe(0u8, "Seek")
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Move => .Send(.View(.Player(.Point { ratio: ui.clamp01(e.x / std.num.max<f32>(e.rect.w, 1.0)) })))
+            .Leave => .Send(.View(.Player(.Point { ratio: -1.0 })))
+            _ => .Pass
+        } }
+        draw_time(mut v, "end", if state.duration is .Some(d) { time_of(d) } else { "–:––" }, true)
+    }
+}
+
+priv fn draw_time(mut v: ui.View<oriel.msg.Msg>, key: str, words: str, start: bool) {
+    v.row(key, ui.Box { w: .Fixed { pt: 60.0 }, justify: if start { .Start } else { .End } }) { mut v =>
+        oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.BODY), pale(0.9))
+    }
+}
+
+/// The time under the pointer, over the timeline.
+priv fn draw_bubble(mut v: ui.View<oriel.msg.Msg>, words: str, x: f32, track: f32) {
+    let font = oriel.kit.medium(oriel.kit.CAPTION)
+    let w = v.measure_text(words, font) + 16.0
+    let left = std.num.clamp<f32>(x - w / 2.0, 0.0, std.num.max<f32>(track - w, 0.0))
+    v.col("bubble", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: 0.0 }, justify: .End, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 8.0, bg: .Some(dim(CAPSULE_INK, 0.9)), blocks_input: false })
+        v.row("card", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", words, font, oriel.kit.white()) }
+    }
+    v.decorative()
+}
+
+/// A panel's place: its right edge `right` points from the window's.
+@inline
+priv fn panel(mut v: ui.View<oriel.msg.Msg>, key: str, right: f32, width: f32, pad: f32, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    v.row(key, ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: std.num.max<f32>(right, 8.0), bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 16.0, bg: .Some(dim(CAPSULE_INK, 0.9)), border_w: 1.0, border: .Some(oriel.kit.white().with_alpha(0.03)), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        v.col("card", ui.Box { style: st, w: .Fixed { pt: width }, gap: 0.0, align: .Center, pad: ui.Insets.all(pad) }) { mut v => body(mut v) }
+        v.on_input { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
+    }
+}
+
+priv fn draw_volume_panel(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, right: f32) {
+    let gain = if s.muted { 0.0 } else { s.volume }
+    let high: f32 = 136.0
+    panel(mut v, "volume-panel", right, 64.0, 8.0) { mut v =>
+        let percent = (gain * 100.0 + 0.5).floor().to_u64()
+        oriel.kit.text(mut v, "percent", "$percent%", oriel.kit.medium(oriel.kit.CAPTION), oriel.kit.white())
+        v.spacer("air-1", .Fixed { pt: 1.0 }, .Fixed { pt: 10.0 })
+        v.stack("track", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: high } }) { mut v =>
+            v.on_click(.Shell(.None))
+            v.on_drag { e => match e.kind {
+                .Start | .Move => .Some(.View(.Player(.Volume { gain: 1.0 - e.ratio_y(), held: true })))
+                .End | .Cancel => .Some(.View(.Player(.Volume { gain: 1.0 - e.ratio_y(), held: false })))
+            } }
+            v.describe(0u8, "Volume")
+            let back = v.style(ui.Style { corners: .Capsule, bg: .Some(oriel.kit.white().with_alpha(0.12)) })
+            let front = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(PLAYED_INK, 1.0)) })
+            let filled = high * gain.to_f32()
+            v.col("back", ui.Box { h: .Fixed { pt: high }, align: .Center }) { mut v => v.rect("ink", ui.Box { style: back, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: high } }) }
+            v.col("front", ui.Box { h: .Fixed { pt: high }, align: .Center, justify: .End }) { mut v => v.rect("ink", ui.Box { style: front, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: std.num.max<f32>(filled, 6.0) } }) }
+            v.col("knob", ui.Box { h: .Fixed { pt: high }, align: .Center, pad: ui.Insets { left: 0.0, top: (high - 18.0) * (1.0 - gain.to_f32()), right: 0.0, bottom: 0.0 } }) { mut v =>
+                let st = v.style(ui.Style { corners: .Circle, bg: .Some(oriel.kit.white()), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.4 })
+                v.rect("thumb", ui.Box { style: st, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } })
+            }
+        }
+        v.spacer("air-2", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+        round_button(mut v, cx, "mute", if s.muted { .VolumeX } else { .Volume2 }, "", 40.0, 22.0, if s.muted { "Unmute" } else { "Mute" }, .View(.Player(.Mute)))
+    }
+}
+
+priv fn draw_speed_panel(s: State, mut v: ui.View<oriel.msg.Msg>, right: f32) {
+    panel(mut v, "speed-panel", right, 96.0, 4.0) { mut v =>
+        for i in 0..SPEEDS.len() {
+            let on = SPEEDS[i] == s.viewer.speed
+            let st = v.style(ui.Style { radius: 11.0, bg: .Some(if on { oriel.kit.white().with_alpha(0.05) } else { ui.Color.clear() }), hover_bg: .Some(oriel.kit.white().with_alpha(0.08)) })
+            v.row_ix(i, ui.Box { style: st, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.View(.Player(.Speed { rate: SPEEDS[i] })))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, speed_word(SPEEDS[i]))
+                oriel.kit.text(mut v, "words", speed_word(SPEEDS[i]), oriel.kit.semibold(oriel.kit.BODY), if on { ui.Color.from_rgb(ACTIVE_INK, 1.0) } else { oriel.kit.white() })
+            }
+        }
+    }
+}

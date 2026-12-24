@@ -19,6 +19,6 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "image", source: .Blood }
     ]
-    // `main` provides the C services of `ui`, `oriel.runtime` and `oriel.kit`.
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    // `main` provides the C services of `ui`, `oriel.runtime` and `oriel.kit`, and `appkit.blood`'s.
+    ffi: Ffi { symbols: ["blood_ui_post_event", "objc_getClass", "objc_msgSend", "sel_registerName"] }
 }

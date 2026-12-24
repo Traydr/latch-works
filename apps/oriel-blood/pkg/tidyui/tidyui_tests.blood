@@ -1,0 +1,89 @@
+/// The sums, selections and layouts that Tidy's pages are drawn from.
+namespace oriel.tidyui
+
+priv fn file_at(at: u64) -> Option<i64> { if at < 4 { .Some(10 + at.to_i64()) } else { .None } }
+
+test "clicks pick, toggle and extend as Finder does" {
+    let s = Selection {}
+    s.press(1, false, false) { at => file_at(at) }
+    std.r#test.assert_eq("a click picks one", s.list(), [11])
+    s.press(3, false, true) { at => file_at(at) }
+    std.r#test.assert_eq("shift extends", s.list(), [11, 12, 13])
+    s.press(2, true, false) { at => file_at(at) }
+    std.r#test.assert_eq("command toggles", s.list(), [11, 13])
+    s.press(0, true, true) { at => file_at(at) }
+    std.r#test.assert_eq("both extend and keep the rest", s.list(), [10, 11, 12, 13])
+}
+
+priv fn shown(width: f32) -> Vec<u8> { [c.0.index() for c in columns_for(width)] }
+
+test "narrow lists drop modified, then dimensions" {
+    std.r#test.assert_eq("wide", shown(900.0), [0u8, 1, 2, 3, 4])
+    std.r#test.assert_eq("no date", shown(700.0), [0u8, 1, 2, 3])
+    std.r#test.assert_eq("no dimensions", shown(600.0), [0u8, 1, 3])
+    // The name takes what the others leave, and never less than it needs to read.
+    assert columns_for(900.0)[0].1 == 900.0 - 568.0 - 16.0
+    assert columns_for(300.0)[0].1 == 200.0
+}
+
+priv fn category(category: oriel.tidy.OptimizeCategory, files: i64, bytes: i64, duplicate_bytes: i64, ratio: f64) -> oriel.tidy.CategoryCount {
+    oriel.tidy.CategoryCount { category, files, bytes, duplicate_bytes, estimate: if ratio < 0.0 { .None } else { .Some(oriel.tidy.OptimizeEstimate { category, ratio, ratio_low: ratio, ratio_high: ratio, sampled: 4 }) } }
+}
+
+priv fn folder(move categories: Vec<oriel.tidy.CategoryCount>, shrink: oriel.tidy.ShrinkTotals) -> oriel.tidy.Tidy {
+    oriel.tidy.Tidy {
+        files: 100, bytes: 100_000, last_scan_at: .None, duplicates: oriel.tidy.DuplicateTotalsByKind {}
+        convert: oriel.tidy.OptimizeSummary { categories: move categories, skipped: [] }, shrink
+        silent_tracks: oriel.tidy.Count { files: 2, bytes: 0 }, cleanup: oriel.tidy.CleanupCounts { junk: 1, empty_folders: 2, extensions: 3 }
+        attention: [], analysis: oriel.tidy.AnalysisProgress {}
+    }
+}
+
+test "the plan counts only the rows that are on" {
+    let tidy = folder([category(.StillToAvif, 10, 1000, 400, 0.25), category(.VideoRemux, 3, 600, 0, 1.0)], oriel.tidy.ShrinkTotals {})
+    let input = PlanInput { tidy: tidy.clone(), switches: Switches {} }
+    std.r#test.assert_eq("all on", totals(plan_rows(input)), PlanTotals { changes: 10 + 3 + 2 + 6, saved: 750.0, pending: false })
+    assert on_copies(input, plan_rows(input)) == 300.0
+    let fewer = Switches {}
+    fewer.set(.Pictures, false)
+    fewer.set(.CleanUp, false)
+    std.r#test.assert_eq("two off", totals(plan_rows(PlanInput { tidy: tidy.clone(), switches: fewer })), PlanTotals { changes: 5, saved: 0.0, pending: false })
+}
+
+test "a saving waits for its estimate, and one that failed is unknown" {
+    let tidy = folder([category(.StillToAvif, 10, 1000, 0, -1.0)], oriel.tidy.ShrinkTotals {})
+    assert totals(plan_rows(PlanInput { tidy: tidy.clone(), switches: Switches {} })).pending
+    let failed = PlanInput { tidy: tidy.clone(), switches: Switches {}, failed: [.StillToAvif] }
+    assert !totals(plan_rows(failed)).pending
+    assert estimate(failed, [.StillToAvif], false) == .Unknown
+}
+
+test "with AV1 on, a video Convert would take is encoded once" {
+    let shrink = oriel.tidy.ShrinkTotals { files: 4, bytes: 2000, estimated_bytes: 500, from_remux: 2, from_reencode: 1, convert_bytes: 900 }
+    let tidy = folder([category(.VideoRemux, 3, 1000, 0, 1.0), category(.VideoConvert, 1, 200, 0, 1.0)], shrink)
+    let input = PlanInput { tidy, switches: Switches { av1: true } }
+    std.r#test.assert_eq("split", video_split(input), VideoSplit { to_av1: 4, to_av1_from_convert: 3, remux: 1, reencode: 0 })
+    let row = plan_rows(input)[0]
+    std.r#test.assert_eq("files", row.files, 5)
+    std.r#test.assert_eq("saving", row.saving, .Known { before: 2300.0, after: 800.0 })
+}
+
+test "folders that start with what is typed come first" {
+    let folders: Vec<ListedFolder> = [ListedFolder { name: "Old comics", path: "" }, ListedFolder { name: "stills", path: "" }, ListedFolder { name: "Comics", path: "" }]
+    provide { oriel.domain.Unicode.Live } { std.r#test.assert_eq("order", matching(folders, "com"), [2, 0]) }
+}
+
+priv fn at_work(move p: Progress, paused: bool) -> Item {
+    Item { id: 1, kind: .Change, label: "Tidy up", root: 1, what: .Scan { root: 1 }, begun: true, paused, progress: p, since_ms: 0, seen_ms: 20_000 }
+}
+
+test "a job reads as pausing only while something runs on" {
+    let encoding = Progress { phase: "Shrinking videos", done: 0, total: 4, item: "a.mp4", item_share: 0.25, stage: "Encoding", stage_share: 0.25 }
+    std.r#test.assert_eq("running", at_work(encoding.clone(), false).stage_detail(), "Encoding · 25% · about 1 min left")
+    assert !at_work(encoding.clone(), true).is_pausing()
+    std.r#test.assert_eq("no time left while paused", at_work(encoding.clone(), true).stage_detail(), "Encoding · 25%")
+    assert at_work(Progress { runs_on: 1, ..encoding.clone() }, true).is_pausing()
+    assert !at_work(Progress { runs_on: 1, rests: true, ..encoding.clone() }, true).is_pausing()
+    std.r#test.assert_eq("tens", time_left(31), "about 40 s left")
+    std.r#test.assert_eq("hours", time_left(4800), "about 1 h 20 min left")
+}

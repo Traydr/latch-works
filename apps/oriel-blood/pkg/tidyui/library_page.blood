@@ -1,0 +1,163 @@
+/// The Library: its bar, the filters in force, and the files beside the inspector.
+namespace oriel.tidyui
+
+pub const LIBRARY_LIST: str = "tidy-library"
+pub const SEARCH_FIELD: str = "tidy-search"
+pub const RENAME_FIELD: str = "tidy-rename"
+const FILTER_BUTTON: str = "tidy-filter"
+const MORE_BUTTON: str = "tidy-more"
+
+const INSPECTOR_WIDTH: f32 = 384.0
+const CHIPS_HEIGHT: f32 = 48.0
+
+fn draw_library(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let l = s.library
+    library_bar(mut v, s, cx)
+    let chips = l.filters.active() > 0
+    if chips { filter_chips(mut v, s, cx) }
+    let h = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR - (if chips { CHIPS_HEIGHT } else { 0.0 }))
+    let inspector = l.shows_inspector(cx)
+    let w = cx.page_w() - (if inspector { INSPECTOR_WIDTH } else { 0.0 })
+    std.hot.with_box_mut<Layout, ()>(s.layout) { mut at => at.inspector = inspector }
+    v.row("body", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        v.col("files", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => files_or_why(mut v, s, cx, w, h) }
+        if inspector { draw_inspector(mut v, s, cx, h) }
+    }
+}
+
+priv fn files_or_why(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, w: f32, h: f32) {
+    let l = s.library
+    if l.total is .None {
+        if l.error != "" { oriel.kit.notice(mut v, cx, "error", .TriangleAlert, "The files could not be read", l.error) { mut _v => } }
+        return
+    }
+    if l.total == .Some(0) {
+        if l.is_filtered() {
+            oriel.kit.notice(mut v, cx, "no-match", .Search, "No files match", "") { mut v =>
+                oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { label: "Clear filters" }, library_msg(.ClearFilters { search: true }))
+            }
+        } else { oriel.kit.notice(mut v, cx, "no-files", .FolderOpen, "This folder has no files yet", "") { mut _v => } }
+        return
+    }
+    if l.grid { draw_grid(mut v, s, cx, w, h) } else { draw_list(mut v, s, cx, w, h) }
+}
+
+/// Room under the last file, so the selection bar never covers it.
+fn library_clear(s: State, cx: oriel.kit.Look) -> f32 { if s.shows_bar(cx) { 80.0 } else { 16.0 } }
+
+/// The bar stands in for the inspector, which has the same commands.
+fn State.shows_bar(s: State, cx: oriel.kit.Look) -> bool { !s.library.selection.is_empty() && !s.library.shows_inspector(cx) }
+
+fn library_foot(s: State, cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot { height: if s.shows_bar(cx) { bar_foot() } else { 0.0 } } }
+
+priv fn library_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let l = s.library
+    let note = ""
+    if l.total is .Some(total) {
+        let shown = oriel.domain.format.count(total)
+        note = "${oriel.domain.format.plural(total, "file")} · ${size_label(l.bytes)}"
+        if l.is_filtered() && s.root_at() is .Some(i) { note = "$shown of ${oriel.domain.format.plural(s.roots[i].file_count, "file")} · ${size_label(l.bytes)}" }
+    }
+    // The field and the buttons leave room for the count alone beside the title.
+    if l.total is .Some(total) && cx.page_w() < 900.0 { note = oriel.domain.format.plural(total, "file") }
+    let tight = cx.narrow_bar()
+    let active = l.filters.active()
+    let p = cx.p
+    oriel.kit.top_bar(mut v, cx, "Library", note, .Shell(.ToggleRail)) { mut v =>
+        v.col("search-place", ui.Box { w: .Fixed { pt: if tight { 240.0 } else { 320.0 } } }) { mut v =>
+            oriel.kit.field(mut v, cx, "search", "Search", l.search, "Search names and folders") { move text => library_msg(.Search { text }) }
+            cx.mark(SEARCH_FIELD, v.scope_id().child("search"))
+        }
+        oriel.kit.button(mut v, cx, "filter", oriel.kit.Button {
+            label: if active > 0 { "Filter $active" } else { "Filter" }, icon: .Some(.ListFilter), selected: l.filter_open
+        }, library_msg(.Filter { open: !l.filter_open }))
+        cx.mark(FILTER_BUTTON, v.scope_id().child("filter"))
+        let track = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.track) })
+        v.row("mode", ui.Box { style: track, w: .Hug, h: .Fixed { pt: 40.0 }, gap: 2.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
+            oriel.kit.button(mut v, cx, "list", oriel.kit.Button { icon: .Some(.List), kind: .Ghost, size: .Row, selected: !l.grid, tip: "List" }, library_msg(.Grid { on: false }))
+            oriel.kit.button(mut v, cx, "grid", oriel.kit.Button { icon: .Some(.LayoutGrid), kind: .Ghost, size: .Row, selected: l.grid, tip: "Grid" }, library_msg(.Grid { on: true }))
+        }
+        let open = l.shows_inspector(cx)
+        oriel.kit.button(mut v, cx, "inspector", oriel.kit.Button { icon: .Some(.PanelRight), kind: .Ghost, selected: open, tip: "Inspector  I" }, library_msg(.Inspector { open: !open }))
+    }
+}
+
+/// The filters in force, each with a button that lifts it.
+priv fn filter_chips(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let f = s.library.filters
+    let chips: Vec<(str, oriel.msg.TidyLibraryMsg)> = []
+    let kinds = oriel.tidy.FileKind.all()
+    for i in 0..kinds.len() { if f.kinds.contains(kinds[i]) { chips.push((kind_label(kinds[i]), .Facet { kind: 0, at: i.to_u8() })) } }
+    // A link can name formats the folder does not have: those say nothing.
+    let any_found = false
+    for each in f.formats { if s.library.has_format(each) { any_found = true } }
+    let formats = oriel.tidy.FileFormat.all()
+    for i in 0..formats.len() {
+        if f.formats.contains(formats[i]) && (!any_found || s.library.has_format(formats[i])) { chips.push((format_label(.Some(formats[i])), .Facet { kind: 1, at: i.to_u8() })) }
+    }
+    let states = oriel.tidy.AudioState.all()
+    for i in 0..states.len() { if f.audio_states.contains(states[i]) { chips.push((audio_label(states[i]), .Facet { kind: 2, at: i.to_u8() })) } }
+    let flags = oriel.tidy.FileFlag.all()
+    for i in 0..flags.len() { if f.flags.contains(flags[i]) { chips.push((flag_label(flags[i]), .Facet { kind: 3, at: i.to_u8() })) } }
+    if f.dir is .Some(dir) {
+        let name = if dir == "" { s.root_name() } else { dir.clone() }
+        chips.push(("In $name", .Folder { all: true, dir: "" }))
+    }
+    let p = cx.p
+    v.col("chips", ui.Box { h: .Fixed { pt: CHIPS_HEIGHT } }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: CHIPS_HEIGHT - 1.0 }, gap: 6.0, align: .Center, pad: insets(20.0, 0.0) }) { mut v =>
+            for i in 0..chips.len() {
+                let st = v.style(ui.Style { corners: .Capsule, bg: .Some(p.well) })
+                let words = chips[i].0
+                v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+                    let font = oriel.kit.regular(oriel.kit.CAPTION)
+                    oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, words, font, 280.0, .End), font, p.foreground)
+                    oriel.kit.button(mut v, cx, "remove", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Remove $words" }, library_msg(chips[i].1.clone()))
+                }
+            }
+            oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { label: "Clear", kind: .Ghost, size: .Row }, library_msg(.ClearFilters { search: false }))
+        }
+        let ink = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("line", ui.Box { style: ink, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+fn Library.has_format(l: Library, format: oriel.tidy.FileFormat) -> bool {
+    let .Some(f) = l.facets.data else { return true }
+    for each in f.formats { if each.value == .Some(format) && each.files > 0 { return true } }
+    false
+}
+
+/// What floats over the Library: the filter, the selection's bar and its menu, a file shown large.
+fn draw_library_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.shows_bar(cx) { library_selection(mut v, s, cx) }
+    if s.library.filter_open { draw_filter(mut v, s, cx) }
+    if s.library.more_open { draw_menu(mut v, s, cx) }
+    if s.library.look { draw_look(mut v, s, cx) }
+}
+
+priv fn library_selection(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let n = s.library.selection.len()
+    selection_bar(mut v, cx, "selection", 0.0) { mut v =>
+        let words = "${oriel.domain.format.count(n)} selected"
+        let convertible: i64 = 0
+        if s.library.targets.data is .Some(t) {
+            if t.summary.files == n.to_i64() { words = "$words · ${size_label(t.summary.bytes)}" }
+            convertible = t.summary.convertible.files
+        }
+        v.row("words", ui.Box { w: .Hug, align: .Center, pad: insets(10.0, 0.0) }) { mut v => oriel.kit.text(mut v, "count", words, oriel.kit.medium(oriel.kit.BODY), cx.p.foreground) }
+        divider(mut v, cx, "divider")
+        if convertible > 0 { oriel.kit.button(mut v, cx, "convert", oriel.kit.Button { label: convert_label(convertible, n.to_i64()), kind: .Primary }, act_msg(.Convert)) }
+        oriel.kit.button(mut v, cx, "hold", oriel.kit.Button { label: "Move to holding", kind: .Ghost, tip: oriel.kit.labelled("Move to holding", "cmd-backspace") }, act_msg(.Hold))
+        oriel.kit.button(mut v, cx, "move", oriel.kit.Button { label: "Move to…", kind: .Ghost, tip: oriel.kit.labelled("Move to…", "cmd-shift-m") }, act_msg(.Move))
+        more_button(mut v, s, cx, .Ghost)
+        oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, tip: "Clear selection  Esc" }, library_msg(.ClearSelection))
+    }
+}
+
+/// Opens the other commands. The Rust app has them under the right mouse button too, which `ui`
+/// does not report.
+fn more_button(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, kind: oriel.kit.ButtonKind) {
+    oriel.kit.button(mut v, cx, "more", oriel.kit.Button { icon: .Some(.Ellipsis), kind, selected: s.library.more_open, tip: "More actions" }, library_msg(.More { open: !s.library.more_open }))
+    cx.mark(MORE_BUTTON, v.scope_id().child("more"))
+}

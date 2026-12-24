@@ -1,0 +1,357 @@
+/// Holding: where files a change takes out of a root wait until the owner empties them into the
+/// Trash, and how they come back.
+///
+/// Holding is always outside the root, so nothing that syncs or indexes the root (Sync, View, a
+/// cloud drive) sees what is held. It is Tidy's data folder (`tidy/holding/<id>-<name>`), and
+/// holding a file there is a rename when the root shares the data folder's volume. A root on
+/// another volume holds at the top of that volume instead, in `.latch-works/oriel-blood/holding`,
+/// unless the run is sandboxed: that writes nothing outside its data folder and its roots, so there
+/// the file is copied across and checked.
+///
+/// The catalog learns of a move before it is made (`moving`, `restoring`), and that it is done
+/// after, so a crash between the two leaves a row that says where to look: `plans_recovery.blood`.
+namespace oriel.tidy
+
+/// Where each root's held files go.
+struct HoldingPlaces { data: oriel.paths.DataRoot }
+
+/// Whether a character stays in a root's holding folder name.
+priv fn stays_in_name(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) || c == std.text.Char(' ') || c == std.text.Char('.') || c == std.text.Char('_') || c == std.text.Char('-')
+}
+
+/// A root's own folder inside holding: `12-Photos`, readable when someone looks. Runs of characters
+/// that are not letters, digits, spaces, dots, underscores or hyphens become one `_`.
+priv fn root_folder_name(root_id: i64, root_path: str) -> str {
+    let name: str = ""
+    let replacing = false
+    for c in std.text.chars(name_of(root_path)) {
+        if stays_in_name(c) {
+            std.text.push_char(mut name, c)
+            replacing = false
+        } else if !replacing {
+            name.push("_")
+            replacing = true
+        }
+    }
+    if name.is_empty() { name.push("root") }
+    "$root_id-$name"
+}
+
+/// The device `path` is on.
+priv fn volume_of(path: str) -> Option<u64> needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts_followed(path)
+    if found is .Ok(facts) { .Some(facts.dev) } else { .None }
+}
+
+/// The folder `path`'s volume is mounted at: its highest ancestor still on `device`.
+priv fn mount_point_of(path: str, device: u64) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
+    let current = path.clone()
+    loop {
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current || volume_of(parent) != .Some(device) { return current }
+        current = move parent
+    }
+}
+
+/// The holding folder of a root.
+fn HoldingPlaces.folder_for(places: HoldingPlaces, root_id: i64, root_path: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(places.data.tidy())?
+    let name = root_folder_name(root_id, root_path)
+    if places.on_volume(root_path, name) is .Some(folder) { return folder.clone() }
+    std.path.join(places.data.tidy_holding(), name)
+}
+
+/// The holding folder at the top of the root's own volume, when the root is on another volume than
+/// the data folder and is not that whole volume.
+fn HoldingPlaces.on_volume(places: HoldingPlaces, root: str, name: str) -> Option<str> needs { std.sys.Fs, oriel.runtime.Sys } {
+    if places.data.is_sandboxed() { return .None }
+    let .Some(device) = volume_of(root) else { return .None }
+    let .Some(own) = volume_of(places.data.tidy()) else { return .None }
+    if own == device { return .None }
+    let mount = mount_point_of(root, device)
+    if mount == root { return .None }
+    let folder = std.path.join(oriel.paths.volume_holding(mount), name)
+    // A volume that takes no folder holds in the data folder, by copying across.
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .None }
+    .Some(folder)
+}
+
+/// Whether `path` lies inside a holding folder of the kind this run hands out, the only places
+/// Restore, Undo and Empty Holding move or trash from: `<data>/tidy/holding`, or, holding on
+/// volumes, `.latch-works/oriel-blood/holding` at the top of a volume other than the data folder's.
+/// Anything else is refused, so a catalog row that points elsewhere (an old catalog's, an edited
+/// one) never moves another app's files. A place that climbs out (`..`), or whose folders lead
+/// elsewhere through a link, is refused too.
+fn HoldingPlaces.holds(places: HoldingPlaces, path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    if !path.starts_with("/") { return false }
+    for part in path.split("/") { if part == "." || part == ".." { return false } }
+    let own = places.data.tidy_holding()
+    if path.starts_with("$own/") { return resolves_inside(path, own) }
+    if places.data.is_sandboxed() { return false }
+    let .Some(top) = oriel.paths.volume_holding_mount(path) else { return false }
+    let holding = oriel.paths.volume_holding(top)
+    let .Some(device) = volume_of(top) else { return false }
+    path != holding && volume_of(places.data.tidy()) != .Some(device) && mount_point_of(top, device) == top && resolves_inside(path, holding)
+}
+
+/// Whether `path`, once the links in its folders are followed, is still inside `folder`. Its last
+/// part is not followed: a held link moves or goes to the Trash as the link it is. A place whose
+/// folder is not there has nothing to move, so it passes.
+priv fn resolves_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let name = name_of(path)
+    if name.is_empty() { return false }
+    let parent = std.path.parent(path) ?? ""
+    let resolved = try std.sys.Fs.resolve(parent)
+    let .Ok(real_parent) = resolved else { return true }
+    let real_folder = std.sys.Fs.resolve(folder) ?? folder.clone()
+    std.path.join(real_parent, name).starts_with("$real_folder/")
+}
+
+/// One folder per plan run, named so the newest sort last: `2026-10-24_093012-plan-12`, in local
+/// time.
+priv fn holding_batch_name(plan_id: Option<i64>) -> str needs { std.sys.Clock } {
+    let at = oriel.domain.format.local_time(catalog_now_ms() / 1000)
+    let stamp = "${at.year}-${two_digits(at.month)}-${two_digits(at.day)}_${two_digits(at.hour)}${two_digits(at.minute)}${two_digits(at.second)}"
+    if plan_id is .Some(id) { "$stamp-plan-$id" } else { "$stamp-manual" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What to hold, from which root, and why.
+struct HoldRequest {
+    root_id: i64
+    root_path: str
+    rel_path: str
+    batch: str
+    plan_id: Option<i64>
+    /// The step whose file this is, which is pointed at the holding row before the file moves.
+    step_id: Option<i64> = .None
+    reason: str
+}
+
+/// Moves a file into its root's holding folder, keeping its path inside the batch, and records
+/// where it went. Answers the holding row's id.
+priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let source = to_absolute_path(request.root_path, request.rel_path)
+    let size = oriel.runtime.facts(source)?.size.to_i64()
+    let folder = places.folder_for(request.root_id, request.root_path)?
+    let batch_path = std.path.join(folder, request.batch)
+    let target = free_path(to_absolute_path(batch_path, request.rel_path))
+    let id = catalog.ask { mut db => try note_hold(mut db, request, folder, batch_path, target, size) }?
+    let moved = try { move_file(source, target)? } catch {
+        std.sys.IoError { kind, path } => {
+            forget_hold(catalog, id)?
+            fail std.sys.IoError { kind, path }
+        }
+        error => {
+            forget_hold(catalog, id)?
+            fail error
+        }
+    }
+    moved
+    catalog.ask { mut db => try set_holding_state(mut db, id, "held") }?
+    id
+}
+
+/// Records a file about to move to holding, before it does.
+priv fn note_hold(mut db: bsqlite.Database, request: HoldRequest, folder: str, batch_path: str, target: str, size: i64) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let id: i64 = 0
+    db.transaction_immediate { mut db =>
+    let _ = db.exec_params("INSERT INTO holding (root_id, original_rel, hold_rel, hold_path, batch, batch_path, size, held_at, plan_id, reason, state)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'moving')", [
+        .Int(request.root_id), bsqlite.OwnedVal.text(request.rel_path), bsqlite.OwnedVal.text(target[folder.len() + 1..]),
+        bsqlite.OwnedVal.text(target), bsqlite.OwnedVal.text(request.batch), bsqlite.OwnedVal.text(batch_path),
+        .Int(size), .Int(catalog_now_ms()), sql_opt_int(request.plan_id), bsqlite.OwnedVal.text(request.reason),
+    ])?
+    id = db.last_insert_rowid()
+    if request.step_id is .Some(step_id) {
+        let _ = db.exec_params("UPDATE plan_steps SET holding_id = ?1 WHERE id = ?2", [.Int(id), .Int(step_id)])?
+    }
+    }?
+    id
+}
+
+/// Takes back the record of a file that did not move to holding after all.
+priv fn forget_hold(catalog: Catalog, id: i64) needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try drop_holding_row(mut db, id) }?
+}
+
+priv fn drop_holding_row(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        let _ = db.exec_params("UPDATE plan_steps SET holding_id = NULL WHERE holding_id = ?1", [.Int(id)])?
+        let _ = db.exec_params("DELETE FROM holding WHERE id = ?1", [.Int(id)])?
+    }?
+}
+
+priv fn set_holding_state(mut db: bsqlite.Database, id: i64, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE holding SET state = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(state), .Int(id)])?
+}
+
+/// A holding row with its root's path. `state` is `moving` until its file is in holding, then
+/// `held`, `restoring` while it goes back, and `restored` or `emptied` for good.
+struct HoldingRecord {
+    id: i64
+    root_id: i64
+    root_path: str
+    original_rel: str
+    hold_path: str
+    size: i64
+    held_at: i64
+    plan_id: Option<i64>
+    reason: str
+    state: str
+}
+
+priv const HOLDING_COLUMNS: str = "h.id, h.root_id, r.path AS root_path, h.original_rel, h.hold_path, h.size, h.held_at, h.plan_id, h.reason, h.state"
+
+priv fn holding_record(row: bsqlite.OutRow) -> HoldingRecord fails { bsqlite.Error } {
+    HoldingRecord {
+        id: cell_int(row, 0)?
+        root_id: cell_int(row, 1)?
+        root_path: cell_text(row, 2)?
+        original_rel: cell_text(row, 3)?
+        hold_path: cell_opt_text(row, 4)? ?? ""
+        size: cell_int(row, 5)?
+        held_at: cell_int(row, 6)?
+        plan_id: cell_opt_int(row, 7)?
+        reason: cell_text(row, 8)?
+        state: cell_text(row, 9)?
+    }
+}
+
+fn HoldingRecord.original_path(record: HoldingRecord) -> str { to_absolute_path(record.root_path, record.original_rel) }
+
+priv fn holding_records(mut db: bsqlite.Database, condition: str, params: Vec<bsqlite.OwnedVal>) -> Vec<HoldingRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT $HOLDING_COLUMNS FROM holding h JOIN roots r ON r.id = h.root_id WHERE $condition", params)?
+    let records: Vec<HoldingRecord> = []
+    for row in rows.rows { records.push(holding_record(row)?) }
+    records
+}
+
+priv fn holding_record_by_id(mut db: bsqlite.Database, id: i64) -> Option<HoldingRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let records = holding_records(mut db, "h.id = ?1", [.Int(id)])?
+    records.try_pop()
+}
+
+/// A root's held files, newest first, with their count and bytes.
+pub fn list_holding(mut db: bsqlite.Database, request: HoldingRequest) -> HoldingList needs { std.sys.Fs } fails { bsqlite.Error } {
+    let totals = db.query_params("SELECT COUNT(*), SUM(size) FROM holding WHERE root_id = ?1 AND state = 'held'", [.Int(request.root_id)])?
+    let records = holding_records(mut db, "h.root_id = ?1 AND h.state = 'held' ORDER BY h.held_at DESC, h.id DESC LIMIT ?2 OFFSET ?3",
+        [.Int(request.root_id), .Int(request.limit), .Int(request.offset)])?
+    let items: Vec<HoldingItem> = []
+    for record in records {
+        items.push(HoldingItem {
+            id: record.id, root_id: record.root_id, original_path: record.original_path(), hold_path: record.hold_path.clone()
+            size: record.size, held_at: record.held_at, plan_id: record.plan_id, reason: record.reason.clone()
+        })
+    }
+    HoldingList { total_bytes: cell_sum(totals.rows[0], 1)?, total: cell_int(totals.rows[0], 0)?, items }
+}
+
+/// Moves a held file back to where it came from. Refuses when something now sits at the original
+/// path, so a restore never overwrites, and when the file is not in one of Tidy's own holding
+/// folders.
+priv fn restore_held(catalog: Catalog, places: HoldingPlaces, id: i64) -> HoldingRecord needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let record = restorable(catalog, places, id)?
+    let original = record.original_path()
+    if path_exists(original) { fail TidyError.Refused { reason: "Something already exists at ${record.original_rel}." } }
+    catalog.ask { mut db => try set_holding_state(mut db, id, "restoring") }?
+    try { move_file(record.hold_path, original)? } catch {
+        std.sys.IoError { kind, path } => {
+            catalog.ask { mut db => try set_holding_state(mut db, id, "held") }?
+            fail std.sys.IoError { kind, path }
+        }
+        error => {
+            catalog.ask { mut db => try set_holding_state(mut db, id, "held") }?
+            fail error
+        }
+    }
+    catalog.ask { mut db => try set_holding_state(mut db, id, "restored") }?
+    record
+}
+
+/// The held row `id`, when its file can come back: still held, in one of Tidy's own holding
+/// folders, and there. An undo checks it before it changes anything else.
+priv fn restorable(catalog: Catalog, places: HoldingPlaces, id: i64) -> HoldingRecord needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let found = catalog.ask { mut db => try holding_record_by_id(mut db, id) }?
+    let .Some(record) = move found else { fail TidyError.Refused { reason: "That item is no longer in holding." } }
+    if record.state != "held" { fail TidyError.Refused { reason: "That item is no longer in holding." } }
+    if !places.holds(record.hold_path) { fail TidyError.Refused { reason: "${record.hold_path} is not in Oriel's holding, so Tidy leaves it where it is." } }
+    // A row whose file stayed on a volume that was not there, or a file someone took out of
+    // holding by hand.
+    if !path_exists(record.hold_path) { fail TidyError.Refused { reason: "${record.original_rel} is missing from holding." } }
+    record
+}
+
+/// The holding batch folders of a root that still hold something, as absolute paths.
+priv fn held_batch_paths(mut db: bsqlite.Database, root_id: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    texts_of(db.query_params("SELECT DISTINCT batch_path FROM holding WHERE root_id = ?1 AND state = 'held' ORDER BY batch_path", [.Int(root_id)])?)?
+}
+
+/// Whether a batch folder has a file whose move a crash left unsettled, so it may not be trashed.
+priv fn batch_is_unsettled(mut db: bsqlite.Database, batch_path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT id FROM holding WHERE batch_path = ?1 AND state IN ('moving', 'restoring') LIMIT 1", [bsqlite.OwnedVal.text(batch_path)])?.is_empty()
+}
+
+/// Records that a whole batch folder went to the Trash: everything still marked held in it is gone
+/// (restored items had already left). The root's holding folder goes once its last batch has, when
+/// it is one of Tidy's own.
+priv fn mark_batch_emptied(catalog: Catalog, places: HoldingPlaces, root_id: i64, batch_path: str) -> i64 needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let emptied = catalog.ask { mut db => try db.exec_params("UPDATE holding SET state = 'emptied' WHERE root_id = ?1 AND batch_path = ?2 AND state = 'held'", [.Int(root_id), bsqlite.OwnedVal.text(batch_path)]) }?
+    let folder = std.path.parent(batch_path) ?? ""
+    // `Fs.remove` takes a folder only when it is empty.
+    if places.holds(folder) && is_folder_at(folder) { discard(folder) }
+    emptied
+}
+
+/// Whether a batch leaves holding for the owner's Trash. A run with a data folder of its own keeps
+/// its trash there too: its files would mix with the owner's.
+fn HoldingPlaces.uses_system_trash(places: HoldingPlaces) -> bool needs { std.sys.Env } {
+    if !(std.sys.Env.var("ORIEL_DATA_DIR") ?? "").is_empty() { return false }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let own = try oriel.paths.DataRoot.under_home(home)
+    !home.is_empty() && own is .Ok(data) && data.root() == places.data.root()
+}
+
+/// Moves a batch out of holding: to the system's Trash, or a sandboxed run's own. The only way to
+/// the system's Trash, so no route can forget the sandbox.
+fn HoldingPlaces.trash(places: HoldingPlaces, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    if !places.uses_system_trash() {
+        let _ = places.data.move_to_sandbox_trash(path) catch { error => fail TidyError.Refused { reason: "Moving $path to the sandbox's trash failed: $error" } }
+        return
+    }
+    // macOS's own tool, through which the owner can put a batch back. It must not claim success
+    // for a file still there.
+    let ran = try oriel.tools.ToolRun.new("/usr/bin/trash", ["-s", path.clone()], 600 * oriel.tools.SECOND_NS).run()
+    if ran is .Ok(output) && output.success() && !path_exists(path) { return }
+    fail TidyError.Refused { reason: "Moving $path to the Trash failed." }
+}
+
+/// Keeps held files findable when the data folder moves, since the catalog records each one's
+/// absolute place: the catalog notes the folder it was opened from, and opened from another one it
+/// rewrites every place under the old folder to the same place under the new.
+priv fn follow_data_folder(mut db: bsqlite.Database, data_dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        let noted = db.query("SELECT value FROM settings WHERE key = 'data_dir'")?
+        let recorded: str = if noted.is_empty() { data_dir.clone() } else { cell_text(noted.rows[0], 0)? }
+        if recorded != data_dir {
+            let rows = db.query("SELECT id, hold_path, batch_path FROM holding WHERE hold_path IS NOT NULL")?
+            for row in rows.rows {
+                let batch = cell_opt_text(row, 2)?
+                let _ = db.exec_params("UPDATE holding SET hold_path = ?1, batch_path = ?2 WHERE id = ?3", [
+                    bsqlite.OwnedVal.text(moved_with(cell_text(row, 1)?, recorded, data_dir)),
+                    sql_opt_text(if batch is .Some(path) { .Some(moved_with(path, recorded, data_dir)) } else { .None }),
+                    .Int(cell_int(row, 0)?),
+                ])?
+            }
+        }
+        let _ = db.exec_params("INSERT INTO settings (key, value) VALUES ('data_dir', ?1)
+          ON CONFLICT (key) DO UPDATE SET value = excluded.value", [bsqlite.OwnedVal.text(data_dir)])?
+    }?
+}
+
+/// `place`, under `new` when it was under `old`.
+priv fn moved_with(place: str, old: str, new: str) -> str {
+    if place.starts_with("$old/") { "$new${place[old.len()..]}" } else { place.clone() }
+}

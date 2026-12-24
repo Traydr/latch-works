@@ -1,0 +1,390 @@
+/// Tidy's work, in the order asked for: changes to the archive, scans and analyses. One runs at a
+/// time, on Tidy's own worker; the rest wait here, so Stop takes a waiting one off at no cost and
+/// what the owner asks for goes before what Tidy does by itself.
+///
+/// Analysis in the background steps aside: a change or a scan stops it, and it starts again after
+/// them from where it was, since the engine keeps every print it has made.
+namespace oriel.tidyui
+
+/// How often the window looks how far the running work has got.
+priv const TELL_EVERY_MS: u32 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Change, Scan, Analysis }
+
+/// What a piece of work does once its turn comes.
+pub enum What {
+    Perform { request: oriel.tidy.PlanRequest }
+    TidyUp { root: i64, choices: oriel.tidy.TidyUpChoices }
+    Undo { entry: UndoEntry }
+    /// ⌘Z behind other changes: it takes back what they have landed, chosen when its turn comes.
+    UndoLast { pushed: u64, returned: u64, behind_a_change: bool }
+    /// Forgetting a folder begins by emptying what is held for it.
+    Forget { root: i64, name: str }
+    Scan { root: i64 }
+    Analyse { root: i64, kind: oriel.tidy.AnalysisKind }
+    /// History's and Holding's own work on held files.
+    Restore { items: Vec<i64> }
+    Empty { root: i64 }
+}
+
+/// How a change is reported.
+pub struct Options {
+    /// Ties the change to a place in the pages, such as "tidy-up", whose button shows it.
+    source: str = ""
+    /// No toast unless something failed: the page shows the result itself.
+    quiet: bool = false
+    /// What a toast and an undo call it, instead of the plan's own title.
+    title: str = ""
+}
+
+/// How far a piece of work has got, as its worker says.
+pub struct Progress {
+    phase: str = ""
+    done: u64 = 0
+    total: u64 = 0
+    item: str = ""
+    item_share: f64 = -1.0
+    stage: str = ""
+    stage_share: f64 = -1.0
+    /// It has come to rest for a pause.
+    rests: bool = false
+    /// How many pieces of in-process work a pause does not stop are under way: a copy, an encode.
+    runs_on: i64 = 0
+    /// It waits for its turn.
+    waiting: bool = false
+    /// It runs only while nothing the owner asked for waits.
+    background: bool = false
+}
+
+pub struct Item {
+    id: u64
+    kind: Kind
+    label: str
+    root: i64
+    what: What
+    options: Options = Options {}
+    progress: Progress = Progress {}
+    begun: bool = false
+    paused: bool = false
+    /// When the file at hand, or its part, began, and how long it has been paused since: what the
+    /// time left is reckoned from.
+    since_ms: i64 = 0
+    held_ms: i64 = 0
+    seen_ms: i64 = 0
+    /// Its worker was told to stop.
+    stopping: bool = false
+    /// It was stopped to let something else go first, and starts again after it.
+    returns: bool = false
+    /// It catches the catalog up after a change, which the activity panel says.
+    after_change: bool = false
+    /// Where its worker writes how far it has got; see `run.blood`.
+    board: u64 = 0
+}
+
+pub struct Queue {
+    items: Vec<Item> = []
+    next: u64 = 1
+}
+
+/// The key a piece of work is stopped, paused and listed under.
+pub fn Item.key(i: Item) -> str {
+    let id = i.id
+    match i.kind { .Change => "change-$id", .Scan => "scan-$id", .Analysis => "analysis-$id" }
+}
+
+pub fn Item.is_asked(i: Item) -> bool { match i.what { .Analyse { kind, .. } => kind is .AskedFor, _ => true } }
+
+pub fn Queue.running(q: Queue) -> Option<u64> {
+    for i in 0..q.items.len() { if q.items[i].begun { return .Some(i) } }
+    .None
+}
+
+priv fn Queue.first(q: Queue, kind: Kind) -> Option<u64> {
+    for i in 0..q.items.len() { if q.items[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+pub fn Queue.scanning(q: Queue) -> Option<u64> { q.first(.Scan) }
+pub fn Queue.analysing(q: Queue) -> Option<u64> { q.first(.Analysis) }
+pub fn Queue.is_changing(q: Queue) -> bool { q.first(.Change) is .Some(_) }
+
+pub fn Queue.is_scanning(q: Queue, root: i64) -> bool {
+    for i in q.items { if i.kind is .Scan && i.root == root { return true } }
+    false
+}
+
+priv fn Queue.find(q: Queue, id: u64) -> Option<u64> {
+    for i in 0..q.items.len() { if q.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where the change a page started is: none, running, or waiting behind another.
+@derive(Copy, Eq, Show)
+pub enum ChangeStatus { Idle, Running, Queued }
+
+pub fn Queue.status(q: Queue, source: str) -> ChangeStatus {
+    for i in q.items { if i.kind is .Change && i.options.source == source { return if i.begun { .Running } else { .Queued } } }
+    .Idle
+}
+
+/// Puts work in the queue and starts it if nothing else runs.
+pub fn State.enqueue(mut s: State, kind: Kind, label: str, root: i64, move what: What, move options: Options, after_change: bool, mut out: Out) {
+    let item = Item { id: s.queue.next, kind, label: label.clone(), root, what: move what, options: move options, after_change }
+    s.queue.next += 1
+    if item.is_asked() && !after_change {
+        if s.queue.running() is .Some(i) && s.queue.items[i].paused {
+            out.shell.push(.Toast(oriel.kit.Toast { tone: .Info, text: "Waiting for paused work", detail: "This goes on once that work is resumed or stopped." }))
+        }
+    }
+    s.queue.items.push(move item)
+    s.pump(mut out)
+}
+
+/// The place of the work that should run next: changes, then scans, then what the owner asked to
+/// check, then the background's own.
+priv fn Queue.pick(q: Queue) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rank: u8 = 9
+    for i in 0..q.items.len() {
+        let r: u8 = match q.items[i].kind { .Change => 0, .Scan => 1, .Analysis => if q.items[i].is_asked() { 2 } else { 3 } }
+        // Catching up after a change keeps the change's place.
+        let r = if q.items[i].after_change && q.items[i].kind is .Scan { 0u8 } else { r }
+        if r < rank { rank = r; best = .Some(i) }
+    }
+    best
+}
+
+/// Starts the next piece of work when none runs, and makes a background analysis step aside.
+pub fn State.pump(mut s: State, mut out: Out) {
+    let .Some(at) = s.queue.pick() else { return }
+    if s.queue.running() is .Some(i) {
+        if at != i && !s.queue.items[i].is_asked() && !s.queue.items[i].stopping {
+            s.queue.items[i].returns = true
+            s.queue.items[i].stopping = true
+            out.shell.push(.Cancel { key: s.queue.items[i].key() })
+        }
+        return
+    }
+    s.begin(at, mut out)
+}
+
+priv fn State.begin(mut s: State, at: u64, mut out: Out) {
+    if s.queue.items[at].what is .UndoLast { pushed, returned, behind_a_change } {
+        if !s.choose_undo(at, pushed, returned, behind_a_change, mut out) {
+            let _ = s.queue.items.remove(at) catch { _ => return }
+            s.pump(mut out)
+            return
+        }
+    }
+    s.queue.items[at].begun = true
+    s.queue.items[at].stopping = false
+    s.queue.items[at].progress = Progress {}
+    if s.queue.items[at].kind is .Change { out.shell.push(.Wake { ask: ASK_READ_AGAIN, ms: 2000 }) }
+    let board = new_board()
+    s.queue.items[at].board = board
+    out.shell.push(.Wake { ask: ASK_PROGRESS, ms: TELL_EVERY_MS })
+    let id = s.queue.items[at].id
+    let key = s.queue.items[at].key()
+    let what = s.queue.items[at].what.clone()
+    s.ask(mut out, .Queued { id, key, board, what })
+}
+
+/// Takes in how far the running work has got, over and over while it runs. A new phase means the
+/// catalog has moved, so the pages show what a scan has found so far.
+pub fn State.read_progress(mut s: State, now_ms: i64, mut out: Out) {
+    let .Some(i) = s.queue.running() else { return }
+    out.shell.push(.Wake { ask: ASK_PROGRESS, ms: TELL_EVERY_MS })
+    let .Some(p) = read_board(s.queue.items[i].board) else { return }
+    let new_phase = p.phase != s.queue.items[i].progress.phase
+    let was = s.queue.items[i].progress
+    if s.queue.items[i].seen_ms == 0 || p.item != was.item || p.stage != was.stage {
+        s.queue.items[i].since_ms = now_ms
+        s.queue.items[i].held_ms = 0
+    } else if s.queue.items[i].paused { s.queue.items[i].held_ms += now_ms - s.queue.items[i].seen_ms }
+    s.queue.items[i].seen_ms = now_ms
+    s.queue.items[i].progress = move p
+    if new_phase && !(s.queue.items[i].kind is .Change) { s.changed(mut out) }
+}
+
+/// While a change runs the pages read again every two seconds: files change step by step, and a
+/// long run must not leave the pages showing ones that have gone until it ends.
+pub fn State.read_again(mut s: State, mut out: Out) {
+    let .Some(i) = s.queue.running() else { return }
+    if !(s.queue.items[i].kind is .Change) { return }
+    if s.queue.items[i].progress.done > 0 { s.changed(mut out) }
+    out.shell.push(.Wake { ask: ASK_READ_AGAIN, ms: 2000 })
+}
+
+/// A piece of work has ended: the pages read again, it is reported, and the next one starts.
+pub fn State.ended(mut s: State, id: u64, move outcome: Outcome, mut out: Out) {
+    let .Some(at) = s.queue.find(id) else { return }
+    let item = s.queue.items.remove(at) catch { _ => return }
+    drop_board(item.board)
+    let stopped = outcome is .Stopped
+    if stopped && item.returns {
+        // It goes on later from where it was, so nothing is said of it.
+        s.queue.items.push(Item { board: 0, begun: false, stopping: false, returns: false, progress: Progress {}, seen_ms: 0, ..item })
+        s.pump(mut out)
+        return
+    }
+    if item.kind is .Change { s.held_sets = -1 }
+    s.changed(mut out)
+    s.ask(mut out, .Roots)
+    if stopped && item.kind is .Change { out.shell.push(.Toast(oriel.kit.Toast.info("Stopped"))) }
+    s.report(move item, move outcome, mut out)
+    s.pump(mut out)
+}
+
+/// Pause, Resume or Stop pressed in the activity panel. A paused job finishes the step in flight
+/// first; a stopped one keeps what it finished.
+pub fn State.on_job(mut s: State, key: str, ask: oriel.kit.JobAsk, mut out: Out) {
+    let found: Option<u64> = .None
+    for i in 0..s.queue.items.len() { if s.queue.items[i].key() == key { found = .Some(i) } }
+    let .Some(i) = found else { return }
+    match ask {
+        .Stop => s.stop_at(i, mut out)
+        .Pause | .Resume => {
+            if !s.queue.items[i].begun { return }
+            s.queue.items[i].paused = ask is .Pause
+            out.shell.push(.Pause { key: key.clone(), paused: ask is .Pause })
+        }
+    }
+}
+
+priv fn State.stop_at(mut s: State, i: u64, mut out: Out) {
+    if !(s.queue.items[i].kind is .Change) {
+        // The owner asks for quiet, so the scans and analyses that wait go too.
+        let kept = s.queue.items[i].id
+        let j = s.queue.items.len()
+        while j > 0 {
+            j -= 1
+            if s.queue.items[j].id != kept && !s.queue.items[j].begun && !(s.queue.items[j].kind is .Change) { let _ = s.queue.items.remove(j) catch { _ => return } }
+        }
+        let .Some(now) = s.queue.find(kept) else { return }
+        s.stop_one(now, mut out)
+    } else { s.stop_one(i, mut out) }
+}
+
+priv fn State.stop_one(mut s: State, i: u64, mut out: Out) {
+    if s.queue.items[i].begun {
+        s.queue.items[i].stopping = true
+        s.queue.items[i].returns = false
+        out.shell.push(.Cancel { key: s.queue.items[i].key() })
+        return
+    }
+    // An Undo that never ran is still on ⌘Z's history as it was.
+    let item = s.queue.items.remove(i) catch { _ => return }
+    if item.what is .Undo { entry } { s.undo.keep(entry.clone()) }
+}
+
+/// Stops the scan or analysis running; what it finished stays.
+pub fn State.stop_quiet_work(mut s: State, mut out: Out) {
+    let at = s.queue.scanning() ?? (s.queue.analysing() ?? s.queue.items.len())
+    if at < s.queue.items.len() { s.stop_at(at, mut out) }
+}
+
+/// Scans a folder, unless a scan of it runs or waits already.
+pub fn State.start_scan(mut s: State, root: i64, after_change: bool, mut out: Out) {
+    if s.queue.is_scanning(root) { return }
+    s.enqueue(.Scan, "Scanning", root, .Scan { root }, Options {}, after_change, mut out)
+}
+
+/// Prints and loudness for a folder. One already waiting or running takes it in, and is as asked
+/// for as the last who asked.
+pub fn State.start_analysis(mut s: State, root: i64, kind: oriel.tidy.AnalysisKind, mut out: Out) {
+    for i in 0..s.queue.items.len() {
+        if !(s.queue.items[i].kind is .Analysis) || s.queue.items[i].root != root { continue }
+        if kind is .AskedFor { s.queue.items[i].what = .Analyse { root, kind }; s.queue.items[i].after_change = false }
+        return
+    }
+    s.enqueue(.Analysis, "Finding similar versions", root, .Analyse { root, kind }, Options {}, kind is .AfterChange, mut out)
+}
+
+/// Runs what a change left to do: its scans, or else the analysis due. A scan asks for the analysis
+/// it calls for by itself.
+pub fn State.follow_up(mut s: State, f: oriel.tidy.FollowUp, mut out: Out) {
+    for root in f.rescan { s.start_scan(root, true, mut out) }
+    for root in f.analyze { if !f.rescan.contains(root) { s.start_analysis(root, .AfterChange, mut out) } }
+}
+
+// What the shell shows of it.
+
+/// How full a piece of work's bar is, with the file at hand counted in; negative when unknown.
+pub fn Progress.ratio(p: Progress) -> f32 {
+    if p.total == 0 { return -1.0 }
+    let share = if p.item_share > 0.0 { std.num.min<f64>(p.item_share, 1.0) } else { 0.0 }
+    ((std.num.min<u64>(p.done, p.total).to_f64() + (if p.done < p.total { share } else { 0.0 })) / p.total.to_f64()).to_f32()
+}
+
+priv fn Item.row(i: Item) -> oriel.kit.JobRow {
+    let p = i.progress
+    let pausing = i.is_pausing()
+    let state: oriel.kit.JobState = if !i.begun { .Queued } else if pausing || i.stopping { .Running } else if i.paused { .Paused } else if p.waiting { .Queued } else if p.background { .Background } else { .Running }
+    let detail = if i.stopping { "Stopping… what is done stays done" } else if pausing { i.pausing_after() } else { i.stage_detail() }
+    oriel.kit.JobRow {
+        id: i.key(), label: if p.phase == "" { i.label.clone() } else { p.phase.clone() }, state, done: p.done, total: p.total
+        ratio: p.ratio(), item: p.item.clone(), pausable: !(state is .Queued) && !i.stopping, stoppable: !i.stopping
+        detail: if detail == "" && i.after_change { "Bringing the catalog up to date after the change" } else { detail }
+    }
+}
+
+/// Whether what it had in hand still finishes after Pause. Work the owner asked for is at rest at
+/// once, since its tools stop where they are, unless something in this process runs on.
+fn Item.is_pausing(i: Item) -> bool {
+    let p = i.progress
+    i.paused && !i.stopping && !p.rests && !p.waiting && (p.background || p.runs_on > 0)
+}
+
+priv fn Item.pausing_after(i: Item) -> str {
+    let p = i.progress
+    if p.item == "" { "Pausing once the work in hand is done" } else if p.item_share >= 0.0 { "Pausing after this file · ${percent(p.item_share)}%" } else { "Pausing after this file" }
+}
+
+/// How long a part runs before the time it has left is reckoned: the first moments of an encode
+/// say little about its pace.
+const TIME_LEFT_AFTER_MS: i64 = 5000
+
+/// "Encoding · 47% · about 3 min left": the part of the file at hand, and how far it has got.
+fn Item.stage_detail(i: Item) -> str {
+    let p = i.progress
+    // A named part says only its own share: the encode's last share is no measure of the check or
+    // the move that follow it.
+    let share = if p.stage != "" { p.stage_share } else if p.item != "" { p.item_share } else { -1.0 }
+    let parts: Vec<str> = []
+    if p.stage != "" { parts.push(p.stage.clone()) }
+    if share >= 0.0 {
+        parts.push("${percent(share)}%")
+        let ran = i.seen_ms - i.since_ms - i.held_ms
+        if !i.paused && share >= 0.01 && share < 1.0 && ran >= TIME_LEFT_AFTER_MS { parts.push(time_left((ran.to_f64() * (1.0 - share) / share / 1000.0).to_i64())) }
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn percent(share: f64) -> i64 { (std.num.min<f64>(share, 1.0) * 100.0).to_i64() }
+
+/// "about 40 s left", "about 3 min left", "about 1 h 20 min left": rounded, as a guess is.
+fn time_left(seconds: i64) -> str {
+    if seconds <= 50 { let tens = std.num.max<i64>((seconds + 9) / 10, 1) * 10; return "about $tens s left" }
+    let minutes = (seconds + 59) / 60
+    let (hours, rest) = (minutes / 60, minutes % 60)
+    if minutes < 60 { "about $minutes min left" } else if rest == 0 { "about $hours h left" } else { "about $hours h $rest min left" }
+}
+
+/// On the switcher, a ring while a change runs and a dot while a scan or an analysis does; in the
+/// activity panel, every job, the running one first. Quitting waits for a change, unless it is
+/// paused, which cannot finish.
+pub fn Queue.work(q: Queue) -> oriel.kit.Work {
+    let w = oriel.kit.Work {}
+    if q.items.is_empty() { return w }
+    w.shown = .Some(.Working)
+    for i in q.items {
+        if i.kind is .Change && i.begun {
+            w.shown = .Some(.Progress { ratio: std.num.max<f32>(i.progress.ratio(), 0.0) })
+            w.holds_quit = !i.paused
+        }
+        if i.begun { w.jobs.push(i.row()) }
+    }
+    for i in q.items { if !i.begun { w.jobs.push(i.row()) } }
+    w
+}

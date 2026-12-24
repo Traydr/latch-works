@@ -1,0 +1,207 @@
+/// Which videos of Duplicates play, as the window's thread keeps them: every video tile on screen
+/// plays silently over its still, and the loupe and the copy list play one with sound.
+namespace oriel.tidyui
+
+/// The most tiles that play at once; the rest keep their stills.
+const MOST_CLIPS: u64 = 12
+/// The first of the window's own texture places these take, two for each video. View has 1 and 2.
+const FIRST_PLACE: u64 = 3
+const TILE_VIDEO: u32 = 768
+
+/// A video that is open.
+pub struct ClipView {
+    id: u64
+    file: i64
+    sound: bool
+    /// Its pair of texture places, and the one shown last: 0 before its first picture.
+    pair: u64
+    place: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
+    playing: bool = true
+    muted: bool = false
+    position: f64 = 0.0
+    duration: f64 = 0.0
+    failed: str = ""
+    /// Where the timeline is held, and whether to play on once it is let go.
+    held: Option<f32> = .None
+    resumes: bool = false
+}
+
+pub struct Videos {
+    /// The worker's end; 0 while nothing plays.
+    reel: u64 = 0
+    next: u64 = 1
+    clips: Vec<ClipView> = []
+    /// Tiles the owner paused.
+    paused: Vec<i64> = []
+    muted: bool = false
+}
+
+impl std.Default for Videos { fn default() -> Videos { Videos {} } }
+
+/// What a draw asks a tile's video by, as it asks for pictures: which tiles are on screen only the
+/// draw knows.
+pub fn clip_key(file: i64) -> str { "clip:$file" }
+
+pub fn Videos.of(x: Videos, file: i64) -> Option<ClipView> {
+    let at = x.clips.find_index({ c => c.file == file })?
+    .Some(x.clips[at].clone())
+}
+
+/// The video with sound, if one is open.
+pub fn Videos.watched(x: Videos) -> Option<ClipView> {
+    let at = x.clips.find_index({ c => c.sound })?
+    .Some(x.clips[at].clone())
+}
+
+priv fn State.tell_clips(mut s: State, move word: ReelWord, mut out: Out) {
+    if s.duplicates.videos.reel == 0 {
+        s.duplicates.videos.reel = Reel.open()
+        s.ask(mut out, .Duplicates(.Reel { reel: s.duplicates.videos.reel }))
+    }
+    tell_reel(s.duplicates.videos.reel, move word)
+    s.ask(mut out, .Duplicates(.Nudge { reel: s.duplicates.videos.reel }))
+}
+
+priv fn State.open_clip(mut s: State, file: oriel.tidy.FileRow, sound: bool, max_side: u32, mut out: Out) {
+    let pair: u64 = 0
+    while s.duplicates.videos.clips.find_index({ c => c.pair == pair }) is .Some(_) { pair += 1 }
+    let id = s.duplicates.videos.next
+    let muted = !sound || s.duplicates.videos.muted
+    s.duplicates.videos.next += 1
+    s.duplicates.videos.clips.push(ClipView { id, file: file.id, sound, pair, muted })
+    s.tell_clips(.Open(Clip { id, path: file.abs_path.clone(), sound, muted, max_side }), mut out)
+}
+
+priv fn State.close_clip(mut s: State, at: u64, mut out: Out) {
+    let clip = s.duplicates.videos.clips.remove(at) catch { _ => return }
+    // The next draw that shows its tile asks again.
+    if !clip.sound { out.shell.push(.DropPicture { key: clip_key(clip.file) }) }
+    s.tell_clips(.Close { id: clip.id }, mut out)
+}
+
+/// Lets every video go: another set, page, mode or folder is on screen.
+pub fn State.stop_clips(mut s: State, mut out: Out) {
+    if s.duplicates.videos.reel == 0 { return }
+    for c in s.duplicates.videos.clips { if !c.sound { out.shell.push(.DropPicture { key: clip_key(c.file) }) } }
+    s.duplicates.videos.clips.clear()
+    s.tell_clips(.End, mut out)
+    s.duplicates.videos.reel = 0
+}
+
+/// The mode left the screen: the tiles' videos go and the one with sound pauses, as View's does.
+pub fn State.hide_clips(mut s: State, mut out: Out) {
+    if s.duplicates.videos.watched() is .Some(c) { if c.playing { s.steer_clip(c.id, .Pause, mut out) } } else { s.stop_clips(mut out) }
+}
+
+/// A draw showed a video tile that does not play. False when `key` is not a video's.
+pub fn State.clip_wanted(mut s: State, key: str, mut out: Out) -> bool {
+    if !key.starts_with("clip:") { return false }
+    let file = std.text.parse_i64(key[5..key.len()]) catch { _ => return true }
+    let .Some(view) = s.duplicates.view() else { return true }
+    let at = view.rows.find_index({ r => r.file.id == file })
+    if at is .None || s.duplicates.looking || !(s.page is .Duplicates) || s.duplicates.videos.paused.contains(file) {
+        out.shell.push(.DropPicture { key: key.clone() })
+        return true
+    }
+    // Those scrolled out of sight make room.
+    let seen = s.grid_seen()
+    let i = s.duplicates.videos.clips.len()
+    while i > 0 {
+        i -= 1
+        let of = s.duplicates.videos.clips[i].file
+        let on = view.rows.find_index({ r => r.file.id == of })
+        if on is .None || (on ?? 0) < seen.from || (on ?? 0) >= seen.to { s.close_clip(i, mut out) }
+    }
+    if at is .Some(n) && s.duplicates.videos.of(file) is .None && s.duplicates.videos.clips.len() < MOST_CLIPS { s.open_clip(view.rows[n].file, false, TILE_VIDEO, mut out) }
+    true
+}
+
+priv fn State.steer_clip(mut s: State, id: u64, command: oriel.media.VideoCommand, mut out: Out) { s.tell_clips(.Steer { id, command }, mut out) }
+
+/// Plays or pauses a version's video: a tile's in its place, the loupe's and the copy list's with
+/// sound.
+pub fn State.play_version(mut s: State, at: u64, mut out: Out) {
+    let .Some(file) = s.duplicates.file(at) else { return }
+    if !(file.kind is .Video) { return }
+    let on_tile = !s.duplicates.looking && s.shows_similar()
+    if s.duplicates.videos.clips.find_index({ c => c.file == file.id && c.sound == !on_tile }) is .Some(i) {
+        let playing = s.duplicates.videos.clips[i].playing
+        s.duplicates.videos.clips[i].playing = !playing
+        if on_tile { s.pause_tile(file.id, playing) }
+        s.steer_clip(s.duplicates.videos.clips[i].id, .TogglePlayback, mut out)
+        return
+    }
+    // Paused, then put away: the next draw opens it, playing.
+    if on_tile { s.pause_tile(file.id, false); return }
+    s.stop_clips(mut out)
+    s.open_clip(file, true, 0, mut out)
+}
+
+priv fn State.pause_tile(mut s: State, file: i64, on: bool) {
+    let x = s.duplicates.videos.paused.find_index({ id => id == file })
+    if on && x is .None { s.duplicates.videos.paused.push(file) }
+    if !on && x is .Some(i) { let _ = s.duplicates.videos.paused.remove(i) catch { _ => return } }
+}
+
+pub fn State.mute_videos(mut s: State, mut out: Out) {
+    let muted = !s.duplicates.videos.muted
+    s.duplicates.videos.muted = muted
+    if s.duplicates.videos.clips.find_index({ c => c.sound }) is .Some(i) {
+        s.duplicates.videos.clips[i].muted = muted
+        s.steer_clip(s.duplicates.videos.clips[i].id, .Mute(muted), mut out)
+    }
+}
+
+/// Moves the video with sound; it stands still while the timeline is held.
+pub fn State.seek_video(mut s: State, ratio: f32, held: bool, mut out: Out) {
+    let .Some(i) = s.duplicates.videos.clips.find_index({ c => c.sound }) else { return }
+    let clip = s.duplicates.videos.clips[i].clone()
+    if clip.held is .None && held {
+        s.duplicates.videos.clips[i].resumes = clip.playing
+        if clip.playing { s.steer_clip(clip.id, .Pause, mut out) }
+    }
+    let resumes = s.duplicates.videos.clips[i].resumes
+    s.duplicates.videos.clips[i].held = if held { .Some(ratio) } else { .None }
+    s.duplicates.videos.clips[i].position = clip.duration * ratio.to_f64()
+    s.steer_clip(clip.id, .Seek { seconds: clip.duration * ratio.to_f64(), mode: if held { .Fast } else { .Exact } }, mut out)
+    if !held && resumes { s.steer_clip(clip.id, .Play, mut out) }
+}
+
+/// What a player says of itself.
+fn State.clip_playing(mut s: State, reel: u64, id: u64, state: oriel.media.VideoState) {
+    if reel != s.duplicates.videos.reel { return }
+    let .Some(i) = s.duplicates.videos.clips.find_index({ c => c.id == id }) else { return }
+    let was = s.duplicates.videos.clips[i].held
+    s.duplicates.videos.clips[i].playing = state.playing && !state.ended
+    s.duplicates.videos.clips[i].muted = state.muted
+    s.duplicates.videos.clips[i].duration = state.duration ?? 0.0
+    if was is .None { s.duplicates.videos.clips[i].position = state.position }
+    if state.status is .Failed { message } { s.duplicates.videos.clips[i].failed = message.clone() }
+}
+
+/// A video that would not open keeps its still.
+fn State.clip_failed(mut s: State, reel: u64, id: u64, why: str) {
+    if reel != s.duplicates.videos.reel { return }
+    if s.duplicates.videos.clips.find_index({ c => c.id == id }) is .Some(i) {
+        s.duplicates.videos.clips[i].playing = false
+        s.duplicates.videos.clips[i].failed = why.clone()
+    }
+}
+
+/// Uploads the videos' newest pictures, each to its place that is not on screen, and shows that one.
+fn State.show_frames(mut s: State, reel: u64, mut sh: ui.Window) needs { ui.WindowHost } {
+    for (id, frame) in move take_frames(reel) {
+        if reel == s.duplicates.videos.reel && s.duplicates.videos.clips.find_index({ c => c.id == id }) is .Some(i) {
+            let first = FIRST_PLACE + s.duplicates.videos.clips[i].pair * 2
+            let place = if s.duplicates.videos.clips[i].place == first { first + 1 } else { first }
+            if sh.upload_external(ui.ExternalSlot { raw: place.to_u32() }, frame.bgra, frame.width.to_u64(), frame.height.to_u64(), .Bgra8) {
+                s.duplicates.videos.clips[i].place = place
+                s.duplicates.videos.clips[i].w = frame.width
+                s.duplicates.videos.clips[i].h = frame.height
+            }
+        }
+        give_frame_back(reel, frame)
+    }
+}

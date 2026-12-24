@@ -1,0 +1,248 @@
+/// What Tidy up would do to the folder on screen, row by row, as the Tidy page lists it and the
+/// sidebar counts it.
+///
+/// The videos' row folds Convert and Shrink together. With AV1 off it is Convert's move to MP4;
+/// with it on, every video AV1 would shrink is encoded once, straight to AV1 MP4, and Convert's
+/// move to MP4 takes only the videos AV1 leaves, so no video counts twice.
+namespace oriel.tidyui
+
+@derive(Copy, Eq, Show)
+pub enum PlanRow { Videos, Pictures, Animations, SilentTracks, CleanUp }
+
+/// The rows that make files smaller, then those that clean, in the page's order.
+pub fn PlanRow.all() -> [PlanRow; 5] { [PlanRow.Videos, PlanRow.Pictures, PlanRow.Animations, PlanRow.SilentTracks, PlanRow.CleanUp] }
+
+pub fn PlanRow.index(r: PlanRow) -> u8 { match r { .Videos => 0, .Pictures => 1, .Animations => 2, .SilentTracks => 3, .CleanUp => 4 } }
+
+pub fn PlanRow.at(index: u8) -> PlanRow { match index { 0 => .Videos, 1 => .Pictures, 2 => .Animations, 3 => .SilentTracks, _ => .CleanUp } }
+
+/// The row's name in the stored switches.
+pub fn PlanRow.key(r: PlanRow) -> str {
+    match r { .Videos => "videos", .Pictures => "pictures", .Animations => "animations", .SilentTracks => "silent", .CleanUp => "cleanup" }
+}
+
+pub fn PlanRow.icon(r: PlanRow) -> oriel.kit.Icon {
+    match r { .Videos => .Film, .Pictures => .Image, .Animations => .Clapperboard, .SilentTracks => .VolumeX, .CleanUp => .Sparkles }
+}
+
+pub fn PlanRow.shrinks(r: PlanRow) -> bool { r is .Videos | .Pictures | .Animations }
+
+/// Convert's categories behind a row that makes files smaller.
+pub fn PlanRow.categories(r: PlanRow) -> Vec<oriel.tidy.OptimizeCategory> {
+    match r {
+        .Videos => [.VideoRemux, .VideoConvert]
+        .Pictures => [.StillToAvif]
+        .Animations => [.AnimationToMp4]
+        _ => []
+    }
+}
+
+/// Tidy up's switches, all on at first but AV1.
+@derive(Copy, Eq, Show)
+pub struct Switches {
+    videos: bool = true
+    pictures: bool = true
+    animations: bool = true
+    silent: bool = true
+    clean_up: bool = true
+    /// Videos are re-encoded to AV1 rather than keeping their codec.
+    av1: bool = false
+}
+
+pub fn Switches.is_on(s: Switches, r: PlanRow) -> bool {
+    match r { .Videos => s.videos, .Pictures => s.pictures, .Animations => s.animations, .SilentTracks => s.silent, .CleanUp => s.clean_up }
+}
+
+pub fn Switches.set(mut s: Switches, r: PlanRow, on: bool) {
+    match r {
+        .Videos => { s.videos = on }
+        .Pictures => { s.pictures = on }
+        .Animations => { s.animations = on }
+        .SilentTracks => { s.silent = on }
+        .CleanUp => { s.clean_up = on }
+    }
+}
+
+/// What Tidy up runs. AV1 goes with the videos' switch.
+pub fn Switches.choices(s: Switches) -> oriel.tidy.TidyUpChoices {
+    let categories: Vec<oriel.tidy.OptimizeCategory> = []
+    // The order Convert always had: pictures, animations, videos.
+    for r in [PlanRow.Pictures, PlanRow.Animations, PlanRow.Videos] {
+        if s.is_on(r) { for c in r.categories() { categories.push(c) } }
+    }
+    oriel.tidy.TidyUpChoices { categories, clean_up: s.clean_up, silent: s.silent, av1: s.av1 && s.videos }
+}
+
+/// An estimate of a set of files' size after converting, or why there is none yet.
+@derive(Copy, Eq, Show)
+pub enum Estimate { Pending, Unknown, Known { before: f64, after: f64 } }
+
+/// How much a row's files come to now, and what they are expected to come to.
+@derive(Copy, Eq, Show)
+pub enum Saving {
+    /// The row removes, renames or strips: there is no size to estimate.
+    None
+    Pending
+    Unknown
+    Known { before: f64, after: f64 }
+}
+
+pub fn Saving.saved(s: Saving) -> f64 { if s is .Known { before, after } { std.num.max<f64>(before - after, 0.0) } else { 0.0 } }
+
+priv fn saving_of(e: Estimate) -> Saving {
+    match e { .Pending => .Pending, .Unknown => .Unknown, .Known { before, after } => .Known { before, after } }
+}
+
+/// One row's work: how many files (folders and fixes too, for clean-up) and the saving.
+@derive(Copy, Eq, Show)
+pub struct RowWork { row: PlanRow, on: bool, files: i64, bytes: i64, saving: Saving }
+
+pub fn RowWork.todo(w: RowWork) -> bool { w.files > 0 }
+
+/// The videos' row split by what happens to each video.
+@derive(Copy, Eq, Show)
+pub struct VideoSplit {
+    /// Encoded once to AV1 MP4.
+    to_av1: i64 = 0
+    /// Of those, videos Convert would otherwise have copied or re-encoded into MP4 first.
+    to_av1_from_convert: i64 = 0
+    /// Copied into MP4 with their tracks kept.
+    remux: i64 = 0
+    /// Re-encoded, because MP4 can't hold their tracks.
+    reencode: i64 = 0
+}
+
+/// What the rows are worked out from: Overview's numbers, the switches, and the categories whose
+/// estimate failed since the catalog last changed.
+pub struct PlanInput { tidy: oriel.tidy.Tidy, switches: Switches, failed: Vec<oriel.tidy.OptimizeCategory> = [] }
+
+/// Files and bytes Convert would take in `categories`.
+pub fn category_totals(tidy: oriel.tidy.Tidy, categories: [oriel.tidy.OptimizeCategory]) -> (i64, i64) {
+    let files: i64 = 0
+    let bytes: i64 = 0
+    for entry in tidy.convert.categories {
+        if !holds(categories, entry.category) { continue }
+        files += entry.files
+        bytes += entry.bytes
+    }
+    (files, bytes)
+}
+
+/// What converting `categories` would leave, summed; a category that failed makes the sum unknown.
+/// With `beside_duplicates` only what stays once the open duplicate sets' suggestions are taken
+/// counts: the difference is what converting would save on copies those sets would remove.
+pub fn estimate(input: PlanInput, categories: [oriel.tidy.OptimizeCategory], beside_duplicates: bool) -> Estimate {
+    let before: f64 = 0.0
+    let after: f64 = 0.0
+    let pending = false
+    let unknown = false
+    for entry in input.tidy.convert.categories {
+        if !holds(categories, entry.category) || entry.files == 0 { continue }
+        let counted = (if beside_duplicates { entry.bytes - entry.duplicate_bytes } else { entry.bytes }).to_f64()
+        before += counted
+        match entry.estimate {
+            .Some(e) => if e.sampled > 0 { after += counted * e.ratio } else { unknown = true }
+            .None => if input.failed.contains(entry.category) { unknown = true } else { pending = true }
+        }
+    }
+    if unknown { .Unknown } else if pending { .Pending } else { .Known { before, after } }
+}
+
+/// Every row's work, in the page's order.
+pub fn plan_rows(input: PlanInput) -> Vec<RowWork> {
+    let out: Vec<RowWork> = []
+    for row in PlanRow.all() { out.push(row_work(input, row)) }
+    out
+}
+
+priv fn row_work(input: PlanInput, row: PlanRow) -> RowWork {
+    let on = input.switches.is_on(row)
+    match row {
+        .SilentTracks => RowWork { row, on, files: input.tidy.silent_tracks.files, bytes: 0, saving: .None }
+        .CleanUp => RowWork { row, on, files: input.tidy.cleanup.count(), bytes: 0, saving: .None }
+        _ => {
+            if row is .Videos && input.switches.av1 { return av1_videos(input, on) }
+            let (files, bytes) = category_totals(input.tidy, row.categories())
+            RowWork { row, on, files, bytes, saving: if files > 0 { saving_of(estimate(input, row.categories(), false)) } else { .None } }
+        }
+    }
+}
+
+/// The videos' row with AV1 on: AV1's videos at their expected sizes, and the videos only Convert
+/// takes at Convert's estimate.
+priv fn av1_videos(input: PlanInput, on: bool) -> RowWork {
+    let row = PlanRow.Videos
+    let shrink = input.tidy.shrink
+    let (convert_files, convert_bytes) = category_totals(input.tidy, row.categories())
+    let left_files = std.num.max<i64>(convert_files - shrink.from_remux - shrink.from_reencode, 0)
+    let left = std.num.max<i64>(convert_bytes - shrink.convert_bytes, 0)
+    let files = shrink.files + left_files
+    if files == 0 { return RowWork { row, on, files: 0, bytes: 0, saving: .None } }
+    let before = (shrink.bytes + left).to_f64()
+    let shrunk = shrink.estimated_bytes.to_f64()
+    let saving: Saving = if left_files == 0 { .Known { before, after: shrunk } } else {
+        match estimate(input, row.categories(), false) {
+            .Pending => .Pending
+            .Known { before: was, after: becomes } => .Known { before, after: shrunk + left.to_f64() * (if was > 0.0 { becomes / was } else { 1.0 }) }
+            // Convert's videos with no saving of their own still leave AV1's.
+            .Unknown => .Known { before, after: shrunk + left.to_f64() }
+        }
+    }
+    RowWork { row, on, files, bytes: shrink.bytes + left, saving }
+}
+
+/// What happens to the videos on the videos' row.
+pub fn video_split(input: PlanInput) -> VideoSplit {
+    let (remux, _) = category_totals(input.tidy, [.VideoRemux])
+    let (reencode, _) = category_totals(input.tidy, [.VideoConvert])
+    if !input.switches.av1 { return VideoSplit { remux, reencode } }
+    let shrink = input.tidy.shrink
+    VideoSplit {
+        to_av1: shrink.files
+        to_av1_from_convert: shrink.from_remux + shrink.from_reencode
+        remux: std.num.max<i64>(remux - shrink.from_remux, 0)
+        reencode: std.num.max<i64>(reencode - shrink.from_reencode, 0)
+    }
+}
+
+/// Of the saving on the rows switched on, what is on copies the open duplicate sets would remove,
+/// whose whole size Duplicates' own totals count: reading the two together counts nothing twice.
+pub fn on_copies(input: PlanInput, rows: [RowWork]) -> f64 {
+    let sum: f64 = 0.0
+    for work in rows {
+        if !work.on || !work.todo() || !work.row.shrinks() { continue }
+        if work.row is .Videos && input.switches.av1 { sum += input.tidy.shrink.duplicate_saving.to_f64(); continue }
+        let all = estimate(input, work.row.categories(), false)
+        let beside = estimate(input, work.row.categories(), true)
+        if all is .Known { before, after } && beside is .Known { before: b, after: a } { sum += std.num.max<f64>((before - after) - (b - a), 0.0) }
+    }
+    sum
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanTotals { changes: i64 = 0, saved: f64 = 0.0, pending: bool = false }
+
+/// What Tidy up would do with the switches as they are: the changes it makes (a file converted and
+/// stripped of a silent soundtrack is two, an empty folder or a renamed file one each), the saving,
+/// and whether part of the saving is still being estimated.
+pub fn totals(rows: [RowWork]) -> PlanTotals {
+    let t = PlanTotals {}
+    for work in rows {
+        if !work.on { continue }
+        t.changes += work.files
+        t.saved += work.saving.saved()
+        if work.saving is .Pending { t.pending = true }
+    }
+    t
+}
+
+/// Whether Tidy up has anything to run with the switches as they are.
+pub fn todo_any(rows: [RowWork]) -> bool {
+    for work in rows { if work.on && work.todo() { return true } }
+    false
+}
+
+priv fn holds(categories: [oriel.tidy.OptimizeCategory], category: oriel.tidy.OptimizeCategory) -> bool {
+    for each in categories { if each == category { return true } }
+    false
+}

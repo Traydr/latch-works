@@ -10,7 +10,8 @@ Package {
         Dep { name: "oriel.media", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
-    // No symbols of its own: tests that read pictures provide `std.Unsafe`, which needs it.
-    ffi: Ffi {}
+    // Tests that read pictures provide `std.Unsafe`, which needs this. The symbols are for the kill
+    // tests alone, which run a change in a child process; the engine calls no C of its own.
+    ffi: Ffi { symbols: ["fork", "waitpid", "alarm", "_exit"] }
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
 }

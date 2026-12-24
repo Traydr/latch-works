@@ -1,0 +1,153 @@
+/// How a set's versions fill the stage: how many across, and how tall a line. The owner must see at
+/// a glance that more versions exist, and a tall portrait must be shown whole, so this is worked
+/// out from the pictures' shape and the stage's size rather than from the count.
+///
+/// As many as fit stay on the stage whole, while their pictures stay big enough to judge. Past that
+/// the lines scroll, with their pictures as large as they can be, and the line below always shows
+/// at least `peek` on the stage, so a tall picture never hides that there is more.
+namespace oriel.tidyui
+
+/// What a plan is worked out from, in points.
+@derive(Copy)
+pub struct GridInput {
+    /// The stage's width and height, inside its padding.
+    width: f32
+    height: f32
+    gap: f32
+    count: u64
+    /// The pictures' width over their height.
+    aspect: f32
+    /// What a tile takes around its picture: below it, and across it.
+    facts: f32
+    inset: f32
+    least_tile: f32
+    /// The shortest a picture's place may be.
+    least_picture: f32
+    /// A picture's longer side must be at least this for its version to be judged at a glance.
+    good_side: f32
+    peek: f32
+}
+
+/// How a set's versions are laid out. `scrolls` when the lines do, with the next one showing below
+/// the stage's edge.
+@derive(Copy, Eq, Show)
+pub struct GridPlan { columns: u64 = 1, line: f32 = 0.0, scrolls: bool = false }
+
+/// What the last draw laid out, which keys and videos need and no message brings.
+@derive(Copy)
+pub struct GridSeen {
+    columns: u64 = 1
+    /// A line with the gap below it, and the room above the first.
+    pitch: f32 = 0.0
+    pad: f32 = 0.0
+    scrolls: bool = false
+    /// The versions out of sight: those before `above`, and those from `shown` on, `below` of them.
+    /// `end` is the first line that is not whole.
+    above: u64 = 0
+    shown: u64 = 0
+    below: u64 = 0
+    end: u64 = 0
+    /// The versions drawn: those `from` before `to`.
+    from: u64 = 0
+    to: u64 = 0
+    /// The loupe's room, and where in its picture the pointer is, as shares.
+    loupe_w: f32 = 1.0
+    loupe_h: f32 = 1.0
+    point_x: f32 = 0.5
+    point_y: f32 = 0.5
+}
+
+/// The lines from `first` before `end` show whole.
+@derive(Copy, Eq, Show)
+pub struct InView { first: u64, end: u64 }
+
+pub fn GridPlan.lines(p: GridPlan, count: u64) -> u64 { let n = std.num.max<u64>(p.columns, 1); (count + n - 1) / n }
+
+/// The lines that show whole with the content `top` scrolled up and `height` of stage. A line just
+/// peeking below the edge is not one of them: it is what "more below" counts.
+pub fn in_view(p: GridPlan, lines: u64, top: f32, height: f32, gap: f32) -> InView {
+    let pitch = p.line + gap
+    // Half a point of slack, so rounding never counts a line as cut off.
+    let first = std.num.min<u64>(ui.nonneg_f32(std.f32.ceil((top - 0.5) / pitch)).to_u64(), lines)
+    let end = std.num.min<u64>(ui.nonneg_f32(std.f32.floor((top + height + 0.5 + gap) / pitch)).to_u64(), lines)
+    InView { first, end: std.num.max<u64>(end, first) }
+}
+
+/// The size of a picture fitted in a place.
+pub fn fitted(place_w: f32, place_h: f32, aspect: f32) -> (f32, f32) {
+    if place_w / place_h > aspect { (place_h * aspect, place_h) } else { (place_w, place_w / aspect) }
+}
+
+@derive(Copy)
+priv struct Tried { columns: u64, line: f32, w: f32, h: f32 }
+
+priv fn Tried.area(t: Tried) -> f32 { t.w * t.h }
+priv fn Tried.longer(t: Tried) -> f32 { std.num.max<f32>(t.w, t.h) }
+
+priv fn GridInput.tile_width(g: GridInput, columns: u64) -> f32 { (g.width - (columns - 1).to_f32() * g.gap) / columns.to_f32() }
+
+/// The most tiles across a stage this wide holds, and never more than there are versions.
+priv fn GridInput.most_columns(g: GridInput) -> u64 {
+    let across = ui.nonneg_f32(std.f32.floor((g.width + g.gap) / (g.least_tile + g.gap))).to_u64()
+    std.num.clamp<u64>(across, 1, std.num.max<u64>(g.count, 1))
+}
+
+/// Every line on the stage at once, or nothing when the picture's place is too short.
+priv fn GridInput.whole(g: GridInput, columns: u64) -> Option<Tried> {
+    let lines = ((g.count + columns - 1) / columns).to_f32()
+    let place = (g.height - (lines - 1.0) * g.gap) / lines - g.facts
+    if place < g.least_picture { return .None }
+    let (w, h) = fitted(g.tile_width(columns) - g.inset, place, g.aspect)
+    .Some(Tried { columns, line: g.facts + h, w, h })
+}
+
+/// The lines scrolling: the picture as large as its width and the stage allow, with the next line
+/// kept in sight. None when the stage cannot hold a line and a peek.
+priv fn GridInput.scrolling(g: GridInput, columns: u64) -> Option<Tried> {
+    let width = g.tile_width(columns) - g.inset
+    let line = std.num.min<f32>(g.facts + width / g.aspect, g.height - g.peek - g.gap)
+    // Whole lines that fit, and what the stage shows of the next: too little and each whole line
+    // gives up enough to show the peek.
+    let pitch = line + g.gap
+    let whole = std.num.max<f32>(std.f32.floor(g.height / pitch), 1.0)
+    let left = g.height - whole * pitch
+    if left < g.peek { line -= (g.peek - left) / whole }
+    let place = line - g.facts
+    if place < g.least_picture { return .None }
+    let (w, h) = fitted(width, place, g.aspect)
+    .Some(Tried { columns, line, w, h })
+}
+
+pub fn GridInput.plan(g: GridInput) -> GridPlan {
+    let most = g.most_columns()
+    // Every version on the stage, at the size that makes them largest; of equal sizes, the fewest
+    // across, so the lines stay even.
+    let best: Option<Tried> = .None
+    for columns in 1..most + 1 {
+        if g.whole(columns) is .Some(t) {
+            let better = if best is .Some(b) { t.area() > b.area() + 1.0 } else { true }
+            if better { best = .Some(t) }
+        }
+    }
+    if best is .Some(b) && b.longer() >= g.good_side { return GridPlan { columns: b.columns, line: b.line } }
+    // Too many to judge at once: the lines scroll, as many across as still leave each picture big
+    // enough to judge.
+    let largest: Option<Tried> = .None
+    let columns = most
+    while columns >= 1 {
+        if g.scrolling(columns) is .Some(t) {
+            if t.longer() >= g.good_side { return GridPlan { columns, line: t.line, scrolls: true } }
+            let better = if largest is .Some(l) { t.area() > l.area() + 1.0 } else { true }
+            if better { largest = .Some(t) }
+        }
+        columns -= 1
+    }
+    // A stage too small for that: whichever shows the pictures larger, and the whole set on the
+    // stage if that costs little.
+    if best is .Some(b) {
+        let keeps = if largest is .Some(l) { b.area() >= l.area() * 0.8 } else { true }
+        if keeps { return GridPlan { columns: b.columns, line: b.line } }
+    }
+    if largest is .Some(l) { return GridPlan { columns: l.columns, line: l.line, scrolls: true } }
+    GridPlan { columns: 1, line: g.facts + g.least_picture, scrolls: true }
+}

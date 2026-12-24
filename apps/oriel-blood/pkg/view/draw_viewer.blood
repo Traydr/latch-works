@@ -1,0 +1,143 @@
+/// The viewer: one item over the whole window on black, with its facts and buttons over a shade
+/// at the top, an arrow at each side, and a video's capsule at the foot.
+namespace oriel.view
+
+/// The room kept around the picture.
+priv const STAGE_INSET: f32 = 12.0
+
+pub fn draw_viewer(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let item = s.viewer.items[s.viewer.at]
+    let shown = s.fade.shown
+    // Not `blocks_input`: over the whole window that makes a dialog of it, and no key bound at the
+    // window reaches past a dialog. `stir_on` takes the presses instead.
+    let ground = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 1.0)) })
+    v.stack(STAGE, ui.Box { style: ground, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        draw_item(s, item, cx, mut v)
+        if shown {
+            draw_heading(s, cx, mut v, item.name().to_owned(), facts_line(s, item)) { mut v =>
+                stage_button(mut v, cx, "copy", .Copy, "Copy path", .View(.Viewer(.CopyPath)))
+                stage_button(mut v, cx, "reveal", .FolderOpen, "Reveal in folder", .View(.Viewer(.Reveal)))
+                stage_button(mut v, cx, "tidy", .WandSparkles, "Show in Tidy", .View(.Viewer(.ShowInTidy)))
+                stage_button(mut v, cx, "full", if s.full { .Minimize } else { .Maximize }, if s.full { "Exit fullscreen" } else { "Fullscreen" }, .View(.Viewer(.FullScreen)))
+                stage_button(mut v, cx, "close", .Close, "Close", .View(.Viewer(.Close)))
+            }
+            let around = s.settings.loop_viewer_navigation
+            let count = s.viewer.items.len()
+            draw_arrow(cx, mut v, "previous", false, stepped(s.viewer.at, false, count, around) is .Some(_))
+            // A panel of the player's stands where the next arrow does.
+            if s.viewer.video.panel == 0 { draw_arrow(cx, mut v, "next", true, stepped(s.viewer.at, true, count, around) is .Some(_)) }
+        }
+        if s.has_video() { draw_player(s, cx, mut v, shown) }
+    }
+    stir_on(s, mut v, true)
+    cx.mark(STAGE, v.scope_id().child(STAGE))
+}
+
+/// The pointer moving over a stage brings its controls back. What is under the stage gets no press,
+/// and with `still` no turn of the wheel.
+pub fn stir_on(s: State, mut v: ui.View<oriel.msg.Msg>, still: bool) {
+    v.on_input { move e => match e.kind {
+        .Move => if s.fade.shown && e.time_ns < s.fade.stirred_ns + 300_000_000 { .Pass } else { .Send(.View(.Viewer(.Stir { ns: e.time_ns }))) }
+        .Down { .. } => .Take
+        .Wheel { .. } => if still { .Take } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+/// The picture or the video's frame, as large as fits.
+priv fn draw_item(s: State, item: MediaEntry, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let pixels = viewer_pixels(cx)
+    let video = s.viewer.video
+    let plays = video.on && video.slot > 0
+    let picture: Option<(ui.ImageId, f32, f32)> = .None
+    if !item.is_video() { ask_for_neighbours(s, cx, pixels) }
+    let still = if item.is_video() { Option<oriel.kit.Picture>.None } else { cx.picture(picture_key(.Full, pixels, item.id)) }
+    if plays && video.state.width > 0 {
+        picture = .Some((ui.ImageId.external(ui.ExternalSlot { raw: video.slot.to_u32() }), video.state.width.to_f32(), video.state.height.to_f32()))
+    } else if still is .Some(p) { picture = .Some((p.id, p.w.to_f32(), p.h.to_f32())) }
+    else if cx.picture(picture_key(.Thumbnail, request_size(s.settings.thumbnail_size), item.id)) is .Some(p) { picture = .Some((p.id, p.w.to_f32(), p.h.to_f32())) }
+    let failed = if item.is_video() { video.state.status is .Failed { .. } } else { cx.failed(picture_key(.Full, pixels, item.id)) }
+    v.row("picture", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: .Center }) { mut v =>
+        v.describe(0u8, item.name().to_owned())
+        if s.has_video() { v.on_click(.View(.Player(.Toggle))) }
+        if failed {
+            let words = if video.state.status is .Failed { message } { message.clone() } else { "${item.name()} cannot be shown here." }
+            oriel.kit.paragraph(mut v, "failed", words, ui.Font.aligned(oriel.kit.BODY, ui.FACE_REGULAR, .Center), pale(0.7), std.num.min<f32>(560.0, cx.w - 200.0))
+            return
+        }
+        if picture is .Some((id, w, h)) {
+            let k = std.num.min<f32>((cx.w - 2.0 * STAGE_INSET) / w, (cx.h - 2.0 * STAGE_INSET) / h)
+            v.image_styled("image", ui.Size { w: w * k, h: h * k }, id, ui.StyleId.none())
+        }
+    }
+}
+
+/// The size the viewer decodes at: the window's longer side on a 2× display, in steps, so a drag
+/// of the window's edge doesn't decode at every width on the way.
+pub fn viewer_pixels(cx: oriel.kit.Look) -> u32 { (device_side(std.num.max<f32>(cx.w, cx.h)) + 511) / 512 * 512 }
+
+/// Has the pictures beside the one on screen decoded after it.
+priv fn ask_for_neighbours(s: State, cx: oriel.kit.Look, pixels: u32) {
+    let near = neighbours(s.viewer.at, s.viewer.items.len(), s.settings.loop_viewer_navigation)
+    let i = near.len()
+    while i > 1 {
+        i -= 1
+        let item = s.viewer.items[near[i]]
+        if !item.is_video() { let _ = cx.picture(picture_key(.Full, pixels, item.id)) }
+    }
+}
+
+/// "2.4 MB · JPG · 0:12 · 1920x1080 · h264", what is known of it.
+pub fn facts_line(s: State, item: MediaEntry) -> str {
+    let out = oriel.domain.format.bytes(item.size)
+    out.push(" · ${std.text.upper(item.extension())}")
+    if s.facts.get_view(item.id) is .Some(f) {
+        if f.duration_ms is .Some(ms) { out.push(" · ${oriel.domain.format.clock((ms / 1000.0).to_u64())}") }
+        if f.w > 0 { out.push(" · ${f.w}x${f.h}") }
+        if f.codec != "" { out.push(" · ${f.codec}") }
+    }
+    out
+}
+
+/// The shade at the top of a stage with a name, a line under it and buttons. Black is held behind
+/// both lines, so they read over a white picture, and only then fades.
+@inline
+pub fn draw_heading(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, name: str, detail: str, buttons: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    v.stack("heading", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: 103.0 } }) { mut v =>
+        v.col("shade", ui.Box { w: .Fixed { pt: cx.w } }) { mut v =>
+            let solid = v.style(ui.Style { bg: .Some(shade(0.65)), blocks_input: false })
+            v.rect("solid", ui.Box { style: solid, w: .Fixed { pt: cx.w }, h: .Fixed { pt: 68.0 } })
+            let fades = v.style(ui.Style { gradient: .Some(ui.Gradient { from: shade(0.65), to: shade(0.0), vertical: true }), blocks_input: false })
+            v.rect("fades", ui.Box { style: fades, w: .Fixed { pt: cx.w }, h: .Fixed { pt: 35.0 } })
+        }
+        // The window's own buttons stand at the left, but not in full screen.
+        let left: f32 = if s.full { 12.0 } else { 88.0 }
+        v.row("bar", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: 72.0 }, gap: 12.0, pad: ui.Insets { left, top: 16.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            let room = cx.w - left - 12.0 - 280.0
+            v.col("words", ui.Box { h: .Fixed { pt: 44.0 }, gap: 6.0, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, oriel.kit.regular(oriel.kit.BODY), room, .Middle), oriel.kit.regular(oriel.kit.BODY), oriel.kit.white())
+                oriel.kit.text(mut v, "detail", detail, oriel.kit.regular(oriel.kit.CAPTION), pale(0.85))
+            }
+            v.row("buttons", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v => buttons(mut v) }
+        }
+    }
+}
+
+pub fn stage_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, icon: oriel.kit.Icon, tip: str, move msg: oriel.msg.Msg) {
+    oriel.kit.button(mut v, cx, key, oriel.kit.Button { icon: .Some(icon), kind: .Stage, tip: tip.clone() }, move msg)
+}
+
+/// A round arrow at the middle of a side.
+priv fn draw_arrow(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, key: str, next: bool, on: bool) {
+    v.row(key, ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: if next { .End } else { .Start }, pad: across(12.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            corners: .Circle, bg: .Some(shade(0.45)), hover_bg: .Some(if on { dim(0x2a2a2a, 0.6) } else { shade(0.45) }), opacity: if on { 1.0 } else { 0.4 }
+        })
+        v.row("button", ui.Box { style: st, w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 52.0 }, align: .Center, justify: .Center }) { mut v =>
+            if on { v.on_click(.View(.Viewer(.Step { next }))) }
+            v.describe(if on { 0u8 } else { ui.DISABLED }, if next { "Next item" } else { "Previous item" })
+            oriel.kit.icon(mut v, "icon", if next { .ChevronRight } else { .ChevronLeft }, 32.0, oriel.kit.white())
+        }
+        cx.tip(v.scope_id().child("button"), if next { "Next item" } else { "Previous item" })
+    }
+}

@@ -125,8 +125,7 @@ pub fn hash_whole_file_reporting(path: str, expected: HashedState, holds: bool, 
     let digest = try { digest_file(path, holds, on_read)? } catch {
         std.sys.IoError { .. } => fail HashError.Unreadable
         TidyError.Cancelled => fail HashError.Cancelled
-        TidyError.Refused { .. } => fail HashError.Unreadable
-        TidyError.Catalog { .. } => fail HashError.Unreadable
+        _ => fail HashError.Unreadable
     }
     let after = try oriel.runtime.facts_followed(path)
     if after is .Ok(facts) { if HashedState.of(facts) == expected { return digest } }

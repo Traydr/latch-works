@@ -8,8 +8,13 @@
 /// | `idle` | waits until no mode reports work, the activity panel is empty and every picture on screen is there or can't be made |
 /// | `move <x>,<y>` | moves the pointer, for hovers; a tooltip needs `wait 600` after it |
 /// | `click <x>,<y>`, `double <x>,<y>` | presses there |
+/// | `down <x>,<y>`, `up <x>,<y>` | presses there and keeps the button down, or lets it go; a `move` between them drags |
 /// | `scroll <x>,<y>,<dy>` | turns the wheel there; a negative `dy` goes down the page |
+/// | `glide <x>,<y>,<dy>,<ms>` | turns the wheel there at `dy` points a second, a little every frame |
+/// | `mark <name>` | prints the times of the frames since the last mark, and the memory in use |
 /// | `key <keystroke>` | `key cmd-,`, `key ?`, `key alt-cmd-5`, `key shift-down` |
+/// | `hold <keystroke>`, `let <keystroke>` | presses a key and keeps it down, or lets it go |
+/// | `pick <path>` | answers the next picker; without one a headless run's pickers choose nothing |
 /// | `type <words>` | types into the field that has the keyboard |
 /// | `action <name>` | runs a command by name: `action view::OpenFolder`, `action oriel::About` |
 /// | `toast <words> \| <detail>`, `fault <words> \| <detail>` | shows a toast with Undo that stays, or a fault; Undo takes a press only after `wait 500` |
@@ -37,8 +42,15 @@ pub enum Step {
     Move { x: f32, y: f32 }
     Click { x: f32, y: f32 }
     Double { x: f32, y: f32 }
+    Down { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
     Scroll { x: f32, y: f32, dy: f32 }
+    Glide { x: f32, y: f32, dy: f32, ms: u64 }
+    Mark { name: str }
     Key { stroke: oriel.kit.Stroke }
+    Hold { stroke: oriel.kit.Stroke }
+    LetGo { stroke: oriel.kit.Stroke }
+    Pick { path: str }
     Type { words: str }
     Action { name: str }
     Toast { words: str, detail: str }
@@ -73,9 +85,16 @@ priv fn parse_step(text: str) -> Option<Step> {
         "move" => { let n = numbers(rest, 2)?; .Some(.Move { x: n[0], y: n[1] }) }
         "click" => { let n = numbers(rest, 2)?; .Some(.Click { x: n[0], y: n[1] }) }
         "double" => { let n = numbers(rest, 2)?; .Some(.Double { x: n[0], y: n[1] }) }
+        "down" => { let n = numbers(rest, 2)?; .Some(.Down { x: n[0], y: n[1] }) }
+        "up" => { let n = numbers(rest, 2)?; .Some(.Up { x: n[0], y: n[1] }) }
         "scroll" => { let n = numbers(rest, 3)?; .Some(.Scroll { x: n[0], y: n[1], dy: n[2] }) }
+        "glide" => { let n = numbers(rest, 4)?; .Some(.Glide { x: n[0], y: n[1], dy: n[2], ms: n[3].to_u64() }) }
+        "mark" => if rest == "" { .None } else { .Some(.Mark { name: rest }) }
         "size" => { let n = numbers(rest.replace("x", ","), 2)?; .Some(.Size { w: n[0], h: n[1] }) }
         "key" => { let stroke = oriel.kit.Stroke.parse(rest)?; .Some(.Key { stroke }) }
+        "hold" => { let stroke = oriel.kit.Stroke.parse(rest)?; .Some(.Hold { stroke }) }
+        "let" => { let stroke = oriel.kit.Stroke.parse(rest)?; .Some(.LetGo { stroke }) }
+        "pick" => if rest == "" { .None } else { .Some(.Pick { path: rest }) }
         "type" => if rest == "" { .None } else { .Some(.Type { words: rest }) }
         "action" => if rest == "" { .None } else { .Some(.Action { name: rest }) }
         "shot" => if rest == "" { .None } else { .Some(.Shot { path: rest }) }

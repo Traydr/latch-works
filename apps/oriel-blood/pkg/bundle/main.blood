@@ -1,0 +1,142 @@
+/// Packs a built app as `build/Oriel Blood.app`, which needs nothing from this repository to run:
+///
+///     blood run oriel.bundle.main [-- <the built app, build/oriel by default>]
+///
+/// Run from `apps/oriel-blood`. The libraries and ffmpeg are the copies the Rust workspace's xtask
+/// made, put where `oriel.paths` looks in a bundle. The signature is ad hoc and ffmpeg's licence
+/// text is not packed, so the result is for this Mac, not for handing out.
+namespace oriel.bundle
+
+const ICON: str = "oriel.icns"
+
+/// Why there is no bundle, as a sentence.
+@derive(std.Eq)
+pub struct BundleError { pub why: str }
+
+impl std.Show for BundleError { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let asked = std.os.args()
+    let binary = if asked.len() > 0 { asked[0].clone() } else { "build/oriel" }
+    try {
+        let app = make(binary)?
+        std.sys.Stdio.write_out("$app, ${size_of(app)?}\n")?
+        0
+    } catch {
+        BundleError { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+    }
+}
+
+/// Makes the bundle beside the others in `build/` and returns its path. It is put together under
+/// another name, so a failure leaves the last good one in place.
+fn make(binary: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
+    if !(std.sys.Fs.exists(binary)?) { fail BundleError { why: "$binary is not there: build it with `blood build oriel.app.main -o build/oriel`" } }
+    let .Some(workspace) = oriel.paths.rust_workspace() else { fail BundleError { why: "apps/oriel, which has the libraries and the icon, was not found" } }
+    let version = app_version(std.sys.Fs.read_text("pkg/app/launch.blood") catch { _ => fail BundleError { why: "run this from apps/oriel-blood" } })?
+    let app = "build/${oriel.paths.APP_NAME}.app"
+    let staging = "build/.${oriel.paths.APP_NAME}.app.staging"
+    discard(staging)?
+    let bundle = oriel.paths.Bundle { contents: "$staging/Contents" }
+    let executable = "${bundle.contents}/MacOS/${oriel.paths.MAC_EXECUTABLE}"
+    for folder in ["${bundle.contents}/MacOS", bundle.libraries(), bundle.media_tools()] { std.sys.Fs.make_dir_all(folder)? }
+
+    std.sys.Fs.copy_file(binary, executable)?
+    let _ = run("/usr/bin/strip", ["-x", executable.clone()])?
+    std.sys.Fs.write("${bundle.contents}/PkgInfo", std.bytes.of_str("APPL????"))?
+    std.sys.Fs.copy_file("$workspace/assets/oriel-icon.icns", "${bundle.resources()}/$ICON")?
+
+    // mpv's first: libavif's `libdav1d` has the same install name, and both load mpv's copy.
+    for set in [oriel.paths.NativeSet.Libmpv, .Libvips, .Libavif] { pack_libraries(set, workspace, bundle)? }
+    let oldest = check_links(bundle.libraries(), executable)?
+    let tools = "$workspace/${oriel.paths.NativeSet.MediaTools.development()}"
+    if oriel.paths.media_tools_pin(tools) != Option.Some(oriel.paths.MEDIA_TOOLS_VERSION) {
+        fail BundleError { why: "$tools does not hold ffmpeg ${oriel.paths.MEDIA_TOOLS_VERSION}: run `${oriel.paths.NativeSet.MediaTools.fetch()}` in apps/oriel" }
+    }
+    for tool in ["ffmpeg", "ffprobe"] { std.sys.Fs.copy_file("$tools/$tool", "${bundle.media_tools()}/$tool")? }
+
+    let plist = "${bundle.contents}/Info.plist"
+    std.sys.Fs.write(plist, std.bytes.of_str(info_plist(version, oldest)))?
+    let _ = run("/usr/bin/plutil", ["-lint", "-s", plist])?
+    let _ = run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", staging.clone()])?
+    let _ = run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staging.clone()])?
+    check_found(bundle)?
+
+    discard(app)?
+    std.sys.Fs.rename(staging, app)?
+    app
+}
+
+/// Removes a bundle this program made before. Both names it is given are its own, in `build/`.
+fn discard(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+/// Copies a set's libraries and its licences. A library already there under the same install name
+/// is left as it is.
+fn pack_libraries(set: oriel.paths.NativeSet, workspace: str, bundle: oriel.paths.Bundle) needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
+    let folder = "$workspace/${set.development()}"
+    if !(std.sys.Fs.exists(folder)?) { fail BundleError { why: "$folder is not there: run `${set.fetch()}` in apps/oriel" } }
+    for file in libraries_in(folder)? {
+        let from = "$folder/$file"
+        let to = "${bundle.libraries()}/$file"
+        if std.sys.Fs.exists(to)? {
+            if Links.of(from)?.id != Links.of(to)?.id { fail BundleError { why: "two sets carry $file under different install names" } }
+            continue
+        }
+        std.sys.Fs.copy_file(from, to)?
+    }
+    let whole = if folder.ends_with("/lib") { std.path.parent(folder) ?? folder.clone() } else { folder.clone() }
+    let licences = "${bundle.resources()}/licenses/${set.name()}"
+    std.sys.Fs.make_dir_all(licences)?
+    std.sys.Fs.copy_file("$whole/manifest.json", "$licences/manifest.json")?
+    let _ = run("/bin/cp", ["-R", "$whole/licenses", licences])?
+}
+
+fn libraries_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { if entry.name.ends_with(".dylib") { files.push(entry.name.clone()) } }
+    files
+}
+
+/// Checks that every library links only the system and the others here, so that the loader finds
+/// them all in the bundle. Returns the newest macOS that any of them or the app needs.
+fn check_links(folder: str, executable: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
+    let files = libraries_in(folder)?
+    let app = Links.of(executable)?
+    for link in app.links { if !is_system(link) { fail BundleError { why: "the app links $link" } } }
+    let newest = app.minimum.clone()
+    for file in files {
+        let found = Links.of("$folder/$file")?
+        for link in found.links {
+            if is_system(link) || link == found.id { continue }
+            let name = link.strip_prefix("@rpath/") ?? ""
+            if !files.contains(name) { fail BundleError { why: "$file links $link, which is outside the bundle" } }
+            if !found.beside { fail BundleError { why: "$file does not look beside itself for $link" } }
+        }
+        if is_newer(found.minimum, newest) { newest = found.minimum.clone() }
+    }
+    newest
+}
+
+/// The app's own search finds every set in the bundle.
+fn check_found(bundle: oriel.paths.Bundle) needs { std.sys.Fs } fails { BundleError } {
+    for set in [oriel.paths.NativeSet.Libmpv, .Libvips, .Libavif, .MediaTools] {
+        let places = oriel.paths.Places { bundle: .Some(bundle.clone()), variable: .None, development: "" }
+        set.locate_in(places) catch { error => fail BundleError { why: "$error" } }
+    }
+}
+
+/// What `du` says the bundle takes on the disk.
+fn size_of(app: str) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
+    let line = run("/usr/bin/du", ["-sh", app.clone()])?
+    line.split("\t")[0].trim().clone()
+}
+
+/// Runs a system tool and returns what it wrote.
+fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args
+    let output = std.sys.Process.run(command) catch { std.sys.Nonzero { output } => fail BundleError { why: "$program failed: ${output.stderr.trim()}" }, _ => ? }
+    output.stdout
+}

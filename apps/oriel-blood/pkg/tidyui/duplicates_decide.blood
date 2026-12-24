@@ -1,0 +1,211 @@
+/// What deciding a set does: the versions not kept go to holding, or every one stays and the set is
+/// marked as not duplicates. The set leaves the queue at once, and comes back if that fails or is
+/// undone.
+namespace oriel.tidyui
+
+/// Ties a change to its set in `Options.source`, before the set's key.
+const RESOLVES: str = "duplicates/"
+
+/// A decision on its way through Tidy's queue, and what to say once it has landed.
+pub struct Resolving {
+    key: str
+    exact: bool
+    kept: u64
+    bytes: i64
+    /// The one file kept, and its folder.
+    name: str
+    dir: str
+}
+
+/// The decisions under way, and which sets the ones made can bring back.
+pub struct Ledger {
+    pending: Vec<Resolving> = []
+    /// Set keys by plan and by dismissal.
+    plans: Map<i64, str> = Map.new<i64, str>()
+    dismissals: Map<i64, str> = Map.new<i64, str>()
+    /// A file each set decided kept, by the set's key.
+    stays: Map<str, i64> = Map.new<str, i64>()
+    /// Dismissals still being written, and whether ⌘Z was pressed meanwhile.
+    dismissing: u64 = 0
+    undo_next: bool = false
+}
+
+impl std.Default for Ledger { fn default() -> Ledger { Ledger {} } }
+
+// The choice.
+
+/// Keeps `next` in the set. Back at the suggestion, it is the suggestion again and not the owner's
+/// pick.
+priv fn State.choose(mut s: State, view: SetView, move next: Vec<i64>) {
+    if same_ids(next, view.set.keep) { let _ = s.duplicates.chosen.remove(view.set.key) }
+    else { s.duplicates.chosen.insert(view.set.key.clone(), move next) }
+}
+
+/// Keeps a version as well, or not, without deciding. One always stays kept.
+pub fn State.toggle_keep(mut s: State, at: u64) {
+    let .Some(view) = s.duplicates.view() else { return }
+    if at >= view.rows.len() { return }
+    let id = view.rows[at].file.id
+    let next = s.duplicates.kept(view)
+    if next.find_index({ k => k == id }) is .Some(i) { let _ = next.remove(i) catch { _ => return } } else { next.push(id) }
+    if !next.is_empty() { s.choose(view, move next) }
+}
+
+/// Keeps a folder's copy of each picture, and the suggested copy of any it lacks, without deciding.
+pub fn State.pick_folder(mut s: State, folder: u64) {
+    let .Some(view) = s.duplicates.view() else { return }
+    if folder < view.set.folders.len() { s.choose(view, keep_from_folder(view.set, view.rows, folder)) }
+}
+
+// Deciding.
+
+/// Keeps what is chosen, or every version when nothing would go.
+pub fn State.decide(mut s: State, mut out: Out) {
+    if s.duplicates.looking { let at = s.duplicates.focused(); s.keep_only(at, mut out); return }
+    let .Some(view) = s.duplicates.view() else { return }
+    let kept = s.duplicates.kept(view)
+    if removal_ids(view.set, kept).is_empty() { s.dismiss(mut out) } else { s.resolve(view, move kept, mut out) }
+}
+
+/// Keeps only this version, and goes on.
+pub fn State.keep_only(mut s: State, at: u64, mut out: Out) {
+    let .Some(view) = s.duplicates.view() else { return }
+    if at < view.rows.len() { s.resolve(view, [view.rows[at].file.id], mut out) }
+}
+
+priv fn State.resolve(mut s: State, view: SetView, move keep: Vec<i64>, mut out: Out) {
+    let going = removal_ids(view.set, keep)
+    if going.is_empty() || !s.is_ready() { return }
+    let key = view.set.key.clone()
+    let kept = keep.len()
+    let (name, dir) = ("1 file", "")
+    for version in view.set.versions { for f in version.files { if f.id == keep[0] { name = f.name.clone(); dir = f.dir.clone() } } }
+    s.duplicates.ledger.pending.push(Resolving { key: key.clone(), exact: view.set.kind is .Exact, kept, bytes: freed_bytes(view.set, keep), name, dir })
+    s.duplicates.ledger.stays.insert(key.clone(), keep[0])
+    s.hide_set(key, HIDDEN_FOR_NOW, mut out)
+    let total = kept + going.len()
+    let group = oriel.tidy.ResolveGroup.of_set(view.set, move keep, move going)
+    s.perform(.ResolveDuplicates { groups: [group] }, Options { source: "$RESOLVES$key", quiet: true, title: "Kept $kept of $total" }, mut out)
+}
+
+/// Keeps every version and marks the set as not duplicates, so it leaves review.
+pub fn State.dismiss(mut s: State, mut out: Out) {
+    let .Some(view) = s.duplicates.view() else { return }
+    if !s.is_ready() { return }
+    let key = view.set.key.clone()
+    s.hide_set(key, HIDDEN_FOR_NOW, mut out)
+    s.duplicates.ledger.dismissing += 1
+    s.ask(mut out, .Duplicates(.Dismiss { key, exact: view.set.kind is .Exact, ids: member_ids(view.set) }))
+}
+
+pub fn State.skip_set(mut s: State, mut out: Out) {
+    if s.duplicates.key == "" { return }
+    s.duplicates.skipped.insert(s.duplicates.key.clone(), true)
+    s.step_set(1, mut out)
+}
+
+priv fn State.hide_set(mut s: State, key: str, until: u64, mut out: Out) {
+    s.duplicates.hidden.insert(key.clone(), until)
+    s.list_sets()
+    s.follow_set(mut out)
+}
+
+priv fn State.unhide_set(mut s: State, key: str, mut out: Out) {
+    let _ = s.duplicates.hidden.remove(key)
+    s.list_sets()
+    s.follow_set(mut out)
+}
+
+/// A decision was taken back: its set is on the stage again once it is read.
+priv fn State.bring_set_back(mut s: State, key: str, mut out: Out) {
+    s.duplicates.return_to = key.clone()
+    s.duplicates.return_file = s.duplicates.ledger.stays.remove(key)
+    s.unhide_set(key, mut out)
+}
+
+// How it went.
+
+priv fn Ledger.take(mut l: Ledger, source: str) -> Option<Resolving> {
+    if !source.starts_with(RESOLVES) { return .None }
+    let at = l.pending.find_index({ r => source == "$RESOLVES${r.key}" })?
+    let r = l.pending.remove(at) catch { _ => return .None }
+    .Some(r)
+}
+
+/// A decision's change has run. True when what there is to say has been said; a change with errors
+/// is left to the toast any other gets.
+fn State.resolved(mut s: State, plan: oriel.tidy.PlanSummary, options: Options, mut out: Out) -> bool {
+    let .Some(r) = s.duplicates.ledger.take(options.source) else { return false }
+    s.duplicates.ledger.plans.insert(plan.id, r.key.clone())
+    s.hide_set(r.key, s.version, mut out)
+    if plan.done > 0 { s.duplicates.freed += r.bytes }
+    if plan.failed > 0 { return false }
+    let entry = UndoEntry { act: .Plans { plans: [plan.clone()] }, title: options.title.clone() }
+    if plan.can_undo() { s.undo.push(entry.clone()) }
+    let t = resolved_words(plan, r)
+    if plan.done > 0 && plan.can_undo() { t = s.offer_undo(move t, UndoEntry { quiet: true, ..entry }) }
+    out.shell.push(.Toast(move t))
+    true
+}
+
+/// A file that changed since the scan stays where it is, and so do the copies of a file kept that
+/// has: this says which, since the first is not all it can be.
+priv fn resolved_words(plan: oriel.tidy.PlanSummary, r: Resolving) -> oriel.kit.Toast {
+    let all_for_kept = plan.skipped > 0 && plan.skipped_for_kept_file == plan.skipped
+    let files = oriel.domain.format.plural(plan.skipped, "file")
+    let stayed = if plan.skipped == 0 { "" }
+        else if all_for_kept { "$files stayed: the file kept has changed since the scan; Tidy is scanning again" }
+        else if plan.skipped_for_kept_file > 0 { "$files stayed: they or the file kept have changed since the scan; Tidy is scanning again" }
+        else { "$files changed since the scan and stayed; Tidy is scanning again" }
+    if plan.done == 0 {
+        if all_for_kept { return oriel.kit.Toast { tone: .Info, text: "Nothing moved: the file kept has changed since the scan", detail: "Tidy is scanning again" } }
+        return oriel.kit.Toast { tone: .Info, text: "Nothing moved", detail: stayed }
+    }
+    if r.kept > 1 {
+        let noun = if r.exact { oriel.domain.format.plural_as(r.kept, "copy", "copies") } else { oriel.domain.format.plural(r.kept, "version") }
+        return oriel.kit.Toast { text: "Kept $noun", detail: stayed }
+    }
+    oriel.kit.Toast { text: "Kept ${r.name}", detail: if stayed != "" { stayed } else { "In ${folder_label(r.dir)}" } }
+}
+
+/// A decision's change did not run: its set is still to decide.
+fn State.not_resolved(mut s: State, options: Options, mut out: Out) {
+    if s.duplicates.ledger.take(options.source) is .Some(r) { s.unhide_set(r.key, mut out) }
+}
+
+/// These plans have been undone.
+fn State.sets_undone(mut s: State, plans: [i64], mut out: Out) {
+    for id in plans { if s.duplicates.ledger.plans.remove(id) is .Some(key) { s.bring_set_back(key, mut out) } }
+}
+
+fn State.dismissed(mut s: State, key: str, exact: bool, move answer: Answer<i64>, mut out: Out) {
+    s.duplicates.ledger.dismissing -= 1
+    match move answer {
+        .Got { value } => {
+            s.duplicates.ledger.dismissals.insert(value, key.clone())
+            let entry = UndoEntry { act: .Dismissal { id: value }, title: "Kept all" }
+            s.undo.push(entry.clone())
+            let words = if exact { "Kept every copy" } else { "Marked as not duplicates" }
+            out.shell.push(.Toast(s.offer_undo(oriel.kit.Toast.done(words), UndoEntry { quiet: true, ..entry })))
+            s.hide_set(key, s.version, mut out)
+            s.changed(mut out)
+        }
+        .Failed { why } => {
+            s.unhide_set(key, mut out)
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't mark the set as not duplicates", why)))
+        }
+    }
+    if s.duplicates.ledger.dismissing == 0 && s.duplicates.ledger.undo_next { s.duplicates.ledger.undo_next = false; s.undo_last(mut out) }
+}
+
+/// Takes back a "Keep all". The toast's own Undo needs no words after it.
+pub fn duplicates_restore_dismissal(mut s: State, id: i64, quiet: bool, mut out: Out) {
+    s.ask(mut out, .Duplicates(.Restore { ids: [id], words: if quiet { "" } else { "Undid “Kept all”" }, undone: true }))
+}
+
+fn State.dismissals_restored(mut s: State, ids: [i64], words: str, undone: bool, error: str, mut out: Out) {
+    if error != "" { out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't bring the set back", error))); s.changed(mut out); return }
+    for id in ids { if s.duplicates.ledger.dismissals.remove(id) is .Some(key) { s.bring_set_back(key, mut out) } }
+    s.changed(mut out)
+    if words != "" { out.shell.push(.Toast(if undone { oriel.kit.Toast.info(words) } else { oriel.kit.Toast.done(words) })) }
+}

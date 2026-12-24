@@ -1,28 +1,124 @@
-/// View, as a placeholder: it proves the contract between a mode and the shell, and the View agent
-/// replaces its insides. Keep the `pub` names in this file and in `jobs.blood` and `draw.blood`;
-/// `app` calls them and nothing else.
+/// View's state: the folder on screen and what is in it, the gallery's selection, and what is
+/// open over it. `places.blood` moves between folders, `update.blood` takes in what happens, and
+/// `viewer.blood` moves the viewer, its player and the comic reader. View never writes inside a
+/// folder it shows.
 ///
-/// It draws 20,000 tiles whose pictures are made on the decode workers, and runs one long job that
-/// can be paused, stopped and seen on the activity panel.
+/// `app` calls the `pub` functions of this file, `jobs.blood`, `update.blood` and `draw.blood`.
 namespace oriel.view
 
-pub const TILES: u64 = 20_000
+/// The orders of the sort menu, with their names.
+pub const SORTS: [(oriel.domain.GallerySortMode, str); 5] = [
+    (.NameAsc, "A-Z"), (.NameDesc, "Z-A"), (.DateNewest, "Newest"), (.DateOldest, "Oldest"), (.Random, "Random")
+]
 
-pub struct State {
-    folder: str = ""
-    picked: Option<u32> = .None
-    menu: bool = false
-    locations: bool = false
-    sample: f32 = 0.4
-    sample_on: bool = true
-    sample_text: str = ""
-    /// The demo job, while it runs.
-    demo: Option<Demo> = .None
-    known: Vec<oriel.kit.KnownFolder> = []
+pub const VOLUME_KEY: str = "frameview.viewer.volume"
+pub const MUTED_KEY: str = "frameview.viewer.muted"
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// No folder is open.
+    Empty
+    Loading
+    Listed
 }
 
+/// What the last draw laid out, for commands that move by what is on screen. The draw writes it
+/// through a hot box, since it is lent the state.
 @derive(Copy)
-pub struct Demo { done: u64, total: u64, paused: bool }
+pub struct Seen {
+    page_w: f32 = 1000.0
+    w: f32 = 1320.0
+    h: f32 = 860.0
+    /// How far the comic reader is scrolled.
+    reader_top: f32 = 0.0
+}
+
+/// The controls over a picture, which go once the pointer has rested.
+@derive(Copy)
+pub struct Fade { shown: bool = true, ask: u32 = 0, stirred_ns: u64 = 0 }
+
+pub struct State {
+    data: oriel.paths.DataRoot
+    settings: Settings
+    kit: Kit = Kit {}
+    equipped: bool = false
+    cached: u64 = 0
+    /// `ORIEL_OPEN`, until the settings are read.
+    asked: str = ""
+    seen: u64 = 0
+
+    // The folder on screen.
+    folder: str = ""
+    /// The folder the owner opened, which View does not step above.
+    top: str = ""
+    phase: Phase = .Empty
+    /// Why no folder is open, or what the last scan could not read.
+    problem: str = ""
+    /// The session's switch. Comic mode lists recursively whatever it says.
+    recursive: bool = false
+    /// What the scan on screen was asked for.
+    scan: Option<ScanAsk> = .None
+    round: u32 = 0
+    /// Numbers the wakes and the paths being resolved, so late answers are told apart.
+    ask: u32 = 0
+    resolving: u32 = 0
+
+    children: Vec<oriel.domain.FolderNode> = []
+    /// The children's places in the gallery's order, by name.
+    ordered: Vec<u64> = []
+    siblings: Vec<oriel.domain.FolderNode> = []
+    looked: bool = false
+    items: Vec<MediaEntry> = []
+    comics: Vec<oriel.domain.ComicEntry> = []
+
+    // The gallery.
+    selected: u64 = 0
+    /// What to select once it is listed: the folder just stepped out of.
+    prefer: str = ""
+    /// The file to open in the viewer once its folder is listed.
+    pending_file: str = ""
+    hovered: Option<u64> = .None
+    hover_ask: u32 = 0
+    preview: Option<Preview> = .None
+    facts: Map<str, Facts> = Map.new<str, Facts>()
+    /// Videos whose thumbnails wait for ffmpeg to be found.
+    waiting: Vec<str> = []
+
+    // What is open over it.
+    locations: bool = false
+    sort_menu: bool = false
+    browser: Option<Browser> = .None
+    /// The last press in the browser: the folder under it and its time.
+    tapped: str = ""
+    tapped_ns: u64 = 0
+    viewer: Viewer = Viewer {}
+    reader: Reader = Reader {}
+    fade: Fade = Fade {}
+    /// Whether the window fills the screen, as the app last found it.
+    full: bool = false
+    volume: f64 = 1.0
+    muted: bool = false
+
+    diagnostics: bool = false
+    report: str = ""
+    stats: Stats = Stats {}
+    known: Vec<oriel.kit.KnownFolder> = []
+    on_screen: bool = false
+}
+
+/// Counts for the diagnostics.
+pub struct Stats { made: u64 = 0, from_disk: u64 = 0, failed: u64 = 0, failures: Vec<str> = [] }
+
+/// A video tile playing under the pointer.
+@derive(Copy)
+pub struct Preview { at: u64, link: u64, slot: u8 = 0, w: u32 = 0, h: u32 = 0 }
+
+/// The folders over the gallery, inside the one on screen.
+pub struct Browser {
+    path: str
+    /// None while they are being read.
+    folders: Option<Vec<oriel.domain.FolderNode>> = .None
+}
 
 /// What a call asks for beside its change of state.
 @derive(std.Default)
@@ -31,89 +127,172 @@ pub struct Out {
     shell: Vec<oriel.kit.Request> = []
 }
 
-/// The state at launch. `out` can already ask for work.
-pub fn State.new(boot: oriel.kit.Boot, mut _out: Out) -> State {
-    State { folder: boot.variable("ORIEL_OPEN") ?? "" }
+/// The state at launch. The settings are read by a job; `Loaded` goes on from there.
+pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
+    out.jobs.push(.Load { file: boot.data.view_settings() })
+    out.jobs.push(.Equip { thumbnails: boot.data.view_thumbnails() })
+    let volume = std.num.parse_f64(boot.prefs.get(VOLUME_KEY) ?? "1") catch { _ => 1.0 }
+    State {
+        data: boot.data.clone(), settings: Settings.defaults(), asked: boot.variable("ORIEL_OPEN") ?? ""
+        seen: std.hot.box_new<Seen>(Seen {}), volume: std.num.clamp(volume, 0.0, 1.0), muted: boot.prefs.get(MUTED_KEY) == .Some("1")
+    }
 }
 
 /// The mode's keys, its lines on the shortcut sheet, and the names `ORIEL_SCRIPT` can call.
 pub fn commands() -> Vec<oriel.kit.Command> {
     [
         oriel.kit.Command { name: "view::OpenFolder", keys: "cmd-o", sheet: "Open a folder" }
-        oriel.kit.Command { name: "gallery::ToTop", keys: "cmd-up", sheet: "First picture", group: "Gallery" }
-        oriel.kit.Command { name: "gallery::Close", keys: "escape" }
+        oriel.kit.Command { name: "view::Refresh", keys: "cmd-r", sheet: "Refresh" }
+        oriel.kit.Command { name: "gallery::SelectLeft", keys: "left a shift-left", sheet: "Previous or next item", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectRight", keys: "right d shift-right", sheet: "Previous or next item", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectUp", keys: "up w shift-up", sheet: "Row up or down", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectDown", keys: "down s shift-down", sheet: "Row up or down", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::ActivateSelected", keys: "enter f", sheet: "Open the selected item", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::OpenSelectedFolder", keys: "shift-s", sheet: "Open the selected folder", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::OpenParentFolder", keys: "shift-w", sheet: "Parent folder", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::OpenPreviousFolder", keys: "shift-a", sheet: "Previous or next folder", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::OpenNextFolder", keys: "shift-d", sheet: "Previous or next folder", group: "Gallery" }
+        oriel.kit.Command { name: "view_overlay::Previous", keys: "left q", sheet: "Previous or next", group: "Viewer and comic reader" }
+        oriel.kit.Command { name: "view_overlay::Next", keys: "right e", sheet: "Previous or next", group: "Viewer and comic reader" }
+        oriel.kit.Command { name: "view_overlay::Close", keys: "escape", sheet: "Close", group: "Viewer and comic reader" }
+        oriel.kit.Command { name: "capsule_player::TogglePlayback", keys: "space 2", sheet: "Play or pause", group: "Video" }
+        oriel.kit.Command { name: "capsule_player::SkipBack", keys: "1", sheet: "Back or forward 5 seconds", group: "Video" }
+        oriel.kit.Command { name: "capsule_player::SkipForward", keys: "3", sheet: "Back or forward 5 seconds", group: "Video" }
+        oriel.kit.Command { name: "capsule_player::ToggleMute", keys: "m", sheet: "Mute", group: "Video" }
+        oriel.kit.Command { name: "capsule_player::HoldSpeed", keys: "4", sheet: "Play at 2× while held", group: "Video" }
+        oriel.kit.Command { name: "folder_overlay::Close", keys: "escape", sheet: "Close", group: "Folder list" }
+        oriel.kit.Command { name: "view::CloseMenu", keys: "escape" }
+        oriel.kit.Command { name: "view::ToggleRecursive" }
+        oriel.kit.Command { name: "view::ToggleComicMode" }
+        oriel.kit.Command { name: "view::BrowseFolders" }
+        oriel.kit.Command { name: "view::Shuffle" }
     ]
 }
 
-/// Whether a command can run now. Its key is left alone otherwise, so Escape can mean something
-/// else to the shell.
-pub fn enabled(s: State, name: str) -> bool { if name == "gallery::Close" { s.picked is .Some(_) || s.menu || s.locations } else { true } }
+/// Whether a command can run now. Its key is left alone otherwise.
+pub fn enabled(s: State, name: str) -> bool {
+    let menu = s.sort_menu || s.locations
+    let over = s.viewer.open || s.reader.open
+    match name {
+        "view::OpenFolder" => true
+        "view::Refresh" => s.folder != ""
+        "view::CloseMenu" => menu
+        "folder_overlay::Close" => !menu && s.browser is .Some(_)
+        _ => {
+            if name.starts_with("capsule_player::") { return !menu && s.has_video() }
+            if name.starts_with("view_overlay::") { return !menu && over }
+            !menu && !over && s.browser is .None && s.folder != ""
+        }
+    }
+}
 
-/// The folders this mode uses, for the welcome and the other modes.
-pub fn folders(s: State) -> Vec<str> { if s.folder == "" { [] } else { [s.folder.clone()] } }
+/// The folder View works on, as the other modes are offered it: the one the owner opened while
+/// the last folder is inside it, else the last folder.
+pub fn folders(s: State) -> Vec<str> {
+    let .Some(last) = s.settings.last_folder else { return [] }
+    let .Some(opened) = s.settings.last_opened else { return [last.clone()] }
+    [if is_inside(opened, last) { opened.clone() } else { last.clone() }]
+}
 
-/// What stands at the foot of the page now.
-pub fn foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
+/// Whether `path` is `folder` or in it.
+pub fn is_inside(folder: str, path: str) -> bool { folder != "" && oriel.kit.relative_inside(folder, path) is .Some(_) }
 
+/// The floating bar stands at the foot of the gallery.
+pub fn foot(s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot {
+    if s.folder == "" { oriel.kit.Foot {} } else { oriel.kit.Foot { height: 84.0 } }
+}
+
+/// The scan is on the activity panel. Thumbnails are not: they come and go with every scroll.
 pub fn work(s: State) -> oriel.kit.Work {
-    let .Some(d) = s.demo else { return oriel.kit.Work {} }
+    if !(s.phase is .Loading) { return oriel.kit.Work {} }
+    let found = s.items.len()
     oriel.kit.Work {
-        shown: .Some(.Progress { ratio: d.done.to_f32() / d.total.to_f32() })
-        holds_quit: s.demo is .Some(_)
+        shown: .Some(.Working)
         jobs: [oriel.kit.JobRow {
-            id: DEMO, label: "Demo job", state: if d.paused { .Paused } else { .Running }
-            done: d.done, total: d.total, pausable: true, stoppable: true
+            id: SCAN, label: "Scanning ${oriel.kit.file_name(s.folder)}", state: .Running, detail: if found > 0 { "$found found" } else { "" }
         }]
     }
 }
 
-pub fn on(mut s: State, move m: oriel.msg.ViewMsg, mut out: Out) {
-    match move m {
-        .Demo { step: 0 } => {
-            if s.demo is .Some(_) { return }
-            s.demo = .Some(Demo { done: 0, total: 200, paused: false })
-            out.jobs.push(.Count { upto: 200 })
-        }
-        .Demo { step: 1 } => pause_demo(mut s, mut out)
-        .Demo { step: _ } => out.shell.push(.Cancel { key: DEMO })
-        .Pick { place } => { s.picked = if s.picked == .Some(place) { .None } else { .Some(place) } }
-        .Menu { open } => { s.menu = open }
-        .Sample { size } => { s.sample = size }
-        .SampleOn { on } => { s.sample_on = on }
-        .SampleText { text } => { s.sample_text = text.clone() }
-        .Locations { open } => { s.locations = open }
-        .ToTop => { s.menu = false; out.shell.push(.ScrollTo { list: "gallery", y: 0.0 }) }
-        .ChooseFolder => { s.menu = false; s.locations = false; out.shell.push(.PickFolder { ask: 1, prompt: "Open a folder" }) }
+pub fn State.prefs(s: State) -> RootPreferences { s.settings.of_root(s.folder) }
+pub fn State.comic(s: State) -> bool { s.folder != "" && s.prefs().comic_mode }
+pub fn State.lists_all(s: State) -> bool { s.recursive || s.comic() }
+
+/// The folder tiles before the media: none in a recursive listing.
+pub fn State.folder_tiles(s: State) -> u64 { if s.lists_all() { 0 } else { s.ordered.len() } }
+
+/// The child behind folder tile `i`. The folders go backwards when the media do.
+pub fn State.folder_at(s: State, i: u64) -> u64 {
+    s.ordered[if s.settings.sort_mode is .NameDesc { s.ordered.len() - 1 - i } else { i }]
+}
+
+pub fn State.media_tiles(s: State) -> u64 { if s.comic() { s.comics.len() } else { s.items.len() } }
+
+pub fn State.tiles(s: State) -> u64 { s.folder_tiles() + s.media_tiles() }
+
+/// What a tile is.
+@derive(Copy, Eq, Show)
+pub enum Tile { Folder { at: u64 }, Media { at: u64 }, Comic { at: u64 } }
+
+/// The tile at a place, its own place among its kind with it.
+pub fn State.tile(s: State, at: u64) -> Option<Tile> {
+    let folders = s.folder_tiles()
+    if at < folders { return .Some(.Folder { at: s.folder_at(at) }) }
+    let media = at - folders
+    if media >= s.media_tiles() { return .None }
+    .Some(if s.comic() { .Comic { at: media } } else { .Media { at: media } })
+}
+
+/// What names a tile through a new listing of the same folder.
+pub fn State.key_of(s: State, at: u64) -> str {
+    match s.tile(at) {
+        .Some(.Folder { at }) => s.children[at].path.clone()
+        .Some(.Media { at }) => s.items[at].id.clone()
+        .Some(.Comic { at }) => s.comics[at].id.clone()
+        .None => ""
     }
 }
 
-priv fn pause_demo(mut s: State, mut out: Out) {
-    let .Some(d) = s.demo else { return }
-    s.demo = .Some(Demo { paused: !d.paused, ..d })
-    out.shell.push(.Pause { key: DEMO, paused: !d.paused })
+pub fn State.place_of(s: State, key: str) -> Option<u64> {
+    if key == "" { return .None }
+    let folders = s.folder_tiles()
+    for i in 0..folders { if s.children[s.folder_at(i)].path == key { return .Some(i) } }
+    if s.comic() {
+        for i in 0..s.comics.len() { if s.comics[i].id == key { return .Some(folders + i) } }
+        return .None
+    }
+    for i in 0..s.items.len() { if s.items[i].id == key { return .Some(folders + i) } }
+    .None
 }
 
-/// What the shell has to say: a command, a picked folder, pictures the draw is missing.
-pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
-    match move n {
-        .Command { name } => {
-            if name == "view::OpenFolder" { on(mut s, .ChooseFolder, mut out) }
-            if name == "gallery::ToTop" { on(mut s, .ToTop, mut out) }
-            if name == "gallery::Close" { if s.menu || s.locations { s.menu = false; s.locations = false } else { s.picked = .None } }
-        }
-        .Picked { paths, ask: _ } => {
-            if paths.is_empty() { return }
-            s.folder = paths[0].clone()
-            let name = oriel.kit.file_name(s.folder)
-            out.shell.push(.Toast(oriel.kit.Toast.info("Opened $name")))
-        }
-        .Job { ask, id: _ } => match ask {
-            .Pause | .Resume => pause_demo(mut s, mut out)
-            .Stop => out.shell.push(.Cancel { key: DEMO })
-        }
-        .Wanted { keys } => for key in keys { out.jobs.push(.Picture { key: key.clone() }) }
-        .HandOff(what) => { s.folder = what.folder() }
-        .Folders { folders } => { s.known = move folders }
-        .ToastAction { .. } | .Woke { .. } | .SetUp(_) | .Shown { .. } => {}
+/// The grid of the last draw.
+pub fn State.grid(s: State) -> Grid {
+    let seen = std.hot.with_box<Seen, Seen>(s.seen) { b => b }
+    Grid.new(seen.page_w, s.settings.thumbnail_size.to_f32(), s.comic())
+}
+
+pub fn State.seen_now(s: State) -> Seen { std.hot.with_box<Seen, Seen>(s.seen) { b => b } }
+
+pub fn State.has_video(s: State) -> bool {
+    s.viewer.video.on && !s.viewer.video.silent
+}
+
+pub fn State.next_ask(mut s: State) -> u32 { s.ask += 1; s.ask }
+
+/// The folder above, while it is not above the one the owner opened.
+pub fn State.parent(s: State) -> Option<str> {
+    if s.folder == "" { return .None }
+    let parent = std.path.parent(s.folder) catch { _ => return .None }
+    if parent != s.folder && is_inside(s.top, parent) { .Some(parent) } else { .None }
+}
+
+/// The folder before or after this one in its parent. The top has none.
+pub fn State.sibling(s: State, next: bool) -> Option<str> {
+    if s.folder == "" || s.folder == s.top { return .None }
+    for i in 0..s.siblings.len() {
+        if s.siblings[i].path != s.folder { continue }
+        if next { return if i + 1 < s.siblings.len() { .Some(s.siblings[i + 1].path.clone()) } else { .None } }
+        return if i > 0 { .Some(s.siblings[i - 1].path.clone()) } else { .None }
     }
+    .None
 }

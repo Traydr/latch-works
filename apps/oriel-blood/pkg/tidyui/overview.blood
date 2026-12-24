@@ -1,0 +1,278 @@
+/// The Tidy page: what tidying would save, a row for each kind of work with its switch, and what
+/// waits for the owner under it. `overview_row.blood` draws the rows.
+namespace oriel.tidyui
+
+pub const PLAN_SCROLL: str = "tidy-plan"
+
+fn plan_msg(move m: oriel.msg.TidyPlanMsg) -> oriel.msg.Msg { .Tidy(.Plan(move m)) }
+
+fn draw_overview(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    overview_bar(mut v, s, cx)
+    let .Some(at) = s.root_at() else { return }
+    let scanning = s.queue.is_scanning(s.roots[at].id)
+    let never = s.roots[at].last_scan_at is .None
+    let empty = if s.overview.data is .Some(o) { o.tidy.files == 0 } else { true }
+    if if scanning { never || empty } else { never && empty } { first_scan(mut v, s, cx); return }
+    let .Some(o) = s.overview.data else {
+        if s.overview.error != "" { oriel.kit.notice(mut v, cx, "error", .TriangleAlert, "This folder could not be read", s.overview.error) { mut _v => } }
+        return
+    }
+    if o.tidy.files == 0 { oriel.kit.notice(mut v, cx, "empty", .FolderOpen, "This folder is empty", "") { mut _v => }; return }
+    let .Some(input) = s.plan() else { return }
+    cx.mark(PLAN_SCROLL, v.scope_id().child(PLAN_SCROLL))
+    let w = std.num.min<f32>(PAGE_COLUMN, cx.page_w()) - 48.0
+    v.scroll(PLAN_SCROLL, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 112.0 } }) { mut v =>
+            v.col("cards", ui.Box { w: .Fixed { pt: w }, gap: 16.0 }) { mut v =>
+                hero(mut v, s, cx, input, w)
+                similar_card(mut v, s, cx, o, w)
+                identical_card(mut v, cx, o, w)
+                holding_card(mut v, cx, o)
+                attention(mut v, cx, o)
+            }
+        }
+    }
+}
+
+priv fn overview_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let scanning = if s.root is .Some(id) { s.queue.is_scanning(id) } else { false }
+    let note = if scanning { "Scanning" } else if s.overview.data is .Some(o) && o.scanned != "" { "Scanned ${o.scanned}" } else { "" }
+    let tight = cx.page_w() < 720.0
+    oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut v =>
+        if note != "" && !cx.narrow_bar() { caption(mut v, cx, "scanned", note) }
+        oriel.kit.button(mut v, cx, "open-in-view", oriel.kit.Button {
+            label: if tight { "" } else { "Open in View" }, icon: .Some(.Images), kind: .Ghost, tip: "Open this folder in View"
+        }, .Tidy(.OpenInView))
+        oriel.kit.button(mut v, cx, "sync-folder", oriel.kit.Button {
+            label: if tight { "" } else { "Sync this folder" }, icon: .Some(.FolderUp), kind: .Ghost, tip: "Push this folder to Pane View with Sync"
+        }, .Tidy(.SyncFolder))
+        if scanning {
+            v.row("rescanning", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 18.0, cx.p.muted) }
+        } else {
+            oriel.kit.button(mut v, cx, "rescan", oriel.kit.Button { icon: .Some(.RefreshCw), kind: .Ghost, tip: oriel.kit.labelled("Rescan", "cmd-r") }, .Tidy(.Rescan))
+        }
+    }
+}
+
+priv fn first_scan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let found: u64 = 0
+    let ratio: f32 = 0.0
+    if s.queue.scanning() is .Some(i) {
+        found = s.queue.items[i].progress.done
+        ratio = std.num.max<f32>(s.queue.items[i].progress.ratio(), 0.0)
+    }
+    let name = s.root_name()
+    v.col("first-scan", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets { left: 40.0, top: 40.0, right: 40.0, bottom: 100.0 } }) { mut v =>
+        oriel.kit.text(mut v, "title", "Scanning $name", oriel.kit.semibold(oriel.kit.HEADING), cx.p.foreground)
+        oriel.kit.progress(mut v, cx, "progress", ratio, 400.0)
+        caption(mut v, cx, "found", "${oriel.domain.format.plural(found, "file")} found")
+    }
+}
+
+/// How a row of the plan stands.
+@derive(Copy, Eq, Show)
+pub enum RowState { Todo, Off, Running, Done }
+
+/// The row whose plan runs now, from the running phase's own name.
+priv fn State.running_row(s: State) -> Option<PlanRow> {
+    let i = s.queue.running()?
+    if !(s.queue.items[i].what is .TidyUp { .. }) { return .None }
+    let phase = s.queue.items[i].progress.phase
+    if phase == "" { return .None }
+    let starts = [(oriel.tidy.PlanKind.Cleanup, PlanRow.CleanUp), (oriel.tidy.PlanKind.StripAudio, PlanRow.SilentTracks), (oriel.tidy.PlanKind.ShrinkVideos, PlanRow.Videos)]
+    for (kind, row) in starts { if phase == oriel.tidy.doing_label(kind) { return .Some(row) } }
+    if phase != oriel.tidy.doing_label(.Optimize) { return .None }
+    for row in [PlanRow.Pictures, PlanRow.Animations, PlanRow.Videos] { if s.switches.is_on(row) && s.started.contains(row) { return .Some(row) } }
+    .None
+}
+
+priv fn hero(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: PlanInput, w: f32) {
+    let p = cx.p
+    let status = s.queue.status("tidy-up")
+    let tidying = status != .Idle
+    let shown = s.shown_rows()
+    if shown.is_empty() && !tidying { done_card(mut v, s, cx); return }
+    let rows = plan_rows(input)
+    let t = totals(rows)
+    let heading = if tidying { "Tidying up" } else if t.changes == 0 { "Nothing to do with the switches as they are" } else if t.saved > 0.0 { "Tidying up saves about" } else if t.pending { "Estimating the saving…" } else { "Ready to tidy" }
+    let figure = if t.saved > 0.0 { oriel.domain.format.bytes(t.saved) } else { "${oriel.domain.format.plural(t.changes, "change")} to make" }
+    let copies = if tidying || t.saved <= 0.0 { 0.0 } else { on_copies(input, rows) }
+    let av1 = false
+    for work in rows { if work.row is .Videos && work.on && s.switches.av1 && work.todo() { av1 = true } }
+    let running = s.running_row()
+    let st = v.style(card_style(p))
+    v.col("plan", ui.Box { style: st, w: .Fixed { pt: w }, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("head", ui.Box { gap: 16.0, align: .End }) { mut v =>
+            v.col("figures", ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                oriel.kit.text(mut v, "heading", heading, oriel.kit.medium(oriel.kit.CAPTION), p.muted)
+                v.row("figure", ui.Box { h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center }) { mut v =>
+                    oriel.kit.text(mut v, "words", figure, oriel.kit.semibold(32.0), p.foreground)
+                    if !tidying && t.pending { oriel.kit.spinner(mut v, "pending", 16.0, p.muted) }
+                }
+                if copies > 0.0 { caption(mut v, cx, "copies", "About ${oriel.domain.format.bytes(copies)} of this is on copies Duplicates would remove") }
+            }
+            v.col("action", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                let label = if t.changes > 0 { "Tidy up ${oriel.domain.format.count(t.changes)}" } else { "Tidy up" }
+                main_button(mut v, cx, "tidy-up", label, "cmd-enter", .Page, t.changes == 0, status, plan_msg(.TidyUp))
+                if av1 { caption(mut v, cx, "av1", "AV1 takes about ${oriel.domain.format.span(input.tidy.shrink.encode_ms.to_f64())}") }
+            }
+        }
+        for smaller in [true, false] {
+            let any = false
+            for work in shown { if work.row.shrinks() == smaller { any = true } }
+            if !any { continue }
+            v.col(if smaller { "smaller" } else { "cleaner" }, ui.Box { pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("title", ui.Box { h: .Fixed { pt: 22.0 } }) { mut v =>
+                    oriel.kit.text(mut v, "words", if smaller { "Smaller" } else { "Cleaner" }, oriel.kit.medium(oriel.kit.CAPTION), p.muted)
+                }
+                let first = true
+                for work in shown {
+                    if work.row.shrinks() != smaller { continue }
+                    if !first { oriel.kit.line(mut v, "line-${work.row.key()}", 0.0, p.card_border, 0.0) }
+                    first = false
+                    let state: RowState = if running == .Some(work.row) { .Running } else if !work.todo() && s.started.contains(work.row) { .Done } else if !work.on { .Off } else { .Todo }
+                    plan_row(mut v, s, cx, input, work, state, tidying, w - 40.0)
+                }
+            }
+        }
+        left_alone(mut v, s, cx, input.tidy)
+    }
+}
+
+/// Everything the switches cover is done.
+priv fn done_card(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let saved: i64 = 0
+    if s.tidied is .Some(t) && s.root == .Some(t.root) { saved = t.saved }
+    let waiting = if s.overview.data is .Some(o) { o.tidy.duplicates.similar.sets + o.tidy.duplicates.exact.sets > 0 } else { false }
+    // What the page lists under it still waits for the owner, so "all tidy" would not be true of it.
+    let words = if saved > 0 { "Tidied, ${size_label(saved)} saved" } else if waiting { "Tidy up is done" } else { "All tidy" }
+    let st = v.style(card_style(cx.p))
+    v.row("done", ui.Box { style: st, h: .Fixed { pt: 64.0 }, gap: 12.0, align: .Center, pad: insets(20.0, 0.0) }) { mut v =>
+        oriel.kit.icon(mut v, "icon", .Check, 20.0, cx.p.success)
+        oriel.kit.text(mut v, "words", words, oriel.kit.semibold(oriel.kit.BODY), cx.p.foreground)
+    }
+}
+
+/// The files Convert leaves as they are, and why, under a link that lists them.
+priv fn left_alone(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, tidy: oriel.tidy.Tidy) {
+    let reasons: Vec<str> = []
+    let left: i64 = 0
+    for each in tidy.convert.skipped { if each.files > 0 { left += each.files; reasons.push(skip_reason(each.reason, each.files, "", "")) } }
+    if left == 0 { return }
+    v.col("left", ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        link(mut v, cx, "link", "${oriel.domain.format.plural(left, "file")} left as they are", plan_msg(.Skipped { open: !s.skipped_open }))
+        if !s.skipped_open { return }
+        let st = v.style(card_style(cx.p))
+        v.col("reasons", ui.Box { style: st }) { mut v =>
+            for i in 0..reasons.len() {
+                if i > 0 { oriel.kit.line(mut v, "line-$i", 0.0, cx.p.card_border, 0.0) }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+                    oriel.kit.text(mut v, "words", reasons[i], oriel.kit.regular(oriel.kit.BODY), cx.p.foreground)
+                }
+            }
+        }
+    }
+}
+
+/// Similar versions need a person; this card points at them, and starts checking if it waits.
+priv fn similar_card(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, o: Overview, w: f32) {
+    let similar = o.tidy.duplicates.similar
+    let a = o.tidy.analysis
+    let looking = a.fingerprinted < a.fingerprintable
+    let at_it = s.queue.analysing() is .Some(_) || s.queue.scanning() is .Some(_)
+    let unchecked = s.queue.items.is_empty() && (looking || a.sound_measured < a.sound_measurable)
+    if similar.sets == 0 && !looking && !unchecked { return }
+    let sets = "${oriel.domain.format.plural(similar.sets, "set")} of similar versions"
+    let frees = "frees up to ${size_label(similar.reclaimable_bytes)}"
+    let checked = "${oriel.domain.format.count(a.fingerprinted)} of ${oriel.domain.format.count(a.fingerprintable)} checked"
+    let (title, note) = if looking && at_it { ("Still looking for similar versions · $checked", if similar.sets > 0 { "$sets so far · $frees" } else { "" }) }
+        // The number moves until the comparing ends, so it says so.
+        else if similar.sets > 0 && at_it { ("$sets so far", "$frees · still checking") }
+        else if similar.sets > 0 { (sets.clone(), if unchecked { "$frees · some files are not checked yet" } else { frees.clone() }) }
+        else if looking { ("Not checked for similar versions yet", checked.clone()) }
+        else { ("Not checked for silent soundtracks yet", "${oriel.domain.format.count(a.sound_measured)} of ${oriel.domain.format.count(a.sound_measurable)} measured") }
+    let stack = if similar.sets > 0 { o.keepers.len() } else { 0u64 }
+    let st = v.style(card_style(cx.p))
+    v.row("similar", ui.Box { style: st, gap: 12.0, align: .Center, pad: insets(20.0, 16.0) }) { mut v =>
+        row_tile(mut v, cx, "tile", .Images, cx.p.foreground)
+        let buttons = (if unchecked { 110.0 } else { 0.0 }) + (if similar.sets > 0 { 92.0 } else { 0.0 })
+        let room = w - 40.0 - 52.0 - 12.0 - buttons - (if stack > 0 { 36.0 * stack.to_f32() + 24.0 } else { 0.0 })
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if looking && at_it { oriel.kit.spinner(mut v, "looking", 16.0, cx.p.muted) }
+                oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, title, oriel.kit.medium(oriel.kit.BODY), room, .End), oriel.kit.medium(oriel.kit.BODY), cx.p.foreground)
+            }
+            if note != "" { caption(mut v, cx, "note", note) }
+        }
+        if stack > 0 {
+            v.stack("keepers", ui.Box { w: .Fixed { pt: 36.0 * stack.to_f32() + 12.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
+                for i in 0..stack {
+                    v.row("keeper-$i", ui.Box { w: .Hug, pad: ui.Insets { left: 36.0 * i.to_f32(), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let edge = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(cx.p.background) })
+                        v.row("edge", ui.Box { style: edge, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, pad: ui.Insets.all(2.0) }) { mut v =>
+                            thumb(mut v, cx, "picture", o.keepers[i], STACK_THUMB, 44.0, 44.0, 6.0)
+                        }
+                    }
+                }
+            }
+        }
+        if unchecked { oriel.kit.button(mut v, cx, "check", oriel.kit.Button { label: "Check now" }, plan_msg(.CheckNow)) }
+        if similar.sets > 0 { oriel.kit.button(mut v, cx, "review", oriel.kit.Button { label: "Review", tip: "Review  D" }, plan_msg(.Review { similar: true })) }
+    }
+}
+
+/// Which copy to keep depends on where each one is, so Tidy up leaves identical copies too.
+priv fn identical_card(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, o: Overview, w: f32) {
+    let exact = o.tidy.duplicates.exact
+    if exact.sets == 0 { return }
+    let title = "${oriel.domain.format.plural(exact.sets, "set")} of identical copies · frees up to ${size_label(exact.reclaimable_bytes)}"
+    let st = v.style(card_style(cx.p))
+    v.row("identical", ui.Box { style: st, gap: 12.0, align: .Center, pad: insets(20.0, 16.0) }) { mut v =>
+        row_tile(mut v, cx, "tile", .Copy, cx.p.foreground)
+        v.row("words", ui.Box { w: .Fill }) { mut v =>
+            oriel.kit.text(mut v, "title", oriel.kit.fit(mut v, title, oriel.kit.medium(oriel.kit.BODY), w - 200.0, .End), oriel.kit.medium(oriel.kit.BODY), cx.p.foreground)
+        }
+        oriel.kit.button(mut v, cx, "review", oriel.kit.Button { label: "Review" }, plan_msg(.Review { similar: false }))
+    }
+}
+
+/// What holding keeps, and the way there.
+priv fn holding_card(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, o: Overview) {
+    if o.held_files == 0 { return }
+    let st = v.style(card_style(cx.p))
+    v.col("holding", ui.Box { style: st, pad: insets(12.0, 6.0) }) { mut v =>
+        let row = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.clear()), hover_bg: .Some(cx.p.hover) })
+        let title = "Holding · ${oriel.domain.format.plural(o.held_files, "file")} · ${size_label(o.held_bytes)}"
+        v.row("open", ui.Box { style: row, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+            v.on_click(oriel.msg.Msg.Tidy(.Page { page: Page.Holding.index() }))
+            v.describe(0u8, title)
+            row_tile(mut v, cx, "tile", .Archive, cx.p.foreground)
+            v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                oriel.kit.text(mut v, "title", title, oriel.kit.medium(oriel.kit.BODY), cx.p.foreground)
+                caption(mut v, cx, "note", "Empty it to free the space")
+            }
+            oriel.kit.icon(mut v, "more", .ChevronRight, 20.0, cx.p.muted)
+        }
+    }
+}
+
+/// Files that are broken, which the Library shows. What Tidy leaves alone for other reasons is in
+/// its filters: the owner has nothing to do about those here.
+priv fn attention(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, o: Overview) {
+    let found: Vec<(str, u8)> = []
+    for each in o.tidy.attention {
+        if each.count == 0 { continue }
+        match each.kind {
+            .Undecodable => found.push(("${oriel.domain.format.plural(each.count, "file")} won't open", 6u8))
+            .ZeroByte => found.push((oriel.domain.format.plural(each.count, "empty file"), 7u8))
+            _ => {}
+        }
+    }
+    if found.is_empty() { return }
+    v.row("attention", ui.Box { gap: 8.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
+        for i in 0..found.len() {
+            if i > 0 { oriel.kit.text(mut v, "dot-$i", "·", oriel.kit.regular(oriel.kit.BODY), cx.p.muted) }
+            link(mut v, cx, "finding-$i", found[i].0, plan_msg(.Show { what: found[i].1 }))
+        }
+    }
+}

@@ -1,0 +1,403 @@
+/// A conversion's step: the result goes to a temp file beside its target, is checked, takes the
+/// original's date, goes in place, and only then does the original go to holding. When the target
+/// is the original's own path (re-encoding an MP4), the original leaves first.
+///
+/// Identical copies stay identical through a conversion, whichever plan changes them: a step whose
+/// source hashes as an earlier step's did, changed the same way, takes that step's result rather
+/// than encode again, once its own source and the result both check out. It still has its own
+/// original in holding and its own Undo, and clones the result where the disk can, so it depends on
+/// the other step for nothing afterwards.
+namespace oriel.tidy
+
+/// A conversion is kept only when it saves at least this share of the original's bytes.
+priv const MINIMUM_SAVING: f64 = 0.05
+
+/// What a step taking an earlier step's result says instead of how it encoded.
+pub const SAME_RESULT: str = "Same result as its identical copy"
+
+/// How a step that kept its original because of the result's size starts saying so.
+priv const KEPT_THE_ORIGINAL: str = "Kept the original: "
+
+/// Which mark the plan kinds that keep only a smaller result leave on a file that did not shrink,
+/// so they stop offering it.
+priv fn not_smaller_mark(kind: Option<PlanKind>) -> Option<NotSmaller> {
+    match kind {
+        .Some(.Optimize) => .Some(.Convert)
+        .Some(.ShrinkVideos) => .Some(.Shrink)
+        _ => .None
+    }
+}
+
+/// What a conversion's check found in the file it wrote.
+@derive(Eq, Show)
+struct OutputFacts {
+    format: FileFormat
+    kind: FileKind
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    frames: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    video_codec: Option<str> = .None
+    audio_codec: Option<str> = .None
+    audio_streams: Option<i64> = .None
+    bitrate: Option<f64> = .None
+}
+
+/// What the catalog knew of the source, which the conversion's result is checked against.
+@derive(Copy, Eq, Show)
+struct SourceFacts {
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    audio_streams: Option<i64> = .None
+}
+
+/// How one conversion runs and what it records.
+struct ConvertJob {
+    conversion: Conversion
+    expected: SourceFacts
+    /// Keep the result only when it saves at least `MINIMUM_SAVING`.
+    require_smaller: bool
+    /// The result carries the original's audio track unchanged.
+    keep_loudness: bool = false
+    /// It encodes with SVT-AV1, which is timed for Shrink's estimates.
+    svt: bool = false
+    /// The step says which part of it is under way: a video's or an animation's, which run one at
+    /// a time. Stills run several at once and say nothing.
+    stages: bool
+}
+
+priv fn convert_job(core: EngineCore, run: ChangeRun, step: StepRecord) -> ConvertJob needs { std.sys.Fs } fails { TidyError } {
+    let expected = SourceFacts {}
+    if catalogued_record(core, step)? is .Some(record) {
+        expected = SourceFacts { width: record.width, height: record.height, duration_ms: record.duration_ms, audio_streams: record.audio_streams }
+    }
+    match step.spec {
+        // An animation is converted only to save space.
+        .ConvertAnimation { .. } => ConvertJob { conversion: .Transcode { job: .Animation }, expected, require_smaller: true, stages: true }
+        .ConvertVideo { video, audio, quality, require_smaller } => ConvertJob {
+            conversion: .Transcode { job: .Video { video, audio, quality } }
+            expected, require_smaller
+            keep_loudness: audio == .Copy
+            svt: run.svt_av1 && video == .Encode { codec: .Av1 }
+            stages: true
+        }
+        _ => ConvertJob { conversion: .Still, expected, require_smaller: true, stages: false }
+    }
+}
+
+/// Says which part of a long step is under way.
+fn ConvertJob.stage(job: ConvertJob, label: str) needs { Progress } {
+    if job.stages { Progress.stage(.Some(ProgressPart { name: label.clone() })) }
+}
+
+/// What the encode part of a video's or animation's step is called while it runs.
+priv fn encode_stage(conversion: Conversion) -> str {
+    let .Transcode { job } = conversion else { return "Encoding" }
+    match job {
+        .Animation => "Converting"
+        .Video { video, audio, .. } => if video != .Copy { "Encoding" } else if audio == .EncodeAac { "Converting the sound" } else { "Repackaging" }
+    }
+}
+
+/// Runs a conversion's step. `source` is its file as `check_source` just found it.
+priv fn convert_step(core: EngineCore, run: ChangeRun, step: StepRecord, source: oriel.runtime.Facts) -> StepOutcome needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { StepSkip, std.sys.IoError, TidyError } {
+    if step.spec is .ConvertAnimation { .. } | .ConvertVideo { .. } {
+        if core.media.ffprobe.is_none() { return .Failed { message: "ffprobe is unavailable, so the result cannot be checked." } }
+        if core.media.ffmpeg.is_none() { return .Failed { message: "ffmpeg is unavailable, so the file cannot be converted." } }
+    } else if core.media.vips.is_none() { return .Failed { message: "libvips is unavailable, so stills cannot be converted." } }
+    let .Some(target) = step.to_abs else { return .Failed { message: "The step has no target." } }
+    let same_path = resolved_by_name(target) == resolved_by_name(step.source_path())
+    if !same_path && path_exists(target) { fail StepSkip { message: "${name_of(target)} already exists." } }
+
+    let job = convert_job(core, run, step)?
+    // Each part of a video's step can take minutes on a large file, so the step names its file from
+    // the start and says which part it is on.
+    if job.stages { Progress.item(.Some(ProgressPart { name: step.from_rel.clone(), share: if (job.expected.duration_ms ?? 0.0) > 0.0 { .Some(0.0) } else { .None } })) }
+    let temp = temp_path_of(target)
+    discard(temp)
+    defer discard(temp)
+    let made = make_result(core, run, step, job, source, temp)?
+
+    // A source another program changed meanwhile: the result is not of the bytes that were read, so
+    // it neither replaces them nor is offered to their other copies. A scan catches up.
+    if !is_same_state(step.source_path(), source) { fail stale_skip(CHANGED_SINCE_SCAN) }
+    let written = oriel.runtime.facts(temp)?.size
+    if job.require_smaller && written.to_f64() > source.size.to_f64() * (1.0 - MINIMUM_SAVING) {
+        mark_kept(core, run, step)?
+        let why = if written > source.size { "the result was larger" } else { "it saved less than 5%" }
+        fail StepSkip { message: "$KEPT_THE_ORIGINAL$why (${oriel.domain.format.bytes(source.size)} → ${oriel.domain.format.bytes(written)})" }
+    }
+    replace_original(core, run, step, job, source, temp, target, made)?
+    .Done { bytes_after: written.to_i64(), message: made.note.clone(), output_sha256: made.sha256.clone() }
+}
+
+/// A result in the temp file, checked.
+struct MadeResult { facts: OutputFacts, note: Option<str>, sha256: Option<str> }
+
+/// Whether `path` is still the file it was when `before` was read, with the size and mtime it had.
+/// Its ctime may have moved: a sync client tags a file it sees arrive seconds later, which can be
+/// while the file is being encoded.
+priv fn is_same_state(path: str, before: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts(path)
+    found is .Ok(now) && now.is_file() && now.size == before.size && now.mtime_ns == before.mtime_ns && now.same_file(before)
+}
+
+/// Writes the result to `temp` and checks it: an earlier step's of the same bytes when one passes
+/// the checks, otherwise a new one.
+priv fn make_result(core: EngineCore, run: ChangeRun, step: StepRecord, job: ConvertJob, source: oriel.runtime.Facts, temp: str) -> MadeResult needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { StepSkip, std.sys.IoError, TidyError } {
+    // Copies are told by the catalog's hash, which is checked against the bytes before they are
+    // given another file's result, or offer theirs to another.
+    let confirmed: Option<str> = .None
+    if step.source_sha256 is .Some(sha256) {
+        let read = content_hash(step.source_path(), job, "Reading the original")?
+        if read is .Some(found) && found == sha256 { confirmed = .Some(sha256.clone()) }
+    }
+    let spec = step.spec.to_text()
+    if confirmed is .Some(sha256) {
+        if job.require_smaller {
+            // The same bytes the same way would not come out any smaller.
+            let earlier = core.catalog.ask { mut db => try earlier_not_smaller(mut db, sha256, spec) }?
+            if earlier is .Some(message) {
+                mark_kept(core, run, step)?
+                fail StepSkip { message: message.clone() }
+            }
+        }
+        let results = core.catalog.ask { mut db => try earlier_results(mut db, sha256, spec) }?
+        for earlier in results {
+            if take_earlier_result(core, job, source, earlier, temp)? is .Some(facts) {
+                return MadeResult { facts: facts.clone(), note: .Some(SAME_RESULT), sha256: .Some(earlier.sha256.clone()) }
+            }
+        }
+    }
+    let note = produce(core, step, job, temp)?
+    job.stage("Checking the result")
+    let facts = verify_result(core, job, temp)?
+    let sha256: Option<str> = .None
+    if confirmed.is_some() { sha256 = content_hash(temp, job, "Reading the result")? }
+    MadeResult { facts, note, sha256 }
+}
+
+/// Converts the source into `temp` and says how, when that is worth a note.
+priv fn produce(core: EngineCore, step: StepRecord, job: ConvertJob, temp: str) -> Option<str> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let length = job.expected.duration_ms ?? 0.0
+    let encoding = encode_stage(job.conversion)
+    if job.stages { Progress.stage(.Some(ProgressPart { name: encoding.clone(), share: if length > 0.0 { .Some(0.0) } else { .None } })) }
+    let started = oriel.runtime.uptime_ns()
+    // Encoding a video can take minutes, so it says how far along it is.
+    core.convert(job.conversion, encode_bytes(job.expected.width, job.expected.height), step.source_path(), temp) { seconds =>
+        let share: Option<f64> = if length > 0.0 { .Some(std.f64.max(std.f64.min(seconds * 1000.0 / length, 1.0), 0.0)) } else { .None }
+        // The item's share moves the bar; the part's says the percentage.
+        Progress.item(.Some(ProgressPart { name: step.from_rel.clone(), share }))
+        Progress.stage(.Some(ProgressPart { name: encoding.clone(), share }))
+    }?
+    if !job.svt { return .None }
+    // Timed whether or not the result is kept: the time was spent either way.
+    if job.expected.width is .Some(width) && job.expected.height is .Some(height) && length > 0.0 {
+        let timing = EncodeTiming { pixels: (width * height).to_f64(), media_ms: length, wall_ms: (oriel.runtime.uptime_ns() - started).to_f64() / 1_000_000.0 }
+        core.catalog.ask { mut db => try record_encode_timing(mut db, timing) }?
+    }
+    .Some("Encoded with SVT-AV1")
+}
+
+/// Puts a checked result in the original's place and the original in holding, and rewrites the
+/// catalog's row. When it fails, the original is where it was and the result is gone.
+priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job: ConvertJob, source: oriel.runtime.Facts, temp: str, target: str, made: MadeResult) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} fails { std.sys.IoError, TidyError } {
+    job.stage("Moving the original to holding")
+    // Across volumes the move is a copy, which runs on through a pause.
+    if job.stages { Progress.runs_through_pause(true) }
+    defer if job.stages { Progress.runs_through_pause(false) }
+    oriel.runtime.set_modified(temp, source.mtime_ns)?
+    // On the disk itself before the original leaves, so a power cut cannot take both.
+    flush_file(temp)?
+    let head_hash: Option<str> = if made.sha256.is_some() { .Some(hash_edges(temp, oriel.runtime.facts(temp)?.size)?) } else { .None }
+    let output = oriel.runtime.facts(temp)?
+    core.catalog.ask { mut db => try note_output(mut db, step.id, output, made.sha256) }?
+
+    let same_path = resolved_by_name(target) == resolved_by_name(step.source_path())
+    let request = hold_request(run, step, step.from_rel, "Replaced by ${name_of(target)}")
+    if same_path {
+        let held = hold_file(core.catalog, run.places, request)?
+        let placed = try oriel.runtime.rename_new(temp, target)
+        if placed is .Err(error) {
+            let _ = restore_held(core.catalog, run.places, held)?
+            fail error.clone()
+        }
+    } else {
+        oriel.runtime.rename_new(temp, target)?
+        // The original could not be held: take the new file back out, which nothing was at before,
+        // so the step leaves things as it found them.
+        errdefer if path_exists(step.source_path()) && is_output(target, output) { discard(target) }
+        let _ = hold_file(core.catalog, run.places, request)?
+    }
+    let placed = oriel.runtime.facts(target) ?? output
+    core.catalog.ask { mut db => try replace_row(mut db, run, step, job, target, placed, head_hash, made) }?
+}
+
+/// Whether the file at `path` is the one a conversion wrote.
+priv fn is_output(path: str, output: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts(path)
+    found is .Ok(now) && now.same_file(output) && now.size == output.size && now.mtime_ns == output.mtime_ns
+}
+
+/// Records which file a conversion is about to put in place.
+priv fn note_output(mut db: bsqlite.Database, step_id: i64, output: oriel.runtime.Facts, sha256: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE plan_steps SET bytes_after = ?1, output_mtime_ms = ?2, output_inode = ?3, output_sha256 = ?4 WHERE id = ?5",
+        [.Int(output.size.to_i64()), .Real(whole_ms(output.mtime_ns).to_f64()), bsqlite.OwnedVal.text(inode_text(output)), sql_opt_text(sha256), .Int(step_id)])?
+}
+
+/// Rewrites the catalog's row for a converted file; see `replace_converted_file`.
+priv fn replace_row(mut db: bsqlite.Database, run: ChangeRun, step: StepRecord, job: ConvertJob, target: str, written: oriel.runtime.Facts, head_hash: Option<str>, made: MadeResult) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let located = locate(run.roots, target)
+    let .Some(place) = located else { return }
+    let facts = made.facts.clone()
+    replace_converted_file(mut db, step.root_id, step.from_rel, ConvertedFile {
+        rel_path: place.1.clone(), size: written.size.to_i64(), mtime_ms: whole_ms(written.mtime_ns), identity: identity_of(written)
+        kind: facts.kind, format: facts.format, width: facts.width, height: facts.height, frames: facts.frames, duration_ms: facts.duration_ms
+        video_codec: facts.video_codec.clone(), audio_codec: facts.audio_codec.clone(), audio_streams: facts.audio_streams, bitrate: facts.bitrate
+        head_hash: head_hash.clone(), sha256: made.sha256.clone(), keep_loudness: job.keep_loudness, reencoded: job.require_smaller
+    })?
+}
+
+/// Marks a file whose result was not kept for its size, so it is not offered again.
+priv fn mark_kept(core: EngineCore, run: ChangeRun, step: StepRecord) needs { std.sys.Fs } fails { TidyError } {
+    if not_smaller_mark(run.kind) is .Some(mark) { core.catalog.ask { mut db => try mark_not_smaller(mut db, mark, step.root_id, step.from_rel) }? }
+}
+
+/// The file's SHA-256 as it is now, or `.None` if it cannot be read through. A step that says its
+/// stages says how far through the file the read is: a large video takes a while.
+priv fn content_hash(path: str, job: ConvertJob, stage: str) -> Option<str> needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let found = try oriel.runtime.facts_followed(path)
+    let .Ok(facts) = found else { return .None }
+    let size = std.num.max(facts.size, 1).to_f64()
+    if job.stages { Progress.stage(.Some(ProgressPart { name: stage.clone(), share: .Some(0.0) })) }
+    let hashed = try hash_whole_file_reporting(path, HashedState.of(facts), job.stages) { read =>
+        if job.stages { Progress.stage(.Some(ProgressPart { name: stage.clone(), share: .Some(read.to_f64() / size) })) }
+    }
+    match hashed {
+        .Ok(sha256) => .Some(sha256.clone())
+        .Err(.Cancelled) => fail TidyError.Cancelled
+        .Err(.Unreadable) => .None
+    }
+}
+
+/// A result an earlier step made from the same bytes, the same way.
+struct EarlierResult {
+    output: str
+    sha256: str
+    bytes: i64
+    /// Where that step's original went.
+    held: Option<str>
+}
+
+/// The results of steps, in any plan, that made this conversion from the same bytes, newest first.
+/// A step that was undone, or whose file has since changed, offers nothing.
+priv fn earlier_results(mut db: bsqlite.Database, sha256: str, spec: str) -> Vec<EarlierResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT s.to_abs, s.output_sha256, s.bytes_after, h.hold_path FROM plan_steps s
+          LEFT JOIN holding h ON h.id = s.holding_id AND h.state = 'held'
+          WHERE s.source_sha256 = ?1 AND s.spec = ?2 AND s.status = 'done'
+            AND s.output_sha256 IS NOT NULL AND s.to_abs IS NOT NULL
+          ORDER BY s.id DESC", [bsqlite.OwnedVal.text(sha256), bsqlite.OwnedVal.text(spec)])?
+    let results: Vec<EarlierResult> = []
+    for row in rows.rows { results.push(EarlierResult { output: cell_text(row, 0)?, sha256: cell_text(row, 1)?, bytes: cell_int(row, 2)?, held: cell_opt_text(row, 3)? }) }
+    results
+}
+
+/// How an earlier step of the same bytes ended in keeping its original, if one did.
+priv fn earlier_not_smaller(mut db: bsqlite.Database, sha256: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT message FROM plan_steps WHERE source_sha256 = ?1 AND spec = ?2
+              AND status = 'skipped' AND message LIKE ?3 ORDER BY id DESC LIMIT 1", [bsqlite.OwnedVal.text(sha256), bsqlite.OwnedVal.text(spec), bsqlite.OwnedVal.text("$KEPT_THE_ORIGINAL%")])?
+    if rows.is_empty() { .None } else { cell_opt_text(rows.rows[0], 0)? }
+}
+
+/// Takes an earlier step's result into `temp` and checks it as an encode's is checked, or says it
+/// would not do. The disk's cheapest copy: a hard link when the two sources were hard links of one
+/// file, so the results are too and no new duplicate appears, otherwise a clone where the volume can
+/// make one.
+priv fn take_earlier_result(core: EngineCore, job: ConvertJob, source: oriel.runtime.Facts, earlier: EarlierResult, temp: str) -> Option<OutputFacts> needs {
+    std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let output = try oriel.runtime.facts(earlier.output)
+    if !(output is .Ok(facts) && facts.is_file() && facts.size.to_i64() == earlier.bytes) { return .None }
+    discard(temp)
+    job.stage("Reusing an identical file's result")
+    if job.stages { Progress.runs_through_pause(true) }
+    let copied = copy_result(earlier, source, temp)
+    if job.stages { Progress.runs_through_pause(false) }
+    if copied && content_hash(temp, job, "Checking an earlier result")? == .Some(earlier.sha256.clone()) {
+        job.stage("Checking the result")
+        let checked = try verify_result(core, job, temp)
+        if checked is .Ok(facts) { return .Some(facts.clone()) }
+        progress_check()?
+    }
+    discard(temp)
+    .None
+}
+
+priv fn copy_result(earlier: EarlierResult, source: oriel.runtime.Facts, temp: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    if earlier.held is .Some(held) {
+        let original = try oriel.runtime.facts(held)
+        if original is .Ok(facts) && facts.same_file(source) {
+            let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(earlier.output), std.path.OsPath.from_str(temp))
+            if linked.is_ok() { return true }
+        }
+    }
+    (try oriel.runtime.copy_new(earlier.output, temp)).is_ok()
+}
+
+priv fn close_to(actual: Option<f64>, expected: Option<f64>, tolerance: f64) -> bool {
+    actual is .Some(found) && expected is .Some(wanted) && std.f64.abs(found - wanted) <= tolerance
+}
+
+priv fn as_real(value: Option<i64>) -> Option<f64> { if value is .Some(number) { .Some(number.to_f64()) } else { .None } }
+
+priv fn shown_size(value: Option<i64>) -> str { if value is .Some(number) { "$number" } else { "null" } }
+
+priv fn shown_length(value: Option<f64>) -> str { if value is .Some(number) { "$number" } else { "null" } }
+
+/// Checks what a conversion wrote against what the catalog knew of its source.
+priv fn verify_result(core: EngineCore, job: ConvertJob, temp: str) -> OutputFacts needs { std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    if job.conversion is .Transcode { job: transcode } { return verify_video(core.media.ffprobe ?? "", temp, job.expected, transcode)? }
+    let .Some(vips) = core.media.vips else { fail TidyError.Refused { reason: "libvips is unavailable, so stills cannot be converted." } }
+    let probed = try vips.probe(temp)
+    let probe = match probed { .Ok(found) => found, .Err(error) => fail TidyError.Refused { reason: error.message.clone() } }
+    let (width, height) = (probe.width.to_i64(), probe.height.to_i64())
+    if !close_to(.Some(width.to_f64()), as_real(job.expected.width), 1.0) || !close_to(.Some(height.to_f64()), as_real(job.expected.height), 1.0) {
+        fail TidyError.Refused { reason: "The AVIF came out $width×$height, not ${shown_size(job.expected.width)}×${shown_size(job.expected.height)}." }
+    }
+    OutputFacts { format: .Avif, kind: .Image, width: .Some(width), height: .Some(height), frames: .Some(1) }
+}
+
+/// Checks a video or animation conversion's result: a picture, the source's length (within half a
+/// second, a quarter for an animation, or 2%), its size (within 2 pixels), its sound when it had
+/// some, and no sound when the plan dropped it.
+priv fn verify_video(ffprobe: str, temp: str, expected: SourceFacts, job: TranscodeJob) -> OutputFacts needs { std.sys.Process, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let probe = try { oriel.tools.probe_video(ffprobe, temp, .Some(progress_cancel_token()))? } catch {
+        oriel.tools.ToolError.Cancelled => fail TidyError.Cancelled
+        error => fail TidyError.Refused { reason: "$error" }
+    }
+    let animation = job is .Animation
+    let dropped_audio = job is .Video { audio, .. } && audio == .Drop
+    let tolerance = std.f64.max(if animation { 250.0 } else { 500.0 }, (expected.duration_ms ?? 0.0) * 0.02)
+    if probe.video_codec.is_none() { fail TidyError.Refused { reason: "The result has no video track." } }
+    if !close_to(probe.duration_ms, expected.duration_ms, tolerance) {
+        fail TidyError.Refused { reason: "The result lasts ${shown_length(probe.duration_ms)} ms instead of ${shown_length(expected.duration_ms)} ms." }
+    }
+    if !close_to(as_real(probe.width), as_real(expected.width), 2.0) || !close_to(as_real(probe.height), as_real(expected.height), 2.0) {
+        fail TidyError.Refused { reason: "The result is ${shown_size(probe.width)}×${shown_size(probe.height)}, not ${shown_size(expected.width)}×${shown_size(expected.height)}." }
+    }
+    if dropped_audio && probe.audio_streams > 0 { fail TidyError.Refused { reason: "The result still has audio." } }
+    if !animation && !dropped_audio && (expected.audio_streams ?? 0) > 0 && probe.audio_streams == 0 { fail TidyError.Refused { reason: "The result lost its audio." } }
+    OutputFacts {
+        format: .Mp4, kind: .Video, width: probe.width, height: probe.height, duration_ms: probe.duration_ms
+        video_codec: probe.video_codec.clone(), audio_codec: probe.audio_codec.clone(), audio_streams: .Some(probe.audio_streams), bitrate: probe.bitrate
+    }
+}

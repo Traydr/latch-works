@@ -1,0 +1,149 @@
+/// The videos of Duplicates on their worker. One thread plays them all: the silent ones of the tiles
+/// on screen, or the one with sound. What crosses between it and the window's thread lies in a
+/// `Reel`, a shared hot box that either claims for a moment.
+///
+/// As in View's player, the window leaves a word and then asks for a `Nudge`, since waking the worker
+/// takes `oriel.media.Native`, which a message handler does not have.
+namespace oriel.tidyui
+
+/// A video to open.
+pub struct Clip { id: u64, path: str, sound: bool, muted: bool, max_side: u32 }
+
+pub enum ReelWord {
+    Open(Clip)
+    Close { id: u64 }
+    Steer { id: u64, command: oriel.media.VideoCommand }
+    /// Lets every video go and ends the reel.
+    End
+}
+
+pub struct Reel {
+    words: Vec<ReelWord> = []
+    /// The newest picture of each video the window has not had yet.
+    frames: Vec<(u64, oriel.media.VideoFrame)> = []
+    spare: Vec<oriel.media.VideoFrame> = []
+    /// Set while the worker plays.
+    wake: Option<oriel.media.Wake> = .None
+}
+
+pub fn Reel.open() -> u64 { std.hot.box_new_shared<Reel>(Reel {}) }
+
+/// Runs `f` on the reel once the other thread is done with it. None once it has ended.
+@inline
+priv fn with_reel<R>(reel: u64, f: |mut Reel| -> R) -> Option<R> {
+    loop {
+        match move std.hot.try_box_claim<Reel>(reel) {
+            .Claimed { value } => {
+                let r = move value
+                let out = f(mut r)
+                let _ = std.hot.try_box_put<Reel>(reel, move r)
+                return .Some(move out)
+            }
+            .Busy => continue
+            .Invalid => return .None
+        }
+    }
+}
+
+pub fn tell_reel(reel: u64, move word: ReelWord) {
+    let words: Vec<ReelWord> = [word]
+    let _ = with_reel<()>(reel) { mut r => for each in move std.mem.take(mut words) { r.words.push(each) } }
+}
+
+pub fn take_frames(reel: u64) -> Vec<(u64, oriel.media.VideoFrame)> {
+    with_reel<Vec<(u64, oriel.media.VideoFrame)>>(reel) { mut r => std.mem.take(mut r.frames) } ?? []
+}
+
+/// Gives an uploaded picture's buffer back to be drawn into again.
+pub fn give_frame_back(reel: u64, move frame: oriel.media.VideoFrame) {
+    let _ = with_reel<()>(reel) { mut r => if r.spare.len() < 4 { r.spare.push(move frame) } }
+}
+
+/// Wakes the worker, on any thread. The box is held meanwhile, so the wake can't be let go of.
+pub fn nudge(reel: u64) needs { oriel.media.Native } {
+    let _ = with_reel<()>(reel) { mut r => if r.wake is .Some(wake) { wake.signal() } }
+}
+
+priv linear struct Playing { id: u64, player: oriel.media.Player, moving: bool }
+
+/// Plays until `End` or until the app quits.
+priv fn run_reel(reel: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) needs {
+    oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let wake = oriel.media.Wake.new()
+    let _ = with_reel<()>(reel) { mut r => r.wake = .Some(wake) }
+    match try oriel.media.open_libmpv() {
+        .Ok(mpv) => play_reel(mpv, reel, wake, post, cancel)
+        // The pictures stay as they are.
+        .Err(_) => {}
+    }
+    // The box goes first: whoever holds it may be signalling.
+    loop { if std.hot.try_box_into_inner<Reel>(reel) is .Some(_) { break } }
+    wake.release()
+}
+
+priv fn play_reel(mpv: oriel.media.Libmpv, reel: u64, wake: oriel.media.Wake, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) needs {
+    oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker
+} {
+    let open = Vec.new_linear<Playing>()
+    loop {
+        let ended = cancel.is_cancelled()
+        let words = with_reel<Vec<ReelWord>>(reel) { mut r => std.mem.take(mut r.words) } ?? [ReelWord.End]
+        for word in move words {
+            match move word {
+                .End => { ended = true }
+                .Close { id } => { open = without(move open, id) }
+                .Steer { id, command } => for i in 0..open.len() { if open[i].id == id { let _ = try open[i].player.send(command) } }
+                .Open(clip) => {
+                    let options = oriel.media.VideoOptions { sound: clip.sound, autoplay: true, looping: !clip.sound, muted: clip.muted, max_side: clip.max_side }
+                    match move (try oriel.media.Player.open(mpv, clip.path, options, wake)) {
+                        .Ok(player) => open.push_linear(Playing { id: clip.id, player: move player, moving: true })
+                        .Err(e) => { let _ = post.send(.Duplicates(.Unplayable { reel, clip: clip.id, why: e.message.clone() })) }
+                    }
+                }
+            }
+        }
+        if ended { break }
+        let moving = false
+        for i in 0..open.len() {
+            let _ = try step_clip(mut open[i], reel, post)
+            moving = moving || open[i].moving
+        }
+        // Each player says when its next picture is due only to itself, so several take turns.
+        if open.len() == 1 { open[0].player.wait() } else { let _ = wake.wait(if moving { 4_000_000 } else { 250_000_000 }) }
+    }
+    Vec.drain_with(move open) { move p => let Playing { player, .. } = move p; player.close() }
+}
+
+/// The players but the one with this id, which is closed.
+priv fn without(move open: Vec<Playing>, id: u64) -> Vec<Playing> needs { oriel.media.Native } {
+    let left = Vec.new_linear<Playing>()
+    Vec.drain_with(move open) { move p =>
+        if p.id == id { let Playing { player, .. } = move p; player.close() } else { left.push_linear(move p) }
+    }
+    left
+}
+
+priv fn step_clip(mut p: Playing, reel: u64, post: oriel.kit.Post<Event>) needs { oriel.media.Native, oriel.kit.Waker } fails { oriel.media.Error } {
+    if p.player.update()? {
+        p.moving = p.player.state.playing
+        let _ = post.send(.Duplicates(.Playing { reel, clip: p.id, state: p.player.state.clone() }))
+    }
+    if !p.player.frame_due() { return }
+    let spare = with_reel<Option<oriel.media.VideoFrame>>(reel) { mut r => r.spare.try_pop() } ?? .None
+    let frame = spare ?? oriel.media.VideoFrame { width: 0, height: 0, bgra: [] }
+    if !(p.player.render(mut frame)?) { return }
+    if leave_frame(reel, p.id, move frame) { let _ = post.send(.Duplicates(.Frames { reel })) }
+}
+
+/// Leaves a picture for the window, in place of the video's last one if that still waits. Whether to
+/// tell it: not while any waits there.
+priv fn leave_frame(reel: u64, id: u64, move frame: oriel.media.VideoFrame) -> bool {
+    let one: Vec<(u64, oriel.media.VideoFrame)> = [(id, frame)]
+    with_reel<bool>(reel) { mut r =>
+        let quiet = !r.frames.is_empty()
+        if r.frames.find_index({ f => f.0 == id }) is .Some(at) { let _ = r.frames.remove(at) catch { _ => return false } }
+        for f in move std.mem.take(mut one) { r.frames.push(f) }
+        !quiet
+    } ?? false
+}

@@ -493,7 +493,8 @@ pub fn OptimizeCategory.parse(text: str) -> Option<OptimizeCategory> {
 }
 
 /// The quality every re-encode uses.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
 pub enum VideoQuality {
     Medium
     High

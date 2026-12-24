@@ -1,0 +1,365 @@
+/// Duplicates: one set at a time on the stage, the others in a queue beside it, and one press or key
+/// to keep a version and go on. Its files:
+///
+/// - `duplicates_model.blood`, `duplicates_facts.blood`, `duplicates_grid.blood`: what a set comes to,
+///   without a window;
+/// - `duplicates_decide.blood`: what keeping, skipping and Undo do;
+/// - `duplicates_keys.blood`: the page's messages and keys;
+/// - `duplicates_play.blood`, `duplicates_reel.blood`: the videos, and the worker they play on;
+/// - `duplicates_draw.blood`, `_tiles`, `_copies`, `_loupe`, `_side`: drawing.
+///
+/// This one holds the page's state and its reads. The engine works the sets out on a worker, and the
+/// words that need a clock are made there too, so a large catalog never holds up the window.
+namespace oriel.tidyui
+
+/// Sets read at once; more are read as the owner nears the end.
+const SET_PAGE: u64 = 100
+/// The queue's scroller and its rows.
+const SET_LIST: str = "tidy.sets"
+const QUEUE_ROW: f32 = 60.0
+/// The stage's.
+const VERSION_LIST: str = "tidy.versions"
+const HIDDEN_FOR_NOW: u64 = 18_446_744_073_709_551_615
+
+/// A set as the page shows it.
+pub struct SetView {
+    set: oriel.tidy.DuplicateSet
+    rows: Vec<SetRow>
+    /// Why the suggestion keeps what it keeps.
+    reason: str
+    close_call: bool
+    /// The folders by the part of their path that tells them apart, and what stands under each.
+    folders: Vec<str>
+    notes: Vec<str>
+    /// When each copy was changed, for identical copies.
+    dates: Vec<str>
+}
+
+/// One read of the queue.
+pub struct SetQueue {
+    /// The catalog's version it was asked at.
+    version: u64
+    total: i64
+    counts: oriel.tidy.DuplicateCounts
+    fingerprinted: i64
+    fingerprintable: i64
+    compared: i64
+    comparable: i64
+    sets: Vec<SetView>
+}
+
+/// What the page keeps between draws. It is `State.duplicates`.
+pub struct DuplicatesPage {
+    /// The tab the owner chose, or the first answer did.
+    scope: Option<oriel.tidy.DuplicateScope> = .None
+    read: Loaded<SetQueue> = nothing_read<SetQueue>()
+    /// What was read last: the folder, the catalog's version, the tab and the level.
+    seen: str = ""
+    wanted: u64 = 100
+    /// The queue: the places in `read` of the sets that are not hidden, and its rows.
+    shown: Vec<u64> = []
+    rows: oriel.kit.Rows = oriel.kit.Rows {}
+    /// The set on the stage, by its place in `shown` and its key.
+    at: u64 = 0
+    key: str = ""
+    /// The version the arrow keys are on; it means something once they, or the loupe, were used.
+    focus: u64 = 1
+    keyboard: bool = false
+    hover: Option<u64> = .None
+    /// The pointer is over that version's picture, where a video plays or pauses.
+    on_picture: bool = false
+    looking: bool = false
+    zoomed: bool = false
+    /// How far the picture at its actual size is scrolled.
+    pan_x: f32 = 0.0
+    pan_y: f32 = 0.0
+    /// The identical copy shown large.
+    quick: Option<u64> = .None
+    menu: Option<u64> = .None
+    matching: bool = false
+    /// What the owner chose to keep in a set, by its key.
+    chosen: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
+    skipped: Map<str, bool> = Map.new<str, bool>()
+    /// Sets decided, until the catalog's version has passed this one.
+    hidden: Map<str, u64> = Map.new<str, u64>()
+    /// The set to go back to once it is read again.
+    return_to: str = ""
+    /// A file of that set that never left. A file put back is a new one to the catalog, and a set
+    /// goes by its oldest, so an Undo may bring the set back under another key.
+    return_file: Option<i64> = .None
+    /// What deciding sets has freed since the folder was opened.
+    freed: i64 = 0
+    /// Presses that would decide are held back while this is not 0: a new set has just come under
+    /// the pointer.
+    arming: u32 = 0
+    ledger: Ledger = Ledger {}
+    videos: Videos = Videos {}
+}
+
+/// The page's reads, and their answers.
+pub enum DuplicatesWork {
+    Read { stamp: u64, version: u64, request: oriel.tidy.DuplicateSetRequest }
+    Dismiss { key: str, exact: bool, ids: Vec<i64> }
+    /// Takes dismissals back. `words` go in a toast once it is done; empty for none.
+    Restore { ids: Vec<i64>, words: str, undone: bool }
+    /// Plays the videos of a reel until it ends; see `duplicates_reel.blood`.
+    Reel { reel: u64 }
+    /// Wakes a reel's worker.
+    Nudge { reel: u64 }
+}
+
+pub enum DuplicatesEvent {
+    Read { stamp: u64, answer: Answer<SetQueue> }
+    Dismissed { key: str, exact: bool, answer: Answer<i64> }
+    Restored { ids: Vec<i64>, words: str, undone: bool, error: str }
+    /// Pictures wait in the reel.
+    Frames { reel: u64 }
+    Playing { reel: u64, clip: u64, state: oriel.media.VideoState }
+    Unplayable { reel: u64, clip: u64, why: str }
+}
+
+pub fn duplicates_msg(move m: oriel.msg.TidyDuplicatesMsg) -> oriel.msg.Msg { .Tidy(.Duplicates(move m)) }
+
+// What is on screen.
+
+/// The tab: Variants is there only while Spot variants is on.
+pub fn State.duplicates_scope(s: State) -> oriel.tidy.DuplicateScope {
+    let spots = if s.settings is .Some(now) { now.spot_variants } else { false }
+    match s.duplicates.scope { .Some(.Variants) if !spots => .Similar, .Some(scope) => scope, .None => .Similar }
+}
+
+/// The set on the stage, by its place in what was read.
+pub fn DuplicatesPage.active(d: DuplicatesPage) -> Option<u64> { if d.at < d.shown.len() { .Some(d.shown[d.at]) } else { .None } }
+
+/// The set on the stage as a copy, for what a press does.
+pub fn DuplicatesPage.view(d: DuplicatesPage) -> Option<SetView> {
+    let at = d.active()?
+    if d.read.data is .Some(q) { .Some(q.sets[at].clone()) } else { .None }
+}
+
+pub fn DuplicatesPage.kept(d: DuplicatesPage, view: SetView) -> Vec<i64> { kept_ids(view.set, d.chosen.lookup(view.set.key)) }
+
+/// How many versions the set on the stage has.
+pub fn DuplicatesPage.versions(d: DuplicatesPage) -> u64 {
+    let .Some(at) = d.active() else { return 0 }
+    if d.read.data is .Some(q) { q.sets[at].rows.len() } else { 0 }
+}
+
+pub fn DuplicatesPage.focused(d: DuplicatesPage) -> u64 { std.num.min<u64>(d.focus, std.num.max<u64>(d.versions(), 1) - 1) }
+
+/// The version a key acts on: the arrow keys' once they were used, the one under the pointer, or
+/// the first kept.
+pub fn DuplicatesPage.target(d: DuplicatesPage) -> u64 {
+    if d.looking || d.keyboard { return d.focused() }
+    if d.hover is .Some(at) { return at }
+    let .Some(at) = d.active() else { return 0 }
+    let .Some(q) = d.read.data else { return 0 }
+    let kept = d.kept(q.sets[at])
+    q.sets[at].rows.find_index({ r => kept.contains(r.file.id) }) ?? 0
+}
+
+/// The file a version is, if the set has one by that number.
+pub fn DuplicatesPage.file(d: DuplicatesPage, at: u64) -> Option<oriel.tidy.FileRow> {
+    let set = d.active()?
+    let .Some(q) = d.read.data else { return .None }
+    if at < q.sets[set].rows.len() { .Some(q.sets[set].rows[at].file.clone()) } else { .None }
+}
+
+// Reading.
+
+/// The page came on screen, or the catalog moved while it was: reads what changed.
+pub fn duplicates_shown(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    let .Some(settings) = s.settings.clone() else { return }
+    let scope = s.duplicates_scope()
+    let key = "$root:${s.version}:${scope.as_str()}:${level_index(settings.similarity)}"
+    if key == s.duplicates.seen { return }
+    s.duplicates.seen = key
+    s.read_sets(mut out)
+}
+
+fn State.read_sets(mut s: State, mut out: Out) {
+    let .Some(settings) = s.settings.clone() else { return }
+    let stamp = s.duplicates.read.ask()
+    let request = oriel.tidy.DuplicateSetRequest {
+        root_id: s.root, offset: 0, limit: s.duplicates.wanted, level: settings.similarity, scope: s.duplicates_scope(), dismissed: false
+    }
+    s.ask(mut out, .Duplicates(.Read { stamp, version: s.version, request }))
+}
+
+/// Shows the page at the similar versions or at the identical copies.
+pub fn open_duplicates(mut s: State, similar: bool, mut out: Out) {
+    s.change_scope(if similar { .Similar } else { .Exact }, mut out)
+    s.go(.Duplicates, mut out)
+}
+
+pub fn State.change_scope(mut s: State, scope: oriel.tidy.DuplicateScope, mut out: Out) {
+    s.duplicates.scope = .Some(scope)
+    s.duplicates.at = 0
+    s.duplicates.looking = false
+    s.duplicates.quick = .None
+    s.duplicates.wanted = SET_PAGE
+    if s.is_ready() && s.page is .Duplicates { duplicates_shown(mut s, mut out) }
+    s.follow_set(mut out)
+}
+
+/// Another folder is on screen: what was read holds no more. What is under way still lands.
+pub fn duplicates_root_changed(mut s: State, mut out: Out) {
+    s.stop_clips(mut out)
+    let asked = s.duplicates.read.asked + 1
+    let ledger = std.mem.take(mut s.duplicates.ledger)
+    s.duplicates = DuplicatesPage { scope: s.duplicates.scope, arming: s.duplicates.arming, ledger }
+    s.duplicates.read.asked = asked
+}
+
+/// Lists the sets that are not hidden.
+fn State.list_sets(mut s: State) {
+    let shown: Vec<u64> = []
+    if s.duplicates.read.data is .Some(q) {
+        for i in 0..q.sets.len() {
+            let until = s.duplicates.hidden.lookup(q.sets[i].set.key)
+            if until is .None || q.version > (until ?? 0) { shown.push(i) }
+        }
+    }
+    s.duplicates.rows = oriel.kit.Rows.grid(shown.len(), 1, QUEUE_ROW, 4.0)
+    s.duplicates.shown = move shown
+    let most = std.num.max<u64>(s.duplicates.shown.len(), 1) - 1
+    s.duplicates.at = std.num.min<u64>(s.duplicates.at, most)
+}
+
+/// The place in the queue of the set with this key.
+priv fn DuplicatesPage.place(d: DuplicatesPage, key: str) -> Option<u64> {
+    let .Some(q) = d.read.data else { return .None }
+    d.shown.find_index { i => q.sets[i].set.key == key }
+}
+
+priv fn DuplicatesPage.place_to_return(d: DuplicatesPage) -> Option<u64> {
+    if d.return_to == "" { return .None }
+    if d.place(d.return_to) is .Some(at) { return .Some(at) }
+    let .Some(q) = d.read.data else { return .None }
+    let id = d.return_file?
+    d.shown.find_index { i =>
+        let found = false
+        for row in q.sets[i].rows { if row.file.id == id { found = true } }
+        found
+    }
+}
+
+priv fn State.sets_read(mut s: State, mut out: Out) {
+    s.list_sets()
+    let read: Option<oriel.tidy.DuplicateCounts> = if s.duplicates.read.data is .Some(q) { .Some(q.counts.clone()) } else { .None }
+    let .Some(counts) = read else { return }
+    if s.duplicates.scope is .None {
+        s.duplicates.scope = .Some(if counts.similar == 0 && counts.exact > 0 { .Exact } else { .Similar })
+        // Only when that is not the tab just read.
+        duplicates_shown(mut s, mut out)
+    }
+    if s.duplicates.place_to_return() is .Some(at) {
+        s.duplicates.at = at
+        s.duplicates.return_to = ""
+        s.duplicates.return_file = .None
+    } else if s.duplicates.key != "" && s.duplicates.place(s.duplicates.key) is .Some(at) {
+        // Sets sort by what they would free, which a change running moves under the owner.
+        s.duplicates.at = at
+    } else if counts.checking > 0 && s.duplicates.return_to == "" {
+        // The set on screen may only be being checked, so it comes back into focus.
+        s.duplicates.return_to = s.duplicates.key.clone()
+    }
+    s.follow_set(mut out)
+}
+
+/// A new set starts with focus on its first version that would go, fitted, and with no video of the
+/// last one's.
+pub fn State.follow_set(mut s: State, mut out: Out) {
+    let key = if s.duplicates.active() is .Some(at) && s.duplicates.read.data is .Some(q) { q.sets[at].set.key.clone() } else { "" }
+    if key == s.duplicates.key { return }
+    s.duplicates.key = key.clone()
+    s.duplicates.focus = 1
+    s.duplicates.keyboard = false
+    s.duplicates.hover = .None
+    s.duplicates.zoomed = false
+    s.duplicates.menu = .None
+    s.duplicates.quick = .None
+    s.stop_clips(mut out)
+    s.duplicates.videos.paused.clear()
+    if key == "" { s.duplicates.looking = false; return }
+    s.duplicates.arming += 1
+    out.shell.push(.Wake { ask: ASK_ARM, ms: 500 })
+    let at = s.duplicates.at.to_f32()
+    out.shell.push(.Reveal { list: SET_LIST, y: at * (QUEUE_ROW + 4.0), h: QUEUE_ROW })
+}
+
+/// Moves along the queue, and reads more of it near its end.
+pub fn State.step_set(mut s: State, by: i64, mut out: Out) {
+    let n = s.duplicates.shown.len().to_i64()
+    if n == 0 { return }
+    let to = std.num.clamp<i64>(s.duplicates.at.to_i64() + by, 0, n - 1)
+    s.duplicates.at = to.to_u64()
+    s.follow_set(mut out)
+    if by <= 0 || to + 10 < n { return }
+    let more = if s.duplicates.read.data is .Some(q) { q.sets.len().to_i64() < q.total && s.duplicates.wanted <= q.sets.len() } else { false }
+    if !more { return }
+    s.duplicates.wanted += SET_PAGE
+    s.read_sets(mut out)
+}
+
+/// Takes in a worker's answer. The videos' pictures become textures here, through `sh`.
+pub fn State.take_duplicates(mut s: State, move e: DuplicatesEvent, mut out: Out, mut sh: ui.Window) needs { ui.WindowHost } {
+    match move e {
+        .Read { stamp, answer } => if s.duplicates.read.land(stamp, move answer) { s.sets_read(mut out) }
+        .Dismissed { key, exact, answer } => s.dismissed(key, exact, move answer, mut out)
+        .Restored { ids, words, undone, error } => s.dismissals_restored(ids, words, undone, error, mut out)
+        .Frames { reel } => s.show_frames(reel, mut sh)
+        .Playing { reel, clip, state } => s.clip_playing(reel, clip, state)
+        .Unplayable { reel, clip, why } => s.clip_failed(reel, clip, why)
+    }
+}
+
+// On a worker.
+
+priv fn run_duplicates(e: oriel.tidy.TidyEngine, move w: DuplicatesWork, post: oriel.kit.Post<Event>) needs {
+    std.sys.Clock, std.sys.Fs, oriel.domain.Unicode, oriel.kit.Waker
+} {
+    let event: DuplicatesEvent = match move w {
+        .Read { stamp, version, request } => .Read { stamp, answer: answer_of(try read_queue(e, version, request)) }
+        .Dismiss { key, exact, ids } => .Dismissed { key, exact, answer: answer_of(try e.dismiss_duplicate_set(ids)) }
+        .Restore { ids, words, undone } => {
+            let error = ""
+            for id in ids {
+                match answer_of(try e.restore_duplicate_set(id)) { .Got { .. } => {}, .Failed { why } => { if error == "" { error = why.clone() } } }
+            }
+            .Restored { ids, words, undone, error }
+        }
+        .Reel { .. } | .Nudge { .. } => return
+    }
+    let _ = post.send(.Duplicates(move event))
+}
+
+priv fn read_queue(e: oriel.tidy.TidyEngine, version: u64, request: oriel.tidy.DuplicateSetRequest) -> SetQueue needs {
+    std.sys.Clock, std.sys.Fs, oriel.domain.Unicode
+} fails { oriel.tidy.TidyError } {
+    let page = e.duplicate_sets(request)?
+    let sets: Vec<SetView> = []
+    for set in page.sets { sets.push(view_of(set)) }
+    SetQueue {
+        version, total: page.total, counts: page.counts, fingerprinted: page.fingerprinted, fingerprintable: page.fingerprintable
+        compared: page.compared, comparable: page.comparable, sets
+    }
+}
+
+priv fn view_of(set: oriel.tidy.DuplicateSet) -> SetView needs { std.sys.Clock } {
+    let rows = rows_of(set)
+    let why = oriel.tidy.suggestion_reason(set)
+    let dirs: Vec<str> = []
+    let notes: Vec<str> = []
+    for i in 0..set.folders.len() { dirs.push(set.folders[i].dir.clone()); notes.push(folder_note(set, rows, i)) }
+    let dates: Vec<str> = []
+    if set.kind is .Exact {
+        for r in rows { dates.push(oriel.domain.format.date_time(r.file.mtime_ms)) }
+        // When two copies share a minute, "the oldest" needs the seconds to be seen to be true.
+        let twins = false
+        for i in 0..dates.len() { for k in 0..i { if dates[i] == dates[k] { twins = true } } }
+        if twins { dates.clear(); for r in rows { dates.push(oriel.domain.format.date_time_seconds(r.file.mtime_ms)) } }
+    }
+    SetView { set: set.clone(), rows, reason: why.text.clone(), close_call: why.close_call, folders: folder_labels(dirs), notes, dates }
+}

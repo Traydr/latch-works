@@ -1,0 +1,77 @@
+/// What the folder picker lists, read on a worker.
+namespace oriel.tidyui
+
+/// Hidden folders, system folders and app bundles are never offered.
+priv fn offered_name(name: str) -> bool { !name.starts_with(".") && !name.ends_with(".app") && !oriel.domain.is_system_junk_directory(name) }
+
+/// The folders inside `path`, in natural order; a link to a folder counts. With `data` each says
+/// whether Tidy may take it.
+pub fn list_folder(path: str, data: Option<oriel.paths.DataRoot>) -> Answer<Listing> needs { std.sys.Env, std.sys.Fs, oriel.domain.Unicode, oriel.runtime.Sys } {
+    let read = oriel.runtime.read_folder(path) catch { error => return .Failed { why: why_unlisted(error) } }
+    let names: Vec<str> = []
+    for each in read.entries {
+        if !offered_name(each.name) { continue }
+        if each.facts.is_folder() || (each.facts.kind is .Symlink && is_folder(std.path.join(path, each.name))) { names.push(each.name.clone()) }
+    }
+    let folders: Vec<ListedFolder> = []
+    for i in oriel.domain.Collation.Natural.order(names) {
+        let full = std.path.join(path, names[i])
+        folders.push(ListedFolder { name: names[i].clone(), admitted: admits(data, full), path: full })
+    }
+    .Got { value: Listing { folders, admitted: admits(data, path) } }
+}
+
+priv fn why_unlisted(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotFound => "There is no folder here."
+        .NotDir => "This is a file, not a folder."
+        .Denied => "Tidy is not allowed to read this folder."
+        _ => "This folder could not be read."
+    }
+}
+
+priv fn admits(data: Option<oriel.paths.DataRoot>, path: str) -> bool needs { std.sys.Env, std.sys.Fs } { if data is .Some(d) { d.admits_tidy_root(path) } else { true } }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let got = oriel.runtime.facts_followed(path) catch { _ => return false }
+    got.is_folder()
+}
+
+/// The places beside the list: Oriel's own two in a sandboxed run, the home's folders, the drives.
+pub fn find_places(data: oriel.paths.DataRoot) -> Vec<PlaceGroup> needs { std.sys.Env, std.sys.Fs, oriel.domain.Unicode, oriel.runtime.Sys } {
+    let held: Option<oriel.paths.DataRoot> = if data.is_sandboxed() { .Some(data.clone()) } else { .None }
+    let out: Vec<PlaceGroup> = []
+    if held is .Some(_) {
+        let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let real = std.sys.Fs.resolve(temp) catch { _ => temp.clone() }
+        out.push(PlaceGroup { label: "Where Tidy works", places: [
+            Place { label: "Sandbox", path: data.sandbox(), icon: .Lock, admitted: true }
+            Place { label: "Temp folder", path: real, icon: .FolderOpen, admitted: true }
+        ] })
+    }
+    let own: Vec<Place> = []
+    if std.sys.Env.var("HOME") is .Some(home) {
+        own.push(Place { label: oriel.kit.file_name(home), path: home.clone(), icon: .House, admitted: admits(held, home) })
+        for (name, icon) in [("Desktop", oriel.kit.Icon.Monitor), ("Documents", oriel.kit.Icon.FileText), ("Downloads", oriel.kit.Icon.Download), ("Pictures", oriel.kit.Icon.Image), ("Movies", oriel.kit.Icon.Film)] {
+            let path = std.path.join(home, name)
+            if is_folder(path) { own.push(Place { label: name.clone(), icon, admitted: admits(held, path), path }) }
+        }
+    }
+    if !own.is_empty() { out.push(PlaceGroup { label: "Places", places: own }) }
+    let drives = list_drives(held)
+    if !drives.is_empty() { out.push(PlaceGroup { label: "Drives", places: drives }) }
+    out
+}
+
+priv fn list_drives(held: Option<oriel.paths.DataRoot>) -> Vec<Place> needs { std.sys.Env, std.sys.Fs, oriel.domain.Unicode, oriel.runtime.Sys } {
+    let read = oriel.runtime.read_folder("/Volumes") catch { _ => return [] }
+    let names: Vec<str> = []
+    for each in read.entries { if !each.name.starts_with(".") && !each.name.starts_with("com.apple.") { names.push(each.name.clone()) } }
+    let out: Vec<Place> = []
+    for i in oriel.domain.Collation.Natural.order(names) {
+        // The startup disk stands there as a link to `/`.
+        let path = std.sys.Fs.resolve(std.path.join("/Volumes", names[i])) catch { _ => continue }
+        if is_folder(path) { out.push(Place { label: names[i].clone(), icon: .HardDrive, admitted: admits(held, path), path }) }
+    }
+    out
+}

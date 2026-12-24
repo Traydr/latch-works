@@ -1,16 +1,86 @@
 namespace oriel.msg
 
-/// What View's controls send. A placeholder: View's own messages replace these.
+/// What View's controls send. A tile is its place in the gallery, folders before media.
 pub enum ViewMsg {
-    /// The demo job: 0 start, 1 pause or go on, 2 stop.
-    Demo { step: u8 }
-    Pick { place: u32 }
-    Menu { open: bool }
-    ToTop
-    /// The sample controls in its settings.
-    Sample { size: f32 }
-    SampleOn { on: bool }
-    SampleText { text: str }
-    Locations { open: bool }
+    /// The gallery.
+    Select { at: u64 }
+    Activate { at: u64 }
+    /// The pointer came on a tile, or left it.
+    Hover { at: u64, on: bool }
+    /// Places. `Open` makes a folder the top View steps up to; `Browse` stays under it.
     ChooseFolder
+    Open { path: str }
+    Browse { path: str }
+    Parent
+    Sibling { next: bool }
+    Locations { open: bool }
+    /// The floating bar.
+    Recursive
+    Comic
+    SortMenu { open: bool }
+    /// A place in `oriel.view.SORTS`.
+    Sort { at: u8 }
+    Shuffle
+    Refresh
+    /// The folder browser.
+    Browser(BrowserMsg)
+    Viewer(ViewerMsg)
+    Player(PlayerMsg)
+    ReaderTop
+    /// The settings section.
+    Switch(ViewSwitch)
+    ThumbnailSize { ratio: f32 }
+    ClearThumbnails
+    Diagnostics { open: bool }
+    DiagnosticsRefresh
+    DiagnosticsCopy
+}
+
+/// The folders over the gallery.
+pub enum BrowserMsg {
+    Open
+    Close
+    /// Back to a folder on the way to this one.
+    Into { path: str }
+    /// A press at a time on a folder, which goes into it, or on no folder. A second one soon after
+    /// opens the folder of the first, wherever it lands: the first has changed what is there.
+    Tap { path: str, ns: u64 }
+    Back
+    /// Shows the folder in the gallery.
+    Show { path: str }
+    Exclude { path: str }
+}
+
+/// The viewer, and what the comic reader shares with it.
+pub enum ViewerMsg {
+    Step { next: bool }
+    Close
+    CopyPath
+    Reveal
+    ShowInTidy
+    FullScreen
+    /// The pointer moved at this time: the controls come back.
+    Stir { ns: u64 }
+}
+
+pub enum PlayerMsg {
+    Toggle
+    Skip { seconds: f64 }
+    /// A drag on the timeline, from 0 to 1 along it.
+    Scrub { ratio: f32, held: bool }
+    /// The pointer over the timeline, or off it when `ratio` is negative.
+    Point { ratio: f32 }
+    Volume { gain: f32, held: bool }
+    Mute
+    Speed { rate: f64 }
+    /// 0 none, 1 the volume, 2 the speeds. The one that is open closes.
+    Panel { which: u8 }
+    /// Twice the speed while a key is down.
+    Hold { on: bool }
+}
+
+/// The switches of View's settings.
+@derive(Copy, Eq, Show)
+pub enum ViewSwitch {
+    ReopenLast, Recursive, Images, Videos, HoverPlay, HoverSound, Autoplay, LoopVideos, LoopViewer, Logging, Monitoring
 }

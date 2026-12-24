@@ -1,0 +1,347 @@
+/// The page of a profile: its plan as a tree of changes, what can be done with it in the bar, and
+/// under it the token when it has to be typed and what a connection check found.
+///
+/// Each part's height is worked out before it is drawn, since the list of rows between them draws
+/// only what fits.
+namespace oriel.syncui
+
+pub const ROW_HEIGHT: f32 = 40.0
+pub const FILTER_FIELD: str = "sync-filter"
+const PROFILE_MENU: str = "sync-profile-menu"
+/// The row of filters with its line.
+const FILTERS: f32 = 61.0
+/// The lanes at the end of each row: its bytes, and its state or how many items a folder has.
+const SIZE_LANE: f32 = 104.0
+const COUNT_LANE: f32 = 88.0
+const CHIP: f32 = 76.0
+/// The most a file's failure takes of its row.
+const NOTE: f32 = 260.0
+
+fn draw_workspace(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, profile: Profile) {
+    oriel.kit.top_bar(mut v, cx, profile.name, "", .Shell(.ToggleRail)) { mut v =>
+        if s.reviewed is .Some(r) && !cx.narrow_bar() {
+            oriel.kit.text(mut v, "planned", "Planned ${s.ago(cx, r.planned_at, r.date)}", oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
+        }
+        oriel.kit.button(mut v, cx, "menu", oriel.kit.Button { icon: .Some(.Ellipsis), kind: .Ghost, selected: s.menu is .Profile, tip: "Profile actions" }, .Sync(.Menu { which: if s.menu is .Profile { 0 } else { 2 } }))
+        cx.mark(PROFILE_MENU, v.scope_id().child("menu"))
+        if s.reviewed is .Some(r) { plan_buttons(mut v, s, cx, r.plan) }
+    }
+    let banner = draw_error(s, cx, mut v)
+    let band = s.band_height(cx)
+    let room = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR - banner - band)
+    match s.reviewed {
+        .Some(r) => draw_plan(mut v, s, cx, r.plan, room)
+        .None => {
+            let planning = s.starting is .Some(.Plan) || (s.run.running && s.run.progress.kind is .Some(.Plan))
+            v.col("no-plan", ui.Box { h: .Fixed { pt: room }, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.button(mut v, cx, "plan", oriel.kit.Button { label: if planning { "Planning…" } else { "Plan" }, kind: .Primary, size: .Page, disabled: s.busy() }, .Sync(.Plan))
+            }
+        }
+    }
+    if band > 0.0 { draw_band(mut v, s, cx, profile, band) }
+}
+
+/// How long ago a moment of the computer's uptime was: "just now", "5 min ago", or `date` from a
+/// day back.
+fn State.ago(_s: State, cx: oriel.kit.Look, at: u64, date: str) -> str {
+    let minutes = (if cx.now_ms > at { cx.now_ms - at } else { 0 } + 30_000) / 60_000
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return "$minutes min ago" }
+    let hours = (minutes + 30) / 60
+    if hours < 24 || date == "" { "$hours h ago" } else { date.clone() }
+}
+
+fn plan_buttons(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan) {
+    let c = plan.counts
+    let busy = s.busy()
+    let sends = c.to_push()
+    let videos = if sends == 0 { videos_awaiting_audio(plan.items) } else { 0 }
+    oriel.kit.button(mut v, cx, "replan", oriel.kit.Button {
+        label: "Re-plan", icon: .Some(.RotateCw), kind: if s.push_completed && !s.shows_run_state() { .Primary } else { .Outline }, disabled: busy
+    }, .Sync(.Plan))
+    if c.delete > 0 {
+        let n = oriel.domain.format.count(c.delete)
+        // Locked until the plan's push has run.
+        match s.prune_refusal() {
+            .Some(reason) => oriel.kit.button(mut v, cx, "prune", oriel.kit.Button { label: "Prune $n", icon: .Some(.Lock), disabled: true, tip: reason }, .Sync(.None))
+            .None => danger_button(mut v, cx, "prune", "Prune $n…", "Delete the $n remote entries this plan lists", false, busy, cx.p.background, .AskPrune)
+        }
+    }
+    if !s.push_completed && sends + videos > 0 {
+        let label = if sends == 0 { std.text.concat("Report audio for ", oriel.domain.format.plural_as(videos, "video", "videos")) } else {
+            let n = oriel.domain.format.count(sends)
+            let size = oriel.domain.format.bytes(s.facts.bytes_of(.Upload) + s.facts.bytes_of(.Update))
+            "Push $n · $size"
+        }
+        oriel.kit.button(mut v, cx, "push", oriel.kit.Button { label, icon: .Some(.ArrowUp), kind: .Primary, disabled: busy }, .Sync(.Push))
+    }
+}
+
+fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, room: f32) {
+    let p = cx.p
+    let skipped = plan.skipped_entries.len()
+    let foot: f32 = if skipped > 0 { 56.0 } else { 40.0 }
+    let shown_skips: f32 = if s.show_skipped { std.num.min<f32>(160.0, skipped.to_f32() * SKIP_LINE + 16.0) } else { 0.0 }
+    let w = cx.page_w()
+    filters(mut v, s, cx, plan.counts, w)
+    let height = ui.nonneg_f32(room - FILTERS - foot - shown_skips)
+    if s.rows.is_empty() {
+        v.col("none", ui.Box { h: .Fixed { pt: height }, align: .Center, pad: ui.Insets { left: 0.0, top: 48.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.text(mut v, "words", if plan.counts.changes() == 0 { "In sync" } else { "No matches" }, oriel.kit.regular(oriel.kit.BODY), p.muted)
+        }
+    } else {
+        let with_state = s.shows_run_state()
+        oriel.kit.long_list(mut v, cx, "sync-plan", s.places, w, height, 0.0, 0.0) { mut v, move at => draw_row(mut v, s, cx, plan, s.rows[at.first.to_u64()], w, with_state) }
+    }
+    v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 12.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        let kept = oriel.domain.format.count(plan.counts.keep)
+        oriel.kit.text(mut v, "kept", "$kept unchanged", oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+        if skipped > 0 {
+            let n = oriel.domain.format.count(skipped)
+            oriel.kit.button(mut v, cx, "skipped", oriel.kit.Button { label: if s.show_skipped { "$n skipped · hide" } else { "$n skipped · why?" }, kind: .Ghost, size: .Row }, .Sync(.Skipped))
+        }
+    }
+    if shown_skips > 0.0 { draw_skipped(mut v, cx, plan.skipped_entries, w, shown_skips) }
+}
+
+const SKIP_LINE: f32 = 22.0
+
+fn draw_skipped(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, entries: Vec<oriel.sync.SkippedArchiveEntry>, w: f32, height: f32) {
+    let rows = oriel.kit.Rows.grid(entries.len(), 1, SKIP_LINE, 0.0)
+    oriel.kit.long_list(mut v, cx, "sync-skipped", rows, w, height, 20.0, 0.0) { mut v, move at =>
+        let each = entries[at.first.to_u64()]
+        let font = oriel.kit.regular(oriel.kit.CAPTION)
+        let why = each.reason.as_str()
+        v.row("entry", ui.Box { h: .Fixed { pt: SKIP_LINE }, gap: 12.0, align: .Center }) { mut v =>
+            let path = oriel.kit.fit(mut v, each.path, font, w - 40.0 - 24.0 - v.measure_text(why, font), .Middle)
+            oriel.kit.text(mut v, "path", path, font, cx.p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.text(mut v, "why", why, font, cx.p.muted)
+        }
+    }
+}
+
+// The filters
+
+fn filters(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, c: oriel.sync.PlanCounts, w: f32) {
+    v.col("filters", ui.Box { h: .Fixed { pt: FILTERS } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: FILTERS - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+            if s.shows_run_state() {
+                let (settled, failed) = s.run.tally()
+                let all = s.facts.changes.len()
+                let left = all - settled - failed
+                let on: u64 = match s.run_filter { .All => 0, .Remaining => 1, .Done => 2, .Failed => 3 }
+                oriel.kit.segmented(mut v, cx, "run-filter", [
+                    oriel.kit.Segment { label: std.text.concat("All ", oriel.domain.format.count(all)) }
+                    oriel.kit.Segment { label: std.text.concat("Remaining ", oriel.domain.format.count(left)) }
+                    oriel.kit.Segment { label: std.text.concat("Done ", oriel.domain.format.count(settled)) }
+                    oriel.kit.Segment { label: std.text.concat("Failed ", oriel.domain.format.count(failed)) }
+                ], on, false) { i => .Sync(.OnlyRun { which: i.to_u8() }) }
+            } else {
+                action_filter(mut v, s, cx, 0, .Upload, c)
+                action_filter(mut v, s, cx, 1, .Update, c)
+                action_filter(mut v, s, cx, 2, .Delete, c)
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            v.col("search", ui.Box { w: .Fixed { pt: std.num.min<f32>(280.0, (w - 40.0) * 0.4) } }) { mut v =>
+                oriel.kit.field(mut v, cx, "field", "Filter plan paths", s.filter, "Filter paths") { move text => .Sync(.Filter { text }) }
+                cx.mark(FILTER_FIELD, v.scope_id().child("field"))
+            }
+        }
+        oriel.kit.line(mut v, "line", 0.0, cx.p.border, 0.0)
+    }
+}
+
+fn action_ink(p: oriel.kit.Palette, a: oriel.sync.SyncPlanAction) -> ui.Color {
+    match a { .Upload => p.info, .Update => p.warning, .Delete => p.danger, .Keep => p.muted }
+}
+
+/// "18 to upload 24 MB": how many changes an action has, which also shows only those.
+fn action_filter(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64, action: oriel.sync.SyncPlanAction, c: oriel.sync.PlanCounts) {
+    let count = c.get(action)
+    if count == 0 { return }
+    let p = cx.p
+    let on = s.only[at]
+    let dimmed = !on && (s.only[0] || s.only[1] || s.only[2])
+    let n = oriel.domain.format.count(count)
+    let verb = action.as_str()
+    let bg = if on { p.secondary_active } else if p.dark { p.background } else { p.popover }
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.border), bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.secondary_hover }), pressed_bg: .Some(p.secondary_active)
+    })
+    let font = oriel.kit.regular(oriel.kit.LABEL)
+    v.row(verb, ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Sync(.OnlyAction { which: at.to_u8() }))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$n to $verb")
+        dot(mut v, "dot", action_ink(p, action), if dimmed { 0.5 } else { 1.0 })
+        oriel.kit.text(mut v, "words", "$n to $verb", font, if dimmed { p.muted } else { p.foreground })
+        if !(action is .Delete) && !cx.narrow_bar() { oriel.kit.text(mut v, "bytes", oriel.domain.format.bytes(s.facts.bytes_of(action)), font, if on { p.foreground } else { p.muted }) }
+    }
+    cx.tip(v.scope_id().child(verb), "Show only what to $verb")
+}
+
+// The rows
+
+fn size_words(bytes: u64) -> str { if bytes == 0 { "—" } else { oriel.domain.format.bytes(bytes) } }
+
+fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, row: PlanRow, w: f32, with_state: bool) {
+    let p = cx.p
+    let depth = match row { .Folder { depth, .. } => depth, .File { depth, .. } => depth, .More { depth, .. } => depth }
+    let left = 20.0 + depth.to_f32() * 16.0
+    let state: ItemState = match row { .File { item, .. } => if with_state { s.run.items[item].clone() } else { .Waiting }, _ => .Waiting }
+    // Cut short by a cancel: nothing works on the item any more.
+    if state is .Active && !s.run.running { state = .Waiting }
+    let ground = match state {
+        .Active => ui.Color.over_srgb(p.background, p.primary, 0.08)
+        .Failed { .. } => ui.Color.over_srgb(p.background, p.danger, 0.07)
+        _ => ui.Color.clear()
+    }
+    let st = v.style(ui.Style { bg: .Some(ground), hover_bg: .Some(if row is .File { .. } { ground } else { p.hover }) })
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW_HEIGHT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        match row {
+            .Folder { folder, open, .. } => {
+                let f = s.tree.folders[folder]
+                v.on_click(.Sync(.Folder { path: f.path.clone(), open }))
+                v.describe(if open { ui.EXPANDED } else { 0u8 }, "${f.label}/")
+                oriel.kit.icon(mut v, "open", if open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted)
+                let font = oriel.kit.medium(oriel.kit.BODY)
+                let name = oriel.kit.fit(mut v, "${f.label}/", font, w - left - 20.0 - 16.0 - SIZE_LANE - COUNT_LANE - 40.0, .End)
+                oriel.kit.text(mut v, "name", name, font, p.foreground)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                lane(mut v, "size", size_words(f.size), SIZE_LANE, p.muted)
+                lane(mut v, "count", if with_state { s.folder_state(folder) } else { oriel.domain.format.count(f.item_count) }, COUNT_LANE, p.muted)
+            }
+            .More { folder, hidden, .. } => {
+                let f = s.tree.folders[folder]
+                let n = oriel.domain.format.count(hidden)
+                v.on_click(.Sync(.ShowAll { path: f.path.clone() }))
+                let words = if f.label == "" { "Show $n more in this folder" } else { "Show $n more in ${f.label}" }
+                v.describe(0u8, words)
+                oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+            }
+            .File { item, .. } => file_cells(mut v, cx, plan.items[item], state, w - left - 20.0)
+        }
+    }
+    oriel.kit.line(mut v, "line", 0.0, p.border, 0.0)
+}
+
+/// "5/8 · 1 ✕": how many of a folder's changes the run is through with, and how many failed.
+fn State.folder_state(s: State, folder: u64) -> str {
+    let done: u64 = 0
+    let failed: u64 = 0
+    let first = s.tree.folders[folder].first
+    let count = s.tree.folders[folder].item_count
+    for i in first..first + count {
+        match s.run.code(s.tree.order[i]) { .Settled => { done += 1 }, .Failed => { done += 1; failed += 1 }, .Remaining => {} }
+    }
+    if failed > 0 { "$done/$count · $failed ✕" } else { "$done/$count" }
+}
+
+fn file_cells(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, item: oriel.sync.SyncPlanItem, state: ItemState, w: f32) {
+    let p = cx.p
+    let caption = oriel.kit.regular(oriel.kit.CAPTION)
+    v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v =>
+        match state {
+            .Active => oriel.kit.spinner(mut v, "mark", 16.0, p.primary)
+            .Done | .Skipped { .. } => oriel.kit.icon(mut v, "mark", .Check, 16.0, p.success)
+            .Failed { .. } => oriel.kit.icon(mut v, "mark", .Close, 16.0, p.danger)
+            .Waiting => {}
+        }
+    }
+    // A finished row reads as done by its mark and by losing its colour, not by fading past what
+    // can be read.
+    let faded = state.code() is .Settled
+    let ink = if faded { p.muted } else { action_ink(p, item.action) }
+    let chip = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(if faded { p.well } else { ui.Color.over_srgb(p.background, ink, 0.12) }) })
+    v.row("chip", ui.Box { style: chip, w: .Fixed { pt: CHIP }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+        oriel.kit.text(mut v, "words", match item.action { .Upload => "Upload", .Update => "Update", .Delete => "Delete", .Keep => "Keep" }, oriel.kit.medium(oriel.kit.CAPTION), ink)
+    }
+    let (words, note_ink): (str, ui.Color) = match state {
+        .Failed { error } => (error.clone(), p.danger)
+        .Skipped { reason } => ("Skipped: $reason", p.muted)
+        _ => ("", p.muted)
+    }
+    let note = oriel.kit.fit(mut v, words, caption, NOTE, .End)
+    let note_w: f32 = if note == "" { 0.0 } else { v.measure_text(note, caption) + 10.0 }
+    let font = oriel.kit.regular(oriel.kit.BODY)
+    let name = oriel.kit.fit(mut v, oriel.kit.file_name(item.path), font, w - 16.0 - CHIP - note_w - SIZE_LANE - COUNT_LANE - 50.0, .Middle)
+    oriel.kit.text(mut v, "name", name, font, if faded { p.muted } else { p.foreground })
+    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+    if note != "" {
+        oriel.kit.text(mut v, "note", note, caption, note_ink)
+        cx.tip(v.scope_id().child("note"), words)
+    }
+    // A delete moves no bytes.
+    lane(mut v, "size", if item.action is .Delete { "—" } else { size_words(item_size(item)) }, SIZE_LANE, p.muted)
+    lane(mut v, "count", match state { .Skipped { .. } => "Skipped", .Failed { .. } => "Failed", _ => "" }, COUNT_LANE, p.muted)
+}
+
+// The band at the foot of the page
+
+const CHECK_ROW: f32 = 56.0
+
+/// How high the band is: the token when it must be typed, and what a connection check found.
+pub fn State.band_height(s: State, _cx: oriel.kit.Look) -> f32 {
+    let .Some(profile) = s.active() else { return 0.0 }
+    let typed: f32 = if profile.token is .Saved { 0.0 } else if token_hint(profile.token) == "" { 64.0 } else { 86.0 }
+    let found: f32 = match s.doctor { .Some(d) => 32.0 + 8.0 + d.checks.len().to_f32() * CHECK_ROW + 2.0, .None => 0.0 }
+    if typed == 0.0 && found == 0.0 { return 0.0 }
+    33.0 + typed + found + (if typed > 0.0 && found > 0.0 { 16.0 } else { 0.0 })
+}
+
+fn draw_band(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, profile: Profile, height: f32) {
+    let p = cx.p
+    v.col("band", ui.Box { h: .Fixed { pt: height } }) { mut v =>
+        oriel.kit.line(mut v, "line", 0.0, p.border, 0.0)
+        v.col("parts", ui.Box { gap: 16.0, pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 16.0 } }) { mut v =>
+            if !(profile.token is .Saved) {
+                let hint = token_hint(profile.token)
+                v.col("token", ui.Box { h: .Fixed { pt: if hint == "" { 64.0 } else { 86.0 } }, gap: 6.0 }) { mut v =>
+                    v.row("label", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "words", "Sync API token", oriel.kit.medium(oriel.kit.BODY), p.foreground) }
+                    v.col("wide", ui.Box { w: .Fixed { pt: 448.0 } }) { mut v =>
+                        oriel.kit.secret_field(mut v, cx, "field", "Sync API token", s.session_token, TOKEN_PROMPT) { move change => .Sync(.SessionToken(token_edit(move change))) }
+                    }
+                    if hint != "" {
+                        let words = oriel.kit.fit(mut v, hint, oriel.kit.regular(oriel.kit.CAPTION), cx.page_w() - 40.0, .End)
+                        oriel.kit.text(mut v, "hint", words, oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+                    }
+                }
+            }
+            if s.doctor is .Some(d) { draw_doctor(mut v, cx, d) }
+        }
+    }
+}
+
+fn draw_doctor(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, d: oriel.sync.DoctorResult) {
+    let p = cx.p
+    let title = if d.ok { "Every check passed" } else { "Some checks failed" }
+    v.col("doctor", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+            oriel.kit.text(mut v, "title", title, oriel.kit.semibold(oriel.kit.BODY), p.foreground)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Dismiss the connection check", tone: .Some(p.muted) }, .Sync(.CloseDoctor))
+        }
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
+        v.col("card", ui.Box { style: st, h: .Fixed { pt: d.checks.len().to_f32() * CHECK_ROW + 2.0 } }) { mut v =>
+            for i in 0..d.checks.len() {
+                let check = d.checks[i]
+                let said = check.detail.clone() ?? ""
+                // A pass is the green icon; a failure is also said in words.
+                let detail = if check.ok { said } else if said == "" { "Failed" } else { "Failed · $said" }
+                if i > 0 { oriel.kit.line(mut v, "line-$i", 0.0, p.card_border, 0.0) }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: if i > 0 { CHECK_ROW - 1.0 } else { CHECK_ROW } }, gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+                    oriel.kit.icon(mut v, "mark", if check.ok { .CircleCheck } else { .CircleX }, 20.0, if check.ok { p.success } else { p.danger })
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        oriel.kit.text(mut v, "label", check.label, oriel.kit.medium(oriel.kit.BODY), p.foreground)
+                        if detail != "" {
+                            let font = oriel.kit.regular(oriel.kit.CAPTION)
+                            let words = oriel.kit.fit(mut v, detail, font, cx.page_w() - 40.0 - 32.0 - 30.0, .End)
+                            oriel.kit.text(mut v, "detail", words, font, p.muted)
+                        }
+                    }
+                }
+                cx.tip(v.scope_id().index(i), if said.len() > 120 { detail } else { "" })
+            }
+        }
+    }
+}

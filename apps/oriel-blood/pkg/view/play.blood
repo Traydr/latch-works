@@ -1,0 +1,141 @@
+/// A video on its worker, and the window's way to it.
+///
+/// A player keeps its thread for as long as the video is open. What crosses between that thread
+/// and the window's lies in a `Link`: a shared hot box that either claims for a moment to leave or
+/// take something. A frame the window has not taken by the time the next one comes is replaced, so
+/// a slow draw never makes a queue of them.
+///
+/// Waking the player takes `oriel.media.Native`, which a message handler does not have. The window
+/// leaves the command at once and asks for a `Job.Nudge`, which `app` runs on its own thread.
+namespace oriel.view
+
+pub struct Link {
+    commands: Vec<oriel.media.VideoCommand> = []
+    latest: Option<oriel.media.VideoFrame> = .None
+    spare: Vec<oriel.media.VideoFrame> = []
+    /// Set while the player runs.
+    wake: Option<oriel.media.Wake> = .None
+}
+
+/// What a video is opened with.
+@derive(Copy)
+pub struct PlayOptions {
+    sound: bool = true
+    autoplay: bool = true
+    looping: bool = false
+    muted: bool = false
+    volume: f64 = 1.0
+    rate: f64 = 1.0
+    /// The longest side to draw frames at, in pixels.
+    max_side: u32 = 0
+}
+
+pub fn Link.open() -> u64 { std.hot.box_new_shared<Link>(Link {}) }
+
+/// Runs `f` on the link once the other thread is done with it. None when the player has ended.
+@inline
+priv fn with_link<R>(link: u64, f: |mut Link| -> R) -> Option<R> {
+    loop {
+        match move std.hot.try_box_claim<Link>(link) {
+            .Claimed { value } => {
+                let l = move value
+                let out = f(mut l)
+                let _ = std.hot.try_box_put<Link>(link, move l)
+                return .Some(move out)
+            }
+            .Busy => continue
+            .Invalid => return .None
+        }
+    }
+}
+
+/// Leaves a command for the player. The caller then asks for a `Job.Nudge`.
+pub fn steer(link: u64, command: oriel.media.VideoCommand) {
+    let _ = with_link<()>(link) { mut l => l.commands.push(command) }
+}
+
+/// The newest frame, if the window has not had it.
+pub fn take_frame(link: u64) -> Option<oriel.media.VideoFrame> {
+    with_link<Option<oriel.media.VideoFrame>>(link) { mut l => std.mem.take(mut l.latest) } ?? .None
+}
+
+/// Gives an uploaded frame's buffer back to be drawn into again.
+pub fn give_back(link: u64, move frame: oriel.media.VideoFrame) {
+    let _ = with_link<()>(link) { mut l => if l.spare.len() < 2 { l.spare.push(move frame) } }
+}
+
+/// Wakes the player, on any thread. The box is held meanwhile, so the wake can't be let go of.
+pub fn nudge(link: u64) needs { oriel.media.Native } {
+    let _ = with_link<()>(link) { mut l => if l.wake is .Some(wake) { wake.signal() } }
+}
+
+/// Plays `path` until the link brings `Close` or `cancel` is asked, and ends the link.
+pub fn play(
+    mpv: oriel.media.Libmpv, path: str, options: PlayOptions, link: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
+) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker } {
+    let wake = oriel.media.Wake.new()
+    let _ = with_link<()>(link) { mut l => l.wake = .Some(wake) }
+    let ended = try { play_loop(mpv, path, options, link, wake, post, cancel)? }
+    if ended is .Err(e) {
+        let _ = post.send(.Playing { link, state: failed_state(options, e.message) })
+    }
+    // The box goes first: whoever holds it may be signalling.
+    loop { if std.hot.try_box_into_inner<Link>(link) is .Some(_) { break } }
+    wake.release()
+}
+
+priv fn failed_state(options: PlayOptions, message: str) -> oriel.media.VideoState {
+    oriel.media.VideoState {
+        status: .Failed { message: message.clone() }, playing: false, ended: false, seeking: false, position: 0.0, duration: .None
+        width: 0, height: 0, volume: options.volume, muted: options.muted, rate: options.rate, looping: options.looping, hardware: .None, tracks: []
+    }
+}
+
+priv fn play_loop(
+    mpv: oriel.media.Libmpv, path: str, options: PlayOptions, link: u64, wake: oriel.media.Wake, post: oriel.kit.Post<Event>
+    cancel: oriel.runtime.CancelToken
+) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.media.Error } {
+    if has_close(link) { return }
+    let player = oriel.media.Player.open(mpv, path, oriel.media.VideoOptions {
+        sound: options.sound, autoplay: options.autoplay, looping: options.looping, muted: options.muted
+        volume: options.volume, rate: options.rate, max_side: options.max_side
+    }, wake)?
+    let run = try { drive(mut player, link, post, cancel)? }
+    player.close()
+    if run is .Err(e) { fail e }
+}
+
+priv fn has_close(link: u64) -> bool {
+    with_link<bool>(link) { mut l => l.commands.contains(.Close) } ?? true
+}
+
+priv fn drive(
+    mut player: oriel.media.Player, link: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
+) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.media.Error } {
+    loop {
+        let commands = with_link<Vec<oriel.media.VideoCommand>>(link) { mut l => std.mem.take(mut l.commands) } ?? [oriel.media.VideoCommand.Close]
+        for each in commands {
+            if each is .Close { return }
+            player.send(each)?
+        }
+        if cancel.is_cancelled() { return }
+        if player.update()? { let _ = post.send(.Playing { link, state: player.state.clone() }) }
+        if player.frame_due() {
+            let spare = with_link<Option<oriel.media.VideoFrame>>(link) { mut l => l.spare.try_pop() } ?? .None
+            let frame = spare ?? oriel.media.VideoFrame { width: 0, height: 0, bgra: [] }
+            if player.render(mut frame)? && show(link, move frame) { let _ = post.send(.Frame { link }) }
+        }
+        player.wait()
+    }
+}
+
+/// Leaves a frame for the window. Whether to tell it: not while the last one still waits there.
+priv fn show(link: u64, move frame: oriel.media.VideoFrame) -> bool {
+    with_link<bool>(link) { mut l =>
+        let old = std.mem.replace(mut l.latest, .Some(move frame))
+        match move old {
+            .Some(late) => { if l.spare.len() < 2 { l.spare.push(move late) }; false }
+            .None => true
+        }
+    } ?? false
+}

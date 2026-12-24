@@ -1,0 +1,112 @@
+/// How a change moves one file: never over another, and across volumes only as a checked copy
+/// whose source goes last.
+namespace oriel.tidy
+
+/// Copying a large video to another disk takes a while; this bounds a hung `cp`, not a slow one.
+priv const COPY_TIMEOUT_NS: u64 = 21_600 * oriel.tools.SECOND_NS
+
+/// Whether anything (a file, a folder, a broken link) sits at `path`.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } { (try oriel.runtime.facts(path)).is_ok() }
+
+priv fn is_folder_at(path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts_followed(path)
+    found is .Ok(facts) && facts.is_folder()
+}
+
+/// Whether two paths are one file on disk.
+priv fn same_file_at(left: str, right: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let one = try oriel.runtime.facts(left)
+    let other = try oriel.runtime.facts(right)
+    one is .Ok(a) && other is .Ok(b) && a.same_file(b)
+}
+
+/// Removes a file that may not be there. Only for files Tidy wrote itself.
+priv fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// A free name for `target`: itself, or `name (2).ext`, `name (3).ext`, … beside it.
+priv fn free_path(target: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
+    if !path_exists(target) { return target.clone() }
+    let name = name_of(target)
+    let folder = target[0..target.len() - name.len()].clone()
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    // A name that starts with its only dot, like `.DS_Store`, has no extension.
+    let split = if dot < 2 { name.len() } else { dot - 1 }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "$folder${name[0..split]} ($suffix)${name[split..]}"
+        if !path_exists(candidate) { return candidate }
+        suffix += 1
+    }
+}
+
+/// Moves a file to a place nothing is at: one rename on the same volume, and otherwise a copy
+/// checked byte for byte before the original goes. When it fails the original is where it was and
+/// nothing is left at `target`.
+priv fn move_file(source: str, target: str) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let folder = std.path.parent(target) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    let refused = try {
+        oriel.runtime.rename_new(source, target)?
+        return
+    } catch { e => e }
+    if !oriel.runtime.can_copy_instead(refused) { fail refused }
+    move_across(source, target)?
+}
+
+/// The copy half of `move_file`, and the only step that removes an original. The copy is made under
+/// a temp name, so what stands at `target` is always whole.
+priv fn move_across(source: str, target: str) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let before = oriel.runtime.facts(source)?
+    if !before.is_file() { fail TidyError.Refused { reason: "$source is not a file, so it is not copied to another disk." } }
+    let temp = temp_path_of(target)
+    discard(temp)
+    errdefer discard(temp)
+    // `cp -p` keeps the dates, flags, tags and other attributes, which std's copy does not.
+    let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
+    if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "$source could not be copied to another disk." } }
+    if digest_of(temp)? != digest_of(source)? { fail TidyError.Refused { reason: "The copy of $source came out different." } }
+    oriel.runtime.set_modified(temp, before.mtime_ns)?
+    flush_file(temp)?
+    // Written to while it was copied, it stays, and the copy goes.
+    let now = oriel.runtime.facts(source)?
+    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: "$source changed while it was copied." } }
+    oriel.runtime.rename_new(temp, target)?
+    errdefer discard(target)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target) ?? "/"))?
+    std.sys.Fs.remove(source)?
+}
+
+/// Puts a file's bytes on the disk itself, so a power cut cannot lose them after what they replace
+/// has gone.
+priv fn flush_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// The file's SHA-256, read to the end whatever happens meanwhile.
+priv fn digest_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let read: u64 = 0
+    loop {
+        bytes.clear()
+        let count = std.sys.Fs.read_at(fd, read, READ_BYTES, mut bytes)?
+        if count == 0 { return hex_digest(hash.finish()) }
+        hash.update(bytes)
+        read += count
+    }
+}
+
+/// Whether two files hold the same bytes; false when either cannot be read.
+priv fn same_bytes(left: str, right: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let one = try oriel.runtime.facts(left)
+    let other = try oriel.runtime.facts(right)
+    if !(one is .Ok(a) && other is .Ok(b) && a.is_file() && b.is_file() && a.size == b.size) { return false }
+    let first = try digest_of(left)
+    let second = try digest_of(right)
+    first is .Ok(a) && second is .Ok(b) && a == b
+}

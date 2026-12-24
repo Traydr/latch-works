@@ -1,0 +1,246 @@
+/// Running the engine's operations. The UI asks for one with `TidyEngine.ask`, which takes its
+/// place in the queue at once and hands back a plain value for a job; a worker runs that with
+/// `TidyEngine.run`, under a `Progress` it is watched, paused and stopped through.
+///
+/// A paused operation, or background analysis that stepped aside, keeps its worker, so an app gives
+/// Tidy a few of them.
+namespace oriel.tidy
+
+/// An operation with its place in the queue. Run it with `TidyEngine.run`, or, when it will never
+/// run, give the place up with `TidyEngine.forget`: until then it holds back the work asked for
+/// after it.
+@derive(Eq, Show)
+pub struct Queued {
+    operation: Operation
+    /// Its place, and what `Operation.UndoWork` names a change by. `.None` when it joined waiting
+    /// work of the same kind, or waits for each part's turn as it goes (some follow-ups).
+    ticket: Option<u64> = .None
+}
+
+/// Takes the operation's place, behind everything asked for before it. It does no other work, so
+/// the UI may call it.
+pub fn TidyEngine.ask(engine: TidyEngine, operation: Operation) -> Queued {
+    let ticket = engine.queue.with<Option<u64>>(.None) { mut queue => take_place(mut queue, operation) }
+    Queued { operation: operation.clone(), ticket }
+}
+
+priv fn take_place(mut queue: WorkQueue, operation: Operation) -> Option<u64> {
+    match operation {
+        .Scan { root_id } => queue.enter_scan(root_id)
+        .Analyze { root_id, kind } => if kind == .AskedFor { .Some(queue.enter(.AskedFor, [root_id])) } else { queue.enter_analysis(root_id, kind) }
+        .TidyUp { root_id, .. } => .Some(queue.enter(.AskedFor, [root_id]))
+        .EmptyHolding { root_id } => .Some(queue.enter(.AskedFor, [root_id]))
+        .FollowUp { follow_up } => if follow_up.rescan.is_empty() { .None } else { .Some(queue.enter(.AskedFor, follow_up.rescan.clone())) }
+        // Their roots are looked up in the catalog, once a worker has them.
+        _ => .Some(queue.enter(.AskedFor, []))
+    }
+}
+
+/// Gives up the place of an operation that will not run.
+pub fn TidyEngine.forget(engine: TidyEngine, queued: Queued) {
+    let .Some(id) = queued.ticket else { return }
+    let _ = engine.queue.with<Option<AnalysisKind>>(.None) { mut queue => queue.stop_waiting(queued.operation) }
+    engine.queue.with(()) { mut queue => queue.leave(id) }
+}
+
+/// Runs an operation once its turn comes. It fails with `Cancelled` when it was stopped before its
+/// turn came or it could say how far it got; a change stopped part way ends normally, its plan
+/// `Cancelled`, and can be undone.
+pub fn TidyEngine.run(engine: TidyEngine, queued: Queued) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    defer engine.forget(queued)
+    let core = engine.lend()?
+    defer close_core(move core)
+    if queued.operation is .FollowUp { follow_up } { return .FollowedUp(engine.follow_up(core, follow_up, queued.ticket)?) }
+    let .Some(id) = queued.ticket else { return .Joined }
+    let roots = roots_of(core, queued.operation)?
+    if !roots.is_empty() { engine.queue.with(()) { mut queue => queue.set_roots(id, roots.clone()) } }
+    let turn = Turn { queue: engine.queue, id }
+    let waited = try turn.wait()
+    let kind = engine.queue.with<Option<AnalysisKind>>(.None) { mut queue => queue.stop_waiting(queued.operation) }
+    waited?
+    let outcome = provide { Progress.Turn(turn) } { run_operation(core, engine.queue, queued.operation, kind ?? .AskedFor)? }
+    let plans = undoable_plans(outcome)
+    if !plans.is_empty() { engine.queue.with(()) { mut queue => queue.remember(id, plans.clone()) } }
+    outcome
+}
+
+/// What `Operation.UndoWork` takes back of an operation.
+priv fn undoable_plans(outcome: Outcome) -> Vec<i64> {
+    match outcome {
+        .Performed(performed) => if performed.applied.plan.can_undo() { [performed.applied.plan.id] } else { [] }
+        .TidiedUp(tidied) => tidied.undoable()
+        _ => []
+    }
+}
+
+/// Makes the background analysis of a root asked-for work, where it stands in the queue; false when
+/// there is none to promote, so the caller asks for one.
+pub fn TidyEngine.promote_analysis(engine: TidyEngine, root_id: i64) -> bool {
+    engine.queue.with(false) { mut queue => queue.promote(root_id) }
+}
+
+/// The roots an operation is about, when the queue does not know them yet.
+priv fn roots_of(core: EngineCore, operation: Operation) -> Vec<i64> needs { std.sys.Fs } fails { TidyError } {
+    match operation {
+        .Perform { request } => request_roots(core, request)?
+        .Undo { plan_ids } => core.catalog.ask { mut db => try plans_roots(mut db, plan_ids) }?
+        .PerformSteps { steps } => {
+            let roots: Vec<i64> = []
+            for step in steps {
+                match step {
+                    .Plan { request } => push_unique(mut roots, request_roots(core, request)?)
+                    .SilentVideos { root_id } => push_unique(mut roots, [root_id])
+                }
+            }
+            roots
+        }
+        .RestoreHolding { ids } => core.catalog.ask { mut db => try holding_roots(mut db, ids) }?
+        _ => []
+    }
+}
+
+priv fn plans_roots(mut db: bsqlite.Database, plan_ids: [i64]) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let roots: Vec<i64> = []
+    for plan_id in plan_ids { push_unique(mut roots, plan_root_ids(mut db, plan_id)?) }
+    roots
+}
+
+priv fn holding_roots(mut db: bsqlite.Database, ids: [i64]) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let roots: Vec<i64> = []
+    for id in ids { if holding_record_by_id(mut db, id)? is .Some(record) { push_unique(mut roots, [record.root_id]) } }
+    roots
+}
+
+priv fn request_roots(core: EngineCore, request: PlanRequest) -> Vec<i64> needs { std.sys.Fs } fails { TidyError } {
+    let ids: Vec<i64> = match request {
+        .Cleanup { root_id } | .CleanJunk { root_id } | .RemoveEmptyFolders { root_id } => return [root_id]
+        .ShrinkVideos { root_id, .. } => return [root_id]
+        .Optimize { root_id, .. } => return [root_id]
+        .Hold { file_ids } | .FixExtension { file_ids } | .StripAudio { file_ids } => file_ids.clone()
+        .Move { file_ids, .. } => file_ids.clone()
+        .Reencode { file_ids, .. } => file_ids.clone()
+        .Rename { renames } => [rename.file_id for rename in renames]
+        .ResolveDuplicates { groups } => {
+            let ids: Vec<i64> = []
+            for group in groups {
+                for id in group.keep { ids.push(id) }
+                for id in group.remove { ids.push(id) }
+            }
+            ids
+        }
+    }
+    core.catalog.ask { mut db => try roots_of_files(mut db, ids) }?
+}
+
+/// Does the operation, with the turn held.
+priv fn run_operation(core: EngineCore, queue: WorkQueueHandle, operation: Operation, kind: AnalysisKind) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    // Paused while it waited for its turn, it waits before it starts.
+    progress_checkpoint()?
+    match operation {
+        .Scan { root_id } => .Scanned(scan_and_check(core, root_id)?)
+        .Analyze { root_id, .. } => .Analyzed(analyze_if_due(core, root_id, kind)?)
+        _ => {
+            // What a full disk or an unplugged drive left of an earlier change comes first.
+            recover_interrupted_plans(core.catalog, core.data)?
+            run_change(core, queue, operation)?
+        }
+    }
+}
+
+priv fn run_change(core: EngineCore, queue: WorkQueueHandle, operation: Operation) -> Outcome needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    match operation {
+        .Perform { request } => .Performed(perform_locked(core, request)?)
+        .Undo { plan_ids } => .Undone(undo_locked(core, plan_ids)?)
+        .UndoWork { tickets } => {
+            let plan_ids = queue.with<Vec<i64>>([]) { mut queue => queue.plans_made(tickets) }
+            .Undone(undo_locked(core, plan_ids)?)
+        }
+        .PerformSteps { steps } => .TidiedUp(perform_steps_locked(core, steps))
+        .TidyUp { root_id, choices } => {
+            let tidy = core.read { mut db, mut caches => try overview(mut db, mut caches, root_id) }?
+            .TidiedUp(perform_steps_locked(core, tidy_up_steps(root_id, tidy, choices)))
+        }
+        .RestoreHolding { ids } => .Restored(restore_locked(core, ids)?)
+        .EmptyHolding { root_id } => .Emptied(empty_locked(core, root_id)?)
+        .Scan { .. } | .Analyze { .. } | .FollowUp { .. } => .Joined
+    }
+}
+
+priv fn scan_and_check(core: EngineCore, root_id: i64) -> ScanReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    let report = scan_root(core.catalog, core.media, core.data, root_id)?
+    report.analysis_due = core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+    report
+}
+
+priv fn analyze_if_due(core: EngineCore, root_id: i64, kind: AnalysisKind) -> AnalysisReport needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    if kind != .AskedFor {
+        let due = core.catalog.ask { mut db => try { if kind == .CatchingUp { analysis_due(mut db, core.media, root_id)? } else { analysis_left(mut db, core.media, root_id)? } } }?
+        if !due { return AnalysisReport {} }
+    }
+    analyze_root(core.catalog, core.media, core.data, root_id)?
+}
+
+/// Runs what a change left to do: the scans first, as asked-for work, then in the background the
+/// analysis they and the change call for, of each root whose files need it with background analysis
+/// on. Roots forgotten since are skipped.
+fn TidyEngine.follow_up(engine: TidyEngine, core: EngineCore, follow_up: FollowUp, ticket: Option<u64>) -> FollowUpReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    let report = FollowUpReport {}
+    let roots: Vec<i64> = [root.id for root in core.catalog.ask({ mut db => try list_roots(mut db) })?]
+    let catch_up: Vec<i64> = []
+    if ticket is .Some(id) {
+        let turn = Turn { queue: engine.queue, id }
+        turn.wait()?
+        for root_id in follow_up.rescan {
+            if !roots.contains(root_id) { continue }
+            let scanned = provide { Progress.Turn(turn) } { scan_and_check(core, root_id)? }
+            report.scanned.push(root_id)
+            if scanned.analysis_due { catch_up.push(root_id) }
+        }
+        engine.queue.with(()) { mut queue => queue.leave(id) }
+    }
+    let analyses: Vec<(i64, AnalysisKind)> = [(root_id, AnalysisKind.CatchingUp) for root_id in catch_up]
+    for root_id in follow_up.analyze {
+        if !roots.contains(root_id) || report.scanned.contains(root_id) { continue }
+        let due = core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+        if due { analyses.push((root_id, .AfterChange)) }
+    }
+    for next in analyses {
+        if report.analyzed.contains(next.0) { continue }
+        engine.analyze_in_turn(core, next.0, next.1)?
+        report.analyzed.push(next.0)
+    }
+    report
+}
+
+/// Queues and runs one background analysis; one that already waits does it instead.
+fn TidyEngine.analyze_in_turn(engine: TidyEngine, core: EngineCore, root_id: i64, kind: AnalysisKind) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} fails { TidyError } {
+    let queued = engine.ask(.Analyze { root_id, kind })
+    let .Some(id) = queued.ticket else { return }
+    defer engine.forget(queued)
+    let turn = Turn { queue: engine.queue, id }
+    let waited = try turn.wait()
+    let asked = engine.queue.with<Option<AnalysisKind>>(.None) { mut queue => queue.stop_waiting(queued.operation) }
+    waited?
+    let _ = provide { Progress.Turn(turn) } { analyze_if_due(core, root_id, asked ?? kind)? }
+}

@@ -1,0 +1,193 @@
+/// What History lists: the journal's plans and the sets marked as not duplicates, newest first,
+/// with the duplicate decisions of one sitting joined in one entry. Worked out on a worker, as the
+/// headings and times need a clock.
+namespace oriel.tidyui
+
+/// Duplicate decisions made within this long of each other read as one session.
+const SESSION_GAP_MS: i64 = 600_000
+
+pub enum Decision { Plan(oriel.tidy.PlanSummary), Dismissal(oriel.tidy.DuplicateDismissal) }
+
+pub fn Decision.at(d: Decision) -> i64 { match d { .Plan(p) => p.created_at, .Dismissal(x) => x.created_at } }
+
+/// The key a decision's row and Undo go by.
+pub fn Decision.key(d: Decision) -> str { match d { .Plan(p) => "${p.id}", .Dismissal(x) => "dismissal-${x.id}" } }
+
+/// A dismissal can always be taken back; a plan, while its changes stand.
+pub fn Decision.undoable(d: Decision) -> bool { match d { .Plan(p) => p.can_undo(), .Dismissal(_) => true } }
+
+/// A duplicate decision that moved nothing, so it stays a row of its own and is not counted among
+/// the sets resolved. Undone is another matter: those it did resolve, and took back.
+priv fn Decision.resolved_nothing(d: Decision) -> bool {
+    let .Plan(p) = d else { return false }
+    p.kind is .ResolveDuplicates && p.steps > 0 && p.done == 0 && p.undone == 0 && !(p.status is .Undone)
+}
+
+priv fn Decision.about_duplicates(d: Decision) -> bool { match d { .Plan(p) => p.kind is .ResolveDuplicates, .Dismissal(_) => true } }
+
+/// One row of the log: a plan, a set marked as not duplicates, or a run of duplicate decisions.
+pub struct HistoryEntry {
+    key: str
+    /// Newest first; never empty.
+    decisions: Vec<Decision>
+    /// The day's heading, on the first entry of each day.
+    heading: str = ""
+    /// Whether it ends its day's card.
+    last: bool = true
+    /// "5 min ago", and the full time for its tooltip.
+    when: str = ""
+    at: str = ""
+}
+
+pub struct HistoryLog {
+    entries: Vec<HistoryEntry> = []
+    /// The entry ⌘Z would take back.
+    newest: str = ""
+    /// Whether there may be earlier changes than those read.
+    more: bool = false
+}
+
+/// A run of duplicate decisions, which opens to its sets.
+pub fn HistoryEntry.is_run(e: HistoryEntry) -> bool { e.decisions.len() > 1 }
+
+/// The entry's plan, for one that is a single change.
+pub fn HistoryEntry.only_plan(e: HistoryEntry) -> Option<oriel.tidy.PlanSummary> {
+    if e.is_run() { return .None }
+    if e.decisions[0] is .Plan(p) { .Some(p.clone()) } else { .None }
+}
+
+pub fn HistoryEntry.only_dismissal(e: HistoryEntry) -> Option<oriel.tidy.DuplicateDismissal> {
+    if e.is_run() { return .None }
+    if e.decisions[0] is .Dismissal(d) { .Some(d.clone()) } else { .None }
+}
+
+pub fn HistoryEntry.undoable(e: HistoryEntry) -> u64 {
+    let n: u64 = 0
+    for d in e.decisions { if d.undoable() { n += 1 } }
+    n
+}
+
+/// Both lists newest first, each read at most `wanted` long. While one has earlier entries to read,
+/// what the other holds from before its oldest waits for them, so the log never skips a stretch of
+/// time.
+pub fn group_decisions(plans: [oriel.tidy.PlanSummary], dismissals: [oriel.tidy.DuplicateDismissal], wanted: u64) -> Vec<HistoryEntry> {
+    let since: Option<i64> = .None
+    if plans.len >= wanted && plans.len > 0 { since = .Some(plans[plans.len - 1].created_at) }
+    if dismissals.len >= wanted && dismissals.len > 0 {
+        let oldest = dismissals[dismissals.len - 1].created_at
+        since = .Some(std.num.max<i64>(oldest, since ?? oldest))
+    }
+    let out: Vec<HistoryEntry> = []
+    let (i, j) = (0u64, 0u64)
+    while i < plans.len || j < dismissals.len {
+        // A plan and a dismissal of the same moment keep the journal's first.
+        let plan_next = j >= dismissals.len || (i < plans.len && plans[i].created_at >= dismissals[j].created_at)
+        let d: Decision = if plan_next { .Plan(plans[i].clone()) } else { .Dismissal(dismissals[j].clone()) }
+        if plan_next { i += 1 } else { j += 1 }
+        if since is .Some(cut) && d.at() < cut { continue }
+        if !out.is_empty() {
+            let at = out.len() - 1
+            let last = out[at].decisions[out[at].decisions.len() - 1].clone()
+            if d.about_duplicates() && last.about_duplicates() && last.at() - d.at() < SESSION_GAP_MS
+                && last.undoable() == d.undoable() && !last.resolved_nothing() && !d.resolved_nothing() {
+                out[at].decisions.push(move d)
+                continue
+            }
+        }
+        out.push(HistoryEntry { key: d.key(), decisions: [move d] })
+    }
+    out
+}
+
+/// The log as the page draws it.
+pub fn make_log(plans: [oriel.tidy.PlanSummary], dismissals: [oriel.tidy.DuplicateDismissal], wanted: u64) -> HistoryLog needs { std.sys.Clock } {
+    let entries = group_decisions(plans, dismissals, wanted)
+    let now = oriel.domain.format.now_ms()
+    let day = ""
+    let newest: Option<str> = .None
+    for i in 0..entries.len() {
+        let at = entries[i].decisions[0].at()
+        let date = oriel.domain.format.date(at)
+        if date != day {
+            entries[i].heading = oriel.domain.format.day(at, now)
+            if i > 0 { entries[i - 1].last = true }
+            day = date
+        }
+        entries[i].last = i + 1 == entries.len()
+        entries[i].when = oriel.domain.format.relative(.Some(at.to_f64()), now)
+        entries[i].at = oriel.domain.format.date_time(at)
+        if newest is .None && entries[i].undoable() > 0 {
+            // ⌘Z takes back the newest change of the session, else the journal's newest plan, so
+            // only an entry with a plan can promise it: after a restart a dismissal is not in reach.
+            let planned = false
+            for d in entries[i].decisions { if d is .Plan(_) && d.undoable() { planned = true } }
+            newest = .Some(if planned { entries[i].key.clone() } else { "" })
+        }
+    }
+    HistoryLog { entries: move entries, newest: newest ?? "", more: plans.len >= wanted || dismissals.len >= wanted }
+}
+
+/// What a dismissal says it did, as Duplicates' toast said it.
+pub fn dismissal_title(d: oriel.tidy.DuplicateDismissal) -> str { if d.exact { "Kept every copy" } else { "Marked as not duplicates" } }
+
+pub fn dismissal_detail(d: oriel.tidy.DuplicateDismissal) -> str {
+    let n = d.files.len()
+    if d.exact { "${oriel.domain.format.plural_as(n, "copy", "copies")} kept" } else { "${oriel.domain.format.plural(n, "version")} kept" }
+}
+
+pub fn HistoryEntry.title(e: HistoryEntry) -> str {
+    if !e.is_run() { return match e.decisions[0] { .Plan(p) => p.title.clone(), .Dismissal(d) => dismissal_title(d) } }
+    let sets: i64 = 0
+    for d in e.decisions { sets += if d is .Plan(p) { p.count } else { 1 } }
+    "Resolved ${oriel.domain.format.plural(sets, "duplicate set")}"
+}
+
+pub fn HistoryEntry.detail(e: HistoryEntry) -> str {
+    if !e.is_run() { return match e.decisions[0] { .Plan(p) => describe_plan(p), .Dismissal(d) => dismissal_detail(d) } }
+    let (files, bytes, dismissed, undone) = (0i64, 0i64, 0i64, true)
+    for d in e.decisions {
+        match d {
+            .Plan(p) => { files += p.held.files; bytes += p.held.bytes; if !(p.status is .Undone) { undone = false } }
+            // An undone dismissal leaves the catalog, so only plans can be undone and still listed.
+            .Dismissal(_) => { dismissed += 1; undone = false }
+        }
+    }
+    if undone { return "undone" }
+    let parts: Vec<str> = []
+    if files > 0 { parts.push("${oriel.domain.format.plural(files, "file")} to holding · ${size_label(bytes)}") }
+    if dismissed > 0 { parts.push("${oriel.domain.format.plural(dismissed, "set")} marked as not duplicates") }
+    std.text.join(parts, " · ")
+}
+
+/// How the newest plan of an entry stands, where it is not simply done.
+pub fn HistoryEntry.status(e: HistoryEntry) -> str {
+    let .Plan(p) = e.decisions[0] else { return "" }
+    match p.status { .Draft => "Draft", .Applying => "Running", .Partial => "Partly done", .Failed => "Failed", .Cancelled => "Stopped", .Applied | .Undone => "" }
+}
+
+/// What a step did, in its row's first column.
+pub fn step_action(kind: oriel.tidy.PlanKind, action: oriel.tidy.PlanStepAction) -> str {
+    if kind is .ShrinkVideos { return "To AV1" }
+    match action {
+        .Hold => "To holding", .Move => "Moved", .Rename => "Renamed", .ConvertAvif => "To AVIF"
+        .ConvertAnimation | .ConvertVideo => "To MP4", .RemoveFolder => "Folder removed"
+    }
+}
+
+/// How a step ended, where it is not simply done.
+pub fn step_status(status: oriel.tidy.StepStatus) -> str {
+    match status { .Pending => "Not run", .Done => "", .Skipped => "Skipped", .Failed => "Failed", .Undone => "Undone" }
+}
+
+pub fn plan_icon(kind: oriel.tidy.PlanKind) -> oriel.kit.Icon {
+    match kind {
+        .Hold => .Archive
+        .Move => .FolderInput
+        .Rename | .FixExtension => .PencilLine
+        .Optimize | .Reencode => .ArrowRightLeft
+        .StripAudio => .VolumeX
+        .ResolveDuplicates => .Copy
+        .ShrinkVideos => .Shrink
+        _ => .Sparkles
+    }
+}

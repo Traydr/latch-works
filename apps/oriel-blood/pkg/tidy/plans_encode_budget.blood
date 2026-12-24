@@ -1,0 +1,69 @@
+/// How much memory Convert's AVIF encodes may hold together. Each runs on one thread (so its bytes
+/// never depend on how many run beside it), so the cores set the count; but each also holds about
+/// 30 bytes a pixel at its peak (the decoded RGBA, libavif's YUV copy and aom's buffers), which for
+/// a 50-megapixel still is 1.5 GB. So the encodes in flight, a change's and an estimate's alike,
+/// share a quarter of the machine's memory, and one that would overrun it waits for others to
+/// finish. One encode always runs, however large.
+namespace oriel.tidy
+
+/// Bytes an encode holds per pixel at its peak, with room to spare.
+priv const ENCODE_BYTES_PER_PIXEL: u64 = 32
+
+/// The pixels assumed for a still whose size the catalog does not know: 12 megapixels.
+priv const UNKNOWN_PIXELS: u64 = 12_000_000
+
+/// The share of the machine's memory the encodes in flight may hold together.
+priv const MEMORY_SHARE: u64 = 4
+
+/// The machine's memory assumed when it cannot be read: 8 GB.
+priv const FALLBACK_MEMORY: u64 = 8_589_934_592
+
+/// How long an encode that waits for memory sleeps before it looks again.
+priv const MEMORY_WAIT_NS: u64 = 20_000_000
+
+/// What the encodes in flight hold, and the most they may.
+struct EncodeMemory { used: u64 = 0, limit: u64 }
+
+/// Takes `bytes` when they fit, or when nothing else runs.
+fn EncodeMemory.take(mut memory: EncodeMemory, bytes: u64) -> bool {
+    if memory.used > 0 && memory.used + bytes > memory.limit { return false }
+    memory.used += bytes
+    true
+}
+
+fn EncodeMemory.give(mut memory: EncodeMemory, bytes: u64) { memory.used -= std.num.min(bytes, memory.used) }
+
+/// A quarter of this machine's memory.
+priv fn encode_memory_limit() -> u64 needs { std.sys.Process, oriel.runtime.Sys } {
+    let ran = try oriel.tools.ToolRun.new("/usr/sbin/sysctl", ["-n", "hw.memsize"], 5 * oriel.tools.SECOND_NS).run()
+    let memory = FALLBACK_MEMORY
+    if ran is .Ok(output) && output.success() { memory = std.num.parse_u64(std.text.from_utf8_lossy(output.stdout).trim()) ?? FALLBACK_MEMORY }
+    memory / MEMORY_SHARE
+}
+
+/// The bytes an encode of a still of this size holds.
+priv fn encode_bytes(width: Option<i64>, height: Option<i64>) -> u64 {
+    let pixels = UNKNOWN_PIXELS
+    if width is .Some(w) && height is .Some(h) { pixels = (std.num.max(w, 0) * std.num.max(h, 0)).to_u64() }
+    pixels * ENCODE_BYTES_PER_PIXEL
+}
+
+/// Converts a catalogued file into `out` as `convert_file` does, a still once the encodes in flight
+/// leave it room. Fails once the work is stopped.
+fn EngineCore.convert(core: EngineCore, conversion: Conversion, bytes: u64, src: str, out: str, on_seconds: (f64) -> () from { on_seconds }) needs {
+    std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    if conversion is .Transcode { .. } {
+        convert_file(core.media, core.libavif, conversion, src, out, on_seconds)?
+        return
+    }
+    let cancel = progress_cancel_token()
+    loop {
+        progress_check()?
+        let taken = core.encoding.with_mutex { mut memory => memory.take(bytes) }
+        if taken { break }
+        let _ = cancel.sleep(MEMORY_WAIT_NS)
+    }
+    defer core.encoding.with_mutex { mut memory => memory.give(bytes) }
+    convert_file(core.media, core.libavif, conversion, src, out, on_seconds)?
+}

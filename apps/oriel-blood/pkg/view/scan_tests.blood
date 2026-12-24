@@ -1,0 +1,16 @@
+namespace oriel.view
+
+/// As the Rust app has it: `list_folder_children`'s own test, and the gallery's folder tiles.
+test "the sidebar lists folders by their text, and the gallery by their numbers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-view-children")?
+        defer std.r#test.TempDir.close(move temp)?
+        for name in ["__MACOSX", "comics", "bulk", "Zeta", "10", "2"] { std.sys.Fs.make_dir_all(temp.join(name)?)? }
+        std.sys.Fs.symlink(temp.join("2")?, temp.join("linked")?)?
+        provide { oriel.runtime.Sys, oriel.domain.Unicode.Live } {
+            let around = look_around(temp.path())
+            assert [each.name.clone() for each in around.children] == ["__MACOSX", "10", "2", "bulk", "comics", "Zeta"]
+            assert [around.children[i].name.clone() for i in around.ordered] == ["__MACOSX", "2", "10", "bulk", "comics", "Zeta"]
+        }
+    }
+}
