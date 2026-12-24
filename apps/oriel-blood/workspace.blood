@@ -1,0 +1,10 @@
+/// Oriel in Blood: an experiment that ports `apps/oriel` (Rust, GPUI) to Blood and its native `ui`.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["pkg/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

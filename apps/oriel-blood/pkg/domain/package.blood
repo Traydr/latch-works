@@ -1,0 +1,6 @@
+/// Names, sorting, comics and text rules every mode shares.
+Package {
+    name: "oriel.domain"
+    deps: [
+    ]
+}

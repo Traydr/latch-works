@@ -1,0 +1,7 @@
+/// Which file becomes what in the archive.
+Package {
+    name: "oriel.format"
+    deps: [
+        Dep { name: "oriel.domain" }
+    ]
+}

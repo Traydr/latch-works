@@ -1,0 +1,8 @@
+/// ffmpeg and ffprobe, run as child processes.
+Package {
+    name: "oriel.tools"
+    deps: [
+        Dep { name: "oriel.paths", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

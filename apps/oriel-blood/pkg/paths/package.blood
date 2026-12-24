@@ -1,0 +1,7 @@
+/// The data root and where native libraries are found.
+Package {
+    name: "oriel.paths"
+    deps: [
+        Dep { name: "oriel.domain" }
+    ]
+}
