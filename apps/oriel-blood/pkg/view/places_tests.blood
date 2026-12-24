@@ -1,0 +1,95 @@
+/// What a refresh and the folders beside a listing do to the selection and the scroll.
+namespace oriel.view
+
+/// Files named by one letter each.
+priv fn listing(letters: str) -> Vec<MediaEntry> {
+    let out: Vec<MediaEntry> = []
+    for i in 0..letters.len() { out.push(MediaEntry.new("/a", "${letters[i..i + 1]}.jpg", .Image, 1, 1.0)) }
+    out
+}
+
+priv fn beside(names: [str]) -> Around {
+    let a = Around { path: "/a", children: [], ordered: [], siblings: [] }
+    for name in names { a.ordered.push(a.children.len()); a.children.push(oriel.domain.FolderNode { path: "/a/$name", name: name.clone() }) }
+    a
+}
+
+/// How often the gallery was asked to scroll, which forgets what was asked.
+priv fn scrolls(mut out: Out) -> u64 {
+    let n: u64 = 0
+    for r in out.shell { if r is .Reveal { .. } | .ScrollTo { .. } { n += 1 } }
+    out = Out {}
+    n
+}
+
+/// A state that lists `/a` with these files.
+priv fn state_of(letters: str, recursive: bool, mut out: Out) -> State fails { oriel.paths.RootError } {
+    let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
+    let s = State.new(oriel.kit.Boot { data: oriel.paths.DataRoot.at("/tmp/oriel-view-places")?, prefs, variables: Map.new<str, str>(), now_ms: 0 }, mut out)
+    s.recursive = recursive
+    s.resolved("/a", "", "/a", .None, mut out)
+    let round = s.round
+    s.around(round, beside(["one", "two"]), mut out)
+    s.found(round, listing(letters))
+    s.listed(round, Listed { items: listing(letters), comics: [] }, mut out)
+    s
+}
+
+test "a refresh keeps the listing, the selection and the scroll until it has ended" {
+    let out = Out {}
+    let s = state_of("bcdefgh", true, mut out)?
+    s.select(5, mut out)
+    let _ = scrolls(mut out)
+    on(mut s, .Refresh, mut out)
+    let round = s.round
+    assert s.phase is .Loading && s.lists_all() && s.tiles() == 7 && s.selected == 5
+    s.around(round, beside(["one", "two"]), mut out)
+    s.found(round, listing("ha"))
+    assert s.tiles() == 7 && s.key_of(s.selected).starts_with("/a/g.jpg")
+    // A new file comes before the selected one, which stays selected at its new place.
+    s.listed(round, Listed { items: listing("abcdefgh"), comics: [] }, mut out)
+    assert s.phase is .Listed && s.selected == 6 && s.key_of(s.selected).starts_with("/a/g.jpg")
+    assert scrolls(mut out) == 0
+    // Without it the first tile is selected, and the gallery stays where it is.
+    on(mut s, .Refresh, mut out)
+    let again = s.round
+    s.listed(again, Listed { items: listing("abc"), comics: [] }, mut out)
+    assert s.selected == 0 && scrolls(mut out) == 0
+}
+
+test "folders that come after the files move nothing, and the one stepped out of is shown" {
+    let out = Out {}
+    let s = state_of("bcd", false, mut out)?
+    assert s.tiles() == 5 && s.selected == 0
+    s.select(3, mut out)
+    let _ = scrolls(mut out)
+    let round = s.round
+    s.around(round, beside(["none", "one", "two"]), mut out)
+    assert s.selected == 4 && s.key_of(s.selected).starts_with("/a/c.jpg") && scrolls(mut out) == 0
+    s.browse("/a/two", "", mut out)
+    s.browse("/a", "/a/two", mut out)
+    let _ = scrolls(mut out)
+    let back = s.round
+    s.around(back, beside(["none", "one", "two"]), mut out)
+    assert s.selected == 2 && scrolls(mut out) == 1
+}
+
+test "a listing in another way starts over" {
+    let out = Out {}
+    let s = state_of("bcd", false, mut out)?
+    let _ = scrolls(mut out)
+    on(mut s, .Recursive, mut out)
+    assert s.lists_all() && s.tiles() == 0 && s.selected == 0 && scrolls(mut out) == 1
+}
+
+test "settings that could not be read are not written over" {
+    let out = Out {}
+    let s = state_of("b", false, mut out)?
+    out = Out {}
+    s.save(mut out)
+    assert out.jobs.is_empty()
+    s.loaded = true
+    s.save(mut out)
+    assert out.jobs.len() == 1
+    assert Settings.parse("[1]") is .None && Settings.parse("{") is .None && Settings.parse("{}") is .Some(_)
+}

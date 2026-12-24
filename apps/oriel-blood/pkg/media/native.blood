@@ -43,6 +43,7 @@ pub shareable extern service Native {
     priv fn cf_boolean_value(boolean: u64) -> u8 = "CFBooleanGetValue";
     priv fn cf_dictionary(allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, key_calls: u64, value_calls: u64) -> u64 = "CFDictionaryCreate";
     priv fn cf_dictionary_value(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    priv fn cf_string(allocator: u64, @ptr text: [u8], encoding: u32) -> u64 = "CFStringCreateWithCString";
     priv fn cf_text(text: u64, @ptr mut to: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
     priv fn source_with_url(url: u64, options: u64) -> u64 = "CGImageSourceCreateWithURL";
     priv fn source_with_data(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData";
@@ -60,6 +61,27 @@ pub shareable extern service Native {
     /// The rectangle is a `CGRect` by value: four doubles in registers.
     priv fn draw_image(context: u64, x: f64, y: f64, width: f64, height: f64, image: u64) = "CGContextDrawImage";
 
+    // The hardware AVIF route: its file reads, the decoder's thread, and the planes it answers with.
+    // `hardware_decoder.blood` has what the thread itself calls.
+    priv fn open_file(@ptr path: [u8], flags: i32) -> i32 = "open";
+    priv fn seek_file(file: i32, offset: i64, from: i32) -> i64 = "lseek";
+    priv fn read_file(file: i32, @ptr mut to: [u8], count: std.ffi.CSize, at: i64) -> i64 = "pread";
+    priv fn close_file(file: i32) -> i32 = "close";
+    /// Answers the value from before, with a full barrier.
+    priv fn or_word(mask: u32, at: u64) -> u32 = "OSAtomicOr32OrigBarrier";
+    priv fn start_thread(mut thread: u64, attributes: u64, body: std.ffi.CFn<fn(u64) -> u64>, argument: u64) -> i32 = "pthread_create";
+    priv fn join_thread(thread: u64, answer: u64) -> i32 = "pthread_join";
+    priv fn detach_thread(thread: u64) -> i32 = "pthread_detach";
+    @c_symbol("oriel_media_av1_thread") priv fn decoder_thread() -> std.ffi.CFn<fn(u64) -> u64>;
+    priv fn hardware_decodes(codec: u32) -> u8 = "VTIsHardwareDecodeSupported";
+    priv fn release_pixels(buffer: u64) = "CVPixelBufferRelease";
+    priv fn lock_pixels(buffer: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    priv fn unlock_pixels(buffer: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    priv fn plane_width(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetWidthOfPlane";
+    priv fn plane_height(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetHeightOfPlane";
+    priv fn plane_stride(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane";
+    priv fn plane_address(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBaseAddressOfPlane";
+
     @indirect priv fn i_0(fp: u64) -> i32;
     @indirect priv fn i_1(fp: u64, a: u64) -> i32;
     @indirect priv fn i_2(fp: u64, a: u64, b: u64) -> i32;
@@ -74,6 +96,10 @@ pub shareable extern service Native {
     @indirect priv fn i_p_text_out_int(fp: u64, a: u64, @ptr b: [u8], mut c: u64, mut d: i32) -> i32;
     @indirect priv fn i_p_u_text_int(fp: u64, a: u64, b: u64, @ptr c: [u8], d: i32) -> i32;
     @indirect priv fn i_p_u_text_int_p(fp: u64, a: u64, b: u64, @ptr c: [u8], d: i32, e: u64) -> i32;
+    @indirect priv fn i_p_text_out_out(fp: u64, a: u64, @ptr b: [u8], mut c: u64, mut d: u64) -> i32;
+    @indirect priv fn v_p_text_int(fp: u64, a: u64, @ptr b: [u8], c: i32);
+    @indirect priv fn v_p_text_p_u(fp: u64, a: u64, @ptr b: [u8], c: u64, d: u64);
+    @indirect priv fn u_memory(fp: u64, a: u64, size: u64, width: i32, height: i32, bands: i32, format: i32) -> u64;
     @indirect priv fn i_out_p_p(fp: u64, mut a: u64, b: u64, c: u64) -> i32;
     @indirect priv fn u_p_double(fp: u64, a: u64, b: f64) -> u64;
     @indirect priv fn v_3(fp: u64, a: u64, b: u64, c: u64);

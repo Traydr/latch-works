@@ -1,8 +1,17 @@
-/// The bottom right corner: the activity panel or its indicator, with a toast standing on it.
+/// The activity panel or its pill, and the toast: among the page's commands where those leave room,
+/// else in the bottom right corner, the toast standing on the other.
 namespace oriel.app
 
 priv const MARGIN: f32 = 16.0
 priv const PANEL_WIDTH: f32 = 400.0
+
+/// What a toast keeps from the commands on either side of it, and the pill.
+priv const TOAST_GAP: f32 = 4.0
+priv const PILL_GAP: f32 = 8.0
+priv const PILL_HEIGHT: f32 = 44.0
+/// The least room a toast of one line goes in, and the room under which its parts draw together.
+priv const SLOT_LEAST: f32 = 190.0
+priv const SLOT_SNUG: f32 = 240.0
 
 pub fn draw_corner(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let works = a.jobs.shows(cx.now_ms) && a.settings is .None
@@ -10,13 +19,38 @@ pub fn draw_corner(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let foot = if a.settings is .Some(_) { oriel.kit.Foot {} } else {
         match a.mode { .View => oriel.view.foot(a.view, cx), .Tidy => oriel.tidyui.foot(a.tidy, cx), .Sync => oriel.syncui.foot(a.sync, cx) }
     }
+    // Among the page's own commands where they leave room, so neither covers what the page shows.
+    let slot: Option<ui.Rect> = if a.toast is .Some(shown) { toast_slot(shown.toast, foot) } else { .None }
+    if slot is .Some(room) && a.toast is .Some(shown) {
+        in_room(mut v, cx, "slot", room, TOAST_GAP) { mut v => draw_toast(mut v, cx, shown.toast, .Some(room.w - TOAST_GAP * 2.0)) }
+    }
+    let seat: Option<PillFit> = if works && !a.jobs.open && a.toast is .None && foot.activity_room is .Some(room) { pill_fit(mut v, a.jobs, room.w - PILL_GAP * 2.0) } else { .None }
+    if seat is .Some(fit) && foot.activity_room is .Some(room) {
+        in_room(mut v, cx, "room", room, PILL_GAP) { mut v => draw_indicator(mut v, a, cx, fit) }
+    }
     let st = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("corner", ui.Box {
         style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: 8.0, align: .End, justify: .End
         pad: ui.Insets { left: 0.0, top: 0.0, right: MARGIN, bottom: MARGIN + foot.height }
     }) { mut v =>
-        if a.toast is .Some(shown) { draw_toast(mut v, cx, shown.toast) }
-        if works { if a.jobs.open { draw_panel(mut v, a, cx, foot) } else { draw_indicator(mut v, a, cx) } }
+        if slot is .None && a.toast is .Some(shown) { draw_toast(mut v, cx, shown.toast, .None) }
+        if works && seat is .None { if a.jobs.open { draw_panel(mut v, a, cx, foot) } else { draw_indicator(mut v, a, cx, PillFit {}) } }
+    }
+}
+
+/// The page's room for a toast, if this one's words show whole in it.
+priv fn toast_slot(t: oriel.kit.Toast, foot: oriel.kit.Foot) -> Option<ui.Rect> {
+    let room = foot.toast_slot?
+    if !t.takes_one_line() { return .None }
+    let needs = t.line().len().to_f32() * 7.5 + (if t.action == "" { 50.0 } else { 106.0 }) + TOAST_GAP * 2.0
+    if room.w < std.num.max<f32>(SLOT_LEAST, needs) { .None } else { .Some(room) }
+}
+
+/// Draws at the right end of `room`, level with its middle.
+priv fn in_room(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, room: ui.Rect, gap: f32, body: |mut ui.View<oriel.msg.Msg>| -> ()) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, pad: ui.Insets { left: room.x + gap, top: room.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed { pt: room.w - gap * 2.0 }, h: .Fixed { pt: room.h }, align: .Center, justify: .End }) { mut v => body(mut v) }
     }
 }
 
@@ -28,31 +62,40 @@ priv fn raised(cx: oriel.kit.Look, radius: f32) -> ui.Style {
     }
 }
 
-priv fn draw_toast(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, t: oriel.kit.Toast) {
+/// `room` is the width it may take among a page's commands; none for one standing in the corner.
+priv fn draw_toast(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, t: oriel.kit.Toast, room: Option<f32>) {
     let p = cx.p
-    let one_line = !(t.tone is .Fault) && t.detail == ""
-    let w: f32 = if one_line { 320.0 } else if cx.w < oriel.kit.NARROW_WINDOW { 340.0 } else { 400.0 }
+    let one_line = t.takes_one_line()
+    let snug = if room is .Some(w) { w + TOAST_GAP * 2.0 < SLOT_SNUG } else { false }
+    let w: f32 = if room is .Some(most) { std.num.min<f32>(most, 300.0) } else if one_line { 320.0 } else if cx.w < oriel.kit.NARROW_WINDOW { 340.0 } else { 400.0 }
     let (which, ink): (oriel.kit.Icon, ui.Color) = match t.tone { .Done => (.CircleCheck, p.success), .Info => (.Info, p.info), .Fault => (.CircleX, p.danger) }
-    let action_w = if t.action == "" { 0.0 } else { v.measure_text(t.action, oriel.kit.medium(oriel.kit.SMALL)) + 30.0 }
-    let words_w = w - 24.0 - 28.0 - 40.0 - action_w - 4.0
+    // One line goes by itself, so only what stays needs a cross.
+    let closes = !one_line || t.stays
+    let words = if one_line { t.line() } else { oriel.kit.shortened(t.text) }
+    // In little room the mark gives way to words too long to sit beside it.
+    let marked = !snug || words.len() <= 12
+    let (gap, mark): (f32, f32) = if snug { (6.0, 16.0) } else { (10.0, 20.0) }
+    let action_w = if t.action == "" { 0.0 } else { v.measure_text(t.action, oriel.kit.medium(oriel.kit.SMALL)) + 22.0 + gap }
+    let words_w = w - 26.0 - action_w - (if marked { mark + gap } else { 0.0 }) - (if closes { 32.0 + gap } else { 0.0 })
     let edge = ui.Style { border: .Some(ui.Color.over_srgb(p.popover, ink, 0.5)), ..raised(cx, oriel.kit.RADIUS_LG) }
     let st = v.style(edge)
-    let words = oriel.kit.shortened(t.text)
     let y: f32 = if one_line { 6.0 } else { 12.0 }
-    v.row("toast", ui.Box { style: st, w: .Fixed { pt: w }, gap: 8.0, align: if one_line { .Center } else { .Start }, pad: ui.Insets { left: 12.0, top: y, right: 12.0, bottom: y } }) { mut v =>
-        v.col("mark", ui.Box { w: .Fixed { pt: 20.0 }, pad: ui.Insets { left: 0.0, top: if one_line { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v => oriel.kit.icon(mut v, "icon", which, 20.0, ink) }
-        v.col("words", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: if one_line { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+    let head = ui.Insets { left: 0.0, top: if one_line { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 }
+    v.row("toast", ui.Box { style: st, w: .Fixed { pt: w }, min_h: if one_line { 46.0 } else { 0.0 }, gap, align: if one_line { .Center } else { .Start }, pad: ui.Insets { left: 12.0, top: y, right: 12.0, bottom: y } }) { mut v =>
+        if marked { v.col("mark", ui.Box { w: .Fixed { pt: mark }, pad: head }) { mut v => oriel.kit.icon(mut v, "icon", which, mark, ink) } }
+        v.col("words", ui.Box { gap: 2.0, pad: head }) { mut v =>
+            let font = oriel.kit.medium(if snug { oriel.kit.SMALL } else { oriel.kit.BODY })
             if one_line {
-                let line = oriel.kit.fit(mut v, words, oriel.kit.medium(oriel.kit.BODY), words_w, .End)
-                oriel.kit.text(mut v, "text", line, oriel.kit.medium(oriel.kit.BODY), p.foreground)
-            } else {
-                oriel.kit.paragraph(mut v, "text", words, oriel.kit.medium(oriel.kit.BODY), p.foreground, words_w)
+                oriel.kit.text(mut v, "text", oriel.kit.fit(mut v, words, font, words_w, .End), font, p.foreground)
+                return
             }
+            oriel.kit.paragraph(mut v, "text", words, font, p.foreground, words_w)
             if t.detail != "" { oriel.kit.paragraph(mut v, "detail", t.detail, oriel.kit.regular(oriel.kit.SMALL), p.muted, words_w) }
         }
         if t.action != "" { oriel.kit.button(mut v, cx, "action", oriel.kit.Button { label: t.action.clone(), size: .Row }, .Shell(.ToastAction)) }
-        oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Close", tone: .Some(p.muted) }, .Shell(.ToastClose))
+        if closes { oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Close", tone: .Some(p.muted) }, .Shell(.ToastClose)) }
     }
+    if one_line { cx.tip(v.scope_id().child("toast"), if t.detail == "" { t.text.clone() } else { "${t.text} · ${t.detail}" }) }
 }
 
 /// What a job's state looks like, 16 square.
@@ -71,34 +114,98 @@ priv fn chip(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words:
     }
 }
 
-/// "10 of 100 · 10%".
-priv fn percent_after(counts: str, ratio: f32) -> str {
-    let percent = std.f32.round(ratio * 100.0).to_u32()
-    if counts == "" { "$percent%" } else { "$counts · $percent%" }
+/// What of the pill shows; its mark, mode and chevron always do.
+@derive(Copy)
+priv struct PillFit { name: bool = true, count: PillCount = .Percent, chips: bool = true }
+
+@derive(Copy)
+priv enum PillCount {
+    /// "10 of 100 · 10%"
+    Percent
+    /// "10 of 100"
+    Plain
+    /// "100"
+    Total
+    None
 }
 
-priv fn draw_indicator(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+/// The least a job's name is worth showing in.
+priv const PILL_NAME: f32 = 90.0
+
+priv fn pill_count(row: oriel.kit.JobRow, shown: PillCount) -> str {
+    let counts = row.counts()
+    if counts == "" { return "" }
+    match shown {
+        .Percent => if row.filled() is .Some(ratio) { "$counts · ${std.f32.floor(ratio * 100.0).to_u32()}%" } else { counts }
+        .Plain => counts
+        .Total => oriel.kit.grouped(row.total)
+        .None => ""
+    }
+}
+
+/// The captions after the name: the count, "Paused", then the chips.
+priv fn pill_captions(jobs: oriel.kit.Jobs, row: oriel.kit.JobRow, fit: PillFit) -> (Vec<str>, Vec<str>) {
+    let (plain, chips): (Vec<str>, Vec<str>) = ([], [])
+    let counts = pill_count(row, fit.count)
+    if counts != "" { plain.push(counts) }
+    if row.state is .Paused { plain.push("Paused") }
+    if fit.chips {
+        let (more, queued) = (jobs.more(), jobs.count(.Queued))
+        if more > 0 { chips.push("+$more") }
+        if queued > 0 { chips.push("$queued queued") }
+    }
+    (plain, chips)
+}
+
+/// The most of the pill that fits `room`: the name goes first, then the chips and the share, then
+/// the "10 of", then the count. A paused job says so before it gives its count. None when not even
+/// the rest fits.
+priv fn pill_fit(mut v: ui.View<oriel.msg.Msg>, jobs: oriel.kit.Jobs, room: f32) -> Option<PillFit> {
+    let i = jobs.lead()?
+    let row = jobs.rows[i].row.clone()
+    let steps: Vec<PillFit> = if row.state is .Paused {
+        [PillFit {}, PillFit { name: false }, PillFit { name: false, count: .None }, PillFit { name: false, count: .None, chips: false }]
+    } else {
+        [
+            PillFit {}, PillFit { name: false }, PillFit { name: false, count: .Plain }, PillFit { name: false, count: .Plain, chips: false }
+            PillFit { name: false, count: .Total, chips: false }, PillFit { name: false, count: .None, chips: false }
+        ]
+    }
+    let font = oriel.kit.regular(oriel.kit.CAPTION)
+    for fit in steps {
+        let (plain, chips) = pill_captions(jobs, row, fit)
+        // Its insets and edges, then its mark, mode and chevron.
+        let w = 26.0 + 16.0 + 8.0 + v.measure_text(jobs.rows[i].mode.label(), font) + 8.0 + 16.0 + (if fit.name { PILL_NAME + 8.0 } else { 0.0 })
+        for words in plain { w += v.measure_text(words, font) + 8.0 }
+        for words in chips { w += v.measure_text(words, font) + 24.0 }
+        if w <= room { return .Some(fit) }
+    }
+    .None
+}
+
+priv fn draw_indicator(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, fit: PillFit) {
     let p = cx.p
     let .Some(at) = a.jobs.lead() else { return }
     let mode = a.jobs.rows[at].mode
     let row = a.jobs.rows[at].row.clone()
     let st = v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(p.popover, p.foreground, 0.04)), ..raised(cx, oriel.kit.RADIUS_LG) })
-    let queued = a.jobs.count(.Queued)
-    let more = a.jobs.more()
-    let counts = if row.filled() is .Some(ratio) { percent_after(row.counts(), ratio) } else { row.counts() }
-    v.row("activity", ui.Box { style: st, w: .Hug, max_w: 440.0, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+    let (plain, chips) = pill_captions(a.jobs, row, fit)
+    let caption = oriel.kit.regular(oriel.kit.CAPTION)
+    v.row("activity", ui.Box { style: st, w: .Hug, max_w: 440.0, h: .Fixed { pt: PILL_HEIGHT }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
         v.on_click(.Shell(.Panel { open: true }))
         v.describe(0u8, a.jobs.describe())
         state_mark(mut v, cx, row.state)
-        oriel.kit.text(mut v, "mode", mode.label(), oriel.kit.regular(oriel.kit.CAPTION), p.muted)
-        let name = oriel.kit.fit(mut v, row.label, oriel.kit.medium(oriel.kit.BODY), 170.0, .End)
-        oriel.kit.text(mut v, "label", name, oriel.kit.medium(oriel.kit.BODY), p.foreground)
-        if counts != "" { oriel.kit.text(mut v, "counts", counts, oriel.kit.regular(oriel.kit.CAPTION), p.muted) }
-        if more > 0 { chip(mut v, cx, "more", "+$more") }
-        if queued > 0 { chip(mut v, cx, "queued", "$queued queued") }
+        oriel.kit.text(mut v, "mode", mode.label(), caption, p.muted)
+        if fit.name {
+            let name = oriel.kit.fit(mut v, row.label, oriel.kit.medium(oriel.kit.BODY), 170.0, .End)
+            oriel.kit.text(mut v, "label", name, oriel.kit.medium(oriel.kit.BODY), p.foreground)
+        }
+        for i in 0..plain.len() { oriel.kit.text(mut v, "said-$i", plain[i], caption, p.muted) }
+        for i in 0..chips.len() { chip(mut v, cx, "chip-$i", chips[i]) }
         oriel.kit.icon(mut v, "open", .ChevronUp, 16.0, p.muted)
     }
-    cx.tip(v.scope_id().child("activity"), "Show activity")
+    // What it leaves out, its tip says.
+    cx.tip(v.scope_id().child("activity"), if fit.name { "Show what's running" } else { a.jobs.describe() })
 }
 
 priv fn draw_panel(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, foot: oriel.kit.Foot) {
@@ -113,8 +220,12 @@ priv fn draw_panel(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, fo
             oriel.kit.button(mut v, cx, "hide", oriel.kit.Button { icon: .Some(.ChevronDown), kind: .Ghost, size: .Row, tip: "Hide", tone: .Some(p.muted) }, .Shell(.Panel { open: false }))
         }
         oriel.kit.line(mut v, "line", 0.0, p.popover_border, 0.0)
+        let jobs = v.scope_id().child("jobs")
+        cx.lasting_bar(jobs, .Child { id: jobs.child("rows") }, true)
         v.scroll("jobs", ui.Box { max_h: room }) { mut v =>
-            for i in 0..a.jobs.rows.len() { draw_job(mut v, cx, i, a.jobs.rows[i].mode, a.jobs.rows[i].row, i + 1 == a.jobs.rows.len()) }
+            v.col("rows", ui.Box {}) { mut v =>
+                for i in 0..a.jobs.rows.len() { draw_job(mut v, cx, i, a.jobs.rows[i].mode, a.jobs.rows[i].row, i + 1 == a.jobs.rows.len()) }
+            }
         }
     }
 }

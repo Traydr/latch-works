@@ -73,7 +73,13 @@ pub struct Palette {
     secondary: ui.Color
     secondary_hover: ui.Color
     secondary_active: ui.Color
+    /// The edge of a secondary button, and its fill: at rest, under the pointer and pressed. In the
+    /// dark theme they are see-through, since such buttons stand on the page and on cards alike.
     outline: ui.Color
+    outline_edge: ui.Color
+    outline_fill: ui.Color
+    outline_hover: ui.Color
+    outline_active: ui.Color
     input_border: ui.Color
     ring: ui.Color
     track: ui.Color
@@ -84,9 +90,10 @@ pub struct Palette {
     row_border: ui.Color
     head_ink: ui.Color
     scrim: ui.Color
-    selection: ui.Color
     drop_target: ui.Color
     drag_border: ui.Color
+    /// A scroll bar's. See-through, for the pictures it passes over.
+    thumb: ui.Color
     progress: ui.Color
 }
 
@@ -104,6 +111,10 @@ priv fn tint_ink(dark: bool) -> ui.Color { if dark { rgb(0xffffffu32) } else { r
 pub fn Palette.tint(p: Palette, ground: ui.Color, alpha: f32) -> ui.Color {
     ui.Color.over_srgb(ground, tint_ink(p.dark), alpha)
 }
+
+/// Black that darkens what is under it as much as GPUI's `black().opacity(alpha)` did. `ui` blends in
+/// linear light, where the same alpha would leave it far lighter.
+pub fn shade(alpha: f32) -> ui.Color { ui.Color.from_rgb(0, 1.0 - std.f32.pow(1.0 - alpha, 2.2)) }
 
 /// The opacity of what can't be used now: GPUI's half, for `ui`, which fades in linear light.
 pub fn Palette.unusable(p: Palette) -> f32 { if p.dark { 0.24 } else { 0.76 } }
@@ -152,6 +163,11 @@ pub fn Palette.dark() -> Palette {
         secondary_hover: ui.Color.over_srgb(background, ink, 0.09)
         secondary_active: ui.Color.over_srgb(background, ink, 0.12)
         outline: ui.Color.over_srgb(background, ink, 0.24)
+        // GPUI's 24%, 11%, 18% and 25% of white, as `ui` blends them over the page or a card.
+        outline_edge: ink.with_alpha(0.089)
+        outline_fill: ink.with_alpha(0.018)
+        outline_hover: ink.with_alpha(0.039)
+        outline_active: ink.with_alpha(0.068)
         input_border: ui.Color.over_srgb(background, ink, 0.36)
         ring: rgb(0xc4b5fdu32)
         track: ui.Color.over_srgb(sidebar, ink, 0.06)
@@ -161,10 +177,10 @@ pub fn Palette.dark() -> Palette {
         switch_off: rgb(0x71717au32)
         row_border: ui.Color.over_srgb(background, ink, 0.05)
         head_ink: rgb(0xa1a1aau32)
-        scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.80)
-        selection: violet400.with_alpha(0.12)
+        scrim: shade(0.65)
         drop_target: ui.Color.over_srgb(background, violet400, 0.15)
         drag_border: violet400
+        thumb: rgb(0x71717au32).with_alpha(0.225)
         progress: violet500
     }
 }
@@ -213,6 +229,10 @@ pub fn Palette.light() -> Palette {
         secondary_hover: ui.Color.over_srgb(background, ink, 0.08)
         secondary_active: ui.Color.over_srgb(background, ink, 0.10)
         outline: rgb(0xc4c4ccu32)
+        outline_edge: rgb(0xc4c4ccu32)
+        outline_fill: background
+        outline_hover: ui.Color.over_srgb(background, rgb(0x84848du32), 0.5)
+        outline_active: ui.Color.over_srgb(background, rgb(0x84848du32), 0.7)
         input_border: rgb(0x84848du32)
         ring: rgb(0x2e1065u32)
         track: ui.Color.over_srgb(sidebar, ink, 0.05)
@@ -222,10 +242,10 @@ pub fn Palette.light() -> Palette {
         switch_off: rgb(0x84848du32)
         row_border: ui.Color.over_srgb(background, line, 0.6)
         head_ink: rgb(0x71717au32)
-        scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.55)
-        selection: violet500.with_alpha(0.25)
+        scrim: shade(0.4)
         drop_target: ui.Color.over_srgb(background, violet500, 0.15)
         drag_border: violet500
+        thumb: rgb(0x71717au32).with_alpha(0.57)
         progress: violet600
     }
 }

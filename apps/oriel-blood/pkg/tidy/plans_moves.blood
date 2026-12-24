@@ -40,41 +40,71 @@ priv fn free_path(target: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
     }
 }
 
+/// A path a change is about to touch, with the folder whose own path may go through a link. Below
+/// that no folder may be one: a link put there since the scan would lead the change to files Tidy
+/// was never given. A path is asked at the moment of the act, not once for all.
+@derive(Eq, Show)
+struct Spot { path: str, base: str = "" }
+
+/// Somewhere in a root, or where a move goes. Both are stored with their links followed, so any link
+/// on the way is new.
+priv fn spot(path: str) -> Spot { Spot { path: path.clone() } }
+
+/// Whether the folders above the path are the ones it names. Those that do not exist yet pass.
+fn Spot.is_in_place(s: Spot) -> bool needs { std.sys.Fs } {
+    let folder = std.path.parent(s.path) ?? "/"
+    let found = try std.sys.Fs.resolve(folder)
+    let .Ok(real) = found else { return false }
+    if s.base.is_empty() { return real == folder }
+    let base = std.sys.Fs.resolve(s.base) ?? s.base.clone()
+    real == "$base${folder[s.base.len()..]}"
+}
+
+fn Spot.check(s: Spot) needs { std.sys.Fs } fails { TidyError } {
+    if !s.is_in_place() { fail TidyError.Refused { reason: "${name_of(s.path)} is reached through a link now, so Tidy left it alone." } }
+}
+
 /// Moves a file to a place nothing is at: one rename on the same volume, and otherwise a copy
 /// checked byte for byte before the original goes. When it fails the original is where it was and
 /// nothing is left at `target`.
-priv fn move_file(source: str, target: str) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    let folder = std.path.parent(target) ?? ""
+priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    source.check()?
+    target.check()?
+    let folder = std.path.parent(target.path) ?? ""
     if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    // Making folders took a moment, and followed any link there was.
+    source.check()?
+    target.check()?
     let refused = try {
-        oriel.runtime.rename_new(source, target)?
+        oriel.runtime.rename_new(source.path, target.path)?
         return
     } catch { e => e }
     if !oriel.runtime.can_copy_instead(refused) { fail refused }
-    move_across(source, target)?
+    move_across(catalog, source, target)?
 }
 
 /// The copy half of `move_file`, and the only step that removes an original. The copy is made under
 /// a temp name, so what stands at `target` is always whole.
-priv fn move_across(source: str, target: str) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    let before = oriel.runtime.facts(source)?
-    if !before.is_file() { fail TidyError.Refused { reason: "$source is not a file, so it is not copied to another disk." } }
-    let temp = temp_path_of(target)
-    discard(temp)
-    errdefer discard(temp)
+priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let before = oriel.runtime.facts(source.path)?
+    if !before.is_file() { fail TidyError.Refused { reason: "${source.path} is not a file, so it is not copied to another disk." } }
+    let temp = make_temp(catalog, target.path)?
+    defer drop_temp(catalog, temp)
     // `cp -p` keeps the dates, flags, tags and other attributes, which std's copy does not.
-    let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
-    if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "$source could not be copied to another disk." } }
-    if digest_of(temp)? != digest_of(source)? { fail TidyError.Refused { reason: "The copy of $source came out different." } }
+    let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.path.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
+    if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "${source.path} could not be copied to another disk." } }
+    if digest_of(temp)? != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
     oriel.runtime.set_modified(temp, before.mtime_ns)?
     flush_file(temp)?
     // Written to while it was copied, it stays, and the copy goes.
-    let now = oriel.runtime.facts(source)?
-    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: "$source changed while it was copied." } }
-    oriel.runtime.rename_new(temp, target)?
-    errdefer discard(target)
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target) ?? "/"))?
-    std.sys.Fs.remove(source)?
+    let now = oriel.runtime.facts(source.path)?
+    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: "${source.path} changed while it was copied." } }
+    target.check()?
+    oriel.runtime.rename_new(temp, target.path)?
+    errdefer discard(target.path)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target.path) ?? "/"))?
+    source.check()?
+    std.sys.Fs.remove(source.path)?
 }
 
 /// Puts a file's bytes on the disk itself, so a power cut cannot lose them after what they replace

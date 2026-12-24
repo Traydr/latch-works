@@ -112,9 +112,8 @@ priv fn keeper_of(set: oriel.tidy.DuplicateSet) -> Option<oriel.tidy.FileRow> {
 
 /// Adds a folder, or finds the one of Tidy's it is, so a launch may name either.
 priv fn add_root(e: oriel.tidy.TidyEngine, folder: str) -> AddedRoot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { oriel.tidy.TidyError } {
-    let real = std.sys.Fs.resolve(folder) catch { _ => folder.clone() }
     let roots = e.roots()?
-    for r in roots { if r.path == folder || r.path == real { let id = r.id; return AddedRoot { id, new: false, roots } } }
+    for r in roots { if oriel.paths.is_same_folder(r.path, folder) { let id = r.id; return AddedRoot { id, new: false, roots } } }
     let added = e.add_root(folder)?
     AddedRoot { id: added.id, new: true, roots: e.roots()? }
 }
@@ -248,7 +247,7 @@ priv fn outcome_of(move o: oriel.tidy.Outcome) -> Outcome {
 }
 
 /// What is held for a folder goes to the Trash first, and the folder stays with Tidy if any of it
-/// can't.
+/// can't, or if the owner stops it. The engine refuses to remove a folder with files in holding.
 priv fn forget_folder(e: oriel.tidy.TidyEngine, root: i64) -> Outcome needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.tidy.Progress, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
 } fails { oriel.tidy.TidyError } {

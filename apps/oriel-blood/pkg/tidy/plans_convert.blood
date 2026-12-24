@@ -116,9 +116,9 @@ priv fn convert_step(core: EngineCore, run: ChangeRun, step: StepRecord, source:
     // Each part of a video's step can take minutes on a large file, so the step names its file from
     // the start and says which part it is on.
     if job.stages { Progress.item(.Some(ProgressPart { name: step.from_rel.clone(), share: if (job.expected.duration_ms ?? 0.0) > 0.0 { .Some(0.0) } else { .None } })) }
-    let temp = temp_path_of(target)
-    discard(temp)
-    defer discard(temp)
+    if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
+    let temp = make_temp(core.catalog, target)?
+    defer drop_temp(core.catalog, temp)
     let made = make_result(core, run, step, job, source, temp)?
 
     // A source another program changed meanwhile: the result is not of the bytes that were read, so
@@ -226,12 +226,21 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
     let request = hold_request(run, step, step.from_rel, "Replaced by ${name_of(target)}")
     if same_path {
         let held = hold_file(core.catalog, run.places, request)?
-        let placed = try oriel.runtime.rename_new(temp, target)
-        if placed is .Err(error) {
-            let _ = restore_held(core.catalog, run.places, held)?
-            fail error.clone()
+        try {
+            spot(target).check()?
+            oriel.runtime.rename_new(temp, target)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = restore_held(core.catalog, run.places, held)?
+                fail std.sys.IoError { kind, path }
+            }
+            error => {
+                let _ = restore_held(core.catalog, run.places, held)?
+                fail error
+            }
         }
     } else {
+        spot(target).check()?
         oriel.runtime.rename_new(temp, target)?
         // The original could not be held: take the new file back out, which nothing was at before,
         // so the step leaves things as it found them.
@@ -324,9 +333,10 @@ priv fn earlier_not_smaller(mut db: bsqlite.Database, sha256: str, spec: str) ->
 /// make one.
 priv fn take_earlier_result(core: EngineCore, job: ConvertJob, source: oriel.runtime.Facts, earlier: EarlierResult, temp: str) -> Option<OutputFacts> needs {
     std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native
-} fails { TidyError } {
+} fails { std.sys.IoError, TidyError } {
     let output = try oriel.runtime.facts(earlier.output)
     if !(output is .Ok(facts) && facts.is_file() && facts.size.to_i64() == earlier.bytes) { return .None }
+    // A clone or a hard link makes its own file, so the empty one makes way.
     discard(temp)
     job.stage("Reusing an identical file's result")
     if job.stages { Progress.runs_through_pause(true) }
@@ -339,6 +349,7 @@ priv fn take_earlier_result(core: EngineCore, job: ConvertJob, source: oriel.run
         progress_check()?
     }
     discard(temp)
+    create_empty(temp)?
     .None
 }
 

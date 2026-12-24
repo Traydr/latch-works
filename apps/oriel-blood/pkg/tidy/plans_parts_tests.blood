@@ -81,25 +81,35 @@ test "held files keep their place when the data folder moves" {
     }
 }
 
+/// A catalog in memory that keeps the journal of temp files.
+fn temps_catalog() -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_memory_catalog()?
+    errdefer bsqlite.Database.close(move db)
+    prepare_temp_journal(mut db)?
+    Catalog.of(move db, "")
+}
+
 test "a file moves by a rename or a checked copy and never over another" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let temp = std.r#test.TempDir.with_prefix("oriel-tidy-move")?
         defer std.r#test.TempDir.close(move temp)?
+        let catalog = temps_catalog()?
+        defer Catalog.close(move catalog)
         let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)
         std.sys.Fs.write(source, Vec.filled(3_000_000, 7u8))?
         oriel.runtime.set_modified(source, ORIGINAL_NS + 123_456_789)?
         let before = state_at(source)?
-        move_file(source, target)?
+        move_file(catalog, spot(source), spot(target))?
         assert !path_exists(source)
         assert state_at(target)? == before
         // Across volumes, as it would be: a copy, checked, whose source goes last.
-        move_across(target, source)?
+        move_across(catalog, spot(target), spot(source))?
         assert !path_exists(target)
         assert state_at(source)? == before
 
         std.sys.Fs.write(target, std.bytes.of_str("someone else's"))?
-        let by_rename: Option<()> = try move_file(source, target)
-        let by_copy: Option<()> = try move_across(source, target)
+        let by_rename: Option<()> = try move_file(catalog, spot(source), spot(target))
+        let by_copy: Option<()> = try move_across(catalog, spot(source), spot(target))
         assert by_rename.is_none() && by_copy.is_none()
         assert state_at(source)? == before
         assert std.sys.Fs.read_text(target)? == "someone else's"

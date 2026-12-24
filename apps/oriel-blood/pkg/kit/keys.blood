@@ -57,14 +57,19 @@ pub fn Stroke.parse(text: str) -> Option<Stroke> {
 }
 
 /// The keys `ui` reports when this one is pressed. A character without ⌘, ⌥ or ⌃ arrives as what it
-/// types, with ⇧ still marked as held: `?` as ⇧ and `?`, `shift-g` as ⇧ and `G`. A sign needs ⇧ on
-/// some keyboards and not on others, so it is taken either way.
+/// types, with ⇧ still marked as held: `?` as ⇧ and `?`, `shift-g` as ⇧ and `G`, and `g` as `G` alone
+/// under Caps Lock. A sign or a digit needs ⇧ on some keyboards and not on others, so it is taken
+/// either way. The way of an American keyboard is the last.
 pub fn Stroke.pressed(s: Stroke) -> Vec<Stroke> {
     let .Char { ch } = s.key else { return [s] }
     if s.mods.cmd || s.mods.opt || s.mods.ctrl { return [s] }
-    let letter = ch >= 97 && ch <= 122
-    if letter { return if s.mods.shift { [Stroke { key: .Char { ch: ch - 32 }, mods: s.mods }] } else { [s] } }
-    [Stroke { key: s.key, mods: ui.Mods {} }, Stroke { key: s.key, mods: ui.Mods { shift: true } }]
+    if ch >= 97 && ch <= 122 {
+        let capital = Stroke { key: .Char { ch: ch - 32 }, mods: s.mods }
+        return if s.mods.shift { [capital] } else { [capital, s] }
+    }
+    if s.mods.shift { return [s] }
+    let shifted = Stroke { key: s.key, mods: ui.Mods { shift: true } }
+    if ch >= 48 && ch <= 57 { [shifted, s] } else { [s, shifted] }
 }
 
 /// Whether a text field that has the keyboard needs this key: all it types, moves and edits by.
@@ -112,6 +117,7 @@ priv fn key_name(key: str) -> str {
         "pagedown" => "PgDn"
         "home" => "Home"
         "end" => "End"
+        "click" => "click"
         _ => std.text.ascii_upper_str(key)
     }
 }

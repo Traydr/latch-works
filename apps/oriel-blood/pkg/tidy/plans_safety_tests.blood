@@ -1,0 +1,231 @@
+/// What must never go wrong with the owner's files while Tidy works: a second copy of the app, a
+/// folder swapped for a link since the scan, a file named like one of Tidy's own, and a root taken
+/// away with files still in holding.
+namespace oriel.tidy
+
+/// A bench over texts in two folders, and an empty folder in a third.
+priv fn folders_bench(folder: str) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
+    std.sys.Fs.make_dir_all("$folder/archive/box/empty")?
+    for name in ["docs/a.txt", "docs/b.txt", "other/c.txt"] { put_text("$folder/archive/$name", "text of $name")? }
+    Bench.over(folder, Media {})?
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    oriel.runtime.set_modified(path, ORIGINAL_NS)?
+}
+
+/// Moves a folder of the archive out of it, with a link left in its place, so the same files are
+/// still found at the same paths. Answers where they are now.
+priv fn lead_away(bench: Bench, within: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let outside = "${bench.folder}/outside-${name_of(within)}"
+    std.sys.Fs.rename("${bench.archive}/$within", outside)?
+    std.sys.Fs.symlink(outside, "${bench.archive}/$within")?
+    outside
+}
+
+priv fn refusal_of<T>(move done: Result<T, TidyError>) -> str { match move done { .Ok(_) => "", .Err(error) => "$error" } }
+
+test "a catalog that is open is opened by no one else, and its change is not taken for a crash's" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-second")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        let _ = bench.perform(.Hold { file_ids: [bench.id("docs/a.txt")?] })?
+        // As it stands while the move to holding is under way.
+        bench.sql("UPDATE holding SET state = 'moving'")?
+        let under_way = "SELECT COUNT(*) FROM holding WHERE state = 'moving'"
+        // Another process, the same one, and one that names the data folder another way.
+        assert in_a_child(bench.folder, .Open, 1_000_000) is .Failed { .. }
+        let data = bench_data(bench.folder)?
+        assert refusal_of(try TidyEngine.open_with(data, data.tidy_catalog(), Media {}, .None)).contains("open in another Oriel")
+        std.sys.Fs.symlink(data.tidy(), temp.join("by-link")?)?
+        assert refusal_of(try TidyEngine.open_with(data, temp.join("by-link/catalog.sqlite")?, Media {}, .None)).contains("open in another Oriel")
+        assert bench.number(under_way)? == 1
+        // Once it is closed the next one opens, and settles what was left.
+        bench.engine.close()
+        bench.engine = open_engine(bench.folder, bench.media)?
+        assert bench.number(under_way)? == 0
+        assert bench.held_paths()? == ["docs/a.txt"]
+        bench.engine.close()
+    } }
+}
+
+test "a held file whose record is gone goes back to its folder" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-no-row")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        let missing: Option<()> = bench.engine.query { mut db => .Ok((try set_holding_state(mut db, 99, "held")).ok()) }?
+        assert missing.is_none()
+        // Something takes the row away while its file is moving.
+        bench.sql("CREATE TRIGGER lose AFTER UPDATE OF holding_id ON plan_steps WHEN NEW.holding_id IS NOT NULL BEGIN DELETE FROM holding; END")?
+        let applied = try bench.change(.Hold { file_ids: [bench.id("docs/a.txt")?] })
+        assert !(applied is .Ok(done) && done.plan.done > 0)
+        bench.check_tree(bench.before)?
+        assert Tree.of(bench.holding())?.files.is_empty()
+    } }
+}
+
+test "a root is let go only once nothing of it is in holding, and a stopped emptying says what is" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-forget")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        for rel in ["docs/a.txt", "other/c.txt"] { let _ = bench.perform(.Hold { file_ids: [bench.id(rel)?] })? }
+        let emptied = provide { StopsAfter(1) } { bench.empty_holding()? }
+        assert (emptied.emptied, emptied.failed.len()) == (1, 1)
+        assert emptied.failed[0].contains("stopped")
+        assert refusal_of(try bench.engine.remove_root(bench.root.id)).contains("still in holding")
+        assert bench.engine.roots()?.len() == 1 && bench.held()?.len() == 1
+        assert path_exists(bench.held()?[0].hold_path)
+        let rest = provide { Progress.Quiet(unwatched()) } { bench.empty_holding()? }
+        assert (rest.emptied, rest.failed.len()) == (1, 0)
+        assert bench.engine.remove_root(bench.root.id)?.is_empty()
+    } }
+}
+
+test "files a link leads to since the scan are not changed" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-led-away")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        let ids: Vec<i64> = [bench.id("docs/a.txt")?]
+        let docs = lead_away(bench, "docs")?
+        let boxed = lead_away(bench, "box")?
+        let before = Tree.of(docs)?
+        for request in [
+            PlanRequest.Hold { file_ids: ids.clone() }, .Move { file_ids: ids.clone(), target_dir: "${bench.archive}/other" }
+            .Rename { renames: [Rename { file_id: ids[0], name: "z.txt" }] }, .Cleanup { root_id: bench.root.id }
+        ] {
+            let done = match try bench.change(request) { .Ok(applied) => applied.plan.done, .Err(_) => 0 }
+            std.test.assert_eq("$request", done, 0)
+        }
+        assert Tree.of(docs)?.differences(before).is_empty() && before.differences(Tree.of(docs)?).is_empty()
+        assert is_folder_at("$boxed/empty")
+        assert bench.held()?.is_empty()
+    } }
+}
+
+/// Puts a link where a folder of the archive was once a plan is drafted and its steps start.
+priv layer Diverting(folder: str, outside: str): Progress needs { Progress, std.sys.Fs } {
+    fn phase(label: str, total: u64) {
+        if total > 0 && (try std.sys.Fs.remove(folder)).is_ok() { let _ = try std.sys.Fs.symlink(outside, folder) }
+        Progress.phase(label, total)
+    }
+    ..
+}
+
+test "no file is moved, or put back, through a link" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-diverted")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        let (into, outside) = ("${bench.archive}/into", temp.join("outside")?)
+        for folder in [into.clone(), outside.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        let moved = provide { Diverting(into, outside) } { bench.change(.Move { file_ids: [bench.id("other/c.txt")?], target_dir: into.clone() })? }
+        assert is_folder_at(into) && !(oriel.runtime.facts(into)?.is_folder())
+        assert moved.plan.done == 0 && path_exists("${bench.archive}/other/c.txt")
+        assert std.sys.Fs.list(outside)?.is_empty()
+
+        let held = bench.perform(.Hold { file_ids: [bench.id("docs/a.txt")?] })?
+        let renamed = bench.perform(.Rename { renames: [Rename { file_id: bench.id("docs/b.txt")?, name: "z.txt" }] })?
+        let docs = lead_away(bench, "docs")?
+        assert bench.restore("docs/a.txt")?.restored == 0
+        assert !bench.undo_once([held.id])?.complete && !bench.undo_once([renamed.id])?.complete
+        assert Tree.of(docs)?.files.keys() == ["z.txt"]
+        // The folder back in its place, both come back.
+        std.sys.Fs.remove("${bench.archive}/docs")?
+        std.sys.Fs.rename(docs, "${bench.archive}/docs")?
+        std.sys.Fs.remove(into)?
+        bench.undo_and_check([renamed.id, held.id])?
+    } }
+}
+
+test "a keeper a link leads to does not count as kept" {
+    provide { std.sys.Host, oriel.runtime.Sys } { provide { Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-keeper-link")?
+        defer std.r#test.TempDir.close(move temp)?
+        put_text(temp.join("docs/a.txt")?, "kept")?
+        let facts = oriel.runtime.facts(temp.join("docs/a.txt")?)?
+        std.sys.Fs.symlink(temp.join("docs")?, temp.join("copies")?)?
+        for (folder, passes) in [("docs", true), ("copies", false)] {
+            let keeper = Keeper { path: temp.join("$folder/a.txt")?, size: facts.size.to_i64(), mtime_ms: whole_ms(facts.mtime_ns).to_f64(), ctime_ms: whole_ms(facts.ctime_ns).to_f64(), sha256: .None }
+            let kept: Option<()> = try check_keepers([keeper])
+            std.test.assert_eq(folder, kept.is_some(), passes)
+        }
+    } }
+}
+
+test "a recovery does not take a file behind a link for the one it moved" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-recover-link")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        let _ = bench.perform(.Hold { file_ids: [bench.id("docs/a.txt")?] })?
+        let held = bench.held()?[0].hold_path.clone()
+        let docs = lead_away(bench, "docs")?
+        run_tool("/bin/cp", ["-p", held.clone(), "$docs/a.txt"])?
+        bench.sql("UPDATE holding SET state = 'restoring'")?
+        bench.engine.close()
+        bench.engine = open_engine(bench.folder, bench.media)?
+        defer bench.engine.close()
+        assert path_exists(held) && path_exists("$docs/a.txt")
+        assert bench.number("SELECT COUNT(*) FROM holding WHERE state = 'restoring'")? == 1
+    } }
+}
+
+test "a file of the owner's named like a temp file is never touched" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-temps")?
+        defer std.r#test.TempDir.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let mine = ["clips/talk.mp4.glazier-tmp", "clips/silent-track.mp4.glazier-tmp", "docs/a.txt.glazier-tmp", "docs/z.txt.glazier-tmp", "clips/.oriel-1-2-0.glazier-tmp"]
+        for rel in mine { put_text("${bench.archive}/$rel", "mine")? }
+        bench.before = Tree.of(bench.archive)?
+        bench.engine = open_engine(bench.folder, bench.media)?
+        for kind in [KillCase.Remux, .Strip] {
+            let plan = bench.perform(request_for(bench, kind)?)?
+            bench.undo_and_check([plan.id])?
+            bench.scan()?
+        }
+        // A crash in a rename and in a move to holding, which recovery settles.
+        let renamed = bench.perform(.Rename { renames: [Rename { file_id: bench.id("docs/b.txt")?, name: "z.txt" }] })?
+        let _ = bench.perform(.Hold { file_ids: [bench.id("docs/a.txt")?] })?
+        bench.sql("UPDATE plan_steps SET status = 'pending', started_at = 1 WHERE plan_id = ${renamed.id}")?
+        bench.sql("UPDATE holding SET state = 'restoring' WHERE state = 'held'")?
+        // And one that left a temp file it had noted, beside one it had only been about to make.
+        let (noted, taken) = ("${bench.archive}/docs/.oriel-3-4-0.glazier-tmp", "${bench.archive}/docs/.oriel-3-4-1.glazier-tmp")
+        for path in [noted.clone(), taken.clone()] { std.sys.Fs.write(path, std.bytes.of_str("half a video"))? }
+        bench.sql("INSERT INTO temp_files (path, made) VALUES ('$noted', 1), ('$taken', 0)")?
+        bench.engine.close()
+        bench.engine = open_engine(bench.folder, bench.media)?
+        defer bench.engine.close()
+        for rel in mine { std.test.assert_eq(rel, std.sys.Fs.read_text("${bench.archive}/$rel")?, "mine") }
+        assert !path_exists(noted) && path_exists(taken)
+        assert bench.number("SELECT COUNT(*) FROM temp_files")? == 0
+    } }
+}
+
+test "a folder is one root however its name is written" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-spelled")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Fs.make_dir_all(temp.join("Caf\u{e9}/Inner")?)?
+        std.sys.Fs.symlink(temp.join("Caf\u{e9}")?, temp.join("link")?)?
+        let engine = open_engine(temp.path(), Media {})?
+        defer engine.close()
+        // Asked for in another spelling, it is stored as the disk has it.
+        let root = engine.add_root(temp.join("CAFE\u{301}")?)?
+        assert root.path == temp.join("Caf\u{e9}")?
+        for spelled in ["Caf\u{e9}", "CAF\u{c9}", "cafe\u{301}", "link", "Caf\u{e9}/", "CAF\u{c9}/inner"] {
+            std.test.assert_eq(spelled, refusal_of(try engine.add_root("${temp.path()}/$spelled")).is_empty(), false)
+        }
+        assert engine.roots()?.len() == 1
+    } }
+}

@@ -1,0 +1,113 @@
+/// The AV1 sequence header of a plain AVIF: whether it is a stream the hardware route takes, and
+/// the colour it states.
+namespace oriel.media
+
+/// A reader of an AV1 header's fields, most significant bit first. `at` and `end` count bits.
+@derive(Copy)
+priv struct Bits { at: u64, end: u64 }
+
+priv fn Bits.take(mut b: Bits, bytes: [u8], count: u64) -> u64 fails { Declined } {
+    if count > b.end - b.at { fail .Sequence }
+    let value: u64 = 0
+    for _ in 0..count {
+        value = (value << 1) | ((bytes[b.at / 8].to_u64() >> (7 - b.at % 8)) & 1)
+        b.at += 1
+    }
+    value
+}
+
+priv fn Bits.flag(mut b: Bits, bytes: [u8]) -> bool fails { Declined } { b.take(bytes, 1)? == 1 }
+
+/// Steps over the specification's `uvlc`.
+priv fn Bits.skip_uvlc(mut b: Bits, bytes: [u8]) fails { Declined } {
+    let zeros: u64 = 0
+    while !b.flag(bytes)? {
+        zeros += 1
+        if zeros >= 32 { return }
+    }
+    let _ = b.take(bytes, zeros)?
+}
+
+/// Where the first sequence header in `data` is, in bits: the body of the first OBU of type 1.
+priv fn find_sequence_header(data: [u8]) -> Bits fails { Declined } {
+    let at: u64 = 0
+    loop {
+        if at >= data.len() { fail .Sequence }
+        let first = data[at]
+        // One without a size runs to the end of the data, which no still here does.
+        if first & 2 == 0 { fail .Sequence }
+        at += if first & 4 != 0 { 2 } else { 1 }
+        let size: u64 = 0
+        for shift in 0..8 {
+            if at >= data.len() { fail .Sequence }
+            let byte = data[at]
+            at += 1
+            size = size | ((byte & 0x7f).to_u64() << (shift * 7))
+            if byte & 0x80 == 0 { break }
+        }
+        if size > data.len() - at { fail .Sequence }
+        if (first >> 3) & 15 == 1 { return Bits { at: at * 8, end: (at + size) * 8 } }
+        at += size
+    }
+}
+
+/// Finds the item's sequence header, and returns its matrix and range. It declines film grain,
+/// which aom applies and a decoder need not, and anything but 8-bit 4:2:0 in colour. The fields are
+/// `sequence_header_obu`'s, in order.
+priv fn read_sequence_header(data: [u8]) -> AvifColour fails { Declined } {
+    let bits = find_sequence_header(data)?
+    // The profile.
+    if bits.take(data, 3)? != 0 { fail .Format }
+    let _ = bits.take(data, 1)?
+    let reduced = bits.flag(data)?
+    if reduced { let _ = bits.take(data, 5)? } else { skip_operating_points(mut bits, data)? }
+    let width_bits = bits.take(data, 4)? + 1
+    let height_bits = bits.take(data, 4)? + 1
+    let _ = bits.take(data, width_bits + height_bits)?
+    if !reduced { if bits.flag(data)? { let _ = bits.take(data, 7)? } }
+    let _ = bits.take(data, 3)?
+    if !reduced {
+        let _ = bits.take(data, 4)?
+        let order_hint = bits.flag(data)?
+        if order_hint { let _ = bits.take(data, 2)? }
+        let force_screen_content = if bits.flag(data)? { 2 } else { bits.take(data, 1)? }
+        if force_screen_content > 0 { if !bits.flag(data)? { let _ = bits.take(data, 1)? } }
+        if order_hint { let _ = bits.take(data, 3)? }
+    }
+    let _ = bits.take(data, 3)?
+    // `color_config`, for profile 0: neither high depth nor monochrome.
+    if bits.flag(data)? { fail .Format }
+    if bits.flag(data)? { fail .Format }
+    let described: (u64, u64, u64) = (2, 2, 2)
+    if bits.flag(data)? { described = (bits.take(data, 8)?, bits.take(data, 8)?, bits.take(data, 8)?) }
+    // sRGB as identity, which is 4:4:4.
+    if described == (1, 13, 0) { fail .Format }
+    let full_range = bits.flag(data)?
+    let _ = bits.take(data, 3)?
+    // Film grain.
+    if bits.flag(data)? { fail .Sequence }
+    AvifColour { matrix: described.2, full_range }
+}
+
+/// The timing, decoder model and operating points of a header that is not a reduced still's.
+priv fn skip_operating_points(mut bits: Bits, data: [u8]) fails { Declined } {
+    let buffer_delay_length: u64 = 0
+    let decoder_model = false
+    if bits.flag(data)? {
+        let _ = bits.take(data, 64)?
+        if bits.flag(data)? { bits.skip_uvlc(data)? }
+        decoder_model = bits.flag(data)?
+        if decoder_model {
+            buffer_delay_length = bits.take(data, 5)? + 1
+            let _ = bits.take(data, 42)?
+        }
+    }
+    let display_delay = bits.flag(data)?
+    let points = bits.take(data, 5)? + 1
+    for _ in 0..points {
+        let _ = bits.take(data, 12)?
+        if bits.take(data, 5)? > 7 { let _ = bits.take(data, 1)? }
+        if decoder_model { if bits.flag(data)? { let _ = bits.take(data, buffer_delay_length * 2 + 1)? } }
+        if display_delay { if bits.flag(data)? { let _ = bits.take(data, 4)? } }
+    }
+}

@@ -1,0 +1,86 @@
+/// Which folder a path leads to, told by the disk rather than by its spelling. A Mac's volumes take
+/// `Café`, `CAFÉ` and the decomposed form for one folder, and links give it more names, so two paths
+/// that differ can be one place.
+namespace oriel.paths
+
+/// Where a path leads: the folders and files on the way that exist, from `/` down, and the names
+/// after them that do not.
+priv struct Trail { found: Vec<std.sys.FileId>, missing: Vec<str> }
+
+/// Links are followed first, so that what holds the place itself is on the trail, and not what holds
+/// a link to it. A name that cannot be looked at counts as missing.
+priv fn trail_of(path: str) -> Trail needs { std.sys.Fs } {
+    let trail = Trail { found: [], missing: [] }
+    if identity_of("/") is .Some(top) { trail.found.push(top) }
+    let at = "/"
+    for name in (std.sys.Fs.resolve(path) ?? std.path.normalize(path)).split("/") {
+        if name.is_empty() { continue }
+        at = std.path.join(at, name)
+        let id: Option<std.sys.FileId> = if trail.missing.is_empty() { identity_of(at) } else { .None }
+        if id is .Some(found) { trail.found.push(found) } else { trail.missing.push(name.clone()) }
+    }
+    trail
+}
+
+priv fn identity_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+/// How the names that do not exist yet are compared: as they are written, or, where a doubt must
+/// count as a match, in any letter case.
+@derive(Copy, std.Eq)
+priv enum Spelling { Exact, AnyCase }
+
+/// Whether `inner` is the place `outer` is, or lies in it.
+priv fn Trail.is_within(inner: Trail, outer: Trail, spelling: Spelling) -> bool {
+    if outer.found.is_empty() || inner.found.is_empty() { return false }
+    let last = outer.found[outer.found.len() - 1]
+    if outer.missing.is_empty() { return inner.found.contains(last) }
+    if inner.found[inner.found.len() - 1] != last || inner.missing.len() < outer.missing.len() { return false }
+    for i in 0..outer.missing.len() {
+        let same = if spelling is .AnyCase { same_name(inner.missing[i], outer.missing[i]) } else { inner.missing[i] == outer.missing[i] }
+        if !same { return false }
+    }
+    true
+}
+
+/// Whether two absolute paths are one folder on disk.
+pub fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (one, other) = (trail_of(a), trail_of(b))
+    one.is_within(other, .Exact) && other.is_within(one, .Exact)
+}
+
+/// Whether `path` is `folder` or lies in it on disk.
+pub fn is_inside_folder(path: str, folder: str) -> bool needs { std.sys.Fs } { trail_of(path).is_within(trail_of(folder), .Exact) }
+
+/// Whether `path` is `folder` or lies in it on disk. In doubt it does.
+priv fn is_held_by(path: str, folder: str) -> bool needs { std.sys.Fs } { trail_of(path).is_within(trail_of(folder), .AnyCase) }
+
+/// Whether one of the two holds the other, or they are one. In doubt they do.
+pub fn folders_overlap(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (one, other) = (trail_of(a), trail_of(b))
+    one.is_within(other, .AnyCase) || other.is_within(one, .AnyCase)
+}
+
+/// `path` as the disk has it: its links followed, and each folder on the way under the name it was
+/// made with, so every spelling of one folder gives one path. Names that do not exist stay as they
+/// are, as does one in a folder that cannot be listed.
+pub fn true_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "/"
+    for name in std.sys.Fs.resolve(path)?.split("/") {
+        if !name.is_empty() { at = std.path.join(at, name_on_disk(at, name)) }
+    }
+    at
+}
+
+priv fn name_on_disk(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let .Some(wanted) = identity_of(std.path.join(folder, name)) else { return name.clone() }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return name.clone() }
+    for entry in entries { if entry.name == name { return name.clone() } }
+    for entry in entries {
+        // A link to the folder is another name for it, and not its own.
+        if entry.kind is .Symlink { continue }
+        if identity_of(std.path.join(folder, entry.name)) == .Some(wanted) { return entry.name.clone() }
+    }
+    name.clone()
+}

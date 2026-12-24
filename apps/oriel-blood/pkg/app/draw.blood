@@ -19,6 +19,7 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
                 }
             }
         }
+        oriel.kit.scroll_bars(mut v, cx, false)
         if a.settings is .None {
             match a.mode {
                 .View => oriel.view.draw_overlay(a.view, cx, mut v)
@@ -29,6 +30,7 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
             oriel.tidyui.draw_over_settings(a.tidy, cx, mut v)
         }
         draw_corner(mut v, a, cx)
+        oriel.kit.scroll_bars(mut v, cx, true)
         match a.dialog {
             .None => {}
             .About => draw_about(mut v, a, cx)
@@ -49,13 +51,9 @@ priv fn bind_keys(mut v: ui.View<oriel.msg.Msg>, a: App) {
 }
 
 priv fn bind(mut v: ui.View<oriel.msg.Msg>, a: App, c: oriel.kit.Command) {
-    if c.keys == "" || !a.allows(c.name) { return }
-    for keys in c.keys.split(" ") {
-        let .Some(stroke) = oriel.kit.Stroke.parse(keys) else { continue }
-        // `ui` asks these before the field that has the keyboard, so they stand back for it.
-        if a.typing && stroke.edits() { continue }
-        for s in stroke.pressed() { v.key(s.key, s.mods, .Shell(.Command { name: c.name.clone() })) }
-    }
+    if (c.keys == "" && c.also == "") || !a.allows(c.name) { return }
+    // `ui` asks these before the field that has the keyboard, so some stand back for it.
+    for s in c.strokes(a.typing) { v.key(s.key, s.mods, .Shell(.Command { name: c.name.clone() })) }
 }
 
 priv fn draw_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
@@ -93,9 +91,11 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
             oriel.kit.segmented(mut v, cx, "modes", items, a.mode.index().to_u64(), true) { i => .Shell(.Go { mode: i.to_u8() }) }
         }
     }
+    let nav = v.scope_id().child("nav")
+    cx.lasting_bar(nav, .Child { id: nav.child("items") }, false)
     v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
         // As high as its place, so a mode can stand an item at the foot of it with a filling spacer.
-        v.col("items", ui.Box { gap: 2.0, align, min_h: nav_room(cx), pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        v.col("items", ui.Box { gap: 2.0, align, min_h: nav_room(cx), pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 0.0 } }) { mut v =>
             match a.mode {
                 .View => oriel.view.draw_sidebar(a.view, cx, mut v)
                 .Tidy => oriel.tidyui.draw_sidebar(a.tidy, cx, mut v)
@@ -104,7 +104,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
         }
     }
     let tight = cx.rail && cx.short_rail()
-    v.col("foot", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: if tight { 4.0 } else { 8.0 }, right: 8.0, bottom: if tight { 4.0 } else { 12.0 } } }) { mut v =>
+    v.col("foot", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: if tight { 4.0 } else { 12.0 } } }) { mut v =>
         oriel.kit.nav_item(mut v, cx, "settings", oriel.kit.NavItem {
             label: "Settings", icon: .Settings, tip: oriel.kit.labelled("Settings", oriel.kit.SETTINGS_KEYS)
         }, .Shell(.OpenSettings { section: a.mode.index() + 1 }))
@@ -113,7 +113,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
 
 /// What the strip, the switcher and Settings leave of the sidebar's height.
 priv fn nav_room(cx: oriel.kit.Look) -> f32 {
-    let taken: f32 = if !cx.rail { 60.0 + 48.0 + 20.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 60.0 + 153.0 + 8.0 + 36.0 } else { 60.0 + 201.0 + 20.0 + 48.0 }
+    let taken: f32 = if !cx.rail { 60.0 + 48.0 + 14.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 60.0 + 153.0 + 6.0 + 36.0 } else { 60.0 + 201.0 + 14.0 + 48.0 }
     ui.nonneg_f32(cx.h - taken)
 }
 

@@ -27,6 +27,9 @@ pub struct Book {
     /// The control whose tooltip is due, and what it says once a draw has met it.
     priv tip: u64 = 0
     priv tip_text: str = ""
+    /// See `scrollbars.blood`.
+    priv bars: Vec<Bar> = []
+    priv bars_moved: bool = false
     textures: Textures
 }
 
@@ -145,6 +148,7 @@ pub fn Look.begin(cx: Look) {
         b.listings.clear()
         b.tip_text = ""
         for i in 0..b.anchors.len() { b.anchors[i].asked = false }
+        for i in 0..b.bars.len() { b.bars[i].asked = false }
     }
 }
 
@@ -171,6 +175,7 @@ pub fn Look.settle<Msg>(cx: Look, w: ui.Scene<Msg>) -> bool {
                 again = true
             }
         }
+        if !again { b.settle_bars(w, cx.now_ms) }
         again
     }
 }

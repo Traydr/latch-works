@@ -1,0 +1,47 @@
+/// Which digit a press came from on the keyboard in use, for the pages whose number keys go by
+/// place. `kit/digits.blood` says why.
+namespace oriel.app
+
+/// `kCFStringEncodingUTF8`.
+priv const UTF8: u32 = 0x0800_0100
+/// `kUCKeyTranslateNoDeadKeysMask`: a key that would wait for a letter gives its own sign.
+priv const NO_DEAD_KEYS: u32 = 1
+/// ⇧ and Caps Lock, as `UCKeyTranslate` takes them, in the order `NumberRow` keeps its rows.
+priv const HELD: [u32; 4] = [0, 2, 4, 6]
+
+/// What the number row types on the keyboard in use; none if the system does not say.
+priv fn number_row() -> Option<oriel.kit.NumberRow> needs { ObjC } {
+    let source = ObjC.input_source()
+    if source == 0 { return .None }
+    defer ObjC.release(source)
+    let name = ObjC.string(0, c"TISPropertyUnicodeKeyLayoutData", UTF8)
+    if name == 0 { return .None }
+    defer ObjC.release(name)
+    // The source's own, not a copy.
+    let data = ObjC.input_property(source, name)
+    if data == 0 { return .None }
+    let layout = ObjC.bytes(data)
+    let row = oriel.kit.NumberRow { types: [0; 36] }
+    for held in 0u64..4 {
+        for at in 0u64..9 {
+            let (dead, length) = (0u32, 0u64)
+            let typed: [u16; 4] = [0; 4]
+            let failed = ObjC.translate(layout, oriel.kit.NUMBER_ROW[at].to_u16(), 0, HELD[held], ObjC.keyboard_kind().to_u32(), NO_DEAD_KEYS, mut dead, 4, mut length, mut typed[..])
+            if failed == 0 && length == 1 { row.types[held * 9 + at] = typed[0].to_u32() }
+        }
+    }
+    .Some(row)
+}
+
+/// On Duplicates, a press of the keys 1 to 9 as its digit, with what is held beside it. ⌘ chords
+/// name their key already, and `?` is the shortcut sheet's wherever it is typed.
+fn by_digit(a: App, e: ui.engine.HostEvent) -> ui.engine.HostEvent needs { ObjC } {
+    if a.typing || !a.allows("duplicates::Only1") { return e }
+    let held = ui.engine.mac_mods(e.mods)
+    if held.cmd || held.ctrl { return e }
+    let digit: Option<u32> = if e.kind == ui.engine.EV_TEXT && e.b != 63 { oriel.kit.digit_typed(e.b.to_u32(), held.shift, number_row()) }
+        else if e.kind == ui.engine.EV_KEY && held.opt { oriel.kit.digit_at(e.b.to_u32()) }
+        else { .None }
+    let .Some(n) = digit else { return e }
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, a: (48 + n).to_i32(), ..e }
+}

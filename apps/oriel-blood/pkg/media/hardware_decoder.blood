@@ -1,0 +1,235 @@
+/// VideoToolbox, for one AV1 still at a time, hardware only.
+///
+/// Each decode runs on a thread of its own: nothing can stop a decoder that hangs, so past
+/// [[DECODE_LIMIT_NS]] its thread is left behind with everything it was given, and the caller goes
+/// on. What the two share is therefore C memory, a job, which the caller frees only once the
+/// thread has ended.
+namespace oriel.media
+
+/// What the decoder's own thread and its callback call. They run outside any `provide`, and what
+/// C calls may only need a service with no `@indirect` operation, which [[Native]] is not.
+priv shareable extern service VideoToolbox {
+    fn read_words(@ptr mut to: [u64], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy";
+    fn write_words(to: u64, @ptr from: [u64], bytes: std.ffi.CSize) -> u64 = "memcpy";
+    fn signal(semaphore: u64) -> i64 = "dispatch_semaphore_signal";
+    fn release(object: u64) = "CFRelease";
+    fn retain_pixels(buffer: u64) -> u64 = "CVPixelBufferRetain";
+    fn data(allocator: u64, bytes: u64, length: i64) -> u64 = "CFDataCreate";
+    fn dictionary(allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, key_calls: u64, value_calls: u64) -> u64 = "CFDictionaryCreate";
+    fn format(allocator: u64, codec: u32, width: i32, height: i32, extensions: u64, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreate";
+    fn block(allocator: u64, memory: u64, length: u64, block_allocator: u64, source: u64, offset: u64, data_length: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn sample(allocator: u64, data: u64, format: u64, samples: i64, timings: i64, timing: u64, sizes: i64, size: u64, mut out: u64) -> i32 = "CMSampleBufferCreateReady";
+    fn session(allocator: u64, format: u64, specification: u64, attributes: u64, @ptr output: [u64], mut out: u64) -> i32 = "VTDecompressionSessionCreate";
+    fn decode(session: u64, sample: u64, flags: u32, frame: u64, mut info: u32) -> i32 = "VTDecompressionSessionDecodeFrame";
+    fn finish(session: u64) -> i32 = "VTDecompressionSessionWaitForAsynchronousFrames";
+    fn invalidate(session: u64) = "VTDecompressionSessionInvalidate";
+    @c_symbol("oriel_media_av1_frame") fn frame_callback() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64, u64, u64) -> ()>;
+}
+
+/// `av01`.
+priv const CODEC_AV1: u32 = 0x6176_3031
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`, `420v`: the planes as decoded. The
+/// full-range format would have Core Video scale them, as nothing tells it that they already are.
+priv const PLANES_AS_DECODED: i64 = 0x3432_3076
+priv const LOCK_READ_ONLY: u64 = 1
+/// How long the decoder may take over one still before libvips reads it instead.
+priv const DECODE_LIMIT_NS: i64 = 10_000_000_000
+
+/// What every decode of one [[Vips]] shares, as words of C memory that are never freed: whether a
+/// decode outlived the limit, since a decoder that hung once is not asked again, then the Core
+/// Foundation objects every session is set up with.
+@derive(Copy)
+struct Hardware { shared: u64 }
+
+// Places in `Hardware.shared`, in words.
+priv const SHARED_HUNG: u64 = 0
+priv const SHARED_SPECIFICATION: u64 = 1
+priv const SHARED_ATTRIBUTES: u64 = 2
+priv const SHARED_ATOMS_KEY: u64 = 3
+priv const SHARED_AV1C: u64 = 4
+priv const SHARED_KEY_CALLS: u64 = 5
+priv const SHARED_VALUE_CALLS: u64 = 6
+priv const SHARED_NULL_ALLOCATOR: u64 = 7
+priv const SHARED_WORDS: u64 = 8
+
+// Places in a job, in words. The decoder's configuration follows them.
+priv const JOB_SHARED: u64 = 0
+priv const JOB_SEMAPHORE: u64 = 1
+priv const JOB_DATA: u64 = 2
+priv const JOB_DATA_LENGTH: u64 = 3
+priv const JOB_CONFIGURATION_LENGTH: u64 = 4
+priv const JOB_WIDTH: u64 = 5
+priv const JOB_HEIGHT: u64 = 6
+/// 1 once every call succeeded, but for what the callback said.
+priv const JOB_DECODED: u64 = 7
+/// 1 when the callback was given an error.
+priv const JOB_FRAME_FAILED: u64 = 8
+/// How many frames came back. A still is one, and more says this is not the file it seemed.
+priv const JOB_FRAMES: u64 = 9
+/// The first of them, retained.
+priv const JOB_BUFFER: u64 = 10
+priv const JOB_WORDS: u64 = 11
+
+/// The decoder, when this Mac decodes AV1 in hardware.
+fn Hardware.open() -> Hardware needs { Native } {
+    if Native.hardware_decodes(CODEC_AV1) == 0 { return Hardware { shared: 0 } }
+    // Anything missing leaves every still to libvips.
+    try { Hardware.set_up()? } catch { Error { .. } => Hardware { shared: 0 } }
+}
+
+priv fn Hardware.set_up() -> Hardware needs { Native } fails { Error } {
+    let key_calls = symbol(EVERY_IMAGE, "kCFTypeDictionaryKeyCallBacks")?
+    let value_calls = symbol(EVERY_IMAGE, "kCFTypeDictionaryValueCallBacks")?
+    let required: [u64; 1] = [constant("kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder")?]
+    let yes: [u64; 1] = [constant("kCFBooleanTrue")?]
+    let pixel_format: [u64; 1] = [constant("kCVPixelBufferPixelFormatTypeKey")?]
+    let atoms_key = constant("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms")?
+    let null_allocator = constant("kCFAllocatorNull")?
+    let value: [i64; 1] = [PLANES_AS_DECODED]
+    let planes: [u64; 1] = [Native.cf_number(0, CF_INT64, value)]
+    let specification = Native.cf_dictionary(0, required, yes, 1, key_calls, value_calls)
+    let attributes = Native.cf_dictionary(0, pixel_format, planes, 1, key_calls, value_calls)
+    let av1c = Native.cf_string(0, b"av1C\0", CF_UTF8)
+    if specification == 0 || attributes == 0 || av1c == 0 { fail Error { message: "out of memory" } }
+    let shared = allocate(SHARED_WORDS * 8)?
+    put_u64(shared + SHARED_SPECIFICATION * 8, specification)
+    put_u64(shared + SHARED_ATTRIBUTES * 8, attributes)
+    put_u64(shared + SHARED_ATOMS_KEY * 8, atoms_key)
+    put_u64(shared + SHARED_AV1C * 8, av1c)
+    put_u64(shared + SHARED_KEY_CALLS * 8, key_calls)
+    put_u64(shared + SHARED_VALUE_CALLS * 8, value_calls)
+    put_u64(shared + SHARED_NULL_ALLOCATOR * 8, null_allocator)
+    Hardware { shared }
+}
+
+/// Whether there is a decoder, and it has not hung.
+fn Hardware.present(h: Hardware) -> bool needs { Native } {
+    h.shared != 0 && Native.or_word(0, h.shared + SHARED_HUNG * 8) == 0
+}
+
+/// The picture's decoded planes, as a pixel buffer the caller releases.
+fn Hardware.planes_of(h: Hardware, plain: PlainAvif) -> u64 needs { Native } fails { Declined } {
+    let configuration = plain.item.configuration
+    let job = Native.calloc(1, JOB_WORDS * 8 + configuration.len())
+    let data = Native.malloc(plain.data.len())
+    let semaphore = Native.semaphore_create(0)
+    let thread: u64 = 0
+    let started = job != 0 && data != 0 && semaphore != 0 && {
+        let _ = Native.write_memory(data, plain.data, std.ffi.CSize.from_u64(plain.data.len()))
+        let _ = Native.write_memory(job + JOB_WORDS * 8, configuration, std.ffi.CSize.from_u64(configuration.len()))
+        put_u64(job + JOB_SHARED * 8, h.shared)
+        put_u64(job + JOB_SEMAPHORE * 8, semaphore)
+        put_u64(job + JOB_DATA * 8, data)
+        put_u64(job + JOB_DATA_LENGTH * 8, plain.data.len())
+        put_u64(job + JOB_CONFIGURATION_LENGTH * 8, configuration.len())
+        put_u64(job + JOB_WIDTH * 8, plain.item.width.to_u64())
+        put_u64(job + JOB_HEIGHT * 8, plain.item.height.to_u64())
+        Native.start_thread(mut thread, 0, Native.decoder_thread(), job) == 0
+    }
+    if started && Native.semaphore_wait(semaphore, Native.dispatch_time(0, DECODE_LIMIT_NS)) != 0 {
+        // The thread keeps the job, whenever it ends.
+        let _ = Native.detach_thread(thread)
+        let _ = Native.or_word(1, h.shared + SHARED_HUNG * 8)
+        fail .Decoder
+    }
+    let buffer: u64 = 0
+    let decoded = false
+    if started {
+        let _ = Native.join_thread(thread, 0)
+        buffer = read_u64(job + JOB_BUFFER * 8)
+        decoded = read_u64(job + JOB_DECODED * 8) == 1 && read_u64(job + JOB_FRAME_FAILED * 8) == 0
+            && read_u64(job + JOB_FRAMES * 8) == 1
+    }
+    if semaphore != 0 { Native.semaphore_release(semaphore) }
+    Native.free(data)
+    Native.free(job)
+    if buffer == 0 { fail .Decoder }
+    if !decoded {
+        Native.release_pixels(buffer)
+        fail .Decoder
+    }
+    buffer
+}
+
+priv fn job_word(job: u64, at: u64) -> u64 needs { VideoToolbox } {
+    let word: [u64; 1] = [0]
+    let _ = VideoToolbox.read_words(mut word, job + at * 8, std.ffi.CSize.from_u64(8))
+    word[0]
+}
+
+priv fn set_job_word(job: u64, at: u64, value: u64) needs { VideoToolbox } {
+    let word: [u64; 1] = [value]
+    let _ = VideoToolbox.write_words(job + at * 8, word, std.ffi.CSize.from_u64(8))
+}
+
+/// The decoder's thread: decodes the job, and says it has.
+@c_fn("oriel_media_av1_thread")
+pub fn hardware_decoder_thread(job: u64) -> u64 {
+    provide { VideoToolbox } {
+        decode_job(job)
+        // The caller frees the job after joining this thread, so the word is still there.
+        let _ = VideoToolbox.signal(job_word(job, JOB_SEMAPHORE))
+    }
+    0
+}
+
+/// What the decoder hands a frame to: `frame` is the job, which outlives the decode.
+@c_fn("oriel_media_av1_frame")
+pub fn hardware_decoder_frame(_context: u64, frame: u64, status: i32, _flags: u32, buffer: u64, _time: u64, _duration: u64) {
+    provide { VideoToolbox } {
+        if status != 0 { set_job_word(frame, JOB_FRAME_FAILED, 1) }
+        set_job_word(frame, JOB_FRAMES, job_word(frame, JOB_FRAMES) + 1)
+        if buffer != 0 && job_word(frame, JOB_BUFFER) == 0 {
+            set_job_word(frame, JOB_BUFFER, VideoToolbox.retain_pixels(buffer))
+        }
+    }
+}
+
+/// Decodes the job's bytes on a session of its own, hardware only. Every object made here is
+/// released on every way out; a step whose object is missing makes none after it.
+priv fn decode_job(job: u64) needs { VideoToolbox } {
+    let shared = job_word(job, JOB_SHARED)
+    let format = job_format(job, shared)
+    if format == 0 { return }
+    defer VideoToolbox.release(format)
+
+    // The block does not own the bytes: they are the job's, which outlives the sample.
+    let length = job_word(job, JOB_DATA_LENGTH)
+    let block: u64 = 0
+    if VideoToolbox.block(0, job_word(job, JOB_DATA), length, job_word(shared, SHARED_NULL_ALLOCATOR), 0, 0, length, 0, mut block) != 0 || block == 0 { return }
+    defer VideoToolbox.release(block)
+    let sample: u64 = 0
+    if VideoToolbox.sample(0, block, format, 1, 0, 0, 1, job + JOB_DATA_LENGTH * 8, mut sample) != 0 || sample == 0 { return }
+    defer VideoToolbox.release(sample)
+
+    // A `VTDecompressionOutputCallbackRecord`: the callback and its context.
+    let output: [u64; 2] = [std.ffi.CFn.raw(VideoToolbox.frame_callback()), 0]
+    let session: u64 = 0
+    if VideoToolbox.session(0, format, job_word(shared, SHARED_SPECIFICATION), job_word(shared, SHARED_ATTRIBUTES), output, mut session) != 0 || session == 0 { return }
+    let info: u32 = 0
+    let status = VideoToolbox.decode(session, sample, 0, job, mut info)
+    let _ = VideoToolbox.finish(session)
+    // Invalidated before it is released, as Apple asks.
+    VideoToolbox.invalidate(session)
+    VideoToolbox.release(session)
+    if status == 0 { set_job_word(job, JOB_DECODED, 1) }
+}
+
+/// The format description of the job's picture, with its `av1C` box, or 0.
+priv fn job_format(job: u64, shared: u64) -> u64 needs { VideoToolbox } {
+    let (key_calls, value_calls) = (job_word(shared, SHARED_KEY_CALLS), job_word(shared, SHARED_VALUE_CALLS))
+    let configuration: [u64; 1] = [VideoToolbox.data(0, job + JOB_WORDS * 8, job_word(job, JOB_CONFIGURATION_LENGTH).to_i64())]
+    if configuration[0] == 0 { return 0 }
+    defer VideoToolbox.release(configuration[0])
+    let name: [u64; 1] = [job_word(shared, SHARED_AV1C)]
+    let atoms: [u64; 1] = [VideoToolbox.dictionary(0, name, configuration, 1, key_calls, value_calls)]
+    if atoms[0] == 0 { return 0 }
+    defer VideoToolbox.release(atoms[0])
+    let key: [u64; 1] = [job_word(shared, SHARED_ATOMS_KEY)]
+    let extensions = VideoToolbox.dictionary(0, key, atoms, 1, key_calls, value_calls)
+    if extensions == 0 { return 0 }
+    defer VideoToolbox.release(extensions)
+    let format: u64 = 0
+    if VideoToolbox.format(0, CODEC_AV1, job_word(job, JOB_WIDTH).to_i32(), job_word(job, JOB_HEIGHT).to_i32(), extensions, mut format) != 0 { return 0 }
+    format
+}

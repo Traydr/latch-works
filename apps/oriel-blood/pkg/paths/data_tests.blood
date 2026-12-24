@@ -88,3 +88,76 @@ test "the sandbox trash keeps both of one name" {
         assert std.sys.Fs.read_text("$first/held.png")? == "first"
     }
 }
+
+test "the Rust app's data is known by its folder when its place is a link, in any letter case" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-linked")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (home, disk) = (temp.join("home")?, temp.join("Disk")?)
+        std.sys.Fs.make_dir_all("$home/.latch-works")?
+        std.sys.Fs.make_dir_all("$disk/Kept/tidy")?
+        std.sys.Fs.symlink("$disk/Kept", "$home/.latch-works/oriel")?
+        // Whether this volume takes any case for a name; one that does not has nothing at these.
+        let any_case = std.sys.Fs.exists(temp.join("DISK")?)?
+        let theirs: Vec<str> = ["$disk/Kept", "$disk/Kept/tidy", "$disk/Kept/new", disk.clone(), home.clone()]
+        if any_case { for path in [temp.join("DISK/KEPT")?, temp.join("disk/kept/Tidy")?, temp.join("disk/kept/new")?, temp.join("dISK")?] { theirs.push(path.clone()) } }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("TMPDIR", temp.path())
+            for bad in theirs {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
+                std.test.assert_eq("$bad as the data root", (try DataRoot.of_run()).is_err(), true)
+            }
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", temp.join("own")?)
+            for any_root in ["", "1"] {
+                std.sys.Env.Test.set("ORIEL_BLOOD_ANY_ROOT", any_root)
+                let data = DataRoot.of_run()?
+                for bad in theirs { std.test.assert_eq("$bad as a Tidy root", data.admits_tidy_root(bad), false) }
+                assert data.admits_tidy_root(temp.join("archive")?)
+            }
+            // Not made yet, below a link of its own.
+            std.sys.Fs.make_dir_all("$disk/works")?
+            std.sys.Fs.remove("$home/.latch-works/oriel")?
+            std.sys.Fs.remove("$home/.latch-works")?
+            std.sys.Fs.symlink("$disk/works", "$home/.latch-works")?
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$disk/works/ORIEL/data")
+            assert (try DataRoot.of_run()).is_err()
+        }
+    }
+}
+
+test "every spelling of a folder gives the one path the disk has" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-spelling")?
+        defer std.r#test.TempDir.close(move temp)?
+        let made = temp.join("Caf\u{e9}/Inner")?
+        std.sys.Fs.make_dir_all(made)?
+        std.sys.Fs.symlink(made, temp.join("link")?)?
+        assert true_path(temp.join("link")?)? == made
+        assert true_path("$made/not/There")? == "$made/not/There"
+        for name in ["CAF\u{c9}/inner", "Cafe\u{301}/INNER", "caf\u{e9}/Inner"] {
+            let other = temp.join(name)?
+            if !std.sys.Fs.exists(other)? { continue }
+            std.test.assert_eq(name, true_path(other)?, made)
+            assert is_same_folder(other, made) && folders_overlap(other, temp.join("Caf\u{e9}")?)
+        }
+        assert !is_same_folder(made, temp.path()) && !folders_overlap(made, temp.join("Caf")?)
+        assert is_inside_folder(made, temp.path()) && !is_inside_folder(temp.path(), made)
+    }
+}
+
+test "a lock is one holder's until it lets go" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-lock")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("instance.lock")?
+        let held = FileLock.take(path)?
+        let refused = try { let second = FileLock.take(path)?; second.release(); false } catch { LockError.Taken => true, _ => false }
+        assert refused
+        held.release()
+        let again = FileLock.take(path)?
+        again.release()
+        let nowhere = try { let lock = FileLock.take(temp.join("no/such/lock")?)?; lock.release(); false } catch { LockError.Failed { .. } => true, _ => false }
+        assert nowhere
+    }
+}

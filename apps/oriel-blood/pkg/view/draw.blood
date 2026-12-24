@@ -2,11 +2,7 @@
 /// their parts.
 namespace oriel.view
 
-/// Black that darkens a picture as much as GPUI's `black().opacity(alpha)` did. `ui` blends in
-/// linear light, where the same alpha would leave it far lighter.
-pub fn shade(alpha: f32) -> ui.Color { ui.Color.from_rgb(0, 1.0 - std.f32.pow(1.0 - alpha, 2.2)) }
-
-/// A dark ink over a picture at GPUI's `alpha`, likewise.
+/// A dark ink over a picture at GPUI's `alpha`, as `oriel.kit.shade` is black.
 pub fn dim(ink: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(ink, 1.0 - std.f32.pow(1.0 - alpha, 2.2)) }
 
 /// White at `alpha` over the dark stage.
@@ -59,8 +55,7 @@ pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     std.hot.with_box_mut<Seen, ()>(s.seen) { mut b => b = Seen { page_w: cx.page_w(), w: cx.w, h: cx.h, ..b } }
     draw_top_bar(s, cx, mut v)
     v.stack("stage", ui.Box { w: .Fixed { pt: cx.page_w() }, h: .Fixed { pt: ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR) } }) { mut v =>
-        if s.folder == "" { draw_welcome(s, cx, mut v); return }
-        draw_gallery(s, cx, mut v)
+        if s.folder == "" { draw_welcome(s, cx, mut v) } else { draw_gallery(s, cx, mut v) }
         draw_toolbar(s, cx, mut v)
     }
 }

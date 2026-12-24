@@ -218,7 +218,11 @@ priv fn empty_locked(core: EngineCore, root_id: i64) -> EmptyHoldingResult needs
     Progress.phase("Emptying holding", batches.len())
     for index in 0..batches.len() {
         Progress.done(index)
-        if (try progress_checkpoint()).is_err() { break }
+        // Stopped, what went stays gone, and what did not is named, since it is still held.
+        if (try progress_checkpoint()).is_err() {
+            for left in batches[index..] { result.failed.push("$left: emptying was stopped, so it stays") }
+            break
+        }
         let batch = batches[index].clone()
         // A batch in the data folder's holding, or at the top of the root's own volume; never a
         // folder anywhere else.

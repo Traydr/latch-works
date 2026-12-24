@@ -134,12 +134,13 @@ struct HoldRequest {
 /// where it went. Answers the holding row's id.
 priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let source = to_absolute_path(request.root_path, request.rel_path)
+    spot(source).check()?
     let size = oriel.runtime.facts(source)?.size.to_i64()
     let folder = places.folder_for(request.root_id, request.root_path)?
     let batch_path = std.path.join(folder, request.batch)
     let target = free_path(to_absolute_path(batch_path, request.rel_path))
     let id = catalog.ask { mut db => try note_hold(mut db, request, folder, batch_path, target, size) }?
-    let moved = try { move_file(source, target)? } catch {
+    let moved = try { move_file(catalog, spot(source), places.held_spot(target))? } catch {
         std.sys.IoError { kind, path } => {
             forget_hold(catalog, id)?
             fail std.sys.IoError { kind, path }
@@ -150,7 +151,13 @@ priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest)
         }
     }
     moved
-    catalog.ask { mut db => try set_holding_state(mut db, id, "held") }?
+    let noted = catalog.ask { mut db => .Ok(try set_holding_state(mut db, id, "held")) }?
+    if noted is .Err(error) {
+        // Held with no row, the file would be lost to its owner, so it goes back. Any other failure
+        // leaves the row as it is, and `recover_interrupted_plans` settles it.
+        if error == .NotFound { move_file(catalog, places.held_spot(target), spot(source))? }
+        fail TidyError.Catalog { error }
+    }
     id
 }
 
@@ -184,8 +191,25 @@ priv fn drop_holding_row(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs }
     }?
 }
 
+/// Notes how far a held file's move is. A row that is not there fails with `NotFound`: the file is
+/// somewhere the catalog no longer says.
 priv fn set_holding_state(mut db: bsqlite.Database, id: i64, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("UPDATE holding SET state = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(state), .Int(id)])?
+    if db.exec_params("UPDATE holding SET state = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(state), .Int(id)])? == 0 { fail bsqlite.Error.NotFound }
+}
+
+/// A place in holding. The data folder may be reached through a link of the owner's; nothing inside
+/// holding may be one.
+fn HoldingPlaces.held_spot(places: HoldingPlaces, path: str) -> Spot {
+    let own = places.data.tidy_holding()
+    if path.starts_with("$own/") { return Spot { path: path.clone(), base: own } }
+    Spot { path: path.clone(), base: if oriel.paths.volume_holding_mount(path) is .Some(top) { oriel.paths.volume_holding(top) } else { "" } }
+}
+
+/// How many of a root's files are in holding, or may be. A move a crash left halfway counts unless
+/// its place in holding can be seen and is empty.
+priv fn count_in_holding(mut db: bsqlite.Database, places: HoldingPlaces, root_id: i64) -> u64 needs { std.sys.Fs, oriel.runtime.Sys } fails { bsqlite.Error } {
+    let records = holding_records(mut db, "h.root_id = ?1 AND h.state IN ('held', 'moving', 'restoring')", [.Int(root_id)])?
+    records.count { record => record.state == "held" || !places.holds(record.hold_path) || path_exists(record.hold_path) }
 }
 
 /// A holding row with its root's path. `state` is `moving` until its file is in holding, then
@@ -257,7 +281,7 @@ priv fn restore_held(catalog: Catalog, places: HoldingPlaces, id: i64) -> Holdin
     let original = record.original_path()
     if path_exists(original) { fail TidyError.Refused { reason: "Something already exists at ${record.original_rel}." } }
     catalog.ask { mut db => try set_holding_state(mut db, id, "restoring") }?
-    try { move_file(record.hold_path, original)? } catch {
+    try { move_file(catalog, places.held_spot(record.hold_path), spot(original))? } catch {
         std.sys.IoError { kind, path } => {
             catalog.ask { mut db => try set_holding_state(mut db, id, "held") }?
             fail std.sys.IoError { kind, path }

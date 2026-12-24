@@ -1,0 +1,128 @@
+/// Scroll bars, which `ui` has none of. A draw tells the book of each scroller it wants one for;
+/// once the frame is laid out the book has the scroller's place and how far it is scrolled, and the
+/// next draw puts a thumb over it. A thumb that would move less than half a point costs no draw, so
+/// a list of thousands still scrolls without being declared again.
+namespace oriel.kit
+
+/// How high what a scroller holds is: known, or that of the one child in it.
+@derive(Copy)
+pub enum Contents { Points { h: f32 }, Child { id: ui.Id } }
+
+@derive(Copy)
+priv struct Bar {
+    id: u64
+    contents: Contents
+    /// Stays, on a short list whose end is worth knowing of; the rest show while they move.
+    stays: bool
+    /// Drawn over what floats, not under it.
+    above: bool
+    asked: bool = true
+    found: bool = false
+    rect: ui.Rect = ui.Rect.zero()
+    high: f32 = 0.0
+    at: f32 = 0.0
+    until_ms: u64 = 0
+    /// Whether the last draw showed it, and where.
+    shown: bool = false
+    shown_y: f32 = 0.0
+}
+
+priv const THUMB: f32 = 6.0
+priv const THUMB_LEAST: f32 = 48.0
+priv const THUMB_INSET: f32 = 4.0
+priv const SHOWN_FOR_MS: u64 = 2000
+
+/// The thumb's top within the track, and its length.
+priv fn Bar.thumb(b: Bar) -> (f32, f32) {
+    let track = b.rect.h - THUMB_INSET * 2.0
+    let long = std.num.min<f32>(std.num.max<f32>(track * b.rect.h / b.high, THUMB_LEAST), track)
+    let most = b.high - b.rect.h
+    (THUMB_INSET + (track - long) * ui.clamp01(b.at / std.num.max<f32>(most, 1.0)), long)
+}
+
+priv fn Bar.wanted(b: Bar, now_ms: u64) -> bool { b.asked && b.found && b.high > b.rect.h + 0.5 && b.rect.h > THUMB_LEAST && (b.stays || now_ms < b.until_ms) }
+
+/// Asks for a bar on the scroller `id`.
+pub fn Look.bar(cx: Look, id: ui.Id, contents: Contents) { cx.ask_bar(id, contents, false, false) }
+
+/// Asks for one that stays, `above` when the scroller itself floats.
+pub fn Look.lasting_bar(cx: Look, id: ui.Id, contents: Contents, above: bool) { cx.ask_bar(id, contents, true, above) }
+
+priv fn Look.ask_bar(cx: Look, id: ui.Id, contents: Contents, stays: bool, above: bool) {
+    if cx.book == 0 { return }
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b =>
+        for i in 0..b.bars.len() {
+            if b.bars[i].id == id.bits { b.bars[i].contents = contents; b.bars[i].asked = true; return }
+        }
+        b.bars.push(Bar { id: id.bits, contents, stays, above })
+    }
+}
+
+/// Reads the laid-out frame for the bars, and notes whether one must be drawn anew.
+fn Book.settle_bars<Msg>(mut b: Book, w: ui.Scene<Msg>, now_ms: u64) {
+    // A scroller that has gone starts afresh if it comes back.
+    let kept: Vec<Bar> = []
+    for bar in b.bars { if bar.asked { kept.push(bar) } }
+    b.bars = kept
+    for i in 0..b.bars.len() {
+        let bar = b.bars[i]
+        let rect = w.rect_of(ui.Id { bits: bar.id })
+        let high: f32 = match bar.contents { .Points { h } => h, .Child { id } => if w.rect_of(id) is .Some(r) { r.h } else { 0.0 } }
+        let at = w.scroll_of(ui.Id { bits: bar.id })
+        if bar.found && at != bar.at { bar.until_ms = now_ms + SHOWN_FOR_MS }
+        bar.at = at
+        bar.high = high
+        bar.found = rect is .Some(_)
+        let place = rect ?? ui.Rect.zero()
+        let moved = place != bar.rect
+        bar.rect = place
+        let on = bar.wanted(now_ms)
+        if on != bar.shown || (on && (moved || std.f32.abs(bar.thumb().0 - bar.shown_y) >= 0.5)) { b.bars_moved = true }
+        b.bars[i] = bar
+    }
+}
+
+/// Whether a bar has moved since it was drawn. Asking forgets it.
+pub fn Look.bars_moved(cx: Look) -> bool {
+    if cx.book == 0 { return false }
+    std.hot.with_box_mut<Book, bool>(cx.book) { mut b => let was = b.bars_moved; b.bars_moved = false; was }
+}
+
+/// When the next bar on screen is to go.
+pub fn Look.bars_until(cx: Look) -> Option<u64> {
+    if cx.book == 0 { return .None }
+    std.hot.with_box<Book, Option<u64>>(cx.book) { b =>
+        let next: Option<u64> = .None
+        for bar in b.bars { if bar.shown && !bar.stays && bar.until_ms < (next ?? bar.until_ms + 1) { next = .Some(bar.until_ms) } }
+        next
+    }
+}
+
+/// Draws the bars of the page, or of what floats `above` it.
+pub fn scroll_bars<Msg>(mut v: ui.View<Msg>, cx: Look, above: bool) {
+    if cx.book == 0 { return }
+    let now = cx.now_ms
+    let bars = std.hot.with_box_mut<Book, Vec<Bar>>(cx.book) { mut b =>
+        let out: Vec<Bar> = []
+        for i in 0..b.bars.len() {
+            if b.bars[i].above != above { continue }
+            let on = b.bars[i].wanted(now)
+            b.bars[i].shown = on
+            if !on { continue }
+            b.bars[i].shown_y = b.bars[i].thumb().0
+            out.push(b.bars[i])
+        }
+        out
+    }
+    let ink = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.thumb) })
+    for i in 0..bars.len() {
+        let bar = bars[i]
+        let (y, long) = bar.thumb()
+        let over = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("bar-$i-$above", ui.Box {
+            style: over, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }
+            pad: ui.Insets { left: bar.rect.x + bar.rect.w - THUMB - THUMB_INSET, top: bar.rect.y + y, right: 0.0, bottom: 0.0 }
+        }) { mut v => v.rect("thumb", ui.Box { style: ink, w: .Fixed { pt: THUMB }, h: .Fixed { pt: long } }) }
+        v.decorative()
+    }
+}

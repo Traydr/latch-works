@@ -225,9 +225,9 @@ priv fn HistoryPage.stands(h: HistoryPage, at: u64) -> Option<oriel.kit.RowAt> {
 pub fn history_commands() -> Vec<oriel.kit.Command> {
     [
         oriel.kit.Command { name: "history::Up", keys: "up", sheet: "Move", group: "History" }
-        oriel.kit.Command { name: "history::Down", keys: "down" }
-        oriel.kit.Command { name: "history::Open", keys: "right", sheet: "Expand", group: "History" }
-        oriel.kit.Command { name: "history::Close", keys: "left", sheet: "Collapse", group: "History" }
+        oriel.kit.Command { name: "history::Down", keys: "down", sheet: "Move", group: "History" }
+        oriel.kit.Command { name: "history::Open", keys: "right", sheet: "Expand and collapse", group: "History" }
+        oriel.kit.Command { name: "history::Close", keys: "left", sheet: "Expand and collapse", group: "History" }
         oriel.kit.Command { name: "history::Undo", keys: "u", sheet: "Undo", group: "History" }
     ]
 }

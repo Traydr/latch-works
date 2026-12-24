@@ -156,20 +156,20 @@ pub fn commands() -> Vec<oriel.kit.Command> {
     let out: Vec<oriel.kit.Command> = [
         oriel.kit.Command { name: "tidy::AddFolder", keys: "cmd-o", sheet: "Add folder" }
         oriel.kit.Command { name: "tidy::Rescan", keys: "cmd-r", sheet: "Rescan" }
-        oriel.kit.Command { name: "tidy::UndoChange", keys: "cmd-z", sheet: "Undo the last change" }
-        oriel.kit.Command { name: "tidy::MainAction", keys: "cmd-enter", sheet: "Run the page's main action" }
+        oriel.kit.Command { name: "tidy::UndoChange", keys: "cmd-z", sheet: "Undo" }
     ]
     for p in Page.all() { out.push(oriel.kit.Command { name: p.command(), keys: p.keys(), sheet: p.label() }) }
-    out.push(oriel.kit.Command { name: "overview::Up", keys: "up", sheet: "Move between rows", group: "Tidy page" })
-    out.push(oriel.kit.Command { name: "overview::Down", keys: "down" })
-    out.push(oriel.kit.Command { name: "overview::Open", keys: "right enter", sheet: "Open a row", group: "Tidy page" })
-    out.push(oriel.kit.Command { name: "overview::Close", keys: "left", sheet: "Close a row", group: "Tidy page" })
-    out.push(oriel.kit.Command { name: "overview::Switch", keys: "space", sheet: "Switch a row on or off", group: "Tidy page" })
-    out.push(oriel.kit.Command { name: "overview::Duplicates", keys: "d", sheet: "Review similar versions", group: "Tidy page" })
+    out.push(oriel.kit.Command { name: "tidy::MainAction", keys: "cmd-enter", sheet: "Run the page's main action" })
+    out.push(oriel.kit.Command { name: "overview::Up", keys: "up", sheet: "Move between rows", group: "Tidy" })
+    out.push(oriel.kit.Command { name: "overview::Down", keys: "down", sheet: "Move between rows", group: "Tidy" })
+    out.push(oriel.kit.Command { name: "overview::Open", keys: "right", also: "enter", sheet: "Open a row (or enter)", group: "Tidy" })
+    out.push(oriel.kit.Command { name: "overview::Close", keys: "left", sheet: "Close a row", group: "Tidy" })
+    out.push(oriel.kit.Command { name: "overview::Switch", keys: "space", sheet: "Switch a row on or off", group: "Tidy" })
+    out.push(oriel.kit.Command { name: "overview::Duplicates", keys: "d", sheet: "Review similar versions", group: "Tidy" })
     for c in move library_commands() { out.push(c) }
     for c in move duplicates_commands() { out.push(c) }
-    for c in move history_commands() { out.push(c) }
     for c in move holding_commands() { out.push(c) }
+    for c in move history_commands() { out.push(c) }
     out
 }
 
@@ -177,11 +177,11 @@ priv fn library_commands() -> Vec<oriel.kit.Command> {
     [
         library_command("library::Find", "/ cmd-f", "Search")
         library_command("library::Up", "up", "Move")
-        library_command("library::Down", "down", "")
+        library_command("library::Down", "down", "Move")
         library_command("library::Left", "left", "")
         library_command("library::Right", "right", "")
-        library_command("library::ExtendUp", "shift-up", "Extend the selection")
-        library_command("library::ExtendDown", "shift-down", "")
+        library_command("library::ExtendUp", "shift-up", "Extend")
+        library_command("library::ExtendDown", "shift-down", "Extend")
         library_command("library::ExtendLeft", "shift-left", "")
         library_command("library::ExtendRight", "shift-right", "")
         library_command("library::Look", "space", "Quick Look")

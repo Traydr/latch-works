@@ -8,7 +8,7 @@ pub fn draw_browser(s: State, b: Browser, cx: oriel.kit.Look, mut v: ui.View<ori
     let most = cx.h * 0.72
     let whole = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("folder-browser", ui.Box { style: whole, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
-        let back = v.style(ui.Style { bg: .Some(shade(0.35)) })
+        let back = v.style(ui.Style { bg: .Some(oriel.kit.shade(0.35)) })
         v.rect("backdrop", ui.Box { style: back, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } })
         v.on_click(.View(.Browser(.Close)))
         v.decorative()

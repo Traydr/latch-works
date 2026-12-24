@@ -81,9 +81,9 @@ priv fn list_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, co
     let held = l.row(at)
     let picked = if held is .Some(r) { l.selection.has(r.file.id) } else { false }
     let cursor = l.cursor == .Some(at) && !l.resting
-    let ground = if picked { p.selection } else { ui.Color.clear() }
+    let ground = if picked { p.active } else { ui.Color.clear() }
     let st = v.style(ui.Style {
-        bg: .Some(ground), hover_bg: .Some(if picked { p.selection } else { p.hover })
+        bg: .Some(ground), hover_bg: .Some(if picked { p.active } else { p.hover })
         border_w: if cursor { 1.0 } else { 0.0 }, border: if cursor { .Some(p.ring) } else { .None }
     })
     v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW - 1.0 }, align: .Center }) { mut v =>
@@ -194,7 +194,7 @@ priv fn draw_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, a
     let cursor = l.cursor == .Some(at) && !l.resting
     let edge = if cursor { p.ring } else if picked { p.primary } else { ui.Color.clear() }
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS_LG, bg: .Some(if held is .None { p.well } else if picked { p.selection } else { p.card }), border_w: 2.0, border: .Some(edge)
+        radius: oriel.kit.RADIUS_LG, bg: .Some(if held is .None { p.well } else if picked { p.active } else { p.card }), border_w: 2.0, border: .Some(edge)
     })
     v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: high }, pad: ui.Insets.all(6.0) }) { mut v =>
         let .Some(r) = held else { return }
@@ -206,7 +206,7 @@ priv fn draw_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, a
             let choosing = !l.selection.is_empty()
             let shade = v.style(ui.Style { opacity: if choosing { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
             v.row("tick-place", ui.Box { style: shade, w: .Hug, pad: ui.Insets.all(8.0) }) { mut v =>
-                let ground = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.popover.with_alpha(0.8)) })
+                let ground = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.popover.with_alpha(if p.dark { 0.97 } else { 0.7 })) })
                 v.row("ground", ui.Box { style: ground, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
                     oriel.kit.checkbox(mut v, cx, "tick", "", picked, false, library_msg(.Tick { at }))
                 }

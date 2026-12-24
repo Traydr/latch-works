@@ -40,6 +40,9 @@ pub struct Fade { shown: bool = true, ask: u32 = 0, stirred_ns: u64 = 0 }
 pub struct State {
     data: oriel.paths.DataRoot
     settings: Settings
+    /// The settings' file has been read, or there is none. Until then, and when it could not be, it
+    /// is not written: it may hold more than these.
+    loaded: bool = false
     kit: Kit = Kit {}
     equipped: bool = false
     cached: u64 = 0
@@ -59,6 +62,10 @@ pub struct State {
     /// What the scan on screen was asked for.
     scan: Option<ScanAsk> = .None
     round: u32 = 0
+    /// The scan under way renews the listing on screen, which stays until it has ended.
+    renews: bool = false
+    /// How many files the scan under way has found.
+    found: u64 = 0
     /// Numbers the wakes and the paths being resolved, so late answers are told apart.
     ask: u32 = 0
     resolving: u32 = 0
@@ -143,10 +150,10 @@ pub fn commands() -> Vec<oriel.kit.Command> {
     [
         oriel.kit.Command { name: "view::OpenFolder", keys: "cmd-o", sheet: "Open a folder" }
         oriel.kit.Command { name: "view::Refresh", keys: "cmd-r", sheet: "Refresh" }
-        oriel.kit.Command { name: "gallery::SelectLeft", keys: "left a shift-left", sheet: "Previous or next item", group: "Gallery" }
-        oriel.kit.Command { name: "gallery::SelectRight", keys: "right d shift-right", sheet: "Previous or next item", group: "Gallery" }
-        oriel.kit.Command { name: "gallery::SelectUp", keys: "up w shift-up", sheet: "Row up or down", group: "Gallery" }
-        oriel.kit.Command { name: "gallery::SelectDown", keys: "down s shift-down", sheet: "Row up or down", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectLeft", keys: "left a", also: "shift-left", sheet: "Previous or next item", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectRight", keys: "right d", also: "shift-right", sheet: "Previous or next item", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectUp", keys: "up w", also: "shift-up", sheet: "Row up or down", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::SelectDown", keys: "down s", also: "shift-down", sheet: "Row up or down", group: "Gallery" }
         oriel.kit.Command { name: "gallery::ActivateSelected", keys: "enter f", sheet: "Open the selected item", group: "Gallery" }
         oriel.kit.Command { name: "gallery::OpenSelectedFolder", keys: "shift-s", sheet: "Open the selected folder", group: "Gallery" }
         oriel.kit.Command { name: "gallery::OpenParentFolder", keys: "shift-w", sheet: "Parent folder", group: "Gallery" }
@@ -199,13 +206,13 @@ pub fn is_inside(folder: str, path: str) -> bool { folder != "" && oriel.kit.rel
 
 /// The floating bar stands at the foot of the gallery.
 pub fn foot(s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot {
-    if s.folder == "" { oriel.kit.Foot {} } else { oriel.kit.Foot { height: 84.0 } }
+    oriel.kit.Foot { height: 84.0 }
 }
 
 /// The scan is on the activity panel. Thumbnails are not: they come and go with every scroll.
 pub fn work(s: State) -> oriel.kit.Work {
     if !(s.phase is .Loading) { return oriel.kit.Work {} }
-    let found = s.items.len()
+    let found = s.found
     oriel.kit.Work {
         shown: .Some(.Working)
         jobs: [oriel.kit.JobRow {

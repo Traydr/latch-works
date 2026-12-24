@@ -49,7 +49,7 @@ priv fn App.on_shell(mut a: App, move m: oriel.msg.ShellMsg) {
             a.welcome.token.apply(oriel.kit.field_change(op, anchor, caret, move text, time_ns, basis))
             a.welcome.problem = ""
         }
-        .WelcomeSkip => { a.dialog = .None; a.welcome.token.clear(); a.todo.push(.MarkWelcomed) }
+        .WelcomeSkip => a.leave_welcome()
         .WelcomeStart => a.start_welcomed()
         .None | .Redraw | .Focus { .. } | .FullScreen => {}
     }
@@ -70,25 +70,29 @@ priv fn App.ask_job(mut a: App, place: u64, ask: u8) {
     a.tell(mode, .Job { id, ask: match ask { 0 => .Pause, 1 => .Resume, _ => .Stop } })
 }
 
+priv fn App.leave_welcome(mut a: App) { a.dialog = .None; a.welcome.token.clear(); a.todo.push(.MarkWelcomed) }
+
+/// Sets the folder up in every mode as the owner chose; without one there is nothing to set up.
 priv fn App.start_welcomed(mut a: App) {
+    if a.welcome.folder == "" { a.leave_welcome(); return }
     let problem = a.welcome.problem_with()
     if problem != "" { a.welcome.problem = problem; return }
     let w = std.mem.replace(mut a.welcome, Welcome {})
     a.dialog = .None
     a.todo.push(.MarkWelcomed)
-    let set_up = oriel.kit.FolderSetUp { folder: w.folder.clone(), tidy: w.tidy, sync: w.sync, api_url: w.api_url.clone() }
+    let set_up = oriel.kit.FolderSetUp { folder: w.folder.clone(), tidy: w.tidies(), sync: w.sync, api_url: w.api_url.clone() }
     a.tell(.View, .SetUp(set_up.clone()))
     a.tell(.Tidy, .SetUp(set_up.clone()))
     a.tell(.Sync, .SetUp(oriel.kit.FolderSetUp { token: w.token.reveal().trim().clone(), ..set_up }))
-    a.go(if w.tidy { .Tidy } else { .View })
+    a.go(if w.tidies() { .Tidy } else { .View })
 }
 
 /// The shell's own commands, in the order the shortcut sheet lists them.
 pub fn shell_commands() -> Vec<oriel.kit.Command> {
     [
         oriel.kit.Command { name: "oriel::OpenSettings", keys: oriel.kit.SETTINGS_KEYS, sheet: "Settings" }
-        oriel.kit.Command { name: "oriel::ToggleSidebar", keys: oriel.kit.SIDEBAR_KEYS, sheet: "Compact or expand the sidebar" }
-        oriel.kit.Command { name: "oriel::ShowShortcuts", keys: "?", sheet: "Shortcuts" }
+        oriel.kit.Command { name: "oriel::ToggleSidebar", keys: oriel.kit.SIDEBAR_KEYS, sheet: "Toggle Sidebar" }
+        oriel.kit.Command { name: "oriel::ShowShortcuts", keys: "?" }
         oriel.kit.Command { name: "oriel::ShowView", keys: "cmd-1" }
         oriel.kit.Command { name: "oriel::ShowTidy", keys: "cmd-2" }
         oriel.kit.Command { name: "oriel::ShowSync", keys: "cmd-3" }

@@ -41,9 +41,14 @@ struct PlanDraft {
 /// Saves a request as a draft plan, refusing, in a sandboxed run, a move into a folder outside the
 /// sandbox.
 fn EngineCore.draft(core: EngineCore, request: PlanRequest) -> PlanPreview needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
-    if request is .Move { target_dir, .. } {
+    if request is .Move { file_ids, target_dir } {
         if !target_dir.starts_with("/") { fail TidyError.Refused { reason: "\"$target_dir\" is not a full path." } }
-        if !core.data.admits_tidy_root(target_dir) { fail TidyError.Refused { reason: "$target_dir is outside Tidy's sandbox. ${sandbox_rule(core.data)}" } }
+        // Stored as the disk has it, so that a link on the way when the move runs is a new one, and a
+        // folder of a root is known for one however it was spelled.
+        let target = oriel.paths.true_path(resolved_by_name(target_dir)) catch { std.sys.IoError { .. } => fail TidyError.Refused { reason: "$target_dir cannot be a folder." } }
+        if !core.data.admits_tidy_root(target) { fail TidyError.Refused { reason: "$target_dir is outside Tidy's sandbox. ${sandbox_rule(core.data)}" } }
+        let there = PlanRequest.Move { file_ids: file_ids.clone(), target_dir: target }
+        return core.catalog.work { mut db => try draft_and_save(mut db, there) }?
     }
     core.catalog.work { mut db => try draft_and_save(mut db, request) }?
 }

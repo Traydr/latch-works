@@ -1,0 +1,108 @@
+/// The shortcut sheet: every key the app and the mode on screen answer to, in columns.
+namespace oriel.app
+
+/// One line: what it does, and each way to do it with its place among its command's own keys, so two
+/// commands that share a line read "← → A D".
+priv struct SheetLine { words: str, keys: Vec<str>, places: Vec<u64> }
+priv struct SheetGroup { title: str, lines: Vec<SheetLine> }
+
+/// What `ui` puts in the menu bar with its keys, which reach it before the app.
+priv const MENU_BAR: [(str, str); 6] = [
+    ("Toggle Full Screen", "ctrl-cmd-f"), ("Minimize", "cmd-m"), ("Close Window", "cmd-w"), ("Quit Oriel", "cmd-q"), ("Hide Oriel", "cmd-h"), ("Hide Others", "alt-cmd-h")
+]
+priv const EVERYWHERE: str = "Everywhere"
+
+priv fn sheet(a: App) -> Vec<SheetGroup> {
+    let groups: Vec<SheetGroup> = []
+    add_line(mut groups, EVERYWHERE, "View, Tidy, Sync", "cmd-1 cmd-2 cmd-3")
+    let own = a.mode_commands()
+    for c in own { if c.group == "" { add_line(mut groups, EVERYWHERE, c.sheet, c.keys) } }
+    for c in shell_commands() { add_line(mut groups, EVERYWHERE, c.sheet, c.keys) }
+    for (words, keys) in MENU_BAR { add_line(mut groups, EVERYWHERE, words, keys) }
+    add_line(mut groups, EVERYWHERE, "Shortcuts", "?")
+    for c in own { if c.group != "" { add_line(mut groups, c.group, c.sheet, c.keys) } }
+    groups
+}
+
+priv fn add_line(mut groups: Vec<SheetGroup>, title: str, words: str, keys: str) {
+    if words == "" || keys == "" { return }
+    let at = groups.find_index { g => g.title == title } ?? groups.len()
+    if at == groups.len() { groups.push(SheetGroup { title: title.clone(), lines: [] }) }
+    let line = groups[at].lines.find_index { l => l.words == words } ?? groups[at].lines.len()
+    if line == groups[at].lines.len() { groups[at].lines.push(SheetLine { words: words.clone(), keys: [], places: [] }) }
+    let each = keys.split(" ")
+    for i in 0..each.len() { groups[at].lines[line].add(each[i], i) }
+}
+
+priv fn SheetLine.add(mut l: SheetLine, keys: str, place: u64) {
+    if l.keys.contains(keys) { return }
+    let at = l.places.find_index { p => p > place } ?? l.places.len()
+    let _ = l.keys.insert(at, keys.clone()) catch { _ => () }
+    let _ = l.places.insert(at, place) catch { _ => () }
+}
+
+/// Each mode's groups stand in the columns the Rust app gives them.
+priv fn column_of(title: str) -> u64 {
+    match title {
+        "Duplicates" | "Viewer and comic reader" | "Video" | "Folder list" => 1
+        "Library" | "Holding" | "History" => 2
+        _ => 0
+    }
+}
+
+priv const COLUMN: f32 = 372.0
+priv const COLUMN_GAP: f32 = 32.0
+/// Under this a column's words and keys no longer fit side by side.
+priv const COLUMN_LEAST: f32 = 280.0
+
+pub fn draw_shortcuts(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let groups = sheet(a)
+    let across: u64 = 1
+    for g in groups { across = std.num.max<u64>(across, column_of(g.title) + 1) }
+    let room = cx.w - 96.0
+    while across > 1 && column_width(room, across) < COLUMN_LEAST { across -= 1 }
+    let w = std.num.min<f32>(COLUMN, column_width(room, across))
+    let width = w * across.to_f32() + COLUMN_GAP * (across - 1).to_f32() + 48.0
+    oriel.kit.dialog(mut v, cx, "shortcuts", "Keyboard shortcuts", width, .Some(.Shell(.DialogClose))) { mut v =>
+        if a.mode is .Sync { oriel.kit.paragraph(mut v, "note", "Sync is worked with its buttons, so it has only these keys.", oriel.kit.regular(oriel.kit.BODY), cx.p.muted, width - 48.0) }
+        v.scroll("sheet", ui.Box { max_h: cx.dialog_room() }) { mut v =>
+            v.row("columns", ui.Box { gap: COLUMN_GAP }) { mut v =>
+                for c in 0..across {
+                    v.col_ix(c, ui.Box { w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
+                        for g in 0..groups.len() { if std.num.min<u64>(column_of(groups[g].title), across - 1) == c { draw_group(mut v, cx, g, groups[g], w) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn column_width(room: f32, across: u64) -> f32 { (room - COLUMN_GAP * (across - 1).to_f32()) / across.to_f32() }
+
+priv fn draw_group(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, g: SheetGroup, w: f32) {
+    let p = cx.p
+    let font = oriel.kit.regular(oriel.kit.BODY)
+    let cap = oriel.kit.regular(oriel.kit.CAPTION)
+    v.col_ix(at, ui.Box { gap: 2.0 }) { mut v =>
+        oriel.kit.text(mut v, "title", g.title, oriel.kit.medium(oriel.kit.CAPTION), p.muted)
+        v.col("lines", ui.Box {}) { mut v =>
+            for i in 0..g.lines.len() {
+                let line = g.lines[i]
+                let caps: f32 = 0.0
+                for k in line.keys { caps += std.num.max<f32>(v.measure_text(oriel.kit.display(k), cap) + 12.0, 20.0) + 4.0 }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
+                    oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, line.words, font, w - caps - 14.0, .End), font, p.foreground)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    for k in 0..line.keys.len() { key_cap(mut v, cx, k, line.keys[k]) }
+                }
+            }
+        }
+    }
+}
+
+priv fn key_cap(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, keys: str) {
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(cx.p.popover_border) })
+    v.row_ix(at, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 19.0 }, min_w: 20.0, align: .Center, justify: .Center, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "key", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground)
+    }
+}

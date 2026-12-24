@@ -170,9 +170,6 @@ pub fn plan_root_ids(mut db: bsqlite.Database, plan_id: i64) -> Vec<i64> needs {
     ids_of(db.query_params("SELECT DISTINCT root_id FROM plan_steps WHERE plan_id = ?1", [.Int(plan_id)])?)?
 }
 
-/// The temp file a conversion writes beside its target before it is checked and put in place.
-pub fn temp_path_of(target: str) -> str { "$target.glazier-tmp" }
-
 /// A plan with steps and none of them done cannot be undone, so what it would have marked could
 /// never be taken back, and could later hide a set. Keep all has no steps, and stays.
 priv fn forget_dismissals_of_idle_plan(mut db: bsqlite.Database, plan_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {

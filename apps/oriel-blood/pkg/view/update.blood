@@ -232,7 +232,8 @@ priv fn want_pictures(mut s: State, keys: Vec<str>, mut out: Out) {
 pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
     match move e {
         .Loaded { settings, broken } => {
-            if broken { out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be read", "It starts with the defaults."))) }
+            if broken { out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be read", "It starts with the defaults, keeps the file as it is and saves no changes."))) }
+            s.loaded = !broken
             if settings is .Some(read) { s.settings = read }
             s.recursive = s.settings.recursive_default
             let asked = std.mem.take(mut s.asked)

@@ -133,24 +133,22 @@ priv fn State.page_versions(s: State, down: bool, mut out: Out) {
 
 // Keys.
 
-/// ⇧ and a digit arrive as the sign it types. These are the signs of American and British keyboards.
-priv const SHIFTED: [str; 9] = ["!", "@ \"", "# £", "$", "%", "^", "&", "*", "("]
-
 pub fn duplicates_commands() -> Vec<oriel.kit.Command> {
     let out: Vec<oriel.kit.Command> = [
         command("Keep", "enter", "Keep the suggestion")
-        command("OnlySheet", "1–9", "Keep only this one, or click it")
+        command("OnlySheet", "1–9", "Keep only this one (or click it)")
         command("AlsoSheet", "shift-1–9", "Keep this one as well")
-        command("FolderSheet", "alt-1–9", "Keep from a folder")
+        command("FolderSheet", "alt-1–9", "Keep from a folder (or click it)")
         command("KeepAll", "n", "Keep all")
         command("Skip", "s", "Skip")
         command("Previous", "up k", "Previous")
         command("Next", "down j", "Next")
         command("Left", "left h", "Move between versions")
-        command("Right", "right l", "")
+        command("Right", "right l", "Move between versions")
         command("NextLine", "pagedown", "Next line of versions")
         command("FirstLine", "pageup", "")
         command("Look", "space c", "Look closer")
+        command("VideoSheet", "click", "Pause or play a video")
         command("ActualSize", "z", "Actual size")
         command("QuickLook", "cmd-y", "Quick Look")
         command("Reveal", "cmd-shift-r", "Show in Finder")
@@ -160,14 +158,14 @@ pub fn duplicates_commands() -> Vec<oriel.kit.Command> {
     ]
     for n in 1u64..10 {
         out.push(command("Only$n", "$n", ""))
-        out.push(command("Also$n", SHIFTED[n - 1], ""))
+        out.push(command("Also$n", "shift-$n", ""))
         out.push(command("Folder$n", "alt-$n", ""))
     }
     out
 }
 
 priv fn command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
-    oriel.kit.Command { name: "duplicates::$name", keys: keys.clone(), sheet: sheet.clone(), group: if sheet == "" { "" } else { "Duplicates" } }
+    oriel.kit.Command { name: "duplicates::$name", keys: keys.clone(), unshifted: true, sheet: sheet.clone(), group: if sheet == "" { "" } else { "Duplicates" } }
 }
 
 /// The version or folder a numbered command names, from 1.

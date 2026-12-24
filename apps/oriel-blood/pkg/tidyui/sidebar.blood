@@ -30,7 +30,7 @@ priv fn State.badge(s: State, page: Page) -> str {
         .Duplicates => counted(s.duplicate_sets_shown())
         // The changes Tidy up would make with its switches as they are.
         .Overview => if s.plan() is .Some(input) { counted(totals(plan_rows(input)).changes) } else { "" }
-        .Holding => if o.held_files > 0 { size_label(o.held_bytes) } else { "" }
+        .Holding => if o.held_files > 0 || s.held_since > 0 { size_label(o.held_bytes + s.held_since) } else { "" }
         .Library | .History => ""
     }
 }
@@ -89,7 +89,7 @@ priv fn switcher_tile(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, size: f
 /// one on screen.
 priv fn draw_locations(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let offered = s.offered_folders()
-    oriel.kit.hanging(mut v, cx, "tidy-folders", SWITCHER, 280.0, false, 4.0, .Tidy(.Locations { open: false })) { mut v =>
+    oriel.kit.hanging(mut v, cx, "tidy-folders", SWITCHER, oriel.kit.LOCATION_MENU_WIDTH, false, 4.0, .Tidy(.Locations { open: false })) { mut v =>
         if !s.roots.is_empty() || !offered.is_empty() {
             v.scroll("rows", ui.Box { max_h: std.num.max<f32>(120.0, cx.h - 360.0) }) { mut v =>
                 for i in 0..s.roots.len() {

@@ -103,9 +103,10 @@ priv fn sort_of_key(key: str) -> Option<oriel.domain.GallerySortMode> {
 priv fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(found) { found.as_str() } else { .None } }
 priv fn flag_in(v: std.json.Value, key: str, or: bool) -> bool { if v.get_view(key) is .Some(found) { found.as_bool() ?? or } else { or } }
 
-/// Reads the file's text; text that is no JSON gives none.
+/// Reads the file's text; text that is no JSON object gives none.
 pub fn Settings.parse(text: str) -> Option<Settings> {
     let whole = std.json.Value.parse(text) catch { _ => return .None }
+    if !(whole is .Object { .. }) { return .None }
     let s = if whole.get_view("settings") is .Some(found) { read_settings(found) } else { Settings.defaults() }
     let version: Option<u64> = if whole.get_view("version") is .Some(found) { found.as_u64() } else { .None }
     if version != .Some(SETTINGS_VERSION) {

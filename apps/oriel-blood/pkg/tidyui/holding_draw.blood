@@ -61,7 +61,7 @@ priv fn held_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, h
     let cursor = s.holding.cursor == .Some(at)
     let edge = if cursor { p.ring } else if picked { p.primary } else { ui.Color.clear() }
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS_LG, bg: .Some(if picked { p.selection } else { ui.Color.clear() }), hover_bg: .Some(if picked { p.selection } else { p.hover }), border_w: 2.0, border: .Some(edge)
+        radius: oriel.kit.RADIUS_LG, hover_bg: .Some(p.hover), border_w: 2.0, border: .Some(edge)
     })
     let name = oriel.kit.file_name(held.path)
     let inner = wide - 12.0
@@ -72,7 +72,7 @@ priv fn held_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, h
             if !busy {
                 let shade = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
                 v.row("restore-place", ui.Box { style: shade, w: .Fixed { pt: inner }, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
-                    oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore", size: .Row }, holding_msg(.Restore { at }))
+                    oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore", size: .Row, on_picture: true }, holding_msg(.Restore { at }))
                 }
             }
         }

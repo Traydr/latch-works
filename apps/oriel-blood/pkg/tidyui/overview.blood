@@ -20,6 +20,8 @@ fn draw_overview(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     if o.tidy.files == 0 { oriel.kit.notice(mut v, cx, "empty", .FolderOpen, "This folder is empty", "") { mut _v => }; return }
     let .Some(input) = s.plan() else { return }
     cx.mark(PLAN_SCROLL, v.scope_id().child(PLAN_SCROLL))
+    let scroller = v.scope_id().child(PLAN_SCROLL)
+    cx.bar(scroller, .Child { id: scroller.child("page") })
     let w = std.num.min<f32>(PAGE_COLUMN, cx.page_w()) - 48.0
     v.scroll(PLAN_SCROLL, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 112.0 } }) { mut v =>
@@ -160,7 +162,9 @@ priv fn left_alone(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
     for each in tidy.convert.skipped { if each.files > 0 { left += each.files; reasons.push(skip_reason(each.reason, each.files, "", "")) } }
     if left == 0 { return }
     v.col("left", ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        link(mut v, cx, "link", "${oriel.domain.format.plural(left, "file")} left as they are", plan_msg(.Skipped { open: !s.skipped_open }))
+        v.row("middle", ui.Box { justify: .Center }) { mut v =>
+            link(mut v, cx, "link", "${oriel.domain.format.plural(left, "file")} left as they are", plan_msg(.Skipped { open: !s.skipped_open }))
+        }
         if !s.skipped_open { return }
         let st = v.style(card_style(cx.p))
         v.col("reasons", ui.Box { style: st }) { mut v =>

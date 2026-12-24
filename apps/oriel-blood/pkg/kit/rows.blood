@@ -105,6 +105,7 @@ pub fn long_list<Msg>(
     let id = v.scope_id().child(name)
     cx.mark(name, id)
     let (from, to) = shown_rows(cx, id, rows, height, pad_y)
+    cx.bar(id, .Points { h: rows.height + pad_y * 2.0 })
     v.scroll(name, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
         let top = if from < rows.rows.len() { rows.rows[from].y } else { 0.0 }
         v.spacer("above", .Fill, .Fixed { pt: pad_y + top })

@@ -107,6 +107,9 @@ pub fn App.new(move launch: Launch, move prefs: oriel.kit.Prefs, book: u64, wall
         sync: oriel.syncui.State.new(boot, mut sync_out)
         launch, prefs
     }
+    if a.prefs.is_unread() {
+        a.show_toast(oriel.kit.Toast.fault("Oriel's preferences could not be read", "It starts with the defaults, keeps the file as it is and saves no changes."), .None)
+    }
     a.take_view(move view_out)
     a.take_tidy(move tidy_out)
     a.take_sync(move sync_out)

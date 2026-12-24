@@ -1,0 +1,103 @@
+/// The hardware AVIF route: the same bytes as libvips' own loader, or left to it. With the Rust's
+/// cases.
+namespace oriel.media
+
+/// libheif's conversion written pixel by pixel, as `Op_YCbCr420_to_RGB24` does it.
+priv fn rgb_by_the_pixel(luma: [u8], chroma: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in 0..height {
+        for column in 0..width {
+            let y = luma[row * width + column].to_i32()
+            let at = (row / 2) * ((width + 1) / 2 * 2) + column / 2 * 2
+            let (cb, cr) = (chroma[at].to_i32() - 128, chroma[at + 1].to_i32() - 128)
+            out.push(std.num.clamp(y + ((359 * cr + 128) >> 8), 0, 255).to_u8())
+            out.push(std.num.clamp(y + ((-88 * cb - 183 * cr + 128) >> 8), 0, 255).to_u8())
+            out.push(std.num.clamp(y + ((454 * cb + 128) >> 8), 0, 255).to_u8())
+        }
+    }
+    out
+}
+
+priv fn rgb_by_the_row(luma: [u8], chroma: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rows = RgbRows.new(width)
+    let across = (width + 1) / 2 * 2
+    for row in 0..height {
+        if row % 2 == 0 {
+            for i in 0..across { rows.chroma[i] = chroma[row / 2 * across + i] }
+            rows.set_offsets()
+        }
+        for i in 0..width { rows.luma[i] = luma[row * width + i] }
+        rows.convert()
+        for i in 0..width * 3 { out.push(rows.rgb[i]) }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn scattered(seed: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push((i * seed * 2_654_435_761 >> 13).to_u8()) }
+    out
+}
+
+test "the conversion is libheif's at every chroma and at odd sizes" {
+    for size in [(64u64, 64u64), (65, 33), (1, 1), (7, 2), (17, 3)] {
+        let (width, height) = size
+        let luma = scattered(3, width * height)
+        let chroma = scattered(5, (width + 1) / 2 * ((height + 1) / 2) * 2)
+        assert rgb_by_the_row(luma, chroma, width, height) == rgb_by_the_pixel(luma, chroma, width, height)
+    }
+    // Every pair of chroma values, over dark, middling and light luma.
+    let chroma: Vec<u8> = []
+    for cr in 0..256 { for cb in 0..256 { chroma.push(cb.to_u8()); chroma.push(cr.to_u8()) } }
+    for light in [0u8, 90, 255] {
+        let luma: Vec<u8> = Vec.filled(512 * 512, light)
+        assert rgb_by_the_row(luma, chroma, 512, 512) == rgb_by_the_pixel(luma, chroma, 512, 512)
+    }
+}
+
+test "a location of no bytes is declined at once" {
+    // Version 0, no field widths at all, and as many items and extents as the format can say.
+    let location: Vec<u8> = [0, 0, 0, 0, 0, 0, 0xff, 0xff]
+    for _ in 0..0xffff { for byte in [0u8, 2, 0, 0, 0xff, 0xff] { location.push(byte) } }
+    assert (try read_location(location, Fields.over(location), 1)).err() == .Some(Declined.Container)
+}
+
+test "the hardware route makes what libvips makes, and leaves it the rest" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-hardware")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (hardware, libavif) = (open_libvips()?, open_libavif()?)
+        let software = hardware.without_hardware_decoder()
+        for size in [(320u32, 200u32), (321, 203), (1500, 1001)] {
+            let path = temp.join("plain.avif")?
+            std.sys.Fs.write(path, libavif.encode_archive(chart(size.0, size.1, false), 1)?)?
+            // A plain still takes the route on a Mac with the decoder.
+            assert hardware.hardware_declines(path)? is .None | .Some(.NoDecoder)
+            assert software.hardware_declines(path)? == .Some(.NoDecoder)
+            assert hardware.rgba_pixels(path)?.rgba == software.rgba_pixels(path)?.rgba
+            assert hardware.grey_pixels(path, 32)? == software.grey_pixels(path, 32)?
+        }
+        let clear = temp.join("clear.avif")?
+        std.sys.Fs.write(clear, libavif.encode_archive(chart(320, 200, true), 1)?)?
+        assert hardware.hardware_declines(clear)?.is_some()
+        assert hardware.rgba_pixels(clear)?.rgba == software.rgba_pixels(clear)?.rgba
+
+        let webp = temp.join("chart.webp")?
+        std.sys.Fs.write(webp, hardware.encode_webp(chart(120, 80, false), WebpSettings.lossless(0))?)?
+        assert hardware.hardware_declines(webp)? == .Some(.NotAvif)
+    } }
+}
+
+test "a decoder that hung once is not asked again" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let decoder = Hardware.open()
+        if decoder.shared == 0 { return }
+        assert decoder.present()
+        let _ = Native.or_word(1, decoder.shared)
+        assert !decoder.present()
+        // Another libvips has a decoder of its own to ask.
+        assert Hardware.open().present()
+    } }
+}

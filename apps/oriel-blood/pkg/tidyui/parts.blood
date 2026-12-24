@@ -41,17 +41,17 @@ fn link(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str,
 fn main_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, keys: str, size: oriel.kit.ButtonSize, disabled: bool, status: ChangeStatus, move msg: oriel.msg.Msg) {
     let p = cx.p
     let off = disabled || status != .Idle
+    let (ground, ink) = if off { p.faded_main() } else { (p.button, oriel.kit.white()) }
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS, bg: .Some(p.button), hover_bg: .Some(if off { p.button } else { p.button_hover })
-        pressed_bg: .Some(if off { p.button } else { p.button_active }), opacity: if off { 0.5 } else { 1.0 }
+        radius: oriel.kit.RADIUS, bg: .Some(ground), hover_bg: .Some(if off { ground } else { p.button_hover }), pressed_bg: .Some(if off { ground } else { p.button_active })
     })
     let words = if status is .Queued { "Queued" } else { label.clone() }
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: size.height() }, gap: 8.0, align: .Center, justify: .Center, pad: insets(if size is .Page { 20.0 } else { 14.0 }, 0.0) }) { mut v =>
         if !off { v.on_click(move msg) }
         v.describe(if off { ui.DISABLED } else { 0u8 }, words)
-        if status is .Running { oriel.kit.spinner(mut v, "running", 16.0, oriel.kit.white()) }
-        oriel.kit.text(mut v, "label", words, oriel.kit.regular(oriel.kit.LABEL), oriel.kit.white())
-        oriel.kit.text(mut v, "keys", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), oriel.kit.white().with_alpha(0.85))
+        if status is .Running { oriel.kit.spinner(mut v, "running", 16.0, ink) }
+        oriel.kit.text(mut v, "label", words, oriel.kit.regular(oriel.kit.LABEL), ink)
+        oriel.kit.text(mut v, "keys", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), if off { ink } else { ink.with_alpha(0.85) })
     }
 }
 
@@ -95,7 +95,7 @@ fn card_piece(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, high:
 /// An "Undo" that turns into a spinner while it waits.
 fn busy_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, tip: str, busy: bool, move msg: oriel.msg.Msg) {
     if !busy { oriel.kit.button(mut v, cx, key, oriel.kit.Button { label: label.clone(), size: .Row, tip: tip.clone() }, move msg); return }
-    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(cx.p.outline), opacity: cx.p.unusable() })
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(cx.p.outline_edge), bg: .Some(cx.p.outline_fill), opacity: cx.p.unusable() })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
         v.describe(ui.DISABLED, label)
         oriel.kit.spinner(mut v, "running", 14.0, cx.p.muted)

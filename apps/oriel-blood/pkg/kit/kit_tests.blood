@@ -23,7 +23,18 @@ test "preferences are written whole and read back" {
         let _ = p.set("k", "v")
         assert try { p.save("/data/shell/local-storage.json")?; true } catch { std.sys.IoError { .. } => false }
         assert Prefs.open("/data/shell/local-storage.json").get("k") == .Some("v")
-        assert Prefs.open("/data/none.json").get("k") is .None
+        assert Prefs.open("/data/none.json").get("k") is .None && !Prefs.open("/data/none.json").is_unread()
+    }
+}
+
+test "preferences that could not be read are not written over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/a.json", "{\"oriel.theme\":\"dark\",")?
+        let p = Prefs.open("/data/a.json")
+        assert p.is_unread() && p.set("oriel.theme", "light")
+        p.save("/data/a.json")?
+        assert std.sys.Fs.read_text("/data/a.json")? == "{\"oriel.theme\":\"dark\","
     }
 }
 
@@ -124,4 +135,32 @@ test "a character is taken as the keyboard sends it, and left to a field that wa
     assert g.pressed() == [Stroke { key: .Char { ch: 71 }, mods: ui.Mods { shift: true } }]
     for each in ["?", "g", "left", "space", "cmd-a", "cmd-up"] { assert (Stroke.parse(each) ?? ask).edits() }
     for each in ["escape", "cmd-,", "cmd-1", "alt-cmd-5", "enter"] { assert !(Stroke.parse(each) ?? ask).edits() }
+}
+
+/// A keyboard's number row: what it types alone and with ⇧, the same under Caps Lock.
+priv fn number_row(alone: str, shifted: str) -> NumberRow {
+    let types: [u32; 36] = [0; 36]
+    let at: u64 = 0
+    for c in alone.chars() { let typed: u32 = c; types[at] = typed; types[at + 18] = typed; at += 1 }
+    for c in shifted.chars() { let typed: u32 = c; types[at] = typed; types[at + 18] = typed; at += 1 }
+    NumberRow { types }
+}
+
+test "the number row goes by place on every keyboard" {
+    // As macOS's own layouts type them: American, British, German, Russian, French and Czech.
+    for (alone, shifted) in [
+        ("123456789", "!@#$%^&*("), ("123456789", "!@£$%^&*("), ("123456789", "!\"§$%&/()"), ("123456789", "!\"№;%:?*("), ("&é\"'(§è!ç", "123456789"), ("+ěščřžýáí", "123456789")
+    ] {
+        let row = number_row(alone, shifted)
+        let n: u32 = 0
+        for c in alone.chars() { n += 1; std.r#test.assert_eq(alone, digit_typed(c, false, .Some(row)), .Some(n)) }
+        n = 0
+        for c in shifted.chars() { n += 1; std.r#test.assert_eq(shifted, digit_typed(c, true, .Some(row)), .Some(n)) }
+        // A keypad's 4 means 4 on all of them, and a letter nothing.
+        assert digit_typed(52, false, .Some(row)) == .Some(4) && digit_typed(115, false, .Some(row)) is .None && digit_typed(48, false, .Some(row)) is .None
+    }
+    // With no layout to go by, a sign is an American or a British ⇧ and digit, and nothing alone.
+    assert digit_typed(64, true, .None) == .Some(2) && digit_typed(163, true, .None) == .Some(3) && digit_typed(50, true, .None) == .Some(2)
+    assert digit_typed(233, false, .None) is .None && digit_typed(39, false, .None) is .None
+    assert digit_at(23) == .Some(5) && digit_at(22) == .Some(6) && digit_at(29) is .None && digit_at(83) is .None
 }

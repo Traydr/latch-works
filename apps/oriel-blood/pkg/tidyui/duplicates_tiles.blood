@@ -120,6 +120,7 @@ fn Lines.look(l: Lines, s: State, cx: oriel.kit.Look, id: ui.Id) -> (u64, u64) {
         }
     }
     if !l.plan.scrolls { return (0, l.lines) }
+    cx.lasting_bar(id, .Points { h: content }, false)
     // The nearest places above and below where a line comes whole into view, or leaves it.
     let (lo, hi): (f32, f32) = (-1.0e9, 1.0e9)
     if at <= 0.5 { hi = 0.5 } else { lo = 0.5 }
@@ -237,7 +238,7 @@ priv fn tile_picture(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
         set_picture(mut v, cx, "picture", file, clip, TILE_PICTURE, w, h)
         if video {
             // "Play" while it stands, "pause" under the pointer while it plays.
-            let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) })
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(oriel.kit.shade(0.6)) })
             if !playing || (s.duplicates.hover == .Some(at) && s.duplicates.on_picture) {
                 v.row("sign", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
                     v.row("disc", ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -252,7 +253,7 @@ priv fn tile_picture(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             if folder is .Some(n) {
                 v.col("folder", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    folder_badge(mut v, "badge", n + 1, ui.Color.from_rgb(0x000000, 0.55), oriel.kit.white())
+                    folder_badge(mut v, "badge", n + 1, oriel.kit.shade(0.55), oriel.kit.white())
                 }
             }
         }
@@ -262,7 +263,7 @@ priv fn tile_picture(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
 /// The box and its number share one see-through chip, so as little of the picture as can be is
 /// hidden. The whole chip ticks the box.
 priv fn keep_chip(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, w: f32, on: bool, several: bool) {
-    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.55)), hover_bg: .Some(ui.Color.from_rgb(0x000000, 0.75)) })
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(oriel.kit.shade(0.55)), hover_bg: .Some(oriel.kit.shade(0.75)) })
     v.row("chip", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, pad: ui.Insets { left: 7.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.on_click(duplicates_msg(.Tick { at }))
         v.describe(if on { ui.CHECKED } else { 0u8 }, "Keep version ${at + 1}")

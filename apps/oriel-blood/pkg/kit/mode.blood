@@ -53,8 +53,10 @@ pub struct Work {
 @derive(Copy)
 pub struct Foot {
     height: f32 = 0.0
-    /// A gap in the foot's own bar wide enough for a toast, in window points.
+    /// Room among the foot's own commands, in window points, where a toast of one line covers nothing.
     toast_slot: Option<ui.Rect> = .None
+    /// The same for the activity pill, which may stay a long time.
+    activity_room: Option<ui.Rect> = .None
 }
 
 /// One thing a mode can be asked to do by key, by the shortcut sheet or by `ORIEL_SCRIPT`'s
@@ -64,10 +66,26 @@ pub struct Command {
     name: str
     /// `cmd-shift-z`, `space`, `?`; empty when no key runs it.
     keys: str = ""
-    /// Its line on the shortcut sheet; empty to leave it out.
+    /// More that do, which the shortcut sheet leaves out.
+    also: str = ""
+    /// With ⇧ held, its keys mean something else or nothing: a digit is only taken without it.
+    unshifted: bool = false
+    /// Its line on the shortcut sheet; empty to leave it out. Commands of a group with the same words
+    /// share a line.
     sheet: str = ""
-    /// The heading it goes under on the sheet; empty for the mode's own name.
+    /// The heading it goes under on the sheet; empty for what works all over the mode.
     group: str = ""
+}
+
+/// The presses that run it. A field that is being typed in keeps the ones it needs.
+pub fn Command.strokes(c: Command, typing: bool) -> Vec<Stroke> {
+    let out: Vec<Stroke> = []
+    for keys in "${c.keys} ${c.also}".split(" ") {
+        let .Some(stroke) = Stroke.parse(keys) else { continue }
+        if typing && stroke.edits() { continue }
+        for s in stroke.pressed() { if !(c.unshifted && s.mods.shift && !stroke.mods.shift) { out.push(s) } }
+    }
+    out
 }
 
 /// Work for another mode, or a folder it should show.

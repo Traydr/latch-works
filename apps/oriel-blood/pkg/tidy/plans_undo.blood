@@ -99,11 +99,12 @@ priv fn undo_step(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { st
             if resolved_by_name(target) == resolved_by_name(step.source_path()) { return }
             if oriel.runtime.facts(target)?.size.to_i64() != step.expected_size { fail TidyError.Refused { reason: "The moved file has changed since." } }
             if path_exists(step.source_path()) { fail TidyError.Refused { reason: "Something now exists at the original path." } }
-            move_file(target, step.source_path())?
+            move_file(catalog, spot(target), spot(step.source_path()))?
             row_follows_back(catalog, run, step, target)?
         }
         .ConvertAvif | .ConvertAnimation | .ConvertVideo => undo_conversion(catalog, run, step)?
         .RemoveFolder => {
+            spot(step.source_path()).check()?
             std.sys.Fs.make_dir_all(step.source_path())?
             // Finder or Explorer may have written fresh files into the folder already; those win.
             bring_back(catalog, run.places, held_with_folder(catalog, step)?)

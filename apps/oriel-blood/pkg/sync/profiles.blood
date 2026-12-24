@@ -87,6 +87,9 @@ pub struct ProfileStore {
     priv tokens: Map<str, TokenState>
     /// Why Sync's secret key could not be read, when a token needed it.
     priv key_error: Option<str>
+    /// Why the file that is there did not load, when it could not be set aside either. While it
+    /// stands nothing is saved, as a save would put these profiles in place of the ones in it.
+    priv unread: Option<str>
 }
 
 /// What opening the file and sealing tokens need.
@@ -101,6 +104,7 @@ pub fn ProfileStore.open(data: oriel.paths.DataRoot) -> (ProfileStore, Option<st
         state: ProfileFile { profiles: [] },
         tokens: Map.new(),
         key_error: .None,
+        unread: .None,
     }
     let error: Option<str> = .None
     try {
@@ -108,9 +112,12 @@ pub fn ProfileStore.open(data: oriel.paths.DataRoot) -> (ProfileStore, Option<st
             store.state = std.json.decode<ProfileFile>(std.sys.Fs.read_text(store.file_path)?)?
         }
     } catch {
-        std.sys.IoError { kind, .. } => { error = .Some("${store.file_path} could not be read: ${kind.message()}") },
-        std.Malformed { .. } => { error = .Some(set_aside(store.file_path, "it is not UTF-8 text")) },
-        bad => { error = .Some(set_aside(store.file_path, std.text.show(bad))) },
+        std.sys.IoError { kind, .. } => {
+            error = .Some("${store.file_path} could not be read: ${kind.message()}")
+            store.unread = error.clone()
+        },
+        std.Malformed { .. } => { error = .Some(set_aside(mut store, "it is not UTF-8 text")) },
+        bad => { error = .Some(set_aside(mut store, std.text.show(bad))) },
     }
     open_tokens(mut store)
     if error.is_none() { error = store.key_error.clone() }
@@ -143,14 +150,19 @@ priv fn open_token(secrets: FileSecretStorage, profile: Profile) -> Option<str> 
 }
 
 /// Moves a file that failed to load out of the way, so the next save starts a new one.
-priv fn set_aside(file_path: str, failure: str) -> str needs { Keeping } {
+priv fn set_aside(mut store: ProfileStore, failure: str) -> str needs { Keeping } {
+    let file_path = store.file_path.clone()
     let stamp = oriel.domain.format.iso_timestamp(std.sys.Clock.wall().ns / 1_000_000).replace(":", "-").replace(".", "-")
     let kept = std.path.join(std.path.parent(file_path) ?? "/", "lockstep-settings.corrupt-${stamp}.json")
     try {
         std.sys.Fs.rename(file_path, kept)?
         "${failure}. The unreadable settings file was kept as ${kept}."
     } catch {
-        std.sys.IoError { kind, .. } => "${failure}. The file could not be set aside either: ${kind.message()}",
+        std.sys.IoError { kind, .. } => {
+            let why = "${failure}. The file could not be set aside either: ${kind.message()}"
+            store.unread = .Some(why.clone())
+            why
+        },
     }
 }
 
@@ -253,8 +265,9 @@ priv fn position(state: ProfileFile, id: str) -> u64 fails { SyncError } {
 }
 
 /// Writes `state` and adopts it once it is on disk. The file is replaced by a rename, so a failed
-/// write never leaves half a file.
+/// write never leaves half a file. A file that is there and did not load is never replaced.
 priv fn commit(mut s: ProfileStore, state: ProfileFile) needs { Keeping } fails { SyncError } {
+    if s.unread is .Some(why) { fail failed("Nothing was saved, to keep the profiles that are there. $why") }
     let json = "${std.json.encode_pretty(state)}\n"
     try { oriel.runtime.write_atomic(s.file_path, std.bytes.of_str(json))? } catch { std.sys.IoError { kind, .. } => fail cannot("write", s.file_path, kind) }
     let changed = sealed_tokens(state) != sealed_tokens(s.state)

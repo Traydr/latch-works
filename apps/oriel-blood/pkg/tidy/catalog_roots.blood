@@ -43,12 +43,12 @@ priv fn base_name(path: str) -> str {
     name_of(trimmed)
 }
 
-/// Resolves a folder (absolute, symlinks resolved), refusing a missing folder, a file, and in a
+/// Resolves a folder (absolute, symlinks resolved, each name as the disk spells it), refusing a missing folder, a file, and in a
 /// sandboxed run one outside the sandbox and the temp folder. The resolved path is what is checked,
 /// so a symlink in the sandbox pointing elsewhere is refused too.
 pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs { std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { RootError } {
     if !folder.starts_with("/") { fail RootError { reason: "$folder is not a full path." } }
-    let resolved = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
+    let resolved = oriel.paths.true_path(folder) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
     let facts = oriel.runtime.facts(resolved) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
     if !facts.is_folder() { fail RootError { reason: "$resolved is not a folder." } }
     if !data.admits_tidy_root(resolved) { fail RootError { reason: "$resolved is outside Tidy's sandbox. ${sandbox_rule(data)}" } }
@@ -56,10 +56,11 @@ pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs
 }
 
 /// Adds a resolved folder (see `resolve_root_folder`) as a root. Roots never nest: a file must
-/// belong to exactly one, so every holding folder, catalog row and Sync path is unambiguous.
+/// belong to exactly one, so every holding folder, catalog row and Sync path is unambiguous. Folders
+/// are told apart by the disk, since one can be spelled several ways.
 pub fn add_root(mut db: bsqlite.Database, resolved: str) -> Root needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, RootError } {
     for existing in list_roots(mut db)? {
-        if roots_overlap(resolved, existing.path) {
+        if roots_overlap(resolved, existing.path) || oriel.paths.folders_overlap(resolved, existing.path) {
             fail RootError { reason: "$resolved overlaps the root ${existing.path}." }
         }
     }
@@ -69,8 +70,17 @@ pub fn add_root(mut db: bsqlite.Database, resolved: str) -> Root needs { std.sys
     root
 }
 
-/// Forgets a root and every row of its files, their prints with them.
-pub fn remove_root(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Forgets a root and every row of its files, their prints with them. It is refused while anything of
+/// the root's is in holding, since the rows that say what it is and where it goes back to go too.
+fn remove_root(mut db: bsqlite.Database, places: HoldingPlaces, root_id: i64) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let held = stored(try count_in_holding(mut db, places, root_id))?
+    if held > 0 {
+        fail TidyError.Refused { reason: "${oriel.domain.format.plural(held.to_i64(), "file")} of this folder ${if held == 1 { "is" } else { "are" }} still in holding. Restore or empty them first." }
+    }
+    stored(try delete_root(mut db, root_id))?
+}
+
+priv fn delete_root(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params("DELETE FROM convertible_files WHERE root_id = ?1", [.Int(root_id)])?
     let _ = db.exec_params("DELETE FROM roots WHERE id = ?1", [.Int(root_id)])?
     prints_changed(mut db)?

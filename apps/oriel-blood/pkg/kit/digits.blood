@@ -1,0 +1,34 @@
+/// The number row's keys 1 to 9, by where they are and whatever they type.
+///
+/// `ui` says what a bare key typed, not which key it was: ⇧2 is `@` on an American keyboard and `"`
+/// on a German one, and on a French one the key alone types `é` and ⇧ makes the digit. What the row
+/// types on the keyboard in use tells them apart (`oriel.app` asks the system for it).
+namespace oriel.kit
+
+/// macOS's codes for the row's keys 1 to 9, the same on every layout.
+pub const NUMBER_ROW: [u32; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+
+/// What the row's nine keys type alone, with ⇧, with Caps Lock and with both, one after the other.
+@derive(Copy)
+pub struct NumberRow { types: [u32; 36] }
+
+/// What ⇧ and the row type on American and British keyboards, for when the layout can't be read.
+priv const SHIFTED: [str; 9] = ["!", "@\"", "#£", "$", "%", "^", "&", "*", "("]
+
+/// The digit whose key typed this character, with ⇧ held or not. A keypad's go by what they type.
+pub fn digit_typed(ch: u32, shift: bool, row: Option<NumberRow>) -> Option<u32> {
+    if row is .Some(r) {
+        let first: u64 = if shift { 9 } else { 0 }
+        for at in 0u64..9 { if r.types[first + at] == ch || r.types[first + 18 + at] == ch { return .Some(at.to_u32() + 1) } }
+    }
+    if ch >= 49 && ch <= 57 { return .Some(ch - 48) }
+    if !shift || row is .Some(_) { return .None }
+    for at in 0u64..9 { for c in SHIFTED[at].chars() { if c == ch { return .Some(at.to_u32() + 1) } } }
+    .None
+}
+
+/// The digit of a key by its code.
+pub fn digit_at(code: u32) -> Option<u32> {
+    for at in 0u64..9 { if NUMBER_ROW[at] == code { return .Some(at.to_u32() + 1) } }
+    .None
+}

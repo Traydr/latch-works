@@ -1,0 +1,67 @@
+/// The hardware route inside libvips' pipeline: the image libvips opened, with the decoder's pixels.
+namespace oriel.media
+
+/// [[Vips.open_input]], with a plain AVIF still's pixels from the hardware decoder. libvips has only
+/// read the header so far, so a still the decoder declines costs it nothing.
+fn Vips.open_still(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
+    let (image, kind) = v.open_input(mut refs, file, page)?
+    if page == -1 && kind == Loader.Heif {
+        let pixels = try v.hardware_image(mut refs, image, file)
+        if pixels is .Ok(.Ok(made)) { return (made, kind) }
+    }
+    (image, kind)
+}
+
+/// Whether a still takes the hardware route, for tests and checks: `.None` when it does, else why
+/// libvips reads it.
+pub fn Vips.hardware_declines(v: Vips, path: str) -> Option<Declined> needs { Native } fails { Error } {
+    let refs = Refs { images: [] }
+    let asked = try v.hardware_route(mut refs, path)
+    v.release(refs)?
+    match asked { .Ok(why) => why, .Err(e) => fail e }
+}
+
+priv fn Vips.hardware_route(v: Vips, mut refs: Refs, path: str) -> Option<Declined> needs { Native } fails { Error } {
+    let file = c_bytes(path)?
+    let (header, kind) = v.open_input(mut refs, file, -1)?
+    if kind != Loader.Heif { return .Some(.NotAvif) }
+    match v.hardware_image(mut refs, header, file)? { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+/// The image libvips opened as `header`, its pixels from the hardware decoder: the same sRGB bands
+/// with the same orientation and profile. One worker, as libvips' own loader of such a file asks
+/// for.
+priv fn Vips.hardware_image(v: Vips, mut refs: Refs, header: u64, file: [u8]) -> Result<u64, Declined> needs { Native } fails { Error } {
+    let e = v.enums
+    if v.get("vips_image_get_bands", header)? != 3 || v.format(header)? != e.format_uchar
+        || v.interpretation(header)? != e.srgb || (v.int_field(header, "n-pages")? ?? 1) != 1 { return .Err(.Format) }
+    let still = match try v.hardware.still(file) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    refs.memory.push(still.rgb)
+    let (width, height) = (still.width.to_i32(), still.height.to_i32())
+    if v.get("vips_image_get_width", header)? != width || v.get("vips_image_get_height", header)? != height { return .Err(.Decoder) }
+
+    // libvips reads the pixels where they are, until the images are released.
+    let size = still.width.to_u64() * still.height.to_u64() * 3
+    let raw = Native.u_memory(symbol(v.library, "vips_image_new_from_memory")?, still.rgb, size, width, height, 3, e.format_uchar.to_i32())
+    let in_memory = v.own(mut refs, raw, "Could not hold the still in memory")?
+    let image = v.op(mut refs, "vips_copy", in_memory, 0, 0.0, [addr(c"interpretation"), e.srgb, 0])?
+    let set_int = symbol(v.library, "vips_image_set_int")?
+    Native.v_p_text_int(set_int, image, b"concurrency\0", 1)
+    // What libvips marks a sequential load with, and what its resize reads: without it, one still
+    // in about 1,600 printed differently from the same pixels, by 1 in 11 of 1,024 bytes of grey.
+    Native.v_p_text_int(set_int, image, b"vips-sequential\0", 1)
+    if v.int_field(header, "orientation")? is .Some(orientation) {
+        Native.v_p_text_int(set_int, image, b"orientation\0", orientation)
+    }
+    if v.type_of(header, "icc-profile-data")? == v.blob_type {
+        let profile: u64 = 0
+        let length: u64 = 0
+        if Native.i_p_text_out_out(symbol(v.library, "vips_image_get_blob")?, header, b"icc-profile-data\0", mut profile, mut length) != 0 {
+            Native.v_0(symbol(v.library, "vips_error_clear")?)
+            return .Err(.Properties)
+        }
+        // libvips copies it, so it outlives the header.
+        Native.v_p_text_p_u(symbol(v.library, "vips_image_set_blob_copy")?, image, b"icc-profile-data\0", profile, length)
+    }
+    .Ok(image)
+}

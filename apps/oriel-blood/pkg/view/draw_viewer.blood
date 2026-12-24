@@ -105,9 +105,9 @@ pub fn facts_line(s: State, item: MediaEntry) -> str {
 pub fn draw_heading(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, name: str, detail: str, buttons: |mut ui.View<oriel.msg.Msg>| -> ()) {
     v.stack("heading", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: 103.0 } }) { mut v =>
         v.col("shade", ui.Box { w: .Fixed { pt: cx.w } }) { mut v =>
-            let solid = v.style(ui.Style { bg: .Some(shade(0.65)), blocks_input: false })
+            let solid = v.style(ui.Style { bg: .Some(oriel.kit.shade(0.65)), blocks_input: false })
             v.rect("solid", ui.Box { style: solid, w: .Fixed { pt: cx.w }, h: .Fixed { pt: 68.0 } })
-            let fades = v.style(ui.Style { gradient: .Some(ui.Gradient { from: shade(0.65), to: shade(0.0), vertical: true }), blocks_input: false })
+            let fades = v.style(ui.Style { gradient: .Some(ui.Gradient { from: oriel.kit.shade(0.65), to: oriel.kit.shade(0.0), vertical: true }), blocks_input: false })
             v.rect("fades", ui.Box { style: fades, w: .Fixed { pt: cx.w }, h: .Fixed { pt: 35.0 } })
         }
         // The window's own buttons stand at the left, but not in full screen.
@@ -131,7 +131,7 @@ pub fn stage_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str,
 priv fn draw_arrow(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, key: str, next: bool, on: bool) {
     v.row(key, ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: if next { .End } else { .Start }, pad: across(12.0) }) { mut v =>
         let st = v.style(ui.Style {
-            corners: .Circle, bg: .Some(shade(0.45)), hover_bg: .Some(if on { dim(0x2a2a2a, 0.6) } else { shade(0.45) }), opacity: if on { 1.0 } else { 0.4 }
+            corners: .Circle, bg: .Some(oriel.kit.shade(0.45)), hover_bg: .Some(if on { dim(0x2a2a2a, 0.6) } else { oriel.kit.shade(0.45) }), opacity: if on { 1.0 } else { 0.4 }
         })
         v.row("button", ui.Box { style: st, w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 52.0 }, align: .Center, justify: .Center }) { mut v =>
             if on { v.on_click(.View(.Viewer(.Step { next }))) }

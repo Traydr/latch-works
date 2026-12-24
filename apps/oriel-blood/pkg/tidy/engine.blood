@@ -16,6 +16,9 @@ linear struct EngineCore {
     data: oriel.paths.DataRoot
     media: Media
     libavif: Option<oriel.media.Libavif>
+    /// Held until the last handle closes, so no other engine, in this process or another, opens the
+    /// catalog: opening one settles what looks interrupted, which here would be work under way.
+    lock: std.sync.Shared<std.sync.Mutex<oriel.paths.FileLock>>
 }
 
 fn EngineCore.share(core: EngineCore) -> EngineCore {
@@ -26,14 +29,29 @@ fn EngineCore.share(core: EngineCore) -> EngineCore {
         data: core.data.clone()
         media: core.media.clone()
         libavif: core.libavif
+        lock: core.lock.share()
     }
 }
 
 priv fn close_core(move core: EngineCore) needs { std.sys.Fs } {
-    let EngineCore { catalog, caches, encoding, .. } = move core
+    let EngineCore { catalog, caches, encoding, lock, .. } = move core
     std.sync.Shared.release_mutex(move caches)
     std.sync.Shared.release_mutex(move encoding)
     Catalog.close(move catalog)
+    release_catalog(move lock)
+}
+
+priv fn release_catalog(move lock: std.sync.Shared<std.sync.Mutex<oriel.paths.FileLock>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move lock) { move held => oriel.paths.FileLock.release(move held) }
+}
+
+/// Takes the one hold there is on a catalog, by the file it really is, or refuses it.
+priv fn hold_catalog(path: str) -> oriel.paths.FileLock needs { std.sys.Fs } fails { TidyError } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    oriel.paths.FileLock.take("$real.lock") catch {
+        oriel.paths.LockError.Taken => fail TidyError.Refused { reason: "Tidy's catalog is open in another Oriel. Close that one first." }
+        error => fail TidyError.Refused { reason: "Tidy's catalog could not be opened alone: $error." }
+    }
 }
 
 /// Tidy's engine. Copies are one engine, with one catalog and one queue of work.
@@ -53,18 +71,24 @@ pub fn TidyEngine.open(data: oriel.paths.DataRoot) -> TidyEngine needs {
 }
 
 /// Opens the engine on a catalog of its own, with the tools given; for tests and tools. Holding
-/// stays where the data root keeps it.
+/// stays where the data root keeps it. It is refused while another engine has the catalog open.
 pub fn TidyEngine.open_with(data: oriel.paths.DataRoot, catalog_path: str, media: Media, libavif: Option<oriel.media.Libavif>) -> TidyEngine needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys
 } fails { TidyError } {
     let folder = std.path.parent(catalog_path) ?? ""
     try { if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? } } catch { std.sys.IoError { .. } => fail TidyError.Refused { reason: "$folder could not be made." } }
-    let catalog = Catalog.open(catalog_path) catch { error => fail TidyError.Catalog { error } }
+    let lock = std.sync.Shared.new_mutex(hold_catalog(catalog_path)?)
+    let catalog = Catalog.open(catalog_path) catch {
+        error => {
+            release_catalog(move lock)
+            fail TidyError.Catalog { error }
+        }
+    }
     let core = EngineCore {
         catalog: move catalog
         caches: std.sync.Shared.new_mutex(EngineCaches {})
         encoding: std.sync.Shared.new_mutex(EncodeMemory { limit: encode_memory_limit() })
-        data: data.clone(), media: media.clone(), libavif
+        data: data.clone(), media: media.clone(), libavif, lock: move lock
     }
     let ready = try make_ready(core)
     if ready is .Err(error) {
@@ -84,7 +108,7 @@ pub fn TidyEngine.open_with(data: oriel.paths.DataRoot, catalog_path: str, media
 /// cancelled, its half-done step put right, so its finished steps can be undone.
 priv fn make_ready(core: EngineCore) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
     let folder = core.data.tidy()
-    core.catalog.ask { mut db => try follow_data_folder(mut db, folder) }?
+    core.catalog.ask { mut db => try { follow_data_folder(mut db, folder)?; prepare_temp_journal(mut db)? } }?
     recover_interrupted_plans(core.catalog, core.data)?
 }
 
@@ -175,11 +199,14 @@ pub fn TidyEngine.add_root(engine: TidyEngine, folder: str) -> Root needs { std.
 pub fn TidyEngine.check_root_removable(engine: TidyEngine, root_id: i64) fails { TidyError } { engine.queue.check_removable(root_id)? }
 
 /// Forgets a root and its catalog rows, and lists the roots left. Files on disk are untouched. It
-/// is refused while a scan, a change or an asked-for analysis of the root waits or runs; background
+/// is refused while any of its files is in holding, which the rows alone can bring back, and while a scan, a change or an asked-for analysis of the root waits or runs; background
 /// analysis of it is stopped first, which can take as long as the file it is on.
 pub fn TidyEngine.remove_root(engine: TidyEngine, root_id: i64) -> Vec<Root> needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
     engine.queue.stop_work_on(root_id)?
-    engine.query { mut db => try { remove_root(mut db, root_id)?; list_roots(mut db)? } }?
+    let core = engine.lend()?
+    defer close_core(move core)
+    let places = HoldingPlaces { data: core.data.clone() }
+    core.catalog.work { mut db => try { remove_root(mut db, places, root_id)?; stored(try list_roots(mut db))? } }?
 }
 
 pub fn TidyEngine.settings(engine: TidyEngine) -> Settings needs { std.sys.Fs } fails { TidyError } {

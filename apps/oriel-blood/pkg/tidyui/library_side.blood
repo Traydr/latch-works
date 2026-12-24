@@ -16,6 +16,8 @@ fn draw_inspector(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, h
             }
             return
         }
+        let facts = v.scope_id().child("facts")
+        cx.bar(facts, .Child { id: facts.child("body") })
         v.scroll("facts", ui.Box { w: .Fixed { pt: INSPECTOR_WIDTH - 1.0 }, h: .Fixed { pt: h } }) { mut v =>
             v.col("body", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
                 let one = l.single()

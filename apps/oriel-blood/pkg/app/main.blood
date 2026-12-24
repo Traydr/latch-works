@@ -7,6 +7,13 @@ pub fn main() -> u8 needs {
 } {
     let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
     try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
+    // Before anything of this data is read, and until the process ends however it ends: a second
+    // copy would take the first one's change for one a crash left, and undo it under its hands.
+    let lock = oriel.paths.FileLock.take(data.instance_lock()) catch {
+        oriel.paths.LockError.Taken => { warn("Oriel is already open on ${data.root()}. Use that window, or close it first."); return 3 }
+        oriel.paths.LockError.Failed { path, reason } => { warn("$path can't be locked, so Oriel did not start: $reason"); return 2 }
+    }
+    defer oriel.paths.FileLock.release(move lock)
     let launch = Launch.read(move data)
     provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks, oriel.domain.Unicode.Live, std.Unsafe } {
         // The environment as it is now: the system's own may not be read from a worker.

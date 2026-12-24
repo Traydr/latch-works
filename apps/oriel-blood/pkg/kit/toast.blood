@@ -8,6 +8,8 @@ pub struct Toast {
     tone: Tone = .Done
     text: str
     detail: str = ""
+    /// The few words that say it where the message is longer than the room for one line.
+    brief: str = ""
     /// "Undo", "Open settings"; empty for none. Pressing it sends `Notice.ToastAction { ask }`.
     action: str = ""
     ask: u32 = 0
@@ -18,6 +20,13 @@ pub struct Toast {
 pub fn Toast.done(text: str) -> Toast { Toast { text: text.clone() } }
 pub fn Toast.info(text: str) -> Toast { Toast { tone: .Info, text: text.clone() } }
 pub fn Toast.fault(text: str, detail: str) -> Toast { Toast { tone: .Fault, text: text.clone(), detail: detail.clone() } }
+
+/// What just went well, with its Undo or nothing more to say, takes one line: the owner knows what
+/// they just did, so the rest can wait for its tip. A fault keeps its reason in sight.
+pub fn Toast.takes_one_line(t: Toast) -> bool { !(t.tone is .Fault) && (t.action != "" || t.detail == "") }
+
+/// What its one line reads.
+pub fn Toast.line(t: Toast) -> str { if t.brief != "" { t.brief.clone() } else { shortened(t.text) } }
 
 pub fn Toast.with_undo(move t: Toast, ask: u32) -> Toast { t.action = "Undo"; t.ask = ask; t }
 

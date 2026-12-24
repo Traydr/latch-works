@@ -49,14 +49,19 @@ priv fn hash_of(pixels: [u8]) -> Hash64 fails { FingerprintError } {
 }
 
 /// A still file as a closer look holds it, read through libvips' own loaders. An answer of "copy"
-/// can lead to a file's removal, and other decoders read damaged files that these refuse.
+/// can lead to a file's removal, and the hardware route reads damaged files that these refuse.
 pub fn look_at_still(vips: oriel.media.Vips, path: str) -> StillLook needs { oriel.media.Native } fails { oriel.media.Error } {
-    let still = vips.rgba_pixels(path)?
-    let .Some(look) = StillLook.from_rgba(still.width.to_u64(), still.height.to_u64(), still.rgba) else {
-        fail oriel.media.Error { message: "The pixels were the wrong size." }
-    }
-    look
+    let still = vips.rgba_pixels_through_libvips(path)?
+    let look = StillLook.from_rgba(still.width.to_u64(), still.height.to_u64(), still.rgba)
+    // Each still leaves buffers of its own size behind, which the allocator would keep a gigabyte
+    // of while every core reads stills at once.
+    drop_pixels(move still)
+    oriel.media.release_free_memory()
+    let .Some(made) = move look else { fail oriel.media.Error { message: "The pixels were the wrong size." } }
+    made
 }
+
+priv fn drop_pixels(move _still: oriel.media.Still) {}
 
 /// The detail print of a still file.
 pub fn detail_of_still(vips: oriel.media.Vips, path: str) -> Vec<u8> needs { oriel.media.Native } fails { oriel.media.Error } {

@@ -88,6 +88,11 @@ pub struct State {
     overview_reading: bool = false
     overview_behind: bool = false
     overview_due: u64 = 0
+    /// The versions the read under way was asked at, and that what is shown was.
+    overview_asked: u64 = 0
+    overview_version: u64 = 0
+    /// What decisions have put in holding since it was read, so the sidebar can say it at once.
+    held_since: i64 = 0
     /// Categories whose estimate was asked for, and those whose estimate failed since the catalog
     /// last changed.
     estimating: Vec<oriel.tidy.OptimizeCategory> = []
@@ -266,13 +271,19 @@ priv fn State.ask_overview(mut s: State, mut out: Out) {
     if s.overview_reading || !s.is_ready() { return }
     s.overview_reading = true
     s.overview_behind = false
+    s.overview_asked = s.version
     let stamp = s.overview.ask()
     s.ask(mut out, .Overview { stamp, root })
 }
 
 pub fn State.overview_read(mut s: State, stamp: u64, move answer: Answer<Overview>, mut out: Out) {
     s.overview_reading = false
-    if s.overview.land(stamp, move answer) { s.want_estimates(mut out) }
+    if s.overview.land(stamp, move answer) {
+        s.overview_version = s.overview_asked
+        s.held_since = 0
+        s.held_sets = if s.queue.analysing() is .None { -1 } else { std.num.max<i64>(s.held_sets, s.sets_counted()) }
+        s.want_estimates(mut out)
+    }
     s.catch_up_overview(mut out)
 }
 
@@ -304,6 +315,7 @@ priv fn State.show_root(mut s: State, id: Option<i64>, mut out: Out) {
     if id is .Some(n) { out.shell.push(.Prefer { key: ROOT_KEY, value: "$n" }) }
     // What was read for the last one goes.
     s.overview.clear()
+    s.held_since = 0
     s.estimating.clear()
     s.failed.clear()
     s.held_sets = -1
@@ -333,9 +345,26 @@ pub fn State.set_roots(mut s: State, move roots: Vec<oriel.tidy.Root>, prefer: O
 /// again as it goes, so what the catalog holds can swing from 14 to 4 and back while the sets are
 /// no different. Until it ends the count only rises, and a change the owner made starts it afresh.
 pub fn State.duplicate_sets_shown(s: State) -> i64 {
+    let sets = s.sets_counted()
+    let decided = s.sets_decided()
+    std.num.max<i64>((if s.queue.analysing() is .None { sets } else { std.num.max<i64>(sets, s.held_sets) }) - decided, 0)
+}
+
+/// The sets in the newer of Overview's numbers and the Duplicates page's, which is read as soon as
+/// a set is decided.
+priv fn State.sets_counted(s: State) -> i64 {
+    if s.duplicates.read.data is .Some(q) && q.version > s.overview_version { return q.counts.exact + q.counts.similar }
     let .Some(o) = s.overview.data else { return 0 }
-    let sets = o.tidy.duplicates.exact.sets + o.tidy.duplicates.similar.sets
-    if s.queue.analysing() is .None { sets } else { std.num.max<i64>(sets, s.held_sets) }
+    o.tidy.duplicates.exact.sets + o.tidy.duplicates.similar.sets
+}
+
+/// The sets decided since either was read, which the numbers still count.
+priv fn State.sets_decided(s: State) -> i64 {
+    let .Some(q) = s.duplicates.read.data else { return 0 }
+    let read = std.num.max<u64>(q.version, s.overview_version)
+    let n: i64 = 0
+    for view in q.sets { if s.duplicates.hidden.lookup(view.set.key) is .Some(until) && until >= read { n += 1 } }
+    n
 }
 
 priv fn holder(roots: [oriel.tidy.Root], folder: str) -> Option<u64> {

@@ -49,6 +49,8 @@ pub struct Button {
     tip: str = ""
     /// Its icon's colour, where it says something.
     tone: Option<ui.Color> = .None
+    /// Stands on a picture, which would show through the usual fill.
+    on_picture: bool = false
 }
 
 pub fn ButtonSize.height(s: ButtonSize) -> f32 {
@@ -62,24 +64,40 @@ priv fn ButtonSize.pad_x(s: ButtonSize) -> f32 {
 @derive(Copy)
 priv struct Coat { bg: ui.Color, over: ui.Color, down: ui.Color, ink: ui.Color, edge: ui.Color }
 
+/// What can't be pressed now keeps its place but little else: a trace of its fill, and quiet words.
+priv fn faded(p: Palette, kind: ButtonKind) -> Coat {
+    let none = ui.Color.clear()
+    let ink = ui.Color.over_srgb(p.card, p.muted, 0.5)
+    let bg = match kind {
+        .Primary => ui.Color.over_srgb(p.card, p.button, 0.15)
+        .Danger => ui.Color.over_srgb(p.card, p.danger_button, 0.15)
+        .Outline => if p.dark { p.outline_fill.with_alpha(0.009) } else { p.background }
+        .Ghost | .Stage => none
+    }
+    Coat { bg, over: bg, down: bg, ink: if kind is .Stage { white().with_alpha(0.3) } else { ink }, edge: if kind is .Outline { p.border } else { none } }
+}
+
+/// The fill and the words of a main button that can't be pressed, for one drawn apart from `button`.
+pub fn Palette.faded_main(p: Palette) -> (ui.Color, ui.Color) { let c = faded(p, .Primary); (c.bg, c.ink) }
+
 priv fn coat(p: Palette, kind: ButtonKind, selected: bool) -> Coat {
     let none = ui.Color.clear()
     let c = match kind {
         .Primary => Coat { bg: p.button, over: p.button_hover, down: p.button_active, ink: white(), edge: none }
         .Danger => Coat { bg: p.danger_button, over: p.danger_button_hover, down: p.danger_button_active, ink: white(), edge: none }
         .Outline => Coat {
-            bg: if p.dark { p.background } else { p.popover }, over: p.secondary_hover, down: p.secondary_active
-            ink: p.foreground, edge: p.outline
+            bg: p.outline_fill, over: p.outline_hover, down: p.outline_active, ink: p.foreground, edge: p.outline_edge
         }
         .Ghost => Coat { bg: none, over: p.hover, down: p.active, ink: p.foreground, edge: none }
         .Stage => Coat { bg: none, over: white().with_alpha(0.14), down: white().with_alpha(0.22), ink: white(), edge: none }
     }
-    if selected { c.bg = if kind is .Stage { c.down } else { p.secondary_active }; c.over = c.bg }
+    if selected { c.bg = if kind is .Stage { c.down } else { p.secondary_active }; c.over = c.bg; c.down = c.bg }
     c
 }
 
 pub fn button<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, b: Button, move msg: Msg) {
-    let c = coat(cx.p, b.kind, b.selected)
+    let c = if b.disabled { faded(cx.p, b.kind) } else { coat(cx.p, b.kind, b.selected) }
+    if b.on_picture { c.bg = cx.p.secondary; c.over = cx.p.secondary_hover; c.down = cx.p.secondary_active }
     let edged = b.kind is .Outline
     let small = b.size is .Row
     let bare = b.label == ""
@@ -88,17 +106,16 @@ pub fn button<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, b: Button, move msg:
         radius: RADIUS
         border_w: if edged { 1.0 } else { 0.0 }
         bg: .Some(c.bg)
-        hover_bg: .Some(if b.disabled { c.bg } else { c.over })
-        pressed_bg: .Some(if b.disabled { c.bg } else { c.down })
+        hover_bg: .Some(c.over)
+        pressed_bg: .Some(c.down)
         border: if edged { .Some(c.edge) } else { .None }
-        opacity: if b.disabled { cx.p.unusable() } else { 1.0 }
         shadow_blur: if edged && !cx.p.dark { 2.0 } else { 0.0 }
         shadow_dy: if edged && !cx.p.dark { 1.0 } else { 0.0 }
         shadow_alpha: if edged && !cx.p.dark { 0.06 } else { 0.0 }
     })
     let h = b.size.height()
     let pad = b.size.pad_x()
-    let ink = b.tone ?? c.ink
+    let ink = if b.disabled { c.ink } else { b.tone ?? c.ink }
     v.row(key, ui.Box {
         style: st, w: if square { .Fixed { pt: h } } else if b.fill { .Fill } else { .Hug }, h: .Fixed { pt: h }
         min_w: b.min_w, gap: if small { 6.0 } else { 8.0 }, align: .Center, justify: .Center

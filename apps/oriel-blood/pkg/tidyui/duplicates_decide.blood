@@ -139,10 +139,12 @@ fn State.resolved(mut s: State, plan: oriel.tidy.PlanSummary, options: Options, 
     s.duplicates.ledger.plans.insert(plan.id, r.key.clone())
     s.hide_set(r.key, s.version, mut out)
     if plan.done > 0 { s.duplicates.freed += r.bytes }
+    s.held_since += plan.held.bytes
     if plan.failed > 0 { return false }
     let entry = UndoEntry { act: .Plans { plans: [plan.clone()] }, title: options.title.clone() }
     if plan.can_undo() { s.undo.push(entry.clone()) }
     let t = resolved_words(plan, r)
+    if plan.done > 0 { t.brief = options.title.clone() }
     if plan.done > 0 && plan.can_undo() { t = s.offer_undo(move t, UndoEntry { quiet: true, ..entry }) }
     out.shell.push(.Toast(move t))
     true
@@ -186,7 +188,7 @@ fn State.dismissed(mut s: State, key: str, exact: bool, move answer: Answer<i64>
             let entry = UndoEntry { act: .Dismissal { id: value }, title: "Kept all" }
             s.undo.push(entry.clone())
             let words = if exact { "Kept every copy" } else { "Marked as not duplicates" }
-            out.shell.push(.Toast(s.offer_undo(oriel.kit.Toast.done(words), UndoEntry { quiet: true, ..entry })))
+            out.shell.push(.Toast(s.offer_undo(oriel.kit.Toast { brief: "Kept all", ..oriel.kit.Toast.done(words) }, UndoEntry { quiet: true, ..entry })))
             s.hide_set(key, s.version, mut out)
             s.changed(mut out)
         }

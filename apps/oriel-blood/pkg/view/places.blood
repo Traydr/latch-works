@@ -66,13 +66,16 @@ priv fn State.show(mut s: State, folder: str, mut out: Out) {
         s.waiting = []
         s.facts = Map.new<str, Facts>()
         out.shell.push(.ScrollTo { list: GALLERY, y: 0.0 })
-    } else if s.prefer == "" { s.prefer = s.key_of(s.selected) }
+    }
     s.folder = folder.clone()
     s.start_scan(recursive, mut out)
 }
 
+/// Asks for a scan. One that lists the same way as what is on screen leaves that there until it has
+/// ended, so a refresh moves nothing and forgets nothing.
 priv fn State.start_scan(mut s: State, recursive: bool, mut out: Out) {
     let prefs = s.prefs()
+    let again = if s.scan is .Some(was) { was.root == s.folder && was.recursive == recursive && was.comic == prefs.comic_mode } else { false }
     out.shell.push(.Cancel { key: scan_key(s.round) })
     s.round += 1
     let ask = ScanAsk {
@@ -80,17 +83,20 @@ priv fn State.start_scan(mut s: State, recursive: bool, mut out: Out) {
         excluded: prefs.excluded.clone(), sort: s.settings.sort_mode, seed: s.settings.random_seed
     }
     s.scan = .Some(ask.clone())
+    s.renews = again && (s.renews || s.phase is .Listed)
     s.phase = .Loading
     s.problem = ""
-    s.items = []
-    s.comics = []
+    s.found = 0
+    if !s.renews {
+        s.items = []
+        s.comics = []
+    }
     out.jobs.push(.Scan(ask))
 }
 
 /// Scans the folder on screen again, as it was scanned.
 pub fn State.rescan(mut s: State, mut out: Out) {
     if s.folder == "" { return }
-    if s.prefer == "" { s.prefer = s.key_of(s.selected) }
     let recursive = if s.scan is .Some(was) { was.recursive } else { s.lists_all() }
     s.start_scan(recursive, mut out)
 }
@@ -98,20 +104,25 @@ pub fn State.rescan(mut s: State, mut out: Out) {
 /// The scan's items as they come, in the order they are found.
 pub fn State.found(mut s: State, round: u32, move items: Vec<MediaEntry>) {
     if round != s.round { return }
+    s.found += items.len()
+    if s.renews { return }
     for each in move items { s.items.push(move each) }
 }
 
 /// The whole listing, sorted: after a scan, or in a new order.
 pub fn State.listed(mut s: State, round: u32, move listed: Listed, mut out: Out) {
     if round != s.round { return }
+    let came = s.prefer != ""
     // The first tile while they still came in was whichever was found first, not the owner's choice.
-    let key = if s.prefer != "" { std.mem.take(mut s.prefer) } else if s.phase is .Loading && s.selected == 0 { "" } else { s.key_of(s.selected) }
+    let key = if came { std.mem.take(mut s.prefer) } else if s.phase is .Loading && !s.renews && s.selected == 0 { "" } else { s.key_of(s.selected) }
     let hovered = if s.hovered is .Some(at) { s.key_of(at) } else { "" }
     let Listed { items, comics } = move listed
     s.items = move items
     s.comics = move comics
     s.phase = .Listed
-    s.select_key(key, mut out)
+    s.renews = false
+    s.selected = s.place_of(key) ?? 0
+    if came { s.reveal(mut out) }
     let over = s.place_of(hovered)
     if s.preview is .Some(p) { if over is .Some(at) { s.preview = .Some(Preview { at, ..p }) } else { s.stop_preview(mut out) } }
     s.hovered = over
@@ -123,27 +134,19 @@ pub fn State.listed(mut s: State, round: u32, move listed: Listed, mut out: Out)
     }
 }
 
-/// Selects what `key` names if it is listed, else keeps to the first tile.
-priv fn State.select_key(mut s: State, key: str, mut out: Out) {
-    let at = s.place_of(key) ?? 0
-    let moved = at != s.selected
-    s.selected = at
-    if moved { s.reveal(mut out) }
-}
-
+/// The folders in and beside the one on screen. The selection stays on its tile and the gallery where
+/// it is, but for the folder just stepped out of, which is brought into view.
 pub fn State.around(mut s: State, round: u32, move around: Around, mut out: Out) {
     if round != s.round { return }
-    let key = if s.prefer != "" { s.prefer.clone() } else { s.key_of(s.selected) }
-    let had = s.tiles()
+    // The first tile before the folders came was not the owner's choice.
+    let key = if !s.looked && s.selected == 0 { "" } else { s.key_of(s.selected) }
     s.children = move around.children
     s.siblings = move around.siblings
     s.looked = true
     if around.problem != "" { s.problem = around.problem }
     s.ordered = move around.ordered
-    if had > 0 || s.prefer != "" {
-        if s.place_of(key) is .Some(_) && key == s.prefer { s.prefer = "" }
-        s.select_key(key, mut out)
-    }
+    if s.place_of(s.prefer) is .Some(at) { s.prefer = ""; s.select(at, mut out); return }
+    s.selected = s.place_of(key) ?? 0
 }
 
 pub fn State.set_recursive(mut s: State, on: bool, mut out: Out) {
@@ -198,7 +201,7 @@ pub fn State.sort_again(mut s: State, mut out: Out) {
 }
 
 pub fn State.save(s: State, mut out: Out) {
-    out.jobs.push(.Save { file: s.data.view_settings(), text: s.settings.text() })
+    if s.loaded { out.jobs.push(.Save { file: s.data.view_settings(), text: s.settings.text() }) }
 }
 
 /// Selects a tile and brings its row into view.

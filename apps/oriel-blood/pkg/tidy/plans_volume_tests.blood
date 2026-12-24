@@ -51,6 +51,7 @@ test "a change and an undo on another disk killed at any point lose nothing" {
         defer detach_disk(temp.path())?
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Cleanup)?
+        bench.engine.close()
         let converted = kill_everywhere(mut bench, [], .Strip)?
         bench.engine.close()
         assert points > 40 && converted > 20
@@ -103,9 +104,9 @@ test "files moved to another disk and killed at any point are whole in one place
     } }
 }
 
-priv fn why_not_across(source: str, target: str) -> str needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } {
+priv fn why_not_across(catalog: Catalog, source: str, target: str) -> str needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } {
     try {
-        move_across(source, target)?
+        move_across(catalog, spot(source), spot(target))?
         ""
     } catch {
         std.sys.IoError { kind, path } => io_words(kind, path)
@@ -138,17 +139,19 @@ test "a copy that came out different, or whose source changed meanwhile, replace
     provide { std.sys.Host, oriel.runtime.Sys } {
         let temp = std.r#test.TempDir.with_prefix("oriel-tidy-harm")?
         defer std.r#test.TempDir.close(move temp)?
+        let catalog = temps_catalog()?
+        defer Catalog.close(move catalog)
         let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)
         std.sys.Fs.make_dir_all(temp.join("there")?)?
         std.sys.Fs.write(source, Vec.filled(200_000, 7u8))?
         oriel.runtime.set_modified(source, ORIGINAL_NS)?
         let before = state_at(source)?
-        let refused = provide { Harming(.Copy) } { why_not_across(source, target) }
+        let refused = provide { Harming(.Copy) } { why_not_across(catalog, source, target) }
         assert refused.contains("came out different")
         assert state_at(source)? == before
         assert std.sys.Fs.list(temp.join("there")?)?.is_empty()
 
-        let changed = provide { Harming(.Source { path: source.clone() }) } { why_not_across(source, target) }
+        let changed = provide { Harming(.Source { path: source.clone() }) } { why_not_across(catalog, source, target) }
         assert changed.contains("changed while")
         assert std.sys.Fs.read(source)?.len() == 200_000
         assert std.sys.Fs.list(temp.join("there")?)?.is_empty()

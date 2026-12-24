@@ -47,14 +47,8 @@ pub fn DataRoot.of_run() -> DataRoot needs { std.sys.Env, std.sys.Fs } fails { R
         if home.is_empty() { fail RootError.NoHome }
         DataRoot.under_home(home)?
     }
-    // A symlink could still lead into the owner's data.
-    let real = std.sys.Fs.resolve(data.root) ?? data.root.clone()
-    if overlaps_owner(real) { fail RootError.OwnersData { path: real } }
-    if !home.is_empty() {
-        let owners = join3(home, LATCH_WORKS_DIRECTORY_NAME, OWNER_DIRECTORY_NAME)
-        let owners_real = std.sys.Fs.resolve(owners) ?? owners.clone()
-        if within(real, owners_real) || within(owners_real, real) { fail RootError.OwnersData { path: real } }
-    }
+    // Its name says nothing of the owner's data, but it could still lead there.
+    if reaches_owner(data.root) { fail RootError.OwnersData { path: std.sys.Fs.resolve(data.root) ?? data.root.clone() } }
     data.sandboxed = (std.sys.Env.var("ORIEL_BLOOD_ANY_ROOT") ?? "") != "1"
     data
 }
@@ -91,9 +85,15 @@ priv fn same_name(a: str, b: str) -> bool {
 
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
-/// Whether `path` is `folder` or inside it. Both are normal.
-priv fn within(path: str, folder: str) -> bool {
-    path == folder || folder == "/" || path.starts_with("$folder/")
+/// Whether `path` leads to the owner's data, into it, or to a folder that holds it: by its name, by
+/// the name it has once its links are followed, or because it is the same folder on disk, which a
+/// `~/.latch-works/oriel` that is itself a link leaves as the only sign.
+priv fn reaches_owner(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if overlaps_owner(path) || overlaps_owner(std.sys.Fs.resolve(path) ?? path.clone()) { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { return false }
+    // The second is a folder that holds the link, when `oriel` is one, and not what it leads to.
+    folders_overlap(path, join3(home, LATCH_WORKS_DIRECTORY_NAME, OWNER_DIRECTORY_NAME)) || is_held_by(std.path.join(home, LATCH_WORKS_DIRECTORY_NAME), path)
 }
 
 priv fn join3(a: str, b: str, c: str) -> str { std.path.join(std.path.join(a, b), c) }
@@ -220,19 +220,12 @@ pub fn DataRoot.is_sandboxed(d: DataRoot) -> bool { d.sandboxed }
 pub fn DataRoot.admits_tidy_root(d: DataRoot, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if !root.starts_with("/") { return false }
     let root = std.path.normalize(root)
-    let real = std.sys.Fs.resolve(root) ?? root.clone()
-    if overlaps_owner(root) || overlaps_owner(real) { return false }
+    if reaches_owner(root) { return false }
     if !d.sandboxed { return true }
-    let sandbox = d.sandbox()
-    let temp = std.path.normalize(std.sys.temp_dir_for(std.path.host_flavor()))
-    // The temp folder sits behind a symlink on macOS (`/var` is `/private/var`), and the data root
-    // can too, so both spellings of each count. The root itself is judged by where it really is, so
-    // that a symlink in the sandbox can't lead out of it.
-    let allowed: Vec<str> = [
-        std.sys.Fs.resolve(sandbox) ?? sandbox.clone(),
-        std.sys.Fs.resolve(temp) ?? temp.clone(),
-        sandbox, temp,
-    ]
-    for folder in allowed { if real != folder && within(real, folder) { return true } }
+    // Judged by where each really is, so that no link in the sandbox leads out of it, and no other
+    // spelling of the sandbox (`/var` is `/private/var`) is taken for a folder outside.
+    for folder in [d.sandbox(), std.sys.temp_dir_for(std.path.host_flavor())] {
+        if is_inside_folder(root, folder) && !is_same_folder(root, folder) { return true }
+    }
     false
 }

@@ -32,7 +32,7 @@ pub fn run_loop(
     mut sh: ui.Window, mut a: App, l: Lanes, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
     from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
 ) needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
+    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
 } {
     let w = ui.Scene.new<oriel.msg.Msg>(a.w, a.h)
     let s = Loop { player: Player.new(std.mem.take(mut a.launch.script)), meter: Meter.new() }
@@ -127,6 +127,7 @@ priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
         redraw(a, mut w)
         kind = w.step_host_with(a, mut sh) { a, mut v => draw(a, mut v) }
     }
+    if a.look().bars_moved() { a.dirty = true }
     let active = w.wants_frame()
     if a.launch.headless {
         if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, active); s.player.drawn += 1 }
@@ -170,6 +171,7 @@ priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, 
     if s.tip_at is .Some(at) {
         if now >= at { cx.set_tip(over); a.dirty = true; s.tip_at = .None } else { next = sooner(next, at) }
     }
+    if cx.bars_until() is .Some(at) { if now >= at { a.dirty = true } else { next = sooner(next, at) } }
     if s.save_at is .Some(at) { if now >= at { save_window(a, mut s, sh) } else { next = sooner(next, at) } }
     if !cx.still {
         for m in oriel.kit.ModeId.all() {
@@ -184,7 +186,7 @@ priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, 
 
 /// One event from the host. Quitting is the app's to decide, so that one never reaches the scene.
 priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>, e: ui.engine.HostEvent) needs {
-    ui.WindowHost, std.sys.Process, oriel.runtime.Sys
+    ui.WindowHost, std.sys.Process, oriel.runtime.Sys, ObjC
 } {
     a.now_ms = now_ms()
     if e.kind == ui.engine.EV_QUIT { ask_quit(mut a, mut s, mut sh); return }
@@ -212,7 +214,7 @@ priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
         a.dirty = a.dirty || a.look().showed_tip()
         s.tip_at = .None
     }
-    let _ = sh.route_event_with(e, mut w, mut a, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
+    let _ = sh.route_event_with(by_digit(a, e), mut w, mut a, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
 }
 
 /// Quits at once, or, while a mode is changing files, hides the window and quits when that ends.

@@ -3,17 +3,92 @@ namespace oriel.app
 
 pub struct Welcome {
     folder: str = ""
-    tidy: bool = false
+    /// Whether Tidy may take the folder; a check's may only be in the sandbox.
+    admitted: bool = false
+    tidy: bool = true
     sync: bool = false
     api_url: str = ""
     token: oriel.kit.Secret = oriel.kit.Secret.new()
     problem: str = ""
 }
 
-/// Whether Tidy may take the folder; a check's may only be in the sandbox.
+pub fn Welcome.tidies(w: Welcome) -> bool { w.tidy && w.admitted }
+
+/// What stops Start from doing what was asked; empty for nothing.
 pub fn Welcome.problem_with(w: Welcome) -> str {
-    if w.folder == "" { return "Choose a folder first, or skip this." }
     if w.sync && !(w.api_url.starts_with("https://") || w.api_url.starts_with("http://")) { return "Enter Pane View's address, starting with https://." }
     if w.sync && w.token.reveal().trim() == "" { return "Enter the API token from Pane View's settings." }
     ""
+}
+
+pub fn draw_welcome(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let w = a.welcome
+    oriel.kit.dialog(mut v, cx, "welcome", "", oriel.kit.READ_WIDTH, .None) { mut v =>
+        v.col("body", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+            v.row("tiles", ui.Box { gap: 12.0, justify: .Center }) { mut v =>
+                for m in oriel.kit.ModeId.all() {
+                    let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.well) })
+                    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", m.icon(), 24.0, p.primary) }
+                }
+            }
+            line_of(mut v, "title", "Welcome to Oriel", oriel.kit.semibold(24.0), p.foreground, 22.0, 36.0, true)
+            line_of(mut v, "words", "View, tidy and sync your archive, in one window.", oriel.kit.regular(oriel.kit.BODY), p.muted, 10.0, 24.0, true)
+            line_of(mut v, "ask", "Choose your archive folder", oriel.kit.semibold(oriel.kit.HEADING), p.foreground, 24.0, 28.0, false)
+            line_of(mut v, "promise", "Nothing in it changes until you ask.", oriel.kit.regular(oriel.kit.CAPTION), p.muted, 2.0, 20.0, false)
+            v.spacer("over-card", .Fill, .Fixed { pt: 14.0 })
+            draw_choice(mut v, a, cx)
+            if w.problem != "" {
+                v.spacer("over-problem", .Fill, .Fixed { pt: 16.0 })
+                oriel.kit.paragraph(mut v, "problem", w.problem, oriel.kit.regular(oriel.kit.BODY), p.danger, oriel.kit.READ_WIDTH - 64.0)
+            }
+            v.spacer("over-foot", .Fill, .Fixed { pt: 24.0 })
+            oriel.kit.dialog_foot(mut v) { mut v =>
+                if w.folder == "" { oriel.kit.button(mut v, cx, "skip", oriel.kit.Button { label: "Skip", kind: .Ghost, size: .Page }, .Shell(.WelcomeSkip)) }
+                oriel.kit.button(mut v, cx, "start", oriel.kit.Button { label: "Start", kind: .Primary, size: .Page }, .Shell(.WelcomeStart))
+            }
+        }
+    }
+}
+
+/// Words in a line `high` with `over` above it.
+priv fn line_of(mut v: ui.View<oriel.msg.Msg>, key: str, words: str, font: ui.Font, ink: ui.Color, over: f32, high: f32, centred: bool) {
+    v.row(key, ui.Box { h: .Fixed { pt: over + high }, align: .Center, justify: if centred { .Center } else { .Start }, pad: ui.Insets { left: 0.0, top: over, right: 0.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "words", words, font, ink)
+    }
+}
+
+/// The folder, and once there is one, what to do with it.
+priv fn draw_choice(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let w = a.welcome
+    let chosen = w.folder != ""
+    let room = oriel.kit.READ_WIDTH - 64.0 - 32.0 - 32.0 - 24.0 - 140.0
+    let card = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
+    v.col("card", ui.Box { style: card }) { mut v =>
+        v.row("folder", ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.icon(mut v, "icon", .FolderOpen, 20.0, p.muted)
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                let (font, small) = (oriel.kit.medium(oriel.kit.BODY), oriel.kit.regular(oriel.kit.CAPTION))
+                let name = if chosen { oriel.kit.file_name(w.folder) } else { "No folder yet" }
+                oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, room, .End), font, p.foreground)
+                if chosen { oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, w.folder, small, room, .Start), small, p.muted) }
+            }
+            oriel.kit.button(mut v, cx, "choose", oriel.kit.Button { label: if chosen { "Change…" } else { "Choose folder…" } }, .Shell(.WelcomeChoose))
+        }
+        if !chosen { return }
+        oriel.kit.line(mut v, "line", 0.0, p.card_border, 0.0)
+        let rule = if w.admitted { "Find duplicates, formats to convert and junk." } else { "Tidy only takes folders in this run's sandbox or the temp folder." }
+        oriel.kit.settings_row(mut v, cx, "tidy", "Tidy it", rule, false) { mut v => oriel.kit.switch(mut v, cx, "on", "Tidy it", w.tidies(), if w.admitted { .Shell(.WelcomeTidy { on: !w.tidy }) } else { .Shell(.None) }) }
+        oriel.kit.settings_row(mut v, cx, "sync", "Sync it to Pane View", "", true) { mut v => oriel.kit.switch(mut v, cx, "on", "Sync it to Pane View", w.sync, .Shell(.WelcomeSync { on: !w.sync })) }
+        if !w.sync { return }
+        v.col("api", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 14.0 } }) { mut v =>
+            oriel.kit.field(mut v, cx, "url", "API URL", w.api_url, "https://pane.example.com") { move text => .Shell(.WelcomeUrl { text }) }
+            oriel.kit.secret_field(mut v, cx, "token", "API token", w.token, "Sync API token") { move c =>
+                .Shell(.WelcomeToken(oriel.msg.TokenEdit {
+                    op: oriel.kit.change_code(c.operation), anchor: c.selection.anchor, caret: c.selection.caret, text: c.text, time_ns: c.time_ns, basis: c.basis
+                }))
+            }
+        }
+    }
 }

@@ -24,6 +24,8 @@ pub fn draw_settings(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, 
     }
     let st = v.style(ui.Style { bg: .Some(p.border) })
     v.rect("settings-line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    let id = v.scope_id().child("settings-$section")
+    cx.bar(id, .Child { id: id.child("middle") })
     v.scroll("settings-$section", ui.Box { h: .Fill }) { mut v =>
         v.col("middle", ui.Box { align: .Center }) { mut v =>
             v.col("groups", ui.Box { w: .Fixed { pt: std.num.min<f32>(oriel.kit.SETTINGS_WIDTH, cx.page_w()) }, pad: ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 112.0 } }) { mut v =>

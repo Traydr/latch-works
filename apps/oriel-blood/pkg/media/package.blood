@@ -27,9 +27,21 @@ Package {
             "pthread_set_qos_class_self_np",
             "CF*",
             "CG*",
+            "CM*",
+            "CV*",
+            "VT*",
+            "open",
+            "lseek",
+            "pread",
+            "close",
+            "OSAtomicOr32OrigBarrier",
+            "pthread_create",
+            "pthread_join",
+            "pthread_detach",
+            "oriel_media_*",
         ]
         macos: Link {
-            frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO"]
+            frameworks: ["CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "VideoToolbox"]
         }
     }
     batches: [

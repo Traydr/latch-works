@@ -44,6 +44,8 @@ pub struct Vips {
     priv major: i32,
     priv minor: i32,
     priv micro: i32,
+    /// The Mac's AV1 decoder, for the pixels of plain AVIF stills.
+    priv hardware: Hardware,
 }
 
 /// `G_TYPE_INT`: fundamental type 6, shifted by `G_TYPE_FUNDAMENTAL_SHIFT`.
@@ -123,7 +125,15 @@ pub fn Vips.open(path: str) -> Vips needs { Native } fails { Error } {
         major: Native.i_int(version, 0),
         minor: Native.i_int(version, 1),
         micro: Native.i_int(version, 2),
+        hardware: Hardware.open(),
     }
+}
+
+/// This libvips with its own loaders alone, to compare the hardware route against.
+pub fn Vips.without_hardware_decoder(v: Vips) -> Vips {
+    let software = v.clone()
+    software.hardware = Hardware { shared: 0 }
+    software
 }
 
 /// Its version, as `major.minor.micro`.
@@ -141,7 +151,15 @@ priv fn enum_value(from_nick: u64, type_id: u64, nick: str) -> u64 needs { Nativ
 
 /// The images one call makes, unreferenced together when it ends. libvips images are lazy, so
 /// holding an early one costs little.
-priv struct Refs { images: Vec<u64> }
+priv struct Refs {
+    images: Vec<u64>
+    /// C memory those images read, freed once they are gone.
+    memory: Vec<u64> = []
+}
+
+/// Pixels in memory libvips allocated.
+@derive(Copy)
+priv struct VipsPixels { data: u64, length: u64 }
 
 /// libvips' last error, or `context` when it left none, and clears it.
 priv fn Vips.error(v: Vips, context: str) -> Error needs { Native } fails { Error } {
@@ -150,21 +168,22 @@ priv fn Vips.error(v: Vips, context: str) -> Error needs { Native } fails { Erro
     if message.is_empty() { Error { message: context.clone() } } else { Error { message: "$context: $message" } }
 }
 
-priv fn Vips.own(v: Vips, mut refs: Refs, image: u64, context: str) -> u64 needs { Native } fails { Error } {
+fn Vips.own(v: Vips, mut refs: Refs, image: u64, context: str) -> u64 needs { Native } fails { Error } {
     if image == 0 { fail v.error(context)? }
     refs.images.push(image)
     image
 }
 
-priv fn Vips.release(v: Vips, refs: Refs) needs { Native } fails { Error } {
+fn Vips.release(v: Vips, refs: Refs) needs { Native } fails { Error } {
     let unref = symbol(v.library, "g_object_unref")?
     for i in 0..refs.images.len() { Native.v_1(unref, refs.images[i]) }
+    for i in 0..refs.memory.len() { Native.free(refs.memory[i]) }
 }
 
 /// Runs operation `name` on `input`. `r2` and `d0` are its third named argument, an integer or
 /// pointer and a double, for the operations that have one; `options` are its variadic
 /// name and value pairs.
-priv fn Vips.op(v: Vips, mut refs: Refs, name: str, input: u64, r2: u64, d0: f64, options: [u64]) -> u64 needs { Native } fails { Error } {
+fn Vips.op(v: Vips, mut refs: Refs, name: str, input: u64, r2: u64, d0: f64, options: [u64]) -> u64 needs { Native } fails { Error } {
     let s: [u64; 7] = [0; 7]
     for i in 0..options.len() { s[i] = options[i] }
     let out: u64 = 0
@@ -179,11 +198,11 @@ priv fn Vips.int_op(v: Vips, mut refs: Refs, name: str, input: u64, argument: u6
 }
 
 /// One of the image's own ints: `width`, `bands`, `format` and the like.
-priv fn Vips.get(v: Vips, name: str, image: u64) -> i32 needs { Native } fails { Error } {
+fn Vips.get(v: Vips, name: str, image: u64) -> i32 needs { Native } fails { Error } {
     Native.i_1(symbol(v.library, name)?, image)
 }
 
-priv fn Vips.interpretation(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
+fn Vips.interpretation(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
     v.get("vips_image_get_interpretation", image)?.to_u64()
 }
 
@@ -191,12 +210,12 @@ priv fn Vips.has_alpha(v: Vips, image: u64) -> bool needs { Native } fails { Err
     v.get("vips_image_hasalpha", image)? != 0
 }
 
-priv fn Vips.type_of(v: Vips, image: u64, field: str) -> u64 needs { Native } fails { Error } {
+fn Vips.type_of(v: Vips, image: u64, field: str) -> u64 needs { Native } fails { Error } {
     Native.u_p_text(symbol(v.library, "vips_image_get_typeof")?, image, c_bytes(field)?)
 }
 
 /// An int field, when the image has one of that type.
-priv fn Vips.int_field(v: Vips, image: u64, field: str) -> Option<i32> needs { Native } fails { Error } {
+fn Vips.int_field(v: Vips, image: u64, field: str) -> Option<i32> needs { Native } fails { Error } {
     if v.type_of(image, field)? != G_TYPE_INT { return .None }
     let value: i32 = 0
     if Native.i_p_text_int(symbol(v.library, "vips_image_get_int")?, image, c_bytes(field)?, mut value) != 0 {
@@ -212,7 +231,7 @@ priv fn Vips.is_16_bit(v: Vips, interpretation: u64) -> bool {
 
 /// sharp's `OpenInput` for a file: the loader libvips picks, with sharp's options, reopened at
 /// the primary image of a multi-image HEIF. `page` is -1 when none was asked for.
-priv fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
+fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
     let loader = Native.u_text(symbol(v.library, "vips_foreign_find_load")?, file)
     if loader == 0 { fail v.error("Input file contains unsupported image format")? }
     let name = read_text(loader)
@@ -312,17 +331,23 @@ priv fn Vips.output_srgb(v: Vips, mut refs: Refs, from: u64) -> u64 needs { Nati
     image
 }
 
-priv fn Vips.format(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
+fn Vips.format(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
     v.get("vips_image_get_format", image)?.to_u64()
 }
 
-priv fn Vips.write_pixels(v: Vips, image: u64) -> Vec<u8> needs { Native } fails { Error } {
+/// Makes the image's pixels, in memory the caller hands to [[Vips.take_pixels]].
+priv fn Vips.write_pixels(v: Vips, image: u64) -> VipsPixels needs { Native } fails { Error } {
     let length: u64 = 0
     let data = Native.u_p_out(symbol(v.library, "vips_image_write_to_memory")?, image, mut length)
     if data == 0 { fail v.error("Could not decode the image")? }
-    let pixels = read_bytes(data, length)
-    Native.v_1(symbol(v.library, "g_free")?, data)
-    pixels
+    VipsPixels { data, length }
+}
+
+/// Copies pixels out of libvips' memory and frees it.
+priv fn Vips.take_pixels(v: Vips, pixels: VipsPixels) -> Vec<u8> needs { Native } fails { Error } {
+    let bytes = read_bytes(pixels.data, pixels.length)
+    Native.v_1(symbol(v.library, "g_free")?, pixels.data)
+    bytes
 }
 
 /// A picture as `size` by `size` grey, one byte a pixel, read through the sharp pipeline above:
@@ -338,7 +363,7 @@ priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Opti
     let e = v.enums
     let file = c_bytes(path)?
     let wanted: i32 = match page { .Some(p) => p.to_i32(), .None => -1 }
-    let (image, kind) = v.open_input(mut refs, file, wanted)?
+    let (image, kind) = v.open_still(mut refs, file, wanted)?
 
     // pipeline.cc: EXIF orientation, worked out now and applied after the resize.
     let (rotation, flop) = v.exif_rotation(image)?
@@ -405,7 +430,7 @@ priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Opti
     image = v.int_op(mut refs, "vips_extract_band", image, 0)?
     if v.format(image)? != e.format_uchar { image = v.int_op(mut refs, "vips_cast", image, e.format_uchar)? }
 
-    let pixels = v.write_pixels(image)?
+    let pixels = v.take_pixels(v.write_pixels(image)?)?
     let expected = size.to_u64() * size.to_u64()
     if pixels.len() != expected {
         fail Error { message: "Expected $expected grey bytes, got ${pixels.len()}." }
@@ -422,15 +447,29 @@ priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Opti
 ///
 /// The still's `opaque` is not worked out: it reads false.
 pub fn Vips.rgba_pixels(v: Vips, path: str) -> Still needs { Native } fails { Error } {
-    let refs = Refs { images: [] }
-    let still = try v.rgba_with(mut refs, path)
-    v.release(refs)?
-    match move still { .Ok(s) => s, .Err(e) => fail e }
+    v.rgba_through(path, true)?
 }
 
-priv fn Vips.rgba_with(v: Vips, mut refs: Refs, path: str) -> Still needs { Native } fails { Error } {
+/// [[Vips.rgba_pixels]] by libvips' own loaders alone, which refuse damaged files that the hardware
+/// route reads.
+pub fn Vips.rgba_pixels_through_libvips(v: Vips, path: str) -> Still needs { Native } fails { Error } {
+    v.rgba_through(path, false)?
+}
+
+priv fn Vips.rgba_through(v: Vips, path: str, hardware: bool) -> Still needs { Native } fails { Error } {
+    let refs = Refs { images: [] }
+    let made = try v.rgba_with(mut refs, path, hardware)
+    // The decoder's own picture goes before the pixels are copied, or a large still would be held
+    // three times over, on every core at once.
+    v.release(refs)?
+    let (width, height, pixels) = match move made { .Ok(m) => m, .Err(e) => fail e }
+    Still { width, height, rgba: v.take_pixels(pixels)?, opaque: false }
+}
+
+priv fn Vips.rgba_with(v: Vips, mut refs: Refs, path: str, hardware: bool) -> (u32, u32, VipsPixels) needs { Native } fails { Error } {
     let e = v.enums
-    let (image, _) = v.open_input(mut refs, c_bytes(path)?, -1)?
+    let file = c_bytes(path)?
+    let (image, _) = if hardware { v.open_still(mut refs, file, -1)? } else { v.open_input(mut refs, file, -1)? }
     let (rotation, flop) = v.exif_rotation(image)?
     image = v.to_srgb_profile(mut refs, image)?
     image = v.turn(mut refs, image, rotation, flop)?
@@ -447,12 +486,13 @@ priv fn Vips.rgba_with(v: Vips, mut refs: Refs, path: str) -> Still needs { Nati
     let height = v.get("vips_image_get_height", image)?.to_u32()
     let bands = v.get("vips_image_get_bands", image)?
     if bands != 4 { fail Error { message: "Expected RGBA, got $bands bands after the conversion." } }
-    let rgba = v.write_pixels(image)?
+    let pixels = v.write_pixels(image)?
     let expected = width.to_u64() * height.to_u64() * 4
-    if rgba.len() != expected {
-        fail Error { message: "Expected $expected RGBA bytes, got ${rgba.len()}." }
+    if pixels.length != expected {
+        Native.v_1(symbol(v.library, "g_free")?, pixels.data)
+        fail Error { message: "Expected $expected RGBA bytes, got ${pixels.length}." }
     }
-    Still { width, height, rgba, opaque: false }
+    (width, height, pixels)
 }
 
 /// Reads an image's header without decoding its pixels, as sharp's `metadata()` does.

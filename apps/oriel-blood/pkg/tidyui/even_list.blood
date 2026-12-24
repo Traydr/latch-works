@@ -34,6 +34,7 @@ fn even_list(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, name: str, l: Ev
     let id = v.scope_id().child(name)
     cx.mark(name, id)
     let (from, to) = l.shown(cx, id)
+    cx.bar(id, .Points { h: l.lines.to_f32() * l.line + l.top + l.bottom })
     v.scroll(name, ui.Box { w: .Fixed { pt: l.width }, h: .Fixed { pt: l.height } }) { mut v =>
         v.spacer("above", .Fill, .Fixed { pt: l.top + from.to_f32() * l.line })
         for i in from..to {

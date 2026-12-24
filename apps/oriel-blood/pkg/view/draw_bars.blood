@@ -35,6 +35,7 @@ pub fn draw_toolbar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     let narrow = cx.narrow_bar()
     let busy = s.phase is .Loading
     let prefs = s.prefs()
+    let none = s.folder == ""
     let word = "A-Z"
     for each in SORTS { if each.0 == s.settings.sort_mode { word = each.1.clone() } }
     v.col("foot", ui.Box { w: .Fixed { pt: cx.page_w() }, h: .Fixed { pt: ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR) }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
@@ -45,7 +46,7 @@ pub fn draw_toolbar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
         v.row("toolbar", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, pad: ui.Insets.all(6.0) }) { mut v =>
             tool(mut v, cx, "open", "Open", .FolderOpen, "Open a folder", false, false, .View(.ChooseFolder))
             v.stack("folders", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 } }) { mut v =>
-                tool(mut v, cx, "button", if narrow { "" } else { "Folders" }, .Folders, if prefs.excluded.is_empty() { "Browse subfolders" } else { "Browse subfolders (some are excluded)" }, false, false, .View(.Browser(.Open)))
+                tool(mut v, cx, "button", if narrow { "" } else { "Folders" }, .Folders, if prefs.excluded.is_empty() { "Browse subfolders" } else { "Browse subfolders (some are excluded)" }, false, none, .View(.Browser(.Open)))
                 if !prefs.excluded.is_empty() {
                     v.row("place", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 4.0, bottom: 0.0 } }) { mut v =>
                         let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.primary), blocks_input: false })
@@ -54,15 +55,15 @@ pub fn draw_toolbar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
                 }
             }
             divider(mut v, "line-1", p.popover_border)
-            tool(mut v, cx, "recursive", if narrow { "" } else { "Recursive" }, .ListTree, "Recursive browsing", s.lists_all(), false, .View(.Recursive))
-            tool(mut v, cx, "comic", if narrow { "" } else { "Comic" }, .Image, "Comic grouping", prefs.comic_mode, false, .View(.Comic))
+            tool(mut v, cx, "recursive", if narrow { "" } else { "Recursive" }, .ListTree, if none { "Open a folder to enable recursive browsing" } else { "Recursive browsing" }, s.lists_all(), none, .View(.Recursive))
+            tool(mut v, cx, "comic", if narrow { "" } else { "Comic" }, .Image, if none { "Open a folder for comic grouping" } else { "Comic grouping" }, prefs.comic_mode, none, .View(.Comic))
             oriel.kit.button(mut v, cx, "sort", oriel.kit.Button {
                 label: word, icon: .Some(.ArrowUpDown), trailing: .Some(if s.sort_menu { .ChevronDown } else { .ChevronUp }), kind: .Ghost, tip: "Sort", selected: s.sort_menu
             }, .View(.SortMenu { open: !s.sort_menu }))
             cx.mark("view-sort", v.scope_id().child("sort"))
             if s.settings.sort_mode is .Random { tool(mut v, cx, "shuffle", if narrow { "" } else { "Shuffle" }, .Shuffle, "Shuffle again", false, false, .View(.Shuffle)) }
             divider(mut v, "line-2", p.popover_border)
-            tool(mut v, cx, "refresh", if narrow { "" } else if busy { "Refreshing" } else { "Refresh" }, .RefreshCcw, "Refresh", false, busy, .View(.Refresh))
+            tool(mut v, cx, "refresh", if narrow { "" } else if busy { "Refreshing" } else { "Refresh" }, .RefreshCcw, "Refresh", false, busy || none, .View(.Refresh))
         }
     }
 }

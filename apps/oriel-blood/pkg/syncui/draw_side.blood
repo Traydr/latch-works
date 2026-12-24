@@ -95,7 +95,7 @@ fn State.offered(s: State) -> Vec<oriel.kit.KnownFolder> { [f.clone() for f in s
 fn draw_profiles_menu(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let busy = s.holds()
     let offered = s.offered()
-    oriel.kit.hanging(mut v, cx, "profiles-menu", SWITCHER, 280.0, false, 4.0, .Sync(.Menu { which: 0 })) { mut v =>
+    oriel.kit.hanging(mut v, cx, "profiles-menu", SWITCHER, 232.0, false, 4.0, .Sync(.Menu { which: 0 })) { mut v =>
         v.scroll("rows", ui.Box { max_h: std.num.max<f32>(120.0, cx.h - 240.0) }) { mut v =>
             for i in 0..s.known.profiles.len() { profile_row(mut v, s, cx, i, busy) }
             if !offered.is_empty() {

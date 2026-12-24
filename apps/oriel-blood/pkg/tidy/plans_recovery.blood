@@ -5,7 +5,7 @@
 /// what is on the disk says how far it got, and it is finished or taken back.
 ///
 /// Two rules hold throughout. A file is removed only when it is one Tidy wrote (told by its inode,
-/// size and date, or by being inside holding) and the original is in place. And what cannot be told
+/// size and date, by being inside holding, or by the journal of temp files, `plans_temps.blood`) and the original is in place. And what cannot be told
 /// is left where it is, for a later run or the owner: a root or a holding that is not there now,
 /// or a place where someone put another file.
 namespace oriel.tidy
@@ -16,16 +16,17 @@ priv fn recover_interrupted_plans(catalog: Catalog, data: oriel.paths.DataRoot) 
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys
 } fails { TidyError } {
     let places = HoldingPlaces { data: data.clone() }
+    sweep_temps(catalog, places)?
     let unsettled = catalog.ask { mut db => try holding_records(mut db, "h.state IN ('moving', 'restoring') ORDER BY h.id", []) }?
     for record in unsettled {
-        if can_settle(data, record.root_path) && places.holds(record.hold_path) { settle_holding_row(catalog, record)? }
+        if can_settle(data, record.root_path) && places.holds(record.hold_path) { settle_holding_row(catalog, places, record)? }
     }
     let roots = catalog.ask { mut db => try list_roots(mut db) }?
     let touched: Vec<i64> = []
     let interrupted = catalog.ask { mut db => try interrupted_steps(mut db) }?
     for left in interrupted {
         let step = left.step.clone()
-        if !can_settle(data, step.root_path) || is_unsettled(catalog, step)? { continue }
+        if !can_settle(data, step.root_path) || !step.is_in_place() || is_unsettled(catalog, step)? { continue }
         let run = ChangeRun { places: HoldingPlaces { data: data.clone() }, roots: roots.clone(), kind: .None, batch: holding_batch_name(.Some(step.plan_id)), svt_av1: false }
         // One that cannot be settled now stays as it is, and the rest go on.
         try {
@@ -43,6 +44,12 @@ priv fn recover_interrupted_plans(catalog: Catalog, data: oriel.paths.DataRoot) 
 /// any, admits it.
 priv fn can_settle(data: oriel.paths.DataRoot, root_path: str) -> bool needs { std.sys.Env, std.sys.Fs, oriel.runtime.Sys } {
     is_folder_at(root_path) && data.admits_tidy_root(root_path)
+}
+
+/// Whether no link has come to stand above the step's file or its target, which would have what is
+/// settled there be someone else's.
+fn StepRecord.is_in_place(step: StepRecord) -> bool needs { std.sys.Fs } {
+    spot(step.source_path()).is_in_place() && (step.to_abs is .None || spot(step.to_abs ?? "").is_in_place())
 }
 
 /// A step a crash left, with the file its conversion said it wrote.
@@ -69,12 +76,12 @@ priv fn is_unsettled(catalog: Catalog, step: StepRecord) -> bool needs { std.sys
 
 /// Decides where a held file is from what is on the disk. A move is one rename, or, across volumes,
 /// a copy that is whole before it gets its name, so either end is always whole.
-priv fn settle_holding_row(catalog: Catalog, record: HoldingRecord) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+priv fn settle_holding_row(catalog: Catalog, places: HoldingPlaces, record: HoldingRecord) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
     let original = record.original_path()
+    if !spot(original).is_in_place() || !places.held_spot(record.hold_path).is_in_place() { return }
     let (held, there) = (path_exists(record.hold_path), path_exists(original))
     if !held && !there { return }
     let going = record.state == "moving"
-    discard(temp_path_of(if going { record.hold_path.clone() } else { original.clone() }))
     let state: str = "held"
     if held && there {
         // Copied, with the first one still to go. Told apart by its bytes: the owner may have put
@@ -115,10 +122,7 @@ priv fn settle_hold(catalog: Catalog, step: StepRecord) -> Option<StepOutcome> n
 /// yet replaced its original looks just like a file that was there before, so both stay.
 priv fn settle_move(catalog: Catalog, run: ChangeRun, step: StepRecord) -> Option<StepOutcome> needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let .Some(target) = step.to_abs else { return .None }
-    if path_exists(step.source_path()) {
-        discard(temp_path_of(target))
-        return .None
-    }
+    if path_exists(step.source_path()) { return .None }
     let moved = try oriel.runtime.facts(target)
     if !(moved is .Ok(facts) && facts.size.to_i64() == step.expected_size && whole_ms(facts.mtime_ns) == step.expected_mtime_ms.to_i64()) { return .None }
     relocate_row(catalog, run.roots, step.root_id, step.from_rel, target)?
@@ -142,7 +146,6 @@ priv fn take_back_conversion(catalog: Catalog, run: ChangeRun, left: Interrupted
     let .Some(target) = step.to_abs else { return .None }
     let source = step.source_path()
     let same_path = resolved_by_name(target) == resolved_by_name(source)
-    discard(temp_path_of(target))
     let held: Option<i64> = .None
     if step.holding_id is .Some(id) { if holding_state(catalog, id)? == "held" { held = .Some(id) } }
     if held is .Some(id) {
@@ -194,10 +197,7 @@ priv fn settle_undo(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { 
 
 priv fn settle_move_back(catalog: Catalog, run: ChangeRun, step: StepRecord) -> bool needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let .Some(target) = step.to_abs else { return true }
-    if path_exists(target) {
-        discard(temp_path_of(step.source_path()))
-        return false
-    }
+    if path_exists(target) { return false }
     let back = try oriel.runtime.facts(step.source_path())
     if !(back is .Ok(facts) && facts.size.to_i64() == step.expected_size) { return false }
     row_follows_back(catalog, run, step, target)?

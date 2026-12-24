@@ -8,15 +8,13 @@ const COPY_ROW: f32 = 56.0
 /// says what happens to it.
 const COPIES_LIST_LEAST: f32 = 320.0
 const COPIES_FATE_LEAST: f32 = 352.0
-/// What a row needs to show its whole date; the picture gives way for it, down to a third.
-const COPIES_LIST_WHOLE: f32 = 430.0
 
 fn draw_copies(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], reason: str, stage: Stage) {
     if view.rows.is_empty() { return }
     let first = view.rows[0].file
     let shape = shape_of(first) ?? 4.0 / 3.0
     let (w, h) = (stage.w - 40.0, stage.h - 32.0)
-    let (side_w, side_h) = fitted(std.num.max<f32>(w * 0.33, std.num.min<f32>(w * 0.5, w - 24.0 - COPIES_LIST_WHOLE)), h, shape)
+    let (side_w, side_h) = fitted(w * 0.5, h, shape)
     let beside = w - side_w - 24.0 >= COPIES_LIST_LEAST
     let (pic_w, pic_h) = if beside { (side_w, side_h) } else { fitted(w, h * 0.35, shape) }
     let list = if beside { Stage { w: w - pic_w - 24.0, h } } else { Stage { w, h: h - pic_h - 24.0 } }
@@ -52,8 +50,12 @@ priv fn copies_list(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look,
     facts.push(format_label(first.format))
     if details(first) != "" { facts.push(details(first)) }
     facts.push("${size_label(first.size)} each")
-    let head: f32 = 92.0
     let small = oriel.kit.regular(oriel.kit.CAPTION)
+    let (ask, several) = ("Keep the copy in", "Check more than one to keep several")
+    let ask_font = oriel.kit.medium(oriel.kit.CAPTION)
+    // The second goes under the first where they don't fit side by side.
+    let wraps = v.measure_text(ask, ask_font) + v.measure_text(several, small) + 14.0 > room.w
+    let head: f32 = if wraps { 112.0 } else { 92.0 }
     v.col("list", ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h } }) { mut v =>
         v.col("head", ui.Box { h: .Fixed { pt: head } }) { mut v =>
             oriel.kit.text(mut v, "title", oriel.domain.format.plural_as(n, "identical copy", "identical copies"), oriel.kit.semibold(oriel.kit.HEADING), p.foreground)
@@ -61,10 +63,11 @@ priv fn copies_list(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look,
             caption(mut v, cx, "facts", oriel.kit.fit(mut v, std.text.join(facts, " · "), small, room.w, .End))
             v.spacer("gap-2", .Fill, .Fixed { pt: 20.0 })
             v.row("hint", ui.Box { align: .Center }) { mut v =>
-                oriel.kit.text(mut v, "keep", "Keep the copy in", oriel.kit.medium(oriel.kit.CAPTION), p.muted)
+                oriel.kit.text(mut v, "keep", ask, ask_font, p.muted)
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                if room.w >= 340.0 { caption(mut v, cx, "several", "Check more than one to keep several") }
+                if !wraps { caption(mut v, cx, "several", several) }
             }
+            if wraps { caption(mut v, cx, "under", several) }
         }
         // The card is as tall as its rows, up to what the stage leaves it.
         let all = n.to_f32() * COPY_ROW
@@ -96,13 +99,13 @@ priv fn copy_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, vi
             oriel.kit.checkbox(mut v, cx, "tick", "", on, false, duplicates_msg(.Tick { at }))
             let tip = if !on { oriel.kit.labelled("Keep the copy in $place as well", "shift-${at + 1}") } else if reason == "" { "Keeping the copy in $place" } else { reason.clone() }
             cx.tip(v.scope_id().child("tick"), tip)
-            let number = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.border) })
+            let number = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.card_border) })
             v.row("number", ui.Box { style: number, w: .Fixed { pt: if at < 99 { 28.0 } else { 36.0 } }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v => caption(mut v, cx, "words", "${at + 1}") }
-            let says = w >= COPIES_FATE_LEAST
+            let says = w + 2.0 >= COPIES_FATE_LEAST
             let fate = if d.hover == .Some(at) && !d.keyboard { "Keep only this" } else if on { "Keep" } else { "To holding" }
             let fate_font = if on { oriel.kit.medium(oriel.kit.SMALL) } else { oriel.kit.regular(oriel.kit.SMALL) }
             let fate_w = if says { v.measure_text(fate, fate_font) + 2.0 } else { 0.0 }
-            let room = w - 16.0 - 32.0 - 28.0 - 32.0 - 36.0 - (if says { fate_w + 12.0 } else { 0.0 }) - (if at < 99 { 0.0 } else { 8.0 })
+            let room = w - 16.0 - 18.0 - 28.0 - 32.0 - 36.0 - (if says { fate_w + 12.0 } else { 0.0 }) - (if at < 99 { 0.0 } else { 8.0 })
             let notes: Vec<str> = [view.dates[at].clone()]
             if !same_name { notes.push(file.name.clone()) }
             if view.set.hard_linked_ids.contains(file.id) { notes.push("a hard link, so it frees nothing") }
@@ -121,7 +124,7 @@ priv fn copy_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, vi
         }
         version_presses(mut v, s, at, -1.0)
         if at > 0 && !focused {
-            let rule = v.style(ui.Style { bg: .Some(p.border) })
+            let rule = v.style(ui.Style { bg: .Some(p.card_border) })
             v.rect("line", ui.Box { style: rule, w: .Fixed { pt: w }, h: .Fixed { pt: 1.0 } })
         }
     }

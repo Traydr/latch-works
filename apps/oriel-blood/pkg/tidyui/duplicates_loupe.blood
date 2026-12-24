@@ -88,7 +88,7 @@ priv fn aside(size: f32, room: f32, pan: f32) -> (f32, f32) {
 priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], at: u64, w: f32) {
     let file = view.rows[at].file
     let text = ui.Color.from_rgb(LOUPE_TEXT, 1.0)
-    let chip = text.with_alpha(0.1)
+    let chip = ui.Color.over_srgb(ui.Color.from_rgb(LOUPE_SURFACE, 1.0), text, 0.1)
     let is_kept = has(kept, file.id)
     let close_call = view.close_call && !s.duplicates.chosen.contains(view.set.key)
     let font = oriel.kit.medium(oriel.kit.BODY)
@@ -98,7 +98,7 @@ priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
     let badge_font = oriel.kit.medium(oriel.kit.SMALL)
     let place_w = std.num.max<f32>(48.0, v.measure_text(place, badge_font) + 16.0)
     let badge_w: f32 = if !is_kept { 0.0 } else if close_call { v.measure_text("Suggested", badge_font) + 28.0 } else { v.measure_text("Keep", badge_font) + 48.0 }
-    let room = w - 20.0 - place_w - 12.0 - badge_w - 144.0 - 12.0
+    let room = w - 20.0 - place_w - 12.0 - badge_w - 144.0
     v.row("head", ui.Box { h: .Fixed { pt: LOUPE_HEAD }, gap: 12.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
         let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(chip) })
         v.row("place", ui.Box { style: st, w: .Fixed { pt: place_w }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", place, badge_font, text) }
@@ -113,6 +113,7 @@ priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
             oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, file.rel_path, font, room, .Start), font, text)
             let dim = text.with_alpha(0.7)
             let left = room
+            let dot = v.measure_text(" · ", small)
             v.row("lanes", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
                 // The tiles' facts on one line; a file without a value leaves its fact out.
                 let parts: Vec<(str, bool)> = []
@@ -121,16 +122,16 @@ priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
                 }
                 if !is_kept { parts.push(("Suggested: ${(view.rows.find_index({ r => has(kept, r.file.id) }) ?? 0) + 1}", false)) }
                 for i in 0..parts.len() {
+                    if left < 32.0 { break }
                     if i > 0 { oriel.kit.text(mut v, "dot-$i", " · ", small, dim) }
                     let face = if parts[i].1 { strong } else { small }
-                    let wide = v.measure_text(parts[i].0, face)
-                    if wide > left { break }
-                    left -= wide + 12.0
-                    oriel.kit.text(mut v, "lane-$i", parts[i].0, face, if parts[i].1 { ui.Color.from_rgb(LOUPE_LOSS, 1.0) } else { dim })
+                    // The first that has no room is cut, and those after it are left out.
+                    let words = oriel.kit.fit(mut v, parts[i].0, face, left, .End)
+                    left -= v.measure_text(words, face) + dot
+                    oriel.kit.text(mut v, "lane-$i", words, face, if parts[i].1 { ui.Color.from_rgb(LOUPE_LOSS, 1.0) } else { dim })
                 }
             }
         }
-        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         v.row("buttons", ui.Box { w: .Hug, align: .Center }) { mut v =>
             oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { icon: .Some(.FolderOpen), kind: .Stage, tip: oriel.kit.labelled("Show in Finder", "cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
             oriel.kit.button(mut v, cx, "view", oriel.kit.Button { icon: .Some(.Images), kind: .Stage, tip: "Open in View" }, duplicates_msg(.Act { at, act: VersionAct.index(.OpenInView) }))
@@ -147,13 +148,13 @@ priv const PLAYED: u32 = 0xa78bfa
 fn video_controls(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: u64, clip: Option<ClipView>, w: f32, h: f32, tip: str) {
     let .Some(c) = clip else {
         v.row("play-place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
-            oriel.kit.button(mut v, cx, "play", oriel.kit.Button { label: "Play", icon: .Some(.Play), size: .Page, tip: tip.clone() }, duplicates_msg(.Play { at }))
+            oriel.kit.button(mut v, cx, "play", oriel.kit.Button { label: "Play", icon: .Some(.Play), size: .Page, tip: tip.clone(), on_picture: true }, duplicates_msg(.Play { at }))
         }
         return
     }
     if c.failed != "" {
         v.row("failed", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
-            let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.65)) })
+            let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(oriel.kit.shade(0.65)) })
             v.row("card", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, pad: insets(12.0, 0.0) }) { mut v => oriel.kit.text(mut v, "words", "This video can't be played", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white()) }
         }
         return
@@ -162,7 +163,7 @@ fn video_controls(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, a
     let foot = (h - shown_h) / 2.0
     let bar_w = std.num.min<f32>(std.num.max<f32>(shown_w - 16.0, 240.0), w)
     v.col("bar-place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: foot + 8.0 } }) { mut v =>
-        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ui.Color.from_rgb(0x000000, 0.65)) })
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(oriel.kit.shade(0.65)) })
         v.row("bar", ui.Box { style: st, w: .Fixed { pt: bar_w }, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
             oriel.kit.button(mut v, cx, "toggle", oriel.kit.Button { icon: .Some(if c.playing { .Pause } else { .Play }), kind: .Stage, tip: if c.playing { "Pause" } else { "Play" } }, duplicates_msg(.Play { at }))
             let words = "${clock(c.position)} / ${clock(c.duration)}"

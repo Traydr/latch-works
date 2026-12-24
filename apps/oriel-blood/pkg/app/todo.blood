@@ -2,7 +2,7 @@
 namespace oriel.app
 
 fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>, l: Lanes) needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.media.Native
+    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.media.Native
 } {
     for each in move std.mem.take(mut a.todo) {
         match move each {
@@ -32,7 +32,11 @@ fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg
             }
             .PickWelcome => {
                 let paths = pick(mut a, "Choose your archive folder", true, [])
-                if !paths.is_empty() { a.welcome.folder = paths[0].clone(); a.welcome.problem = "" }
+                if !paths.is_empty() {
+                    a.welcome.admitted = a.launch.data.admits_tidy_root(paths[0])
+                    a.welcome.folder = paths[0].clone()
+                    a.welcome.problem = ""
+                }
                 a.dirty = true
             }
             .ShowInFinder { path } => {

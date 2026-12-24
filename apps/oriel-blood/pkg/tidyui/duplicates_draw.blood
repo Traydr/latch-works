@@ -21,6 +21,7 @@ const NEXT_SET_TILES: u64 = 8
 
 const MATCHING_BUTTON: str = "tidy-matching"
 const VERSION_MENU: str = "tidy-version-menu"
+const BAR_ROOM: str = "tidy-bar-room"
 
 /// The room beside the queue for the versions, over the decision bar.
 @derive(Copy)
@@ -135,20 +136,25 @@ fn shape_of(file: oriel.tidy.FileRow) -> Option<f32> {
     if w > 0.0 && h > 0.0 { .Some(w / h) } else { .None }
 }
 
+/// `ui` draws an image square whatever its style says; only what it stands in clips it.
+fn rounded_image(mut v: ui.View<oriel.msg.Msg>, key: str, image: ui.ImageId, w: f32, h: f32, radius: f32) {
+    let clip = v.style(ui.Style { radius, clip_children: true })
+    v.row(key, ui.Box { style: clip, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => v.image("image", ui.Size { w, h }, image) }
+}
+
 /// A version's picture whole in its place, rounded, with its video over it once that plays.
 fn set_picture(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, file: oriel.tidy.FileRow, clip: Option<ClipView>, pixels: u32, w: f32, h: f32) {
     let r = oriel.kit.RADIUS
-    let st = v.style(ui.Style { radius: r })
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
         if clip is .Some(c) && c.place > 0 && c.w > 0 && c.h > 0 {
             let (cw, ch) = fitted(w, h, c.w.to_f32() / c.h.to_f32())
-            v.image_styled("frame", ui.Size { w: cw, h: ch }, ui.ImageId.external(ui.ExternalSlot { raw: c.place.to_u32() }), st)
+            rounded_image(mut v, "frame", ui.ImageId.external(ui.ExternalSlot { raw: c.place.to_u32() }), cw, ch, r)
             return
         }
         let name = thumb_key(file, pixels)
         if name is .Some(k) && cx.picture(k) is .Some(pic) {
             let (pw, ph) = fitted(w, h, pic.w.to_f32() / std.num.max<f32>(pic.h.to_f32(), 1.0))
-            v.image_styled("picture", ui.Size { w: pw, h: ph }, pic.id, st)
+            rounded_image(mut v, "picture", pic.id, pw, ph, r)
             return
         }
         // Its ground holds its place until it is decoded.
@@ -184,7 +190,10 @@ priv fn draw_decision_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit
     v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
     v.row("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: DECISION_FOOT - 1.0 }, gap: 12.0, align: .Center, pad: insets(20.0, 0.0) }) { mut v =>
         if !looking { out_of_sight(mut v, cx, s.grid_seen(), view, kept, stage_w) }
-        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        // The commands stay at the bar's end, so Keep is always in the same place, and a toast's Undo
+        // appears in the room this leaves, beside the button just pressed.
+        v.spacer("room", .Fill, .Fixed { pt: 48.0 })
+        cx.mark(BAR_ROOM, v.scope_id().child("room"))
         if looking {
             // What the arrows, the commands and the space between them leave.
             let keys = "← → flip · 1–$n or ↩ keep · Z actual size"
@@ -214,8 +223,8 @@ priv fn single_clicks(mut v: ui.View<oriel.msg.Msg>) {
 priv fn decision_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, label: str, tip: str, narrow: bool, msg: oriel.msg.Msg) {
     let p = cx.p
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.outline), bg: .Some(if p.dark { p.background } else { p.popover })
-        hover_bg: .Some(p.secondary_hover), pressed_bg: .Some(p.secondary_active)
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.outline_edge), bg: .Some(p.outline_fill)
+        hover_bg: .Some(p.outline_hover), pressed_bg: .Some(p.outline_active)
     })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, pad: insets(if narrow { 16.0 } else { 24.0 }, 0.0) }) { mut v =>
         v.on_click(msg.clone())
@@ -264,8 +273,8 @@ priv fn out_of_sight(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, g: GridS
     let narrow = stage_w < NARROW_STAGE
     let p = cx.p
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(if hidden.is_empty() { p.outline } else { p.primary }), bg: .Some(if p.dark { p.background } else { p.popover })
-        hover_bg: .Some(p.secondary_hover), pressed_bg: .Some(p.secondary_active)
+        radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(if hidden.is_empty() { p.outline_edge } else { p.primary }), bg: .Some(p.outline_fill)
+        hover_bg: .Some(p.outline_hover), pressed_bg: .Some(p.outline_active)
     })
     let words = hidden_words(below, to - from, hidden, stage_w)
     v.row("hidden", ui.Box {
@@ -280,7 +289,12 @@ priv fn out_of_sight(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, g: GridS
 }
 
 /// How much of the page's foot the bar takes while a set shows.
-pub fn duplicates_foot(s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot { height: if s.duplicates.active() is .Some(_) { DECISION_FOOT } else { 0.0 } } }
+pub fn duplicates_foot(s: State, cx: oriel.kit.Look) -> oriel.kit.Foot {
+    if s.duplicates.active() is .None { return oriel.kit.Foot {} }
+    let room = cx.anchor(BAR_ROOM)
+    // The activity pill may stay a long time, so it keeps off the loupe's words about its keys.
+    oriel.kit.Foot { height: DECISION_FOOT, toast_slot: room, activity_room: if s.duplicates.looking { .None } else { room } }
+}
 
 /// Nothing in this scope: what that means, and where to go from here.
 priv fn draw_no_sets(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, q: SetQueue) {

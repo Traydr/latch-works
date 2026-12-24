@@ -1,12 +1,21 @@
-/// What `ui` does not say about its window, asked of AppKit.
+/// What `ui` does not say about its window and the keyboard, asked of the system.
 namespace oriel.app
 
-/// The Objective-C runtime. Every message here takes no argument and answers a word, and AppKit
-/// allows it on the main thread, which is the window's.
+/// The Objective-C runtime, and what reads the keyboard's layout (`number_keys.blood`). Every message
+/// here takes no argument and answers a word. The main thread, which is the window's, may do all of it.
 pub extern service ObjC {
     priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
     priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
     priv fn send(object: u64, selector: u64) -> u64 = "objc_msgSend";
+    priv fn input_source() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource";
+    priv fn input_property(source: u64, name: u64) -> u64 = "TISGetInputSourceProperty";
+    priv fn keyboard_kind() -> u8 = "LMGetKbdType";
+    priv fn translate(
+        layout: u64, key: u16, action: u16, held: u32, kind: u32, options: u32, mut dead: u32, room: u64, mut length: u64, @ptr mut text: [u16]
+    ) -> i32 = "UCKeyTranslate";
+    priv fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    priv fn bytes(data: u64) -> u64 = "CFDataGetBytePtr";
+    priv fn release(object: u64) = "CFRelease";
 }
 
 /// `NSWindowStyleMaskFullScreen`.

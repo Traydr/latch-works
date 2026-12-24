@@ -9,6 +9,8 @@
 ///   the catalog has no hash of when only its ctime moved and it is still the same inode;
 /// - nothing is deleted: what a step takes out of a root goes to holding, outside the root, and a
 ///   conversion's original goes there only once the new file has been checked;
+/// - no folder above a file, or above where it goes, may be a link: each is looked at again just
+///   before the act, so a link put there since the scan never leads a change out of the root;
 /// - each step settles on its own, so one failure never stops the rest, and a stopped run leaves
 ///   the remaining steps pending;
 /// - every finished step can be undone, and an undo never overwrites anything;
@@ -23,6 +25,10 @@ priv const FOLDER_FILES_REASON: str = "Left by Finder or Explorer in an empty fo
 priv const FINDER_SETTINGS_REASON: str = "Finder's settings for an empty folder"
 
 priv const CHANGED_SINCE_SCAN: str = "The file changed since the scan; rescan before changing it."
+
+/// Why a step is left alone when a folder above its file, or above where that goes, has become a
+/// link since the scan: what it leads to was never Tidy's to change.
+priv const ELSEWHERE: str = "One of its folders is a link now, and Tidy does not follow it."
 
 /// Why a duplicate's step was left alone, where the plan's summary counts it.
 @derive(Copy, Eq, Show)
@@ -134,6 +140,7 @@ priv fn inode_text(facts: oriel.runtime.Facts) -> str { "${facts.dev}:${facts.in
 /// sees arrive, `is_planned_file` decides.
 priv fn check_source(core: EngineCore, step: StepRecord) -> oriel.runtime.Facts needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { StepSkip, TidyError } {
     let source = step.source_path()
+    if !spot(source).is_in_place() { fail stale_skip(ELSEWHERE) }
     let found = try oriel.runtime.facts(source)
     let .Ok(current) = found else { fail stale_skip("The file is no longer there.") }
     if !current.is_file() || current.size.to_i64() != step.expected_size || whole_ms(current.mtime_ns) != step.expected_mtime_ms.to_i64() {
@@ -150,6 +157,8 @@ priv fn check_source(core: EngineCore, step: StepRecord) -> oriel.runtime.Facts 
 /// date: the step is skipped, and the scan that catches them up follows.
 priv fn check_keepers(keepers: [Keeper]) needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { StepSkip, TidyError } {
     for keeper in keepers {
+        // Through a link it could be the very file about to go.
+        if !spot(keeper.path).is_in_place() { fail kept_file_skip(.KeptFileGone) }
         let found = try oriel.runtime.facts(keeper.path)
         let .Ok(current) = found else { fail kept_file_skip(.KeptFileGone) }
         if !current.is_file() || current.size.to_i64() != keeper.size || whole_ms(current.mtime_ns) != keeper.mtime_ms.to_i64() { fail kept_file_skip(.KeptFileChanged) }
@@ -214,7 +223,8 @@ priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> Step
             let .Some(target) = step.to_abs else { return .Failed { message: "The step has no target." } }
             if resolved_by_name(target) == resolved_by_name(step.source_path()) { return done_with(source.size.to_i64()) }
             if path_exists(target) { fail StepSkip { message: "${name_of(target)} already exists there." } }
-            move_file(step.source_path(), target)?
+            if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
+            move_file(core.catalog, spot(step.source_path()), spot(target))?
             relocate_row(core.catalog, run.roots, step.root_id, step.from_rel, target)?
             done_with(source.size.to_i64())
         }
@@ -235,6 +245,7 @@ priv fn hold_request(run: ChangeRun, step: StepRecord, rel_path: str, reason: st
 /// first; when the folder then stays all the same, they go back into it.
 priv fn remove_folder(core: EngineCore, run: ChangeRun, step: StepRecord) -> StepOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { StepSkip, std.sys.IoError, TidyError } {
     let folder = step.source_path()
+    if !spot(folder).is_in_place() { fail stale_skip(ELSEWHERE) }
     // A link to a folder is not the folder the scan saw.
     let there = try oriel.runtime.facts(folder)
     let is_folder = there is .Ok(facts) && facts.is_folder()
@@ -252,6 +263,7 @@ priv fn remove_folder(core: EngineCore, run: ChangeRun, step: StepRecord) -> Ste
             request.step_id = .None
             held.push(hold_file(core.catalog, run.places, request)?)
         }
+        spot(folder).check()?
         // Only an empty folder goes this way.
         std.sys.Fs.remove(folder)?
     } catch {
