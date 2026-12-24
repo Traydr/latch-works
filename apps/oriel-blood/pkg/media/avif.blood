@@ -1,0 +1,174 @@
+/// Stills to AVIF through libavif with aom, at the archive's settings, for Tidy's Convert.
+///
+/// The Electron app encoded with jSquash's wasm build of libavif, whose `avif_enc.cpp` turns each
+/// option into libavif calls. This makes the same calls in the same order, as
+/// `apps/oriel/crates/avif` does, so the file is the Rust app's byte for byte. The pixels already
+/// have their orientation applied and are sRGB; like jSquash it writes no ICC profile, no EXIF
+/// and no rotation or mirror box.
+///
+/// libavif has no setters for an encoder's settings or an image's colour, so the fields this sets
+/// are found by their offsets. libavif 1.x only adds members after the ones here, so the offsets
+/// hold for every 1.x; [[Libavif.open]] refuses any other major version.
+namespace oriel.media
+
+priv const AVIF_LOSSLESS: i32 = 100
+priv const AVIF_CODEC_AOM: i32 = 1
+priv const AVIF_CAN_ENCODE: i32 = 2
+priv const AVIF_RGBA: u32 = 1
+priv const AVIF_SHARP_YUV: u32 = 4
+/// `AVIF_MATRIX_COEFFICIENTS_BT601`; identity is 0.
+priv const AVIF_BT601: u16 = 6
+
+// Offsets in `avifImage`, `avifRGBImage` and `avifEncoder`, as `offsetof` gives them for the
+// vendored `avif.h`.
+priv const IMAGE_MATRIX: u64 = 108
+priv const RGB_DEPTH: u64 = 8
+priv const RGB_FORMAT: u64 = 12
+priv const RGB_CHROMA_DOWNSAMPLING: u64 = 20
+priv const RGB_PIXELS: u64 = 48
+priv const RGB_ROW_BYTES: u64 = 56
+/// `sizeof(avifRGBImage)` is 64; the rest is room for a later libavif to grow it.
+priv const RGB_ROOM: u64 = 192
+priv const ENCODER_CODEC: u64 = 0
+priv const ENCODER_MAX_THREADS: u64 = 4
+priv const ENCODER_SPEED: u64 = 8
+priv const ENCODER_QUALITY: u64 = 32
+priv const ENCODER_QUALITY_ALPHA: u64 = 36
+priv const ENCODER_TILE_ROWS: u64 = 56
+priv const ENCODER_TILE_COLS: u64 = 60
+priv const ENCODER_DIAGNOSTICS: u64 = 104
+
+/// A loaded libavif. Encoders are made per call, so one serves every thread.
+@derive(Copy)
+pub struct Libavif { priv library: u64 }
+
+/// Loads libavif from `path`, refusing one that is not 1.x or has no aom encoder.
+pub fn Libavif.open(path: str) -> Libavif needs { Native } fails { Error } {
+    let l = Libavif { library: open_library(path)? }
+    let version = l.version()?
+    if !version.starts_with("1.") {
+        fail Error { message: "$path is libavif $version; Oriel drives libavif 1.x" }
+    }
+    if Native.u_int_int(symbol(l.library, "avifCodecName")?, AVIF_CODEC_AOM, AVIF_CAN_ENCODE) == 0 {
+        fail Error { message: "$path is libavif $version without aom's encoder, which the archive settings need" }
+    }
+    l
+}
+
+/// libavif's version, such as `1.4.2`.
+pub fn Libavif.version(l: Libavif) -> str needs { Native } fails { Error } {
+    read_text(Native.u_0(symbol(l.library, "avifVersion")?))
+}
+
+/// Encodes `still` at the archive's settings, and once more at the low-memory speed when that
+/// fails. aom's output depends on the thread count, so a fixed count gives the same bytes
+/// every time; Tidy uses 1.
+pub fn Libavif.encode_archive(l: Libavif, still: Still, threads: u32) -> Vec<u8> needs { Native } fails { Error } {
+    let options = oriel.format.ARCHIVE_AVIF_OPTIONS
+    try { l.encode(still, options, threads)? } catch {
+        Error { .. } => l.encode(still, oriel.format.AvifEncodeOptions { speed: oriel.format.ARCHIVE_AVIF_LOW_MEMORY_SPEED, ..options }, threads)?
+    }
+}
+
+/// Encodes `still` with `options` as jSquash's `avif_enc.cpp` does, on up to `threads` threads.
+/// Only 8-bit files, which is all the archive holds.
+pub fn Libavif.encode(l: Libavif, still: Still, options: oriel.format.AvifEncodeOptions, threads: u32) -> Vec<u8> needs { Native } fails { Error } {
+    if options.bit_depth != 8 { fail Error { message: "Invalid bit depth. Only 8 is supported." } }
+    // `avifPixelFormat`: 4:4:4 is 1, 4:2:2 is 2, 4:2:0 is 3 and grey is 4.
+    let format: i32 = match options.subsample {
+        0 => 4,
+        1 => 3,
+        2 => 2,
+        3 => 1,
+        _ => fail Error { message: "No such subsampling: ${options.subsample}." },
+    }
+    check_still(still)?
+    let image = Native.u_image(symbol(l.library, "avifImageCreate")?, still.width, still.height, 8, format)
+    if image == 0 { fail Error { message: "libavif could not make the image." } }
+    let encoder = Native.u_0(symbol(l.library, "avifEncoderCreate")?)
+    let bytes = if encoder == 0 {
+        Result<Vec<u8>, Error>.Err(Error { message: "libavif could not make an encoder." })
+    } else {
+        try l.encode_with(image, encoder, still, options, format, threads)
+    }
+    if encoder != 0 { Native.v_1(symbol(l.library, "avifEncoderDestroy")?, encoder) }
+    Native.v_1(symbol(l.library, "avifImageDestroy")?, image)
+    match move bytes { .Ok(b) => b, .Err(e) => fail e }
+}
+
+priv fn Libavif.encode_with(l: Libavif, image: u64, encoder: u64, still: Still, options: oriel.format.AvifEncodeOptions, format: i32, threads: u32) -> Vec<u8> needs { Native } fails { Error } {
+    let lossless = options.quality == AVIF_LOSSLESS && format == 1
+        && (options.quality_alpha == -1 || options.quality_alpha == AVIF_LOSSLESS)
+    put_u16(image + IMAGE_MATRIX, if lossless { 0 } else { AVIF_BT601 })
+    l.set_pixels(image, still, options)?
+
+    if lossless {
+        put_i32(encoder + ENCODER_QUALITY, AVIF_LOSSLESS)
+        put_i32(encoder + ENCODER_QUALITY_ALPHA, AVIF_LOSSLESS)
+    } else {
+        l.set_option(encoder, "sharpness", "${options.sharpness}")?
+        put_i32(encoder + ENCODER_QUALITY, options.quality)
+        put_i32(encoder + ENCODER_QUALITY_ALPHA, if options.quality_alpha == -1 { options.quality } else { options.quality_alpha })
+        if options.tune == 2 || (options.tune == 0 && options.quality >= 50) { l.set_option(encoder, "tune", "ssim")? }
+        if options.chroma_delta_q { l.set_option(encoder, "color:enable-chroma-deltaq", "1")? }
+        l.set_option(encoder, "color:denoise-noise-level", "${options.denoise_level}")?
+    }
+    put_i32(encoder + ENCODER_CODEC, AVIF_CODEC_AOM)
+    put_i32(encoder + ENCODER_MAX_THREADS, std.num.max(threads, 1).to_i32())
+    put_i32(encoder + ENCODER_TILE_ROWS, options.tile_rows_log2)
+    put_i32(encoder + ENCODER_TILE_COLS, options.tile_cols_log2)
+    put_i32(encoder + ENCODER_SPEED, options.speed)
+
+    // An `avifRWData`: a pointer and a size, empty to start with.
+    let output = allocate(16)?
+    defer Native.free(output)
+    let status = Native.i_3(symbol(l.library, "avifEncoderWrite")?, encoder, image, output)
+    let result = if status == 0 && read_u64(output) != 0 {
+        Result<Vec<u8>, Error>.Ok(read_bytes(read_u64(output), read_u64(output + 8)))
+    } else {
+        let said = read_text(encoder + ENCODER_DIAGNOSTICS)
+        let detail = if said.is_empty() { "" } else { " ($said)" }
+        Result<Vec<u8>, Error>.Err(Error { message: "libavif could not encode: ${l.describe(status)?}$detail" })
+    }
+    Native.v_1(symbol(l.library, "avifRWDataFree")?, output)
+    match move result { .Ok(b) => b, .Err(e) => fail e }
+}
+
+/// Converts the still's pixels into the image's YUV planes.
+priv fn Libavif.set_pixels(l: Libavif, image: u64, still: Still, options: oriel.format.AvifEncodeOptions) needs { Native } fails { Error } {
+    let rgb = allocate(RGB_ROOM)?
+    defer Native.free(rgb)
+    let pixels = allocate(still.rgba.len())?
+    defer Native.free(pixels)
+    let _ = Native.write_memory(pixels, still.rgba, std.ffi.CSize.from_u64(still.rgba.len()))
+    Native.v_2(symbol(l.library, "avifRGBImageSetDefaults")?, rgb, image)
+    put_u32(rgb + RGB_FORMAT, AVIF_RGBA)
+    put_u32(rgb + RGB_DEPTH, 8)
+    put_u64(rgb + RGB_PIXELS, pixels)
+    put_u32(rgb + RGB_ROW_BYTES, still.width * 4)
+    if options.enable_sharp_yuv { put_u32(rgb + RGB_CHROMA_DOWNSAMPLING, AVIF_SHARP_YUV) }
+    let status = Native.i_2(symbol(l.library, "avifImageRGBToYUV")?, image, rgb)
+    if status != 0 {
+        fail Error { message: "libavif could not convert the pixels to YUV: ${l.describe(status)?}" }
+    }
+}
+
+priv fn Libavif.set_option(l: Libavif, encoder: u64, key: str, value: str) needs { Native } fails { Error } {
+    let status = Native.i_p_text_text(symbol(l.library, "avifEncoderSetCodecSpecificOption")?, encoder, c_bytes(key)?, c_bytes(value)?)
+    if status != 0 { fail Error { message: "libavif refused $key=$value: ${l.describe(status)?}" } }
+}
+
+priv fn Libavif.describe(l: Libavif, status: i32) -> str needs { Native } fails { Error } {
+    read_text(Native.u_int(symbol(l.library, "avifResultToString")?, status))
+}
+
+/// Refuses an AVIF that is not a readable still of `width` by `height`: what Tidy checks of the
+/// file it wrote before anything replaces the original.
+pub fn check_avif(vips: Vips, path: str, width: u32, height: u32) needs { Native } fails { Error } {
+    let info = vips.probe(path)?
+    if info.width != width || info.height != height {
+        fail Error { message: "The AVIF is ${info.width}×${info.height}, not $width×$height." }
+    }
+    if info.frames != 1 { fail Error { message: "The AVIF has ${info.frames} images." } }
+    let _ = vips.grey_pixels(path, 32)?
+}

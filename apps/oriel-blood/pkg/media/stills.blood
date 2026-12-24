@@ -1,0 +1,205 @@
+/// Stills through ImageIO: decoded the right way up, no larger than the screen needs, into
+/// straight-alpha sRGB RGBA. ImageIO reads AVIF, HEIC, JPEG, PNG, WebP, GIF (the first frame),
+/// BMP and TIFF, so nothing here falls back to another decoder. Decoding blocks: call it on a
+/// worker, never on the window's thread.
+namespace oriel.media
+
+/// `kCFNumberSInt64Type`.
+priv const CF_INT64: i64 = 4
+/// `kCFStringEncodingUTF8`.
+priv const CF_UTF8: u32 = 0x0800_0100
+/// `kCGImageAlphaPremultipliedLast | kCGImageByteOrder32Big`: R, G, B, A in memory.
+priv const RGBA_PREMULTIPLIED: u32 = 0x4001
+/// `kCGInterpolationHigh`.
+priv const INTERPOLATE_HIGH: i32 = 3
+
+/// The value of a framework's exported constant: a CFString, usually.
+priv fn constant(name: str) -> u64 needs { Native } fails { Error } {
+    read_u64(symbol(EVERY_IMAGE, name)?)
+}
+
+/// Decodes the still at `path` with its EXIF orientation applied and its longer side at most
+/// `max_side` pixels; a smaller still keeps its own size.
+pub fn decode(path: str, max_side: u32) -> Still needs { Native } fails { Error } {
+    // A worker thread has no autorelease pool of its own for what ImageIO autoreleases.
+    let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
+    let still = try decode_file(path, max_side)
+    Native.v_1(symbol(EVERY_IMAGE, "objc_autoreleasePoolPop")?, pool)
+    match move still { .Ok(s) => s, .Err(e) => fail e }
+}
+
+/// [[decode]] for an encoded image held in memory (PNG, JPEG and the rest), such as the frame
+/// ffmpeg writes for a video's thumbnail.
+pub fn decode_bytes(bytes: [u8], max_side: u32) -> Still needs { Native } fails { Error } {
+    let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
+    let still = try decode_data(bytes, max_side)
+    Native.v_1(symbol(EVERY_IMAGE, "objc_autoreleasePoolPop")?, pool)
+    match move still { .Ok(s) => s, .Err(e) => fail e }
+}
+
+/// Reads a still's header: its format, size, orientation and frame count, decoding nothing.
+pub fn probe(path: str) -> StillInfo needs { Native } fails { Error } {
+    let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
+    let info = try probe_file(path)
+    Native.v_1(symbol(EVERY_IMAGE, "objc_autoreleasePoolPop")?, pool)
+    match info { .Ok(i) => i, .Err(e) => fail e }
+}
+
+priv fn open_source(path: str) -> u64 needs { Native } fails { Error } {
+    let file = c_bytes(path)?
+    let url = Native.cf_url(0, file, path.len().to_i64(), 0)
+    if url == 0 { fail Error { message: "$path is not a file path ImageIO takes" } }
+    let source = Native.source_with_url(url, 0)
+    Native.cf_release(url)
+    if source == 0 { fail Error { message: "ImageIO cannot open $path" } }
+    if Native.source_count(source) == 0 {
+        Native.cf_release(source)
+        fail Error { message: "ImageIO finds no image in $path" }
+    }
+    source
+}
+
+priv fn decode_file(path: str, max_side: u32) -> Still needs { Native } fails { Error } {
+    let source = open_source(path)?
+    defer Native.cf_release(source)
+    decode_source(source, max_side, path)?
+}
+
+priv fn decode_data(bytes: [u8], max_side: u32) -> Still needs { Native } fails { Error } {
+    if bytes.len() == 0 { fail Error { message: "there is no image in no bytes" } }
+    let data = Native.cf_data(0, bytes, bytes.len().to_i64())
+    if data == 0 { fail Error { message: "the image could not be held in memory" } }
+    let source = Native.source_with_data(data, 0)
+    Native.cf_release(data)
+    if source == 0 { fail Error { message: "ImageIO cannot read the image" } }
+    defer Native.cf_release(source)
+    if Native.source_count(source) == 0 { fail Error { message: "ImageIO finds no image in the bytes" } }
+    decode_source(source, max_side, "the image")?
+}
+
+/// The primary image at most `max_side` on its longer side, made from the full image rather than
+/// any thumbnail the file embeds, turned by its EXIF orientation and decoded now, on this thread.
+priv fn decode_source(source: u64, max_side: u32, what: str) -> Still needs { Native } fails { Error } {
+    if max_side == 0 { fail Error { message: "a still needs a size to decode at" } }
+    let yes = constant("kCFBooleanTrue")?
+    let side: [i64; 1] = [max_side.to_i64()]
+    let size = Native.cf_number(0, CF_INT64, side)
+    defer Native.cf_release(size)
+    let keys: [u64; 4] = [
+        constant("kCGImageSourceCreateThumbnailFromImageAlways")?,
+        constant("kCGImageSourceCreateThumbnailWithTransform")?,
+        constant("kCGImageSourceShouldCacheImmediately")?,
+        constant("kCGImageSourceThumbnailMaxPixelSize")?,
+    ]
+    let values: [u64; 4] = [yes, yes, yes, size]
+    let options = Native.cf_dictionary(0, keys, values, 4,
+        symbol(EVERY_IMAGE, "kCFTypeDictionaryKeyCallBacks")?, symbol(EVERY_IMAGE, "kCFTypeDictionaryValueCallBacks")?)
+    if options == 0 { fail Error { message: "ImageIO's options could not be made" } }
+    let image = Native.source_thumbnail(source, Native.source_primary(source), options)
+    Native.cf_release(options)
+    if image == 0 { fail Error { message: "ImageIO cannot decode $what" } }
+    defer Native.cf_release(image)
+    draw_rgba(image, what)?
+}
+
+/// Draws `image` into a packed sRGB RGBA buffer and undoes Core Graphics' premultiplied alpha.
+/// An 8-bit bitmap can only hold premultiplied alpha, so the draw also brings 16-bit and HDR
+/// stills down to what the window shows.
+priv fn draw_rgba(image: u64, what: str) -> Still needs { Native } fails { Error } {
+    let width = Native.image_width(image)
+    let height = Native.image_height(image)
+    if width == 0 || height == 0 { fail Error { message: "$what is empty" } }
+    let rgba: Vec<u8> = Vec.filled(width * height * 4, 0u8)
+    let space = Native.color_space(constant("kCGColorSpaceSRGB")?)
+    if space == 0 { fail Error { message: "no sRGB color space" } }
+    // The context keeps the buffer's address, so nothing touches `rgba` until it is released.
+    let context = Native.bitmap(mut rgba.view_of_mut(), width, height, 8, width * 4, space, RGBA_PREMULTIPLIED)
+    Native.cf_release(space)
+    if context == 0 { fail Error { message: "Core Graphics could not draw $what" } }
+    Native.set_interpolation(context, INTERPOLATE_HIGH)
+    Native.draw_image(context, 0.0, 0.0, width.to_f64(), height.to_f64(), image)
+    Native.cf_release(context)
+
+    // An alpha channel is often all 255 (encoders keep the channel of an opaque source), so the
+    // pixels decide, and an opaque still is encoded without one. 0, 5 and 6 are the
+    // `CGImageAlphaInfo` values without alpha.
+    let opaque = Native.image_alpha(image) is 0 | 5 | 6 || is_opaque(rgba)
+    if !opaque { unpremultiply(mut rgba.view_of_mut()) }
+    Still { width: width.to_u32(), height: height.to_u32(), rgba, opaque }
+}
+
+/// Whether every alpha is 255.
+pub fn is_opaque(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 255 { return false } }
+    true
+}
+
+/// Premultiplied to straight, in place. Opaque and fully clear pixels are left alone: the first
+/// are already straight, and the second have no color to recover.
+priv fn unpremultiply(mut rgba: [u8]) {
+    for i in 0..rgba.len() / 4 {
+        let at = i * 4
+        let alpha = rgba[at + 3].to_u32()
+        if alpha == 0 || alpha == 255 { continue }
+        for c in at..at + 3 {
+            rgba[c] = std.num.min((rgba[c].to_u32() * 255 + alpha / 2) / alpha, 255).to_u8()
+        }
+    }
+}
+
+priv fn probe_file(path: str) -> StillInfo needs { Native } fails { Error } {
+    let source = open_source(path)?
+    defer Native.cf_release(source)
+    let kind = cf_string(Native.source_type(source))
+    let properties = Native.source_properties(source, Native.source_primary(source), 0)
+    if properties == 0 { fail Error { message: "ImageIO cannot read the header of $path" } }
+    defer Native.cf_release(properties)
+    let width = number(properties, "kCGImagePropertyPixelWidth")?.to_u32()
+    let height = number(properties, "kCGImagePropertyPixelHeight")?.to_u32()
+    if width == 0 || height == 0 { fail Error { message: "$path has no dimensions" } }
+    let stated = number(properties, "kCGImagePropertyOrientation")?
+    let orientation = if stated >= 1 && stated <= 8 { stated.to_u32() } else { 1 }
+    let alpha = Native.cf_dictionary_value(properties, constant("kCGImagePropertyHasAlpha")?)
+    let format = format_of(kind)
+    // A HEIC or AVIF's other images are not frames.
+    let frames = if format is .Gif | .Png | .Webp { Native.source_count(source).to_u32() } else { 1 }
+    StillInfo {
+        format,
+        width: if orientation >= 5 { height } else { width },
+        height: if orientation >= 5 { width } else { height },
+        orientation,
+        frames,
+        has_alpha: alpha != 0 && Native.cf_boolean_value(alpha) != 0,
+    }
+}
+
+/// An integer property, 0 when the image does not state it.
+priv fn number(properties: u64, key: str) -> i64 needs { Native } fails { Error } {
+    let found = Native.cf_dictionary_value(properties, constant(key)?)
+    let value: i64 = 0
+    if found != 0 { let _ = Native.cf_number_value(found, CF_INT64, mut value) }
+    value
+}
+
+/// A CFString's text, empty for NULL or one longer than a type name is.
+priv fn cf_string(text: u64) -> str needs { Native } {
+    if text == 0 { return "" }
+    let buffer: [u8; 128] = [0; 128]
+    if Native.cf_text(text, mut buffer, 128, CF_UTF8) == 0 { return "" }
+    std.text.from_utf8_lossy(buffer[0..std.bytes.find_byte(buffer, 0, 128, 0)])
+}
+
+/// The format behind a uniform type identifier, as ImageIO names what the bytes are.
+priv fn format_of(kind: str) -> StillFormat {
+    match kind {
+        "public.jpeg" => .Jpeg,
+        "public.png" => .Png,
+        "org.webmproject.webp" | "public.webp" => .Webp,
+        "com.compuserve.gif" => .Gif,
+        "public.heic" | "public.heif" | "public.heics" => .Heic,
+        "public.avif" | "public.avis" => .Avif,
+        "com.microsoft.bmp" => .Bmp,
+        "public.tiff" => .Tiff,
+        _ => .Other,
+    }
+}

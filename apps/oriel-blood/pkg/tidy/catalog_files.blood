@@ -1,0 +1,283 @@
+/// What a walk records of files, and what a change does to a file's row.
+namespace oriel.tidy
+
+/// Columns derived from a file's bytes, and the value each returns to when the bytes change: the
+/// walk's upsert resets them all whenever size, mtime or ctime moved, a conversion's result
+/// starts from them, and an undone conversion's original returns to them, so nothing stale (a
+/// hash, a probe, a fingerprint) outlives the content it describes. The walk is more lenient with
+/// Tidy's marks, below.
+priv fn derived_column_resets() -> Vec<(str, str)> {
+    [
+        ("format", "NULL"), ("ext_mismatch", "0"), ("probe_version", "0"), ("probe_error", "NULL"),
+        ("width", "NULL"), ("height", "NULL"), ("frames", "NULL"), ("has_alpha", "NULL"),
+        ("duration_ms", "NULL"), ("video_codec", "NULL"), ("audio_codec", "NULL"), ("audio_streams", "NULL"),
+        ("bitrate", "NULL"), ("head_hash", "NULL"), ("sha256", "NULL"), ("fingerprint_version", "0"),
+        ("fingerprint", "NULL"), ("fingerprint_error", "NULL"), ("loudness_version", "0"),
+        ("loudness_max_db", "NULL"), ("optimize_not_smaller", "0"), ("shrink_not_smaller", "0"), ("reencoded", "0"),
+    ]
+}
+
+priv const CHANGED: str = "(files.size != excluded.size
+  OR CAST(files.mtime_ms AS INTEGER) != CAST(excluded.mtime_ms AS INTEGER)
+  OR CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER))"
+
+/// When the walk resets what Tidy's own changes found out about a file (`optimize_not_smaller`,
+/// `shrink_not_smaller`, `reencoded`), which reading it again would not tell. A sync client tags
+/// each file it sees arrive, which moves only the ctime; the marks outlast that, or a video AV1
+/// could not shrink would be encoded again.
+priv const REPLACED: str = "(files.size != excluded.size
+  OR CAST(files.mtime_ms AS INTEGER) != CAST(excluded.mtime_ms AS INTEGER)
+  OR (CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER)
+    AND (files.dev != excluded.dev OR files.ino != excluded.ino)))"
+
+priv fn is_tidy_mark(column: str) -> bool {
+    column == "optimize_not_smaller" || column == "shrink_not_smaller" || column == "reencoded"
+}
+
+priv fn upsert_walked_sql() -> str {
+    let resets: Vec<str> = []
+    for entry in derived_column_resets() {
+        let when = if is_tidy_mark(entry.0) { REPLACED } else { CHANGED }
+        resets.push("${entry.0} = CASE WHEN $when THEN ${entry.1} ELSE files.${entry.0} END")
+    }
+    let reset_list = std.text.join(resets, ",\n    ")
+    "INSERT INTO files
+  (root_id, rel_path, dir, name, ext, size, mtime_ms, ctime_ms, dev, ino, is_junk, last_seen_scan, kind)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+  ON CONFLICT (root_id, rel_path) DO UPDATE SET
+    dir = excluded.dir,
+    name = excluded.name,
+    ext = excluded.ext,
+    dev = excluded.dev,
+    ino = excluded.ino,
+    is_junk = excluded.is_junk,
+    last_seen_scan = excluded.last_seen_scan,
+    $reset_list,
+    kind = CASE WHEN $CHANGED OR files.format IS NULL THEN excluded.kind ELSE files.kind END,
+    size = excluded.size,
+    mtime_ms = excluded.mtime_ms,
+    ctime_ms = excluded.ctime_ms"
+}
+
+/// `column = reset` for every derived column but those in `except`.
+priv fn derived_resets(except: Vec<str>) -> str {
+    let resets: Vec<str> = []
+    for entry in derived_column_resets() {
+        if !except.contains(entry.0) { resets.push("${entry.0} = ${entry.1}") }
+    }
+    std.text.join(resets, ", ")
+}
+
+/// Records a batch of walked files in one transaction, keeping what is known about each file
+/// whose bytes did not change. The prints of files whose bytes did are dropped with the rest;
+/// the scan moves the prints' generation once its walk ends.
+pub fn upsert_walked_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64, files: [WalkedFile]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        run_each(mut db, upsert_walked_sql(), files.len()) { index =>
+            [
+                .Int(root_id)
+                bsqlite.OwnedVal.text(files[index].rel_path)
+                bsqlite.OwnedVal.text(files[index].dir)
+                bsqlite.OwnedVal.text(files[index].name)
+                bsqlite.OwnedVal.text(files[index].ext)
+                .Int(files[index].size)
+                .Real(files[index].mtime_ms.to_f64())
+                .Real(files[index].ctime_ms.to_f64())
+                bsqlite.OwnedVal.text(files[index].dev)
+                bsqlite.OwnedVal.text(files[index].ino)
+                .Int(if files[index].junk { 1 } else { 0 })
+                .Int(scan_id)
+                bsqlite.OwnedVal.text(initial_kind(files[index].name, files[index].junk).as_str())
+            ]
+        }?
+    }?
+}
+
+/// Drops files the latest walk of a root did not see: they were deleted or moved outside Tidy.
+pub fn delete_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params("DELETE FROM files WHERE root_id = ?1 AND last_seen_scan != ?2", [.Int(root_id), .Int(scan_id)])?
+}
+
+pub fn replace_empty_folders(mut db: bsqlite.Database, root_id: i64, folders: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM empty_folders WHERE root_id = ?1", [.Int(root_id)])?
+        run_each(mut db, "INSERT INTO empty_folders (root_id, rel_path) VALUES (?1, ?2)", folders.len()) { index =>
+            [.Int(root_id), bsqlite.OwnedVal.text(folders[index])]
+        }?
+    }?
+}
+
+/// Runs a file query that selects `FILE_COLUMNS` first and reads each row as a `FileRecord`.
+pub fn query_records(mut db: bsqlite.Database, sql: str, params: SqlParams) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = query_named(mut db, sql, params)?
+    let records: Vec<FileRecord> = Vec.with_capacity(rows.len())
+    for row in rows.rows { records.push(FileRecord.from_row(row)?) }
+    records
+}
+
+/// The records of these files, by id; missing ids are left out.
+pub fn get_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let records: Vec<FileRecord> = Vec.with_capacity(file_ids.len())
+    let at: u64 = 0
+    while at < file_ids.len() {
+        let end = std.num.min(at + 500, file_ids.len())
+        let list: str = ""
+        for index in at..end {
+            if index > at { list.push(",") }
+            list.push_i64(file_ids[index])
+        }
+        records.append_move(query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id IN ($list) ORDER BY f.id", SqlParams.new())?)
+        at = end
+    }
+    records
+}
+
+/// The file at `rel_path` under a root, as the catalog has it.
+pub fn file_record_at(mut db: bsqlite.Database, root_id: i64, rel_path: str) -> Option<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("root", root_id)
+    params.text("rel", rel_path)
+    let records = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.root_id = :root AND f.rel_path = :rel", params)?
+    if records.is_empty() { .None } else { .Some(records[0].clone()) }
+}
+
+/// Forgets a file that left its root (held, removed, moved outside every root).
+pub fn forget_file(mut db: bsqlite.Database, root_id: i64, rel_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(rel_path)])?
+}
+
+/// Forgets an empty folder a change removed.
+pub fn forget_empty_folder(mut db: bsqlite.Database, root_id: i64, rel_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM empty_folders WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(rel_path)])?
+}
+
+/// Where a file is on its volume and when it last changed, as a walk records it.
+@derive(Eq, Show)
+pub struct FileIdentity { ctime_ms: i64, dev: str, ino: str }
+
+/// Points a file's row at its new place after a move or a rename, which leaves its bytes, and so
+/// all that was read from them, as they were.
+pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str, identity: FileIdentity) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = name_of(rel_path)
+    let ext = extension_of(name)
+    let rows = db.query_params("SELECT format FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
+    let mismatch = false
+    if !rows.is_empty() && cell_format(rows.rows[0], 0)? is .Some(format) { mismatch = is_extension_mismatch(format, ext) }
+    let params = SqlParams.new()
+    params.int("new_root", new_root)
+    params.text("rel_path", rel_path)
+    params.text("dir", dir_of(rel_path))
+    params.text("name", name)
+    params.text("ext", ext)
+    params.real("ctime_ms", identity.ctime_ms.to_f64())
+    params.text("dev", identity.dev)
+    params.text("ino", identity.ino)
+    params.flag("mismatch", mismatch)
+    params.int("root_id", root_id)
+    params.text("from", from)
+    let _ = execute_named(mut db, "UPDATE files SET root_id = :new_root, rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
+      ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
+      ext_mismatch = CASE WHEN format IS NULL THEN 0 ELSE :mismatch END
+      WHERE root_id = :root_id AND rel_path = :from", params)?
+}
+
+/// What a conversion wrote in place of a file, as its check found it.
+@derive(Eq, Show)
+pub struct ConvertedFile {
+    rel_path: str
+    size: i64
+    mtime_ms: i64
+    identity: FileIdentity
+    kind: FileKind
+    format: FileFormat
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    frames: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    video_codec: Option<str> = .None
+    audio_codec: Option<str> = .None
+    audio_streams: Option<i64> = .None
+    bitrate: Option<f64> = .None
+    /// Its head hash and SHA-256, when its source was one of a possible set of copies.
+    head_hash: Option<str> = .None
+    sha256: Option<str> = .None
+    /// The audio track was carried over, so its loudness stands.
+    keep_loudness: bool = false
+    /// It was kept for being smaller, so it counts as re-encoded to save space.
+    reencoded: bool = false
+}
+
+/// Rewrites a converted file's row, which keeps its id and what the owner said about it: its
+/// new place and bytes, the facts just checked, and every other derived column as for new bytes.
+/// Other rows of the same inode, which a hard link of the result has just touched, take its
+/// change time.
+pub fn replace_converted_file(mut db: bsqlite.Database, root_id: i64, from: str, file: ConvertedFile) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let except: Vec<str> = ["format", "probe_version", "width", "height", "frames", "duration_ms", "video_codec", "audio_codec", "audio_streams", "bitrate", "head_hash", "sha256", "reencoded"]
+    let written: Vec<str> = [column.clone() for column in except]
+    let assignments = std.text.join([("$column = :$column") for column in written], ", ")
+    if file.keep_loudness {
+        except.push("loudness_version")
+        except.push("loudness_max_db")
+    }
+    let resets = derived_resets(except)
+    let name = name_of(file.rel_path)
+    let params = SqlParams.new()
+    params.text("rel_path", file.rel_path)
+    params.text("dir", dir_of(file.rel_path))
+    params.text("name", name)
+    params.text("ext", extension_of(name))
+    params.int("size", file.size)
+    params.real("mtime_ms", file.mtime_ms.to_f64())
+    params.real("ctime_ms", file.identity.ctime_ms.to_f64())
+    params.text("dev", file.identity.dev)
+    params.text("ino", file.identity.ino)
+    params.text("kind", file.kind.as_str())
+    params.text("format", file.format.as_str())
+    params.int("probe_version", PROBE_VERSION)
+    params.opt_int("width", file.width)
+    params.opt_int("height", file.height)
+    params.opt_int("frames", file.frames)
+    params.opt_real("duration_ms", file.duration_ms)
+    params.opt_text("video_codec", file.video_codec)
+    params.opt_text("audio_codec", file.audio_codec)
+    params.opt_int("audio_streams", file.audio_streams)
+    params.opt_real("bitrate", file.bitrate)
+    params.opt_text("head_hash", file.head_hash)
+    params.opt_text("sha256", file.sha256)
+    params.flag("reencoded", file.reencoded)
+    params.int("root_id", root_id)
+    params.text("from", from)
+    let _ = execute_named(mut db, "UPDATE files SET rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
+          size = :size, mtime_ms = :mtime_ms, ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
+          kind = :kind, $resets, $assignments
+          WHERE root_id = :root_id AND rel_path = :from", params)?
+    let _ = db.exec_params("UPDATE files SET ctime_ms = ?1 WHERE dev = ?2 AND ino = ?3", [.Real(file.identity.ctime_ms.to_f64()), bsqlite.OwnedVal.text(file.identity.dev), bsqlite.OwnedVal.text(file.identity.ino)])?
+}
+
+/// After a conversion's undo, points its row back at the original, so the file keeps its id and
+/// what the owner said about it. What was read from the result goes, its prints with it, so the
+/// scan an undo asks for reads the original afresh.
+pub fn point_back_at_original(mut db: bsqlite.Database, root_id: i64, rel_path: str, original: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = ids_of(db.query_params("SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(rel_path)])?)?
+    if ids.is_empty() { return }
+    let name = name_of(original)
+    let moved = db.exec_params("UPDATE OR IGNORE files SET rel_path = ?1, dir = ?2, name = ?3, ext = ?4, ${derived_resets([])} WHERE id = ?5", [
+        bsqlite.OwnedVal.text(original), bsqlite.OwnedVal.text(dir_of(original)), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(extension_of(name)), .Int(ids[0]),
+    ])?
+    if moved > 0 { forget_details_of(mut db, ids[0])? }
+}
+
+/// Which plan kind found a file would not get smaller, so it stops offering it until its bytes
+/// change: Convert and Shrink each keep their own mark.
+@derive(Copy, Eq, Show)
+pub enum NotSmaller { Convert, Shrink }
+
+pub fn mark_not_smaller(mut db: bsqlite.Database, mark: NotSmaller, root_id: i64, rel_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let column = if mark == .Convert { "optimize_not_smaller" } else { "shrink_not_smaller" }
+    let _ = db.exec_params("UPDATE files SET $column = 1 WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(rel_path)])?
+}
+
+/// The roots the given files belong to.
+pub fn roots_of_files(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ids_of(db.query_params("SELECT DISTINCT root_id FROM files WHERE id IN (SELECT value FROM json_each(?1))", [bsqlite.OwnedVal.text(ids_param(file_ids))])?)?
+}

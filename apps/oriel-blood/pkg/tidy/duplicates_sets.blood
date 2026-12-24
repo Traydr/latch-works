@@ -1,0 +1,377 @@
+/// Duplicate sets: byte-identical copies and similar versions, each set with the copy to keep, and
+/// with Spot variants the pictures among them. The rows come in as `SetFacts`;
+/// `duplicates_queries.blood` reads them from the catalog.
+namespace oriel.tidy
+
+/// A duplicate set as computed from the catalog, before the owner's dismissals apply.
+@derive(Eq, Show)
+pub struct ComputedSet {
+    /// The set, with no dismissal yet.
+    set: DuplicateSet
+    file_ids: Vec<i64>
+    /// Files the suggested resolution moves to holding.
+    extra_copies: i64
+    /// Which those are.
+    removable: Vec<i64>
+    /// Spot variants found every version a picture of its own, so the set is not duplicates.
+    variants: bool
+    /// With Spot variants on, the set's stills and how many of them have a print (or failed one)
+    /// and no closer look still due.
+    comparable: i64
+    compared: i64
+    /// Pairs the prints call copies that have had no closer look yet, smaller id first.
+    awaiting: Vec<(i64, i64)>
+    /// A still has no print yet or a pair no answer, so nothing is known about the set. It keeps
+    /// every file and waits out of every queue, where neither a suggestion to remove a picture nor
+    /// a lasting "not duplicates" can be taken from it.
+    checking: bool
+}
+
+/// A file whose bytes more than one file on disk holds.
+pub struct IdenticalFile { id: i64, sha256: str }
+
+/// Links byte-identical files and similar clusters: each connected group is one set, so a file is
+/// in one set only. The files' rows are then what `duplicate_sets` needs.
+pub fn link_duplicates(identical: [IdenticalFile], clusters: [SimilarCluster]) -> Vec<LinkedSet> {
+    let links = DisjointSets.new()
+    let first_by_sha: Map<str, i64> = Map.new()
+    for file in identical {
+        match first_by_sha.get_cloned(file.sha256) {
+            .Some(first) => links.union(first, file.id, 0)
+            .None => first_by_sha.insert(file.sha256.clone(), file.id)
+        }
+    }
+    for cluster in clusters {
+        for at in 1..std.num.max(cluster.ids.len(), 1) { links.union(cluster.ids[0], cluster.ids[at], cluster.distance) }
+    }
+    links.clusters()
+}
+
+/// Every duplicate set among `linked`. A set needs two versions, or one version on two inodes: hard
+/// links of one file are not duplicates. Sorted by bytes to reclaim, most first.
+pub fn duplicate_sets(linked: [LinkedSet], facts: SetFacts, settings: Settings) -> Vec<ComputedSet> needs { oriel.domain.Unicode } {
+    let by_id: Map<i64, u64> = Map.new()
+    for at in 0..facts.records.len() { by_id.insert(facts.records[at].id, at) }
+    let sets: Vec<ComputedSet> = []
+    for link in linked {
+        let files: Vec<FileRecord> = []
+        for id in link.ids {
+            if by_id.get_cloned(id) is .Some(at) { files.push(facts.records[at].clone()) }
+        }
+        if build_set(SetFiles.of(files), link.distance, facts, settings) is .Some(set) { sets.push(set) }
+    }
+    sets.sort_by { left, right =>
+        right.set.reclaimable_bytes.cmp(left.set.reclaimable_bytes).then(left.set.key.cmp(right.set.key))
+    }
+    sets
+}
+
+/// The files a resolution keeping `keep` moves to holding, by position: every other file, except
+/// those that share their bytes on disk with a kept file, since holding a hard link frees nothing.
+pub fn removals_for(files: [FileRecord], keep: [i64]) -> Vec<u64> {
+    let kept: Map<i64, bool> = Map.new()
+    for id in keep { kept.insert(id, true) }
+    let kept_inodes: Map<str, bool> = Map.new()
+    for file in files { if kept.contains(file.id) { kept_inodes.insert(file.inode(), true) } }
+    let removed: Vec<u64> = []
+    for at in 0..files.len {
+        if !kept.contains(files[at].id) && !kept_inodes.contains(files[at].inode()) { removed.push(at) }
+    }
+    removed
+}
+
+/// Whether a file sits in one of the owner's preferred folders.
+priv fn is_preferred_path(settings: Settings, record: FileRecord) -> bool {
+    for folder in settings.preferred_folders {
+        if folder.root_id != record.root_id { continue }
+        if folder.dir.is_empty() || record.dir == folder.dir || record.dir.starts_with("${folder.dir}/") { return true }
+    }
+    false
+}
+
+pub fn to_keeper_candidate(record: FileRecord, settings: Settings) -> KeeperCandidate {
+    KeeperCandidate {
+        id: record.id
+        rel_path: record.rel_path.clone()
+        kind: record.kind
+        format: record.format
+        ext: record.ext.clone()
+        extension_mismatch: record.ext_mismatch
+        video_codec: record.video_codec.clone()
+        width: record.width
+        height: record.height
+        duration_ms: record.duration_ms
+        audio_state: record.audio_state()
+        size: record.size
+        mtime_ms: record.mtime_ms
+        is_preferred: is_preferred_path(settings, record)
+        sha256: record.sha256.clone()
+    }
+}
+
+/// The candidates of a set, with what its folders and holding say of them.
+priv fn set_candidates(files: [FileRecord], facts: SetFacts, settings: Settings) -> Vec<KeeperCandidate> {
+    let scores = folder_scores(files, facts.history)
+    let candidates: Vec<KeeperCandidate> = []
+    for record in files {
+        let candidate = to_keeper_candidate(record, settings)
+        candidate.folder_score = scores.get_cloned(RootFolder { root_id: record.root_id, dir: record.dir.clone() }) ?? 0
+        if record.reencoded {
+            if facts.held_sources.get_view(record.abs_path()) is .Some(source) {
+                if source.size == record.size { candidate.reencoded_from = .Some(source.sha256.clone()) }
+            }
+        }
+        candidates.push(candidate)
+    }
+    candidates
+}
+
+/// Each folder of the set's files and its score among them, from the owner's past resolutions.
+priv fn folder_scores(files: [FileRecord], history: FolderHistory) -> Map<RootFolder, i64> {
+    let scores: Map<RootFolder, i64> = Map.new()
+    if history.is_empty() { return scores }
+    for record in files { scores.insert(RootFolder { root_id: record.root_id, dir: record.dir.clone() }, 0) }
+    let folders = scores.keys()
+    let found = history.scores(folders)
+    for at in 0..folders.len() { scores.insert(folders[at].clone(), found[at]) }
+    scores
+}
+
+priv fn build_set(set: SetFiles, distance: u64, facts: SetFacts, settings: Settings) -> Option<ComputedSet> needs { oriel.domain.Unicode } {
+    if set.files.is_empty() { return .None }
+    let candidates = set_candidates(set.files, facts, settings)
+    let group = group_pictures(set, mut candidates, facts, settings.spot_variants)
+    let versions = group.versions.clone()
+    let checking = group.unprinted || !group.awaiting.is_empty()
+    let pictures: Option<Vec<i64>> = if checking { .None } else { group.pictures.clone() }
+    let exact = versions.len() < 2
+    let inodes: Vec<str> = [file.inode() for file in set.files]
+    if exact {
+        let alone = true
+        for inode in inodes { if inode != inodes[0] { alone = false } }
+        if alone { return .None }
+    }
+
+    // Each picture keeps its best version's best copy; without pictures, the set keeps one file,
+    // unless what they are is still being found out, when it keeps them all.
+    let keep: Vec<i64> = []
+    if checking {
+        for file in set.files { keep.push(file.id) }
+    } else {
+        for at in 0..versions.len() {
+            let starts_a_picture = match pictures {
+                .Some(shown) => at == 0 || shown[at] != shown[at - 1]
+                .None => at == 0
+            }
+            if starts_a_picture { keep.push(set.files[versions[at].files[0]].id) }
+        }
+    }
+    // Identical copies are one version, but the owner's word holds for them too.
+    let chosen = keep.clone()
+    for file in set.files {
+        if chosen.contains(file.id) { continue }
+        for kept in chosen {
+            if facts.dismissals.apart(kept, file.id) { keep.push(file.id); break }
+        }
+    }
+
+    let removed = removals_for(set.files, keep)
+    let freed: Map<str, i64> = Map.new()
+    for at in removed { freed.insert(inodes[at].clone(), set.files[at].size) }
+    let reclaimable: i64 = 0
+    for bytes in freed.values() { reclaimable += bytes }
+    let link_counts: Map<str, u64> = Map.new()
+    for inode in inodes { link_counts.insert(inode.clone(), (link_counts.get_cloned(inode) ?? 0) + 1) }
+    let hard_linked: Vec<i64> = []
+    for at in 0..inodes.len() {
+        if (link_counts.get_cloned(inodes[at]) ?? 0) > 1 { hard_linked.push(set.files[at].id) }
+    }
+
+    let comparable: i64 = 0
+    let compared: i64 = 0
+    if settings.spot_variants && !exact {
+        for file in set.files {
+            if !is_still_record(file) { continue }
+            comparable += 1
+            let due = !facts.prints.contains(file.id)
+            for pair in group.awaiting { if pair.0 == file.id || pair.1 == file.id { due = true } }
+            if !due { compared += 1 }
+        }
+    }
+
+    let shown: Vec<DuplicateVersion> = []
+    for version in versions {
+        shown.push(DuplicateVersion { files: [set.files[file].to_file_row() for file in version.files] })
+    }
+    let lowest = set.files[0].id
+    for file in set.files { lowest = std.num.min(lowest, file.id) }
+    let variants = match pictures {
+        // Pictures are numbered from 0 up, and a picture's versions sit together.
+        .Some(numbers) => numbers[numbers.len() - 1] + 1 == versions.len().to_i64()
+        .None => false
+    }
+    let reason = deciding_reason(candidates, versions, shown, pictures)
+    let folders = set_folders(shown, exact, facts.history)
+    .Some(ComputedSet {
+        set: DuplicateSet {
+            key: "set:$lowest"
+            kind: if exact { .Exact } else { .Similar }
+            versions: shown
+            pictures: pictures
+            keep: keep
+            keep_reason: reason
+            reclaimable_bytes: reclaimable
+            hard_linked_ids: hard_linked
+            distance: if exact { .None } else { .Some(distance) }
+            dismissal_id: .None
+            folders: folders
+        }
+        file_ids: [file.id for file in set.files]
+        extra_copies: removed.len().to_i64()
+        removable: [set.files[at].id for at in removed]
+        variants: variants
+        comparable: comparable
+        compared: compared
+        awaiting: group.awaiting.clone()
+        checking: checking
+    })
+}
+
+/// The folders of the set's tiles in tile order, each with how it stands against the first.
+priv fn set_folders(versions: [DuplicateVersion], exact: bool, history: FolderHistory) -> Vec<SetFolder> {
+    let folders: Vec<RootFolder> = []
+    for version in versions {
+        for at in 0..(if exact { version.files.len() } else { 1 }) {
+            let folder = RootFolder { root_id: version.files[at].root_id, dir: version.files[at].dir.clone() }
+            if !folders.contains(folder) { folders.push(folder) }
+        }
+    }
+    let out: Vec<SetFolder> = []
+    for at in 0..folders.len() {
+        let standing: Option<FolderStanding> = if at == 0 { .None } else { history.standing_between(folders[at], folders[0]) }
+        out.push(SetFolder { root_id: folders[at].root_id, dir: folders[at].dir.clone(), standing: standing })
+    }
+    out
+}
+
+/// The rule that kept the deciding version over its runner-up (see `deciding_versions`).
+priv fn deciding_reason(candidates: [KeeperCandidate], versions: [SetVersion], shown: [DuplicateVersion], pictures: Option<Vec<i64>>) -> KeepReason needs { oriel.domain.Unicode } {
+    if deciding_versions(shown, pictures) is .Some(pair) {
+        return keep_reason(candidates[versions[pair.0].files[0]], candidates[versions[pair.1].files[0]])
+    }
+    let first = versions[0].files
+    if first.len() > 1 { return keep_reason(candidates[first[0]], candidates[first[1]]) }
+    if pictures.is_none() { .NameOrder } else { .DifferentPictures }
+}
+
+priv fn in_scope(entry: ComputedSet, scope: DuplicateScope) -> bool {
+    if entry.checking { return false }
+    match scope {
+        .All => !entry.variants
+        .Exact => entry.set.kind == .Exact
+        .Similar => entry.set.kind == .Similar && !entry.variants
+        .Variants => entry.variants
+    }
+}
+
+/// The sets the owner has not dismissed, in a scope, by position, most bytes to reclaim first.
+pub fn open_sets(computed: [ComputedSet], dismissals: Dismissals, scope: DuplicateScope) -> Vec<u64> {
+    let open: Vec<u64> = []
+    for at in 0..computed.len {
+        if in_scope(computed[at], scope) && dismissals.covering(computed[at].file_ids).is_none() { open.push(at) }
+    }
+    open
+}
+
+/// The stills Spot variants should print: those of similar sets the owner has not dismissed that
+/// it has not already found to be all variants.
+pub fn stills_to_print(computed: [ComputedSet], dismissals: Dismissals) -> Vec<i64> {
+    let stills: Vec<i64> = []
+    for entry in computed {
+        if entry.set.kind != .Similar || entry.variants || dismissals.covering(entry.file_ids).is_some() { continue }
+        stills.append_copy(entry.file_ids)
+    }
+    stills
+}
+
+/// The pairs waiting for a closer look in sets the owner has not dismissed.
+pub fn pairs_to_compare(computed: [ComputedSet], dismissals: Dismissals) -> Vec<(i64, i64)> {
+    let pairs: Vec<(i64, i64)> = []
+    for entry in computed {
+        if dismissals.covering(entry.file_ids).is_none() { pairs.append_copy(entry.awaiting) }
+    }
+    pairs
+}
+
+/// Whether a set the owner has not dismissed is still being checked.
+pub fn checking_sets(computed: [ComputedSet], dismissals: Dismissals) -> bool {
+    for entry in computed {
+        if entry.checking && dismissals.covering(entry.file_ids).is_none() { return true }
+    }
+    false
+}
+
+/// Totals over the sets at `picked`: how many, the files their suggestions hold and the bytes that
+/// frees.
+pub fn duplicate_totals(computed: [ComputedSet], picked: [u64]) -> DuplicateTotals {
+    let totals = DuplicateTotals {}
+    for at in picked {
+        totals.sets += 1
+        totals.extra_copies += computed[at].extra_copies
+        totals.reclaimable_bytes += computed[at].set.reclaimable_bytes
+    }
+    totals
+}
+
+/// What `page_duplicate_sets` is asked for.
+@derive(Copy, Eq, Show)
+pub struct PageRequest { scope: DuplicateScope, dismissed: bool, offset: u64, limit: u64 }
+
+/// One page of open (or dismissed) sets in a scope, with counts that ignore the scope. The
+/// fingerprint coverage is left at zero for the caller to fill in.
+pub fn page_duplicate_sets(computed: [ComputedSet], dismissals: Dismissals, request: PageRequest) -> DuplicateSetPage {
+    let counts = DuplicateCounts {}
+    let page: Vec<DuplicateSet> = []
+    let total: u64 = 0
+    let reclaimable: i64 = 0
+    let open_reclaimable: i64 = 0
+    let comparable: i64 = 0
+    let compared: i64 = 0
+    for entry in computed {
+        let dismissal_id = dismissals.covering(entry.file_ids)
+        if dismissal_id.is_some() {
+            counts.dismissed += 1
+        } else if entry.checking {
+            counts.checking += 1
+        } else if entry.variants {
+            counts.variants += 1
+        } else {
+            if entry.set.kind == .Exact { counts.exact += 1 } else { counts.similar += 1 }
+            open_reclaimable += entry.set.reclaimable_bytes
+        }
+        if dismissal_id.is_none() {
+            comparable += entry.comparable
+            compared += entry.compared
+        }
+        // Dismissed sets are listed whatever Spot variants made of them.
+        if dismissal_id.is_some() != request.dismissed || !(request.dismissed || in_scope(entry, request.scope)) { continue }
+        if total >= request.offset && page.len() < request.limit {
+            let set = entry.set.clone()
+            set.dismissal_id = dismissal_id
+            page.push(set)
+        }
+        total += 1
+        reclaimable += entry.set.reclaimable_bytes
+    }
+    DuplicateSetPage {
+        total: total.to_i64()
+        reclaimable_bytes: reclaimable
+        counts: counts
+        open_reclaimable_bytes: open_reclaimable
+        fingerprinted: 0
+        fingerprintable: 0
+        compared: compared
+        comparable: comparable
+        sets: page
+    }
+}

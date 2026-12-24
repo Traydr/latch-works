@@ -1,0 +1,35 @@
+/// Where the window was: `shell/window-state.json`, as the Rust app and the Electron one write it,
+/// with the origin at the top left of the main display.
+namespace oriel.app
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedBounds { x: i64, y: i64, width: i64, height: i64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WindowState { bounds: SavedBounds, maximized: bool = false }
+
+/// The state in a file's text; none when a number isn't whole or a size isn't positive.
+pub fn WindowState.parse(text: str) -> Option<WindowState> {
+    let s: WindowState = std.json.decode<WindowState>(text) catch { _ => return .None }
+    if s.bounds.width > 0 && s.bounds.height > 0 { .Some(s) } else { .None }
+}
+
+pub fn WindowState.read(file: str) -> Option<WindowState> needs { std.sys.Fs } {
+    WindowState.parse(std.sys.Fs.read_text(file) catch { _ => return .None })
+}
+
+pub fn WindowState.write(s: WindowState, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    oriel.kit.write_atomically(file, std.json.encode(s))?
+}
+
+/// Where the window is now. AppKit counts up from the bottom left of the main display, which is
+/// `main_h` high, and the window's frame is its content: `ui` draws under the title bar.
+pub fn WindowState.of(sh: ui.Window, w: f32, h: f32, main_h: f32) -> Option<WindowState> needs { ui.WindowHost } {
+    let .Some((x, y)) = sh.panel_origin() else { return .None }
+    let .Some(d) = sh.window_display() else { return .None }
+    let room = d.visible_rect()
+    let zoomed = w >= room.w - 1.0 && h >= room.h - 1.0
+    .Some(WindowState { bounds: SavedBounds { x: whole(x), y: whole(main_h - y - h), width: whole(w), height: whole(h) }, maximized: zoomed })
+}
+
+priv fn whole(v: f32) -> i64 { std.f32.round(v).to_i64() }

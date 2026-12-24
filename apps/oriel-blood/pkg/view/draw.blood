@@ -1,0 +1,82 @@
+/// View's screens. A placeholder, as `state.blood` says.
+namespace oriel.view
+
+/// The part of the sidebar under the mode switcher. The shell puts Settings under it.
+pub fn draw_sidebar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.folder != "" { oriel.kit.location_switcher(mut v, cx, "location", s.folder, s.locations, .View(.Locations { open: !s.locations })) }
+    oriel.kit.nav_heading(mut v, cx, "folders", "Folders")
+    oriel.kit.nav_item(mut v, cx, "gallery", oriel.kit.NavItem {
+        label: if s.folder == "" { "Demo tiles" } else { oriel.kit.file_name(s.folder) }, icon: .LayoutGrid, note: "20,000", current: true
+    }, .View(.ToTop))
+    oriel.kit.nav_item(mut v, cx, "open", oriel.kit.NavItem { label: "Open folder…", icon: .FolderOpen, quiet: true, tip: oriel.kit.labelled("Open a folder", "cmd-o") }, .View(.ChooseFolder))
+}
+
+pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let narrow = cx.narrow_bar()
+    oriel.kit.top_bar(mut v, cx, "Gallery", "20,000 pictures", .Shell(.ToggleRail)) { mut v =>
+        match s.demo {
+            .None => oriel.kit.button(mut v, cx, "demo", oriel.kit.Button { label: "Run a job", icon: .Some(.Play) }, .View(.Demo { step: 0 }))
+            .Some(d) => {
+                oriel.kit.button(mut v, cx, "pause", oriel.kit.Button { label: if d.paused { "Resume" } else { "Pause" }, icon: .Some(if d.paused { .Play } else { .Pause }) }, .View(.Demo { step: 1 }))
+                oriel.kit.button(mut v, cx, "stop", oriel.kit.Button { icon: .Some(.Square), tip: "Stop" }, .View(.Demo { step: 2 }))
+            }
+        }
+        oriel.kit.button(mut v, cx, "more", oriel.kit.Button { label: if narrow { "" } else { "More" }, icon: if narrow { .Some(.Ellipsis) } else { .None }, trailing: .Some(.ChevronDown), selected: s.menu }, .View(.Menu { open: !s.menu }))
+        cx.mark("view-more", v.scope_id().child("more"))
+    }
+    let width = cx.page_w()
+    let height = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR)
+    let (across, cell) = oriel.kit.columns(width - 32.0, 200.0, 8.0)
+    let tile_h = std.f32.floor(cell * 2.0 / 3.0)
+    let rows = oriel.kit.Rows.grid(TILES, across, tile_h, 8.0)
+    oriel.kit.long_list(mut v, cx, "gallery", rows, width, height, 16.0, 16.0) { mut v, move at =>
+        v.row("tiles", ui.Box { h: .Fixed { pt: at.h }, gap: 8.0 }) { mut v =>
+            for i in at.first..at.first + at.count { tile(mut v, cx, i, cell, tile_h, s.picked == .Some(i)) }
+        }
+    }
+}
+
+priv fn tile(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, i: u32, w: f32, h: f32, picked: bool) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(cx.p.well), clip_children: true, border_w: if picked { 3.0 } else { 0.0 }, border: .Some(cx.p.primary) })
+    v.stack_ix(i.to_u64(), ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.on_click(.View(.Pick { place: i }))
+        if cx.picture("tile:$i") is .Some(p) {
+            let st = v.style(ui.Style { radius: 6.0, fade_enter: true })
+            v.image_styled("picture", ui.Size { w, h }, p.id, st)
+        }
+    }
+}
+
+/// Menus, dialogs and full-window things, over the page and the sidebar.
+pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    if s.locations {
+        oriel.kit.hanging(mut v, cx, "location-menu", "location", oriel.kit.LOCATION_MENU_WIDTH, false, 4.0, .View(.Locations { open: false })) { mut v =>
+            for i in 0..s.known.len() { oriel.kit.location_row(mut v, cx, "folder-$i", s.known[i], s.known[i].path == s.folder, .View(.Locations { open: false })) }
+            oriel.kit.menu_item(mut v, cx, "open", oriel.kit.MenuItem { label: "Open folder…", icon: .Some(.FolderOpen) }, .View(.ChooseFolder))
+        }
+    }
+    if s.menu {
+        oriel.kit.hanging(mut v, cx, "more-menu", "view-more", 240.0, true, 4.0, .View(.Menu { open: false })) { mut v =>
+            oriel.kit.menu_item(mut v, cx, "open", oriel.kit.MenuItem { label: "Open folder…", icon: .Some(.FolderOpen), note: "⌘O" }, .View(.ChooseFolder))
+            oriel.kit.menu_item(mut v, cx, "top", oriel.kit.MenuItem { label: "Back to the top", icon: .Some(.ArrowUp), note: "⌘↑" }, .View(.ToTop))
+        }
+    }
+}
+
+/// This mode's section of Settings: groups of rows.
+pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    oriel.kit.settings_group(mut v, cx, "gallery", "Gallery") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "on", "Reopen the last folder at start", "", false) { mut v => oriel.kit.switch(mut v, cx, "on", "Reopen", s.sample_on, .View(.SampleOn { on: !s.sample_on })) }
+        oriel.kit.settings_row(mut v, cx, "off", "Include subfolders by default", "", false) { mut v => oriel.kit.switch(mut v, cx, "off", "Include", !s.sample_on, .View(.SampleOn { on: !s.sample_on })) }
+        oriel.kit.settings_row(mut v, cx, "size", "Thumbnail size", "A sample of the kit's slider.", false) { mut v =>
+            oriel.kit.slider(mut v, cx, "size", "Thumbnail size", s.sample, 160.0, 0.05) { size => .View(.Sample { size }) }
+        }
+        oriel.kit.settings_row(mut v, cx, "some", "Kinds", "", false) { mut v =>
+            oriel.kit.checkbox(mut v, cx, "images", "Images", s.sample_on, false, .View(.SampleOn { on: !s.sample_on }))
+            oriel.kit.checkbox(mut v, cx, "videos", "Videos", false, true, .View(.SampleOn { on: !s.sample_on }))
+        }
+        oriel.kit.settings_row(mut v, cx, "text", "Name", "", true) { mut v =>
+            v.col("field", ui.Box { w: .Fixed { pt: 260.0 } }) { mut v => oriel.kit.field(mut v, cx, "name", "Name", s.sample_text, "A sample field") { move text => .View(.SampleText { text }) } }
+        }
+    }
+}

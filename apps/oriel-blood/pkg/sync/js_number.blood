@@ -1,0 +1,27 @@
+/// Numbers in JSON as JavaScript writes and reads them.
+namespace oriel.sync
+
+/// A number `JSON.stringify` writes: a whole one without a fraction, which Blood would write `5.0`.
+@derive(Copy, std.Eq, std.Show)
+pub struct JsNumber { pub value: f64 }
+
+pub impl std.Json for JsNumber {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let whole = std.f64.trunc(x.value) == x.value && std.f64.abs(x.value) < 9_007_199_254_740_992.0
+        if whole { x.value.to_i64().to_json(mut out, mut at) } else { std.json.put_f64(mut out, mut at, x.value) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> JsNumber fails { std.json.Bad } {
+        JsNumber { value: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JsNumber fails { std.json.Bad } {
+        JsNumber { value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> JsNumber fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a number", found: .Missing }
+    }
+}
+
+/// `value` as a whole number that is not negative, which is what a size in JSON must be.
+pub fn JsNumber.to_size(n: JsNumber) -> Option<u64> {
+    if n.value >= 0.0 && std.f64.trunc(n.value) == n.value { .Some(n.value.to_u64()) } else { .None }
+}

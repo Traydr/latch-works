@@ -1,0 +1,58 @@
+/// Settings: its own sidebar, General, and the modes' sections.
+namespace oriel.app
+
+priv fn section_label(section: u8) -> str { if section == 0 { "General" } else { oriel.kit.ModeId.at(section - 1).label() } }
+
+pub fn draw_settings_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, section: u8) {
+    let align: ui.Align = if cx.rail { .Center } else { .Start }
+    v.col("sections", ui.Box { h: .Fill, gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        for i in 0u8..4u8 {
+            let icon: oriel.kit.Icon = if i == 0 { .SlidersHorizontal } else { oriel.kit.ModeId.at(i - 1).icon() }
+            oriel.kit.nav_item(mut v, cx, "section-$i", oriel.kit.NavItem { label: section_label(i), icon, current: i == section }, .Shell(.OpenSettings { section: i }))
+        }
+    }
+    let mode = a.mode.label()
+    v.col("back", ui.Box { align, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+        oriel.kit.nav_item(mut v, cx, "back", oriel.kit.NavItem { label: "Back to $mode", icon: .ArrowLeft, tip: "Back to $mode  Esc" }, .Shell(.CloseSettings))
+    }
+}
+
+pub fn draw_settings(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, section: u8) {
+    let p = cx.p
+    v.row("settings-head", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "title", section_label(section), oriel.kit.semibold(oriel.kit.TITLE), p.foreground)
+    }
+    let st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect("settings-line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    v.scroll("settings-$section", ui.Box { h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { align: .Center }) { mut v =>
+            v.col("groups", ui.Box { w: .Fixed { pt: std.num.min<f32>(oriel.kit.SETTINGS_WIDTH, cx.page_w()) }, pad: ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 112.0 } }) { mut v =>
+                match section {
+                    1 => oriel.view.draw_settings(a.view, cx, mut v)
+                    2 => oriel.tidyui.draw_settings(a.tidy, cx, mut v)
+                    3 => oriel.syncui.draw_settings(a.sync, cx, mut v)
+                    _ => draw_general(mut v, a, cx)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_general(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    oriel.kit.settings_group(mut v, cx, "appearance", "Appearance") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "theme", "Theme", "System follows macOS.", true) { mut v =>
+            let items: Vec<oriel.kit.Segment> = [
+                oriel.kit.Segment { label: "System" }, oriel.kit.Segment { label: "Light" }, oriel.kit.Segment { label: "Dark" }
+            ]
+            let picked: u64 = match a.theme { .System => 0, .Light => 1, .Dark => 2 }
+            oriel.kit.segmented(mut v, cx, "choice", items, picked, false) { i => .Shell(.Theme { choice: i.to_u8() }) }
+        }
+    }
+    oriel.kit.settings_group(mut v, cx, "data", "Data") { mut v =>
+        let root = a.launch.data.root()
+        oriel.kit.settings_row(mut v, cx, "folder", "Data folder", root, true) { mut v =>
+            oriel.kit.button(mut v, cx, "show", oriel.kit.Button { label: "Show in Finder", icon: .Some(.FolderOpen) }, .Shell(.RevealData))
+        }
+    }
+    oriel.kit.text(mut v, "version", "Oriel $VERSION", oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
+}

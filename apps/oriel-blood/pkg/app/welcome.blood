@@ -1,0 +1,19 @@
+/// The first run's welcome: one folder, and what should be done with it.
+namespace oriel.app
+
+pub struct Welcome {
+    folder: str = ""
+    tidy: bool = false
+    sync: bool = false
+    api_url: str = ""
+    token: str = ""
+    problem: str = ""
+}
+
+/// Whether Tidy may take the folder; a check's may only be in the sandbox.
+pub fn Welcome.problem_with(w: Welcome) -> str {
+    if w.folder == "" { return "Choose a folder first, or skip this." }
+    if w.sync && !(w.api_url.starts_with("https://") || w.api_url.starts_with("http://")) { return "Enter Pane View's address, starting with https://." }
+    if w.sync && w.token.trim() == "" { return "Enter the API token from Pane View's settings." }
+    ""
+}

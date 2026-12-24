@@ -1,0 +1,123 @@
+/// The owner's settings, one JSON row in the form Electron Oriel's catalogs have them.
+namespace oriel.tidy
+
+/// The stored settings: each field falls back to its default on its own.
+pub fn read_settings(mut db: bsqlite.Database) -> Settings needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT value FROM settings WHERE key = 'settings'")?
+    if rows.is_empty() { return Settings {} }
+    parse_settings(cell_text(rows.rows[0], 0)?)
+}
+
+/// Stores the settings as one JSON row, its keys in the contract's order.
+pub fn write_settings(mut db: bsqlite.Database, settings: Settings) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO settings (key, value) VALUES ('settings', ?1)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value", [bsqlite.OwnedVal.text(settings_json(settings))])?
+}
+
+/// The settings' JSON. Orders of folders are left out while there are none, as the Rust does.
+pub fn settings_json(settings: Settings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"preferredFolders\":[")
+    for index in 0..settings.preferred_folders.len() {
+        if index > 0 { out.push_str(",") }
+        out.push_str("{\"rootId\":${settings.preferred_folders[index].root_id},\"dir\":")
+        push_json_text(mut out, settings.preferred_folders[index].dir)
+        out.push_str("}")
+    }
+    out.push_str("]")
+    if !settings.folder_orders.is_empty() {
+        out.push_str(",\"folderOrders\":[")
+        for index in 0..settings.folder_orders.len() {
+            if index > 0 { out.push_str(",") }
+            out.push_str("{\"rootId\":${settings.folder_orders[index].root_id},\"depth\":${settings.folder_orders[index].depth},\"folders\":[")
+            for at in 0..settings.folder_orders[index].folders.len() {
+                if at > 0 { out.push_str(",") }
+                push_json_text(mut out, settings.folder_orders[index].folders[at])
+            }
+            out.push_str("]}")
+        }
+        out.push_str("]")
+    }
+    out.push_str(",\"similarity\":\"${settings.similarity.as_str()}\",\"spotVariants\":${settings.spot_variants}")
+    out.push_str(",\"reencodeQuality\":\"${settings.reencode_quality.as_str()}\",\"autoAnalyze\":${settings.auto_analyze}}")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_json_text(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+}
+
+/// The value of an object's field, or `.None` when there is none or it does not read.
+priv fn json_field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let read = try object.get_field(key)
+    if read is .Ok(field) { field } else { .None }
+}
+
+priv fn json_text(object: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(field) = json_field(object, key) else { return .None }
+    (try field.as_str()).ok()
+}
+
+priv fn json_int(object: std.json.Cursor, key: str) -> Option<i64> {
+    let .Some(field) = json_field(object, key) else { return .None }
+    let .Some(value) = (try field.as_f64()).ok() else { return .None }
+    if value == value.to_i64().to_f64() { .Some(value.to_i64()) } else { .None }
+}
+
+priv fn json_bool(object: std.json.Cursor, key: str) -> Option<bool> {
+    let .Some(field) = json_field(object, key) else { return .None }
+    (try field.as_bool()).ok()
+}
+
+/// A list of `{ rootId, dir }`, or `.None` when any entry is not one.
+priv fn folder_list(object: std.json.Cursor, key: str) -> Option<Vec<PreferredFolder>> {
+    let .Some(list) = json_field(object, key) else { return .None }
+    let folders: Vec<PreferredFolder> = []
+    let read = try {
+        while list.next_elem()? is .Some(entry) {
+            let .Some(root_id) = json_int(entry, "rootId") else { return .None }
+            let .Some(dir) = json_text(entry, "dir") else { return .None }
+            if root_id <= 0 { return .None }
+            folders.push(PreferredFolder { root_id: root_id, dir: move dir })
+        }
+    }
+    if read is .Ok(_) { .Some(move folders) } else { .None }
+}
+
+priv fn folder_order(entry: std.json.Cursor) -> Option<FolderOrder> {
+    let .Some(root_id) = json_int(entry, "rootId") else { return .None }
+    let .Some(depth) = json_int(entry, "depth") else { return .None }
+    let .Some(list) = json_field(entry, "folders") else { return .None }
+    if depth < 0 || depth > 255 { return .None }
+    let folders: Vec<str> = []
+    let read = try { while list.next_elem()? is .Some(name) { folders.push(name.as_str()?) } }
+    if read is .Err(_) { return .None }
+    .Some(FolderOrder { root_id: root_id, depth: depth.to_u64(), folders: move folders })
+}
+
+/// The stored settings' shape, by hand: anything but a JSON object is the defaults, and the
+/// folders older versions called protected become the preferred folders.
+pub fn parse_settings(text: str) -> Settings {
+    let settings = Settings {}
+    let stored = std.json.Cursor.new(text)
+    if (try stored.raw()) is .Err(_) { return settings }
+    if folder_list(stored, "preferredFolders") is .Some(folders) {
+        settings.preferred_folders = folders.clone()
+    } else if folder_list(stored, "protectedFolders") is .Some(folders) {
+        settings.preferred_folders = folders.clone()
+    }
+    if json_field(stored, "folderOrders") is .Some(orders) {
+        // One order that does not read leaves the others.
+        let list = orders
+        let _ = try {
+            while list.next_elem()? is .Some(entry) {
+                if folder_order(entry) is .Some(order) { settings.folder_orders.push(order.clone()) }
+            }
+        }
+    }
+    if json_text(stored, "similarity") is .Some(name) { settings.similarity = SimilarityLevel.parse(name) ?? settings.similarity }
+    if json_text(stored, "reencodeQuality") is .Some(name) { settings.reencode_quality = VideoQuality.parse(name) ?? settings.reencode_quality }
+    settings.spot_variants = json_bool(stored, "spotVariants") ?? settings.spot_variants
+    settings.auto_analyze = json_bool(stored, "autoAnalyze") ?? settings.auto_analyze
+    settings
+}

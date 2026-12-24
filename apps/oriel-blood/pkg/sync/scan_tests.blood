@@ -1,0 +1,88 @@
+/// `scan.json`: what the scan lists, skips and fingerprints over a tree on disk, in its order,
+/// hashed or not, and which relative paths leave the root.
+namespace oriel.sync
+
+@derive(std.Json) @std.Json(tag: "kind", rename_all: "lowercase")
+priv enum TreeEntry {
+    File { path: str, content: str, minutes: i64 }
+    Directory { path: str }
+    Symlink { path: str, target: str }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct FingerprintVector { path: str, mtime_ms: f64, size: u64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ScanVector {
+    items: Vec<oriel.domain.MediaItem>
+    skipped: u64
+    skipped_entries: Vec<SkippedArchiveEntry>
+    fingerprints: Vec<FingerprintVector>
+}
+
+@derive(std.Json)
+priv struct EscapeVector { relative: str, escapes: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ScanVectors {
+    tree_epoch_seconds: i64
+    tree: Vec<TreeEntry>
+    scan: ScanVector
+    hashed: ScanVector
+    escapes_root: Vec<EscapeVector>
+}
+
+/// Makes the vectors' tree under `root`, with each file's modified time three quarters into its
+/// second, as the TypeScript sets it.
+priv fn build_tree(root: str, vectors: ScanVectors) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in vectors.tree {
+        match entry {
+            .Directory { path } => std.sys.Fs.make_dir_all("$root/$path")?,
+            .File { path, content, minutes } => {
+                let target = "$root/$path"
+                std.sys.Fs.make_dir_all(std.path.parent(target) ?? "/")?
+                std.sys.Fs.write(target, std.bytes.of_str(content))?
+                oriel.runtime.set_modified(target, (vectors.tree_epoch_seconds + minutes * 60) * 1_000_000_000 + 750_000_000)?
+            },
+            .Symlink { path, target } => {
+                let link = "$root/$path"
+                std.sys.Fs.make_dir_all(std.path.parent(link) ?? "/")?
+                std.sys.Fs.symlink(target, link)?
+            },
+        }
+    }
+}
+
+priv fn check_scan(what: str, result: ScanResult, expected: ScanVector) needs { std.r#test.Asserts } {
+    std.r#test.assert_eq("$what: the items", result.items, expected.items)
+    std.r#test.assert_eq("$what: the skipped count", result.skipped_entries.len(), expected.skipped)
+    std.r#test.assert_eq("$what: the skipped entries", result.skipped_entries, expected.skipped_entries)
+    assert result.fingerprints.len() == expected.fingerprints.len()
+    for f in expected.fingerprints {
+        let .Some(got) = result.fingerprints.lookup(f.path) else { assert false; return }
+        assert got.mtime_ms == f.mtime_ms && got.size == f.size
+    }
+}
+
+test "scan.json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let vectors: ScanVectors = std.json.decode(vector_file("scan.json")?)?
+        let scratch = std.r#test.TempDir.with_prefix("oriel-sync-scan")?
+        defer scratch.close()?
+        let root = scratch.join("scan")?
+        build_tree(root, vectors)?
+        let cancel = oriel.runtime.CancelToken.new()
+        let progress = ProgressThrottle.new()
+        defer ProgressThrottle.finish(move progress)
+        for width in [4u64, 1, 16] {
+            check_scan("$width at once", scan_archive(root, width, progress, cancel)?, vectors.scan)
+        }
+        let hashed = scan_archive(root, 4, progress, cancel)?
+        let picked: Vec<u64> = []
+        for i in 0..hashed.items.len() { picked.push(i) }
+        hash_items(root, mut hashed.items, picked, hashed.fingerprints, 4, progress, cancel)?
+        check_scan("hashed", hashed, vectors.hashed)
+        assert (try scan_archive(root, 17, progress, cancel)) is .Err(_)
+        for v in vectors.escapes_root { std.r#test.assert_eq(v.relative, escapes_root(v.relative), v.escapes) }
+    }
+}

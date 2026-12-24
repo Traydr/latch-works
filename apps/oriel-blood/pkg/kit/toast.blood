@@ -1,0 +1,53 @@
+/// Toasts: one short message at the bottom right, with an action when there is one to take back.
+namespace oriel.kit
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Done, Info, Fault }
+
+pub struct Toast {
+    tone: Tone = .Done
+    text: str
+    detail: str = ""
+    /// "Undo", "Open settings"; empty for none. Pressing it sends `Notice.ToastAction { ask }`.
+    action: str = ""
+    ask: u32 = 0
+    /// Stays until it is closed or another takes its place. A fault always does.
+    stays: bool = false
+}
+
+pub fn Toast.done(text: str) -> Toast { Toast { text: text.clone() } }
+pub fn Toast.info(text: str) -> Toast { Toast { tone: .Info, text: text.clone() } }
+pub fn Toast.fault(text: str, detail: str) -> Toast { Toast { tone: .Fault, text: text.clone(), detail: detail.clone() } }
+
+pub fn Toast.with_undo(move t: Toast, ask: u32) -> Toast { t.action = "Undo"; t.ask = ask; t }
+
+/// The longest a word in a toast may be before its middle is cut out, so a long file name can't
+/// push the action off the edge.
+priv const LONGEST_WORD: u64 = 28
+
+/// The text with every word over 28 characters shortened in the middle.
+pub fn shortened(text: str) -> str {
+    let out = ""
+    let words = text.split(" ")
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        let chars: Vec<u64> = []
+        let at: u64 = 0
+        while at < words[i].len() {
+            chars.push(at)
+            at += std.text.decode_char(words[i], at).len
+        }
+        chars.push(at)
+        let n = chars.len() - 1
+        if n <= LONGEST_WORD {
+            out.push(words[i])
+        } else {
+            let tail = LONGEST_WORD / 3
+            let head = LONGEST_WORD - tail - 1
+            out.push(words[i][0..chars[head]])
+            out.push("…")
+            out.push(words[i][chars[n - tail]..chars[n]])
+        }
+    }
+    out
+}

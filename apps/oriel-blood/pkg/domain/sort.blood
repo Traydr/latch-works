@@ -1,0 +1,167 @@
+/// Natural order and the gallery's sort orders, from `media-domain`'s `sort.ts`.
+namespace oriel.domain
+
+/// Something with a display name and a path, which [[compare_by_name]] orders.
+pub trait NamedPath {
+    fn name(item: Self) -> view str
+    fn path(item: Self) -> view str
+}
+
+/// When an item was last modified, in milliseconds since the epoch with a fraction.
+pub trait SortableMediaItem {
+    fn mtime_ms(item: Self) -> f64
+}
+
+/// Orders by name in natural order, then by path in the same order. Items whose paths are equal too
+/// compare equal, so a stable sort keeps them in the order they came in.
+pub fn compare_by_name<T: NamedPath>(a: T, b: T) -> std.Ordering needs { Unicode } {
+    natural(a.name(), b.name()).then_with { => natural(a.path(), b.path()) }
+}
+
+/// Where each item falls in natural order, as [[compare_by_name]] orders them: item `i` comes before
+/// item `j` exactly when `ranks[i] < ranks[j]`, and items that compare equal share a rank. A list
+/// ranked once sorts again by any column, names breaking ties, without the collator.
+pub fn name_ranks<T: NamedPath>(items: Vec<T>) -> Vec<u32> needs { Unicode } {
+    let rows: Vec<SortRow> = Vec.with_capacity(items.len())
+    for index in 0..items.len() {
+        rows.push(SortRow { name: items[index].name(), path: items[index].path(), mtime_ms: 0.0 })
+    }
+    rank_rows(rows)
+}
+
+/// Sorts the gallery's items for `mode`; `seed` picks the random order and the other modes ignore it.
+///
+/// The sort is stable, as `Array.prototype.sort` is. As in the TypeScript, `NameDesc` reverses the
+/// comparison rather than the result, so items that compare equal are not reversed.
+pub fn sort_media_items<T: NamedPath + SortableMediaItem>(move items: Vec<T>, mode: GallerySortMode, seed: i64) -> Vec<T> needs { Unicode } {
+    let order = media_order(items, mode, seed)
+    let place: Vec<u64> = Vec.filled(items.len(), 0)
+    for at in 0..order.len() { place[order[at]] = at }
+    let placed: Vec<(u64, T)> = Vec.with_capacity(items.len())
+    let index: u64 = 0
+    for item in move items {
+        placed.push((place[index], move item))
+        index += 1
+    }
+    placed.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let sorted: Vec<T> = Vec.with_capacity(placed.len())
+    for entry in move placed {
+        let (_, item) = move entry
+        sorted.push(move item)
+    }
+    sorted
+}
+
+/// The indices of `items` in the order [[sort_media_items]] puts them.
+pub fn media_order<T: NamedPath + SortableMediaItem>(items: Vec<T>, mode: GallerySortMode, seed: i64) -> Vec<u64> needs { Unicode } {
+    // Not a comprehension: the borrow checker drops the loop's item while a row still reads it.
+    let rows: Vec<SortRow> = Vec.with_capacity(items.len())
+    for index in 0..items.len() {
+        rows.push(SortRow { name: items[index].name(), path: items[index].path(), mtime_ms: items[index].mtime_ms() })
+    }
+    order_rows(rows, mode, seed)
+}
+
+/// What the sorts read of an item.
+@derive(Copy)
+pub struct SortRow {
+    pub name: view str
+    pub path: view str
+    pub mtime_ms: f64
+}
+
+/// The indices of `rows` in `mode`'s order.
+pub fn order_rows(rows: Vec<SortRow>, mode: GallerySortMode, seed: i64) -> Vec<u64> needs { Unicode } {
+    let order: Vec<u64> = [index for index in 0..rows.len()]
+    match mode {
+        .NameAsc => {
+            let ranks = rank_rows(rows)
+            order.sort_unstable_by { a, b => ranks[a].cmp(ranks[b]).then(a.cmp(b)) }
+        }
+        .NameDesc => {
+            let ranks = rank_rows(rows)
+            order.sort_unstable_by { a, b => ranks[b].cmp(ranks[a]).then(a.cmp(b)) }
+        }
+        // Names only break ties here, which are rare, so they are compared as they come up.
+        .DateNewest => order.sort_by { a, b =>
+            compare_dates(rows[b].mtime_ms, rows[a].mtime_ms).then_with { => compare_rows(rows[a], rows[b]) }
+        }
+        .DateOldest => order.sort_by { a, b =>
+            compare_dates(rows[a].mtime_ms, rows[b].mtime_ms).then_with { => compare_rows(rows[a], rows[b]) }
+        }
+        .Random => {
+            // The hash of "{seed}:{path}". Each item is hashed once, before the sort.
+            let prefix = hash_string("$seed:")
+            let scores: Vec<u32> = [continue_hash(prefix, row.path) for row in rows]
+            order.sort_by { a, b => scores[a].cmp(scores[b]).then_with { => compare_rows(rows[a], rows[b]) } }
+        }
+    }
+    order
+}
+
+priv fn rank_rows(rows: Vec<SortRow>) -> Vec<u32> needs { Unicode } {
+    let names = SortKeys.new(rows.len())
+    for row in rows { names.push(.Natural, row.name) }
+    let order = names.sorted()
+    let ranks: Vec<u32> = Vec.filled(rows.len(), 0)
+    let rank: u32 = 0
+    let start: u64 = 0
+    while start < order.len() {
+        let end = start + 1
+        while end < order.len() && same_bytes(names.key(order[end]), names.key(order[start])) { end += 1 }
+        // Items that share a name's key are told apart by their paths, so only those paths get keys.
+        let paths = SortKeys.new(end - start)
+        if end - start > 1 {
+            for at in start..end { paths.push(.Natural, rows[order[at]].path) }
+            let tied = paths.sorted()
+            for at in 0..tied.len() {
+                if at > 0 && !same_bytes(paths.key(tied[at]), paths.key(tied[at - 1])) { rank += 1 }
+                ranks[order[start + tied[at]]] = rank
+            }
+        } else {
+            ranks[order[start]] = rank
+        }
+        rank += 1
+        start = end
+    }
+    ranks
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a.len == b.len && a.cmp(b) == .Equal }
+
+priv fn compare_rows(a: SortRow, b: SortRow) -> std.Ordering needs { Unicode } {
+    natural(a.name, b.name).then_with { => natural(a.path, b.path) }
+}
+
+/// Views reach the collator through this plain function: handed to a service's operation directly,
+/// the borrow checker takes them to outlive the call.
+priv fn natural(a: str, b: str) -> std.Ordering needs { Unicode } { Unicode.compare(.Natural, a, b) }
+
+/// The sign of the TypeScript's `a.mtimeMs - b.mtimeMs`; a NaN compares equal.
+priv fn compare_dates(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv const FNV_OFFSET_BASIS: u32 = 2_166_136_261
+priv const FNV_PRIME: u32 = 16_777_619
+
+/// FNV-1a over the UTF-16 code units of `value`, as the TypeScript hashes a JavaScript string, so a
+/// seed orders a folder the same in every app.
+pub fn hash_string(value: str) -> u32 { continue_hash(FNV_OFFSET_BASIS, value) }
+
+/// FNV-1a carries all its state in the hash, so a prefix's hash can be continued over the rest.
+@overflow(wrap)
+priv fn continue_hash(prefix: u32, value: str) -> u32 {
+    let hash = prefix
+    for c in value.chars() {
+        let scalar: u32 = c
+        if scalar < 0x10000 {
+            hash = (hash ^ scalar) * FNV_PRIME
+        } else {
+            let above = scalar - 0x10000
+            hash = (hash ^ (0xD800 + (above >> 10))) * FNV_PRIME
+            hash = (hash ^ (0xDC00 + (above & 0x3FF))) * FNV_PRIME
+        }
+    }
+    hash
+}

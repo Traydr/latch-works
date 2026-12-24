@@ -1,0 +1,285 @@
+/// Sync's profiles: each pairs a source folder with a Pane View URL and its sync token, in
+/// `lockstep-settings.json` in Sync's folder, in the format Electron Oriel wrote, so its file still
+/// reads as it is.
+///
+/// The token is sealed by `FileSecretStorage` and stored as `encryptedToken`, never in the clear. A
+/// file that does not read is set aside as `lockstep-settings.corrupt-<time>.json` rather than
+/// overwritten, so its profiles and tokens can still be recovered by hand.
+namespace oriel.sync
+
+/// One profile as the file holds it.
+@derive(std.Eq, std.Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Profile {
+    pub api_url: str
+    @std.Json(omit_empty) pub encrypted_token: Option<str> = .None
+    pub id: str
+    @std.Json(omit_empty) pub last_run: Option<LastRun> = .None
+    pub name: str
+    pub source_root: str
+}
+
+/// How the profile's last run ended, as the file keeps it (`lastRun`).
+@derive(std.Eq, std.Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct LastRun {
+    pub action: RunAction
+    pub completed_at: str
+    pub failed: u64
+    @std.Json(omit_empty) pub message: Option<str> = .None
+    @std.Json(omit_empty) pub plan_counts: Option<PlanCounts> = .None
+    @std.Json(omit_empty) pub profile_id: Option<str> = .None
+    /// What a push sent or a prune deleted; the file names both `pushed`.
+    @std.Json(rename: "pushed") pub applied: u64
+    /// Prune only: planned deletes left alone because the file is back in the source folder.
+    @std.Json(omit_empty) pub skipped: Option<u64> = .None
+    pub status: RunStatus
+}
+
+pub fn LastRun.of(summary: RunSummary, profile_id: str) -> LastRun {
+    LastRun {
+        action: summary.action,
+        completed_at: oriel.domain.format.iso_timestamp(summary.completed_at / 1_000_000),
+        failed: summary.failed,
+        message: summary.message.clone(),
+        plan_counts: summary.plan_counts,
+        profile_id: .Some(profile_id.clone()),
+        applied: summary.applied,
+        skipped: summary.skipped,
+        status: summary.status,
+    }
+}
+
+/// The file.
+@derive(std.Eq, std.Show, std.Json) @std.Json(rename_all: "camelCase")
+struct ProfileFile { active_profile_id: Option<str> = .None, profiles: Vec<Profile> }
+
+/// Whether a profile's token can be used.
+@derive(Copy, std.Eq, std.Show)
+pub enum TokenState {
+    /// No token saved.
+    None
+    /// Saved, and it opens with this folder's key.
+    Saved
+    /// Saved, but sealed with another key or damaged: it must be entered again.
+    Unreadable
+    /// Saved, but Sync's secret key cannot be read, so no token opens or can be saved.
+    KeyUnreadable
+}
+
+/// A new profile.
+pub struct ProfileInput { pub name: str, pub api_url: str, pub source_root: str, pub token: Option<str> = .None }
+
+/// An edit: an empty field keeps the saved value; a token replaces the saved one, and `clear_token`
+/// forgets it.
+pub struct ProfilePatch {
+    pub name: Option<str> = .None
+    pub api_url: Option<str> = .None
+    pub source_root: Option<str> = .None
+    pub token: Option<str> = .None
+    pub clear_token: bool = false
+}
+
+/// The profiles and their tokens.
+pub struct ProfileStore {
+    priv file_path: str
+    priv secrets: FileSecretStorage
+    priv state: ProfileFile
+    /// Each profile's token, as it opened when the profiles were last loaded or saved.
+    priv tokens: Map<str, TokenState>
+    /// Why Sync's secret key could not be read, when a token needed it.
+    priv key_error: Option<str>
+}
+
+/// What opening the file and sealing tokens need.
+priv bundle Keeping = { std.sys.Fs, std.sys.Random, std.sys.Clock }
+
+/// The profiles `data` keeps, and the error that kept them, or their tokens, from loading, if any. A
+/// missing file is no profiles yet.
+pub fn ProfileStore.open(data: oriel.paths.DataRoot) -> (ProfileStore, Option<str>) needs { Keeping } {
+    let store = ProfileStore {
+        file_path: data.sync_settings(),
+        secrets: FileSecretStorage.new(data.sync_secret_key()),
+        state: ProfileFile { profiles: [] },
+        tokens: Map.new(),
+        key_error: .None,
+    }
+    let error: Option<str> = .None
+    try {
+        if std.sys.Fs.exists(store.file_path)? {
+            store.state = std.json.decode<ProfileFile>(std.sys.Fs.read_text(store.file_path)?)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { error = .Some("${store.file_path} could not be read: ${kind.message()}") },
+        std.Malformed { .. } => { error = .Some(set_aside(store.file_path, "it is not UTF-8 text")) },
+        bad => { error = .Some(set_aside(store.file_path, std.text.show(bad))) },
+    }
+    open_tokens(mut store)
+    if error.is_none() { error = store.key_error.clone() }
+    (store, error)
+}
+
+/// Works out whether each profile's token opens, once, rather than at every frame.
+priv fn open_tokens(mut store: ProfileStore) needs { Keeping } {
+    store.key_error = .None
+    let tokens: Map<str, TokenState> = Map.new()
+    for profile in store.state.profiles {
+        let state: TokenState = match try open_token(store.secrets, profile) {
+            .Ok(.None) => .None,
+            .Ok(.Some(_)) => .Saved,
+            .Err(.Sealed) => .Unreadable,
+            .Err(.Key { message }) => {
+                store.key_error = .Some("Sync's secret key could not be read, so saved tokens cannot be unlocked: ${message}")
+                .KeyUnreadable
+            },
+        }
+        let _ = tokens.insert(profile.id.clone(), state)
+    }
+    store.tokens = tokens
+}
+
+priv fn open_token(secrets: FileSecretStorage, profile: Profile) -> Option<str> needs { Keeping } fails { SecretError } {
+    let .Some(sealed) = profile.encrypted_token else { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(sealed), .Standard) catch { _ => fail SecretError.Sealed }
+    .Some(secrets.decrypt(bytes)?)
+}
+
+/// Moves a file that failed to load out of the way, so the next save starts a new one.
+priv fn set_aside(file_path: str, failure: str) -> str needs { Keeping } {
+    let stamp = oriel.domain.format.iso_timestamp(std.sys.Clock.wall().ns / 1_000_000).replace(":", "-").replace(".", "-")
+    let kept = std.path.join(std.path.parent(file_path) ?? "/", "lockstep-settings.corrupt-${stamp}.json")
+    try {
+        std.sys.Fs.rename(file_path, kept)?
+        "${failure}. The unreadable settings file was kept as ${kept}."
+    } catch {
+        std.sys.IoError { kind, .. } => "${failure}. The file could not be set aside either: ${kind.message()}",
+    }
+}
+
+pub fn ProfileStore.profiles(s: ProfileStore) -> Vec<Profile> { s.state.profiles.clone() }
+
+pub fn ProfileStore.active_profile_id(s: ProfileStore) -> Option<str> { s.state.active_profile_id.clone() }
+
+pub fn ProfileStore.profile(s: ProfileStore, id: str) -> Option<Profile> {
+    for profile in s.state.profiles { if profile.id == id { return .Some(profile.clone()) } }
+    .None
+}
+
+pub fn ProfileStore.active_profile(s: ProfileStore) -> Option<Profile> {
+    if s.state.active_profile_id is .Some(id) { s.profile(id) } else { .None }
+}
+
+/// The profile's token, if one is saved and opens.
+pub fn ProfileStore.api_token(s: ProfileStore, id: str) -> Option<str> needs { Keeping } {
+    if s.profile(id) is .Some(profile) { open_token(s.secrets, profile) catch { _ => .None } } else { .None }
+}
+
+pub fn ProfileStore.token_state(s: ProfileStore, id: str) -> TokenState { s.tokens.lookup(id) ?? TokenState.None }
+
+/// Why Sync's secret key could not be read, if a saved token needed it and it could not.
+pub fn ProfileStore.key_error(s: ProfileStore) -> Option<str> { s.key_error.clone() }
+
+/// Adds a profile, active if none was. Its token, if given, is sealed before anything is written.
+pub fn ProfileStore.create(mut s: ProfileStore, input: ProfileInput) -> Profile needs { Keeping } fails { SyncError } {
+    require(input.name, "Profile name")?
+    require(input.api_url, "Pane View API URL")?
+    require(input.source_root, "Source folder")?
+    let profile = Profile {
+        api_url: input.api_url.clone(),
+        encrypted_token: if filled(input.token) is .Some(token) { .Some(seal(s.secrets, token)?) } else { .None },
+        id: new_id()?,
+        name: input.name.clone(),
+        source_root: input.source_root.clone(),
+    }
+    let next = s.state.clone()
+    next.profiles.push(profile.clone())
+    if next.active_profile_id.is_none() { next.active_profile_id = .Some(profile.id.clone()) }
+    commit(mut s, next)?
+    profile
+}
+
+/// Applies an edit. Moving the source folder or the URL drops the last run, which described the old
+/// target.
+pub fn ProfileStore.update(mut s: ProfileStore, id: str, patch: ProfilePatch) -> Profile needs { Keeping } fails { SyncError } {
+    let token = filled(patch.token)
+    if patch.clear_token && token.is_some() { fail failed("Provide a new token or clear the saved one, not both.") }
+    let at = position(s.state, id)?
+    let state = s.state.clone()
+    let next = state.profiles[at].clone()
+    if filled(patch.name) is .Some(name) { next.name = name }
+    if filled(patch.api_url) is .Some(url) { next.api_url = url }
+    if filled(patch.source_root) is .Some(root) { next.source_root = root }
+    if next.api_url != s.state.profiles[at].api_url || next.source_root != s.state.profiles[at].source_root { next.last_run = .None }
+    if token is .Some(token) {
+        next.encrypted_token = .Some(seal(s.secrets, token)?)
+    } else if patch.clear_token {
+        next.encrypted_token = .None
+    }
+    state.profiles[at] = next.clone()
+    commit(mut s, state)?
+    next
+}
+
+/// Removes a profile and its token. Deleting the active profile activates its neighbour in list
+/// order, or none when it was the last.
+pub fn ProfileStore.delete(mut s: ProfileStore, id: str) needs { Keeping } fails { SyncError } {
+    let at = position(s.state, id)?
+    let state = s.state.clone()
+    let _ = try state.profiles.remove(at)
+    if state.active_profile_id == .Some(id.clone()) {
+        let left = state.profiles.len()
+        state.active_profile_id = if left == 0 { .None } else { .Some(state.profiles[std.num.min(at, left - 1)].id.clone()) }
+    }
+    commit(mut s, state)?
+}
+
+pub fn ProfileStore.set_active(mut s: ProfileStore, id: str) needs { Keeping } fails { SyncError } {
+    let _ = position(s.state, id)?
+    let state = s.state.clone()
+    state.active_profile_id = .Some(id.clone())
+    commit(mut s, state)?
+}
+
+/// Keeps a run's summary on its profile, as the switcher's "Pushed 18" shows. A profile deleted
+/// during the run keeps nothing.
+pub fn ProfileStore.record_last_run(mut s: ProfileStore, id: str, summary: RunSummary) needs { Keeping } fails { SyncError } {
+    let at = position(s.state, id) catch { _ => return }
+    let state = s.state.clone()
+    state.profiles[at].last_run = .Some(LastRun.of(summary, id))
+    commit(mut s, state)?
+}
+
+priv fn position(state: ProfileFile, id: str) -> u64 fails { SyncError } {
+    for i in 0..state.profiles.len() { if state.profiles[i].id == id { return i } }
+    fail failed("Profile not found")
+}
+
+/// Writes `state` and adopts it once it is on disk. The file is replaced by a rename, so a failed
+/// write never leaves half a file.
+priv fn commit(mut s: ProfileStore, state: ProfileFile) needs { Keeping } fails { SyncError } {
+    let json = "${std.json.encode_pretty(state)}\n"
+    try { oriel.runtime.write_atomic(s.file_path, std.bytes.of_str(json))? } catch { std.sys.IoError { kind, .. } => fail cannot("write", s.file_path, kind) }
+    let changed = sealed_tokens(state) != sealed_tokens(s.state)
+    s.state = state.clone()
+    if changed { open_tokens(mut s) }
+}
+
+/// Each profile's id with its sealed token, to tell whether any token changed.
+priv fn sealed_tokens(state: ProfileFile) -> Vec<(str, Option<str>)> {
+    [(profile.id.clone(), profile.encrypted_token.clone()) for profile in state.profiles]
+}
+
+priv fn seal(secrets: FileSecretStorage, token: str) -> str needs { Keeping } fails { SyncError } {
+    let sealed = try { secrets.encrypt(token)? } catch {
+        SecretError.Key { message } => fail failed(message),
+        SecretError.Sealed => fail failed("the token could not be encrypted"),
+    }
+    std.enc.base64_str(sealed, .Standard)
+}
+
+priv fn require(value: str, label: str) fails { SyncError } {
+    if value.is_empty() { fail failed("${label} is required.") }
+}
+
+/// A version-4 UUID, as `randomUUID()` makes them.
+priv fn new_id() -> str needs { std.sys.Random } fails { SyncError } {
+    (std.Uuid.v4() catch { _ => fail failed("no random bytes from the system") }).text()
+}

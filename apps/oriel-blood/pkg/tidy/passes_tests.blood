@@ -1,0 +1,89 @@
+/// How work runs on several threads, waits while it is paused and stops.
+namespace oriel.tidy
+
+test "every item is done once, and the first error stops the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        provide { Progress.Quiet(oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())) } {
+            let sum: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            for_each_concurrent(1000, 8, 7, "Adding") { from, to =>
+                for index in from..to { let _ = sum.fetch_add(index, .AcqRel) }
+                .Ok(())
+            }?
+            assert sum.load(.Acquire) == 499_500
+
+            let taken: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let stopped = try for_each_concurrent(100_000, 4, 1, "Failing", { index, _ => try {
+                let _ = taken.fetch_add(1, .AcqRel)
+                if index == 20 { fail TidyError.Refused { reason: "twenty" } }
+            } })
+            assert stopped.err() == .Some(.Refused { reason: "twenty" })
+            assert taken.load(.Acquire) < 100_000
+        }
+    }
+}
+
+test "paused work takes nothing new, goes on when resumed and ends when cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let cancel = oriel.runtime.CancelToken.new()
+        let pause = oriel.runtime.PauseToken.new(cancel)
+        provide { Progress.Quiet(pause) } {
+            let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let _ = pause.pause()
+            scope {
+                let work = fork { count_up(done) }
+                let _ = cancel.sleep(100_000_000)
+                assert done.load(.Acquire) == 0
+                let _ = pause.resume()
+                let _ = std.tasks.Task.join_ok(move work)
+            }
+            assert done.load(.Acquire) == 50
+
+            let _ = pause.pause()
+            scope {
+                let work = fork { count_up(done) }
+                cancel.cancel()
+                assert std.tasks.Task.join_ok(move work) == .Some(.Cancelled)
+            }
+            assert done.load(.Acquire) == 50
+        }
+    }
+}
+
+priv fn count_up(done: std.sync.Atomic<u64>) -> Option<TidyError> needs { std.tasks.Tasks, Progress, oriel.runtime.Sys } {
+    (try run_concurrently(50, 4, 1, { _, _ => let _ = done.fetch_add(1, .AcqRel); .Ok(()) })).err()
+}
+
+test "a reported read waits while asked-for work is paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-hash")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("long.mp4")?
+        std.sys.Fs.write(path, Vec.filled(3 * 1024 * 1024, 7u8))?
+        let expected = HashedState.of(oriel.runtime.facts_followed(path)?)
+        let read: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+        let cancel = oriel.runtime.CancelToken.new()
+        let pause = oriel.runtime.PauseToken.new(cancel)
+        let _ = pause.pause()
+        provide { Progress.Quiet(pause) } {
+            scope {
+                let reading = fork { try hash_whole_file_reporting(path, expected, true, { bytes => read.store(bytes, .Release) }) }
+                let _ = cancel.sleep(200_000_000)
+                assert read.load(.Acquire) == 0
+                let _ = pause.resume()
+                assert std.tasks.Task.join_ok(move reading).is_ok()
+                assert read.load(.Acquire) == 3 * 1024 * 1024
+            }
+            // Reads that run several at once finish their file, and rest at a checkpoint.
+            let _ = pause.pause()
+            assert (try hash_whole_file(path, expected)).is_ok()
+        }
+
+        let background = oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())
+        background.set_background(true)
+        let _ = background.pause()
+        provide { Progress.Quiet(background) } {
+            assert (try hash_whole_file_reporting(path, expected, true, { _ => () })).is_ok()
+        }
+    }
+}

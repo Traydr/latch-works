@@ -2,6 +2,7 @@
 Package {
     name: "oriel.paths"
     deps: [
-        Dep { name: "oriel.domain" }
+        Dep { name: "oriel.domain", allow_ffi: true }
     ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
 }

@@ -1,0 +1,56 @@
+/// A run's items, handed to its workers in plan order, at most so many at once. The width can move
+/// while the queue runs, which `std.tasks.all_n` does not allow.
+namespace oriel.sync
+
+linear struct WorkQueue { state: std.sync.Mutex<QueueState>, starts: std.sync.Channel<u64> }
+
+struct QueueState { next: u64 = 0, running: u64 = 0, total: u64, width: u64, stopped: bool = false }
+
+pub fn WorkQueue.new(total: u64, width: u64) -> WorkQueue {
+    WorkQueue { state: std.sync.Mutex.new(QueueState { total, width }), starts: std.sync.Channel.unbounded<u64>() }
+}
+
+pub fn WorkQueue.finish(move q: WorkQueue) {
+    let WorkQueue { state, starts } = move q
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move starts)
+}
+
+/// Lets `width` items run at once from here on.
+pub fn WorkQueue.set_width(q: WorkQueue, width: u64) { q.state.with { mut state => state.width = width } }
+
+/// Starts nothing more; what runs goes on.
+pub fn WorkQueue.stop(q: WorkQueue) { q.state.with { mut state => state.stopped = true } }
+
+/// Whether every item has started.
+pub fn WorkQueue.is_drained(q: WorkQueue) -> bool { q.state.with { mut state => state.next == state.total } }
+
+/// One worker: runs `work` for item after item until the queue ends. As many workers as the queue is
+/// ever wide call it, each from its own task, after `start`; the tasks stay with the caller, since a
+/// closure can't be handed on into another function's tasks. A cancel starts nothing more.
+pub fn WorkQueue.work(q: WorkQueue, cancel: oriel.runtime.CancelToken, work: u64 -> ()) needs { oriel.runtime.Sys } {
+    while (try q.starts.recv()) is .Ok(index) {
+        work(index)
+        q.state.with { mut state => state.running -= 1 }
+        q.start(cancel)
+    }
+}
+
+/// Starts what the width allows, and closes the queue once nothing runs and nothing will.
+pub fn WorkQueue.start(q: WorkQueue, cancel: oriel.runtime.CancelToken) needs { oriel.runtime.Sys } {
+    let cancelled = cancel.is_cancelled()
+    let ended = q.state.with { mut state =>
+        if cancelled { state.stopped = true }
+        while !state.stopped && state.running < state.width && state.next < state.total {
+            // A cancelled scope closes its channels to the tasks in it.
+            if q.starts.send(state.next) is .Err(_) {
+                state.stopped = true
+                break
+            }
+            state.next += 1
+            state.running += 1
+        }
+        state.running == 0
+    }
+    if ended { q.starts.close() }
+}

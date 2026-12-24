@@ -1,0 +1,31 @@
+/// What an animated image becomes: an MP4, with the settings Tidy's ffmpeg is given. Transparency is
+/// drawn over black, an odd size is padded to even with the frame at the top left, each image frame
+/// keeps its own time, and a key frame comes at least every two seconds.
+namespace oriel.format
+
+/// The animated image formats Tidy converts, by MIME type.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AnimatedImageMimeType {
+    @std.Json(rename: "image/gif") Gif
+    @std.Json(rename: "image/webp") Webp
+    @std.Json(rename: "image/png") Png
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimationMp4Settings {
+    pub codec: ArchiveVideoCodec
+    /// The encoder's constant rate factor: Tidy's "high" quality for H.264.
+    pub crf: u32
+    /// The colour (RGB) of transparent pixels and of the padding to an even size. Tidy draws frames
+    /// over it by premultiplying their alpha, which is right for black only.
+    pub background: [u8; 3]
+    /// A key frame at least this often, besides the first frame.
+    pub key_frame_interval_seconds: u32
+}
+
+pub const ANIMATION_MP4_SETTINGS: AnimationMp4Settings = AnimationMp4Settings {
+    codec: .Avc
+    crf: 20
+    background: [0, 0, 0]
+    key_frame_interval_seconds: 2
+}

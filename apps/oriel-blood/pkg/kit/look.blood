@@ -1,0 +1,210 @@
+/// What a draw function is given: the colours, the window's shape, and a book it can write in.
+///
+/// A draw reads its state and returns nothing, but some of what it learns is needed after it: which
+/// control's tooltip to show, where a menu's button stands, which pictures are missing, how far a
+/// long list may scroll before it must be drawn again. `Look` holds a handle on a book for those,
+/// which `app` reads once the frame is laid out (`Look.settle`). The book is a `std.hot` box, since
+/// a borrow in a draw can't be written through.
+namespace oriel.kit
+
+pub const SIDEBAR_WIDTH: f32 = 248.0
+pub const RAIL_WIDTH: f32 = 88.0
+/// Below this width the sidebar is a rail unless the owner opens it.
+pub const NARROW_WINDOW: f32 = 1120.0
+
+/// A long list's drawn part: it holds while the scroll is from `lo` to `hi`.
+@derive(Copy)
+priv struct Listing { id: u64, lo: f32, hi: f32, at: f32 }
+
+/// A control that something hangs from, by a name its menu knows.
+priv struct Anchor { name: str, id: u64, rect: ui.Rect = ui.Rect.zero(), found: bool = false, asked: bool = false }
+
+pub struct Book {
+    priv anchors: Vec<Anchor> = []
+    priv listings: Vec<Listing> = []
+    priv offsets: Map<u64, f32> = Map.new<u64, f32>()
+    priv wanted: Vec<str> = []
+    /// The control whose tooltip is due, and what it says once a draw has met it.
+    priv tip: u64 = 0
+    priv tip_text: str = ""
+    textures: Textures
+}
+
+@derive(Copy)
+pub struct Look {
+    p: Palette
+    /// The window's size in points.
+    w: f32
+    h: f32
+    mode: ModeId
+    rail: bool
+    /// The window's clock, in milliseconds, at this draw.
+    now_ms: u64 = 0
+    /// Less motion was asked for: nothing should pulse or slide.
+    still: bool = false
+    /// How much of the bottom right corner the activity panel and the toast take up.
+    corner: f32 = 0.0
+    book: u64 = 0
+}
+
+pub fn Look.sidebar_w(cx: Look) -> f32 { if cx.rail { RAIL_WIDTH } else { SIDEBAR_WIDTH } }
+
+/// The width beside the sidebar.
+pub fn Look.page_w(cx: Look) -> f32 { ui.nonneg_f32(cx.w - cx.sidebar_w()) }
+
+/// Too low a window for the sidebar's full-height items.
+pub fn Look.short(cx: Look) -> bool { cx.h < 760.0 }
+pub fn Look.short_rail(cx: Look) -> bool { cx.h < 860.0 }
+
+/// Too narrow a page for the top bar's quiet items.
+pub fn Look.narrow_bar(cx: Look) -> bool { cx.page_w() < 780.0 }
+
+/// Opens a book, to be closed with `close_book` once the window is.
+pub fn open_book(budget: u64) -> u64 { std.hot.box_new<Book>(Book { textures: Textures.new(budget) }) }
+pub fn close_book(book: u64) { std.hot.box_drop<Book>(book) }
+
+/// Names a control so a menu or a card can be placed by it with `anchor`, and the keyboard moved to
+/// it with `Request.Focus`. A control's id is its key in the scope it was drawn in:
+/// `cx.mark("sort-menu", v.scope_id().child("sort"))`.
+pub fn Look.mark(cx: Look, name: str, id: ui.Id) {
+    if cx.book == 0 { return }
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b =>
+        for i in 0..b.anchors.len() {
+            if b.anchors[i].name == name { b.anchors[i].id = id.bits; return }
+        }
+        b.anchors.push(Anchor { name: name.clone(), id: id.bits })
+    }
+}
+
+/// Where a marked control stands. None on the first draw that asks; the frame is then drawn again
+/// before it is shown.
+pub fn Look.anchor(cx: Look, name: str) -> Option<ui.Rect> {
+    if cx.book == 0 { return .None }
+    std.hot.with_box_mut<Book, Option<ui.Rect>>(cx.book) { mut b =>
+        for i in 0..b.anchors.len() {
+            if b.anchors[i].name == name {
+                b.anchors[i].asked = true
+                return if b.anchors[i].found { .Some(b.anchors[i].rect) } else { .None }
+            }
+        }
+        .None
+    }
+}
+
+/// The control behind a name, if a draw has met it.
+pub fn Look.marked(cx: Look, name: str) -> Option<ui.Id> {
+    std.hot.with_box<Book, Option<ui.Id>>(cx.book) { b =>
+        for i in 0..b.anchors.len() { if b.anchors[i].name == name { return .Some(ui.Id { bits: b.anchors[i].id }) } }
+        .None
+    }
+}
+
+/// Gives a control a tooltip. Call it with the id the control was drawn with.
+pub fn Look.tip(cx: Look, id: ui.Id, text: str) {
+    if cx.book == 0 || text == "" { return }
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b => if b.tip == id.bits { b.tip_text = text.clone() } }
+}
+
+/// The picture to draw, or none while it is on its way.
+pub fn Look.picture(cx: Look, key: str) -> Option<Picture> {
+    if cx.book == 0 { return .None }
+    std.hot.with_box_mut<Book, Option<Picture>>(cx.book) { mut b =>
+        let shown = b.textures.show(key)
+        if shown is .None && b.textures.wait(key) { b.wanted.push(key.clone()) }
+        shown
+    }
+}
+
+/// Whether the picture was tried and can't be made.
+pub fn Look.failed(cx: Look, key: str) -> bool {
+    if cx.book == 0 { return false }
+    std.hot.with_box<Book, bool>(cx.book) { b => b.textures.state(key) == .Some(SlotState.Failed) }
+}
+
+/// How far a scroller is scrolled, for a draw that only lays out what shows.
+pub fn Look.scrolled(cx: Look, id: ui.Id) -> f32 {
+    if cx.book == 0 { return 0.0 }
+    std.hot.with_box<Book, f32>(cx.book) { b => b.offsets.lookup(id.bits) ?? 0.0 }
+}
+
+/// Says what was drawn holds while the scroller is between `lo` and `hi`.
+pub fn Look.holds(cx: Look, id: ui.Id, lo: f32, hi: f32) {
+    if cx.book == 0 { return }
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b =>
+        for i in 0..b.listings.len() {
+            if b.listings[i].id == id.bits { b.listings[i] = Listing { id: id.bits, lo, hi, at: 0.0 }; return }
+        }
+        b.listings.push(Listing { id: id.bits, lo, hi, at: 0.0 })
+    }
+}
+
+/// Starts a draw's pages of the book. `app` calls it before each frame that draws.
+pub fn Look.begin(cx: Look) {
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b =>
+        b.textures.begin_draw()
+        b.listings.clear()
+        b.tip_text = ""
+        for i in 0..b.anchors.len() { b.anchors[i].asked = false }
+    }
+}
+
+/// Reads the laid-out frame for what the draw asked. True when it must be drawn again before it is
+/// shown: a menu's button has moved, or a list has scrolled past what was drawn of it.
+pub fn Look.settle<Msg>(cx: Look, w: ui.Scene<Msg>) -> bool {
+    std.hot.with_box_mut<Book, bool>(cx.book) { mut b =>
+        let again = false
+        for i in 0..b.anchors.len() {
+            if !b.anchors[i].asked { b.anchors[i].found = false; continue }
+            let now = w.rect_of(ui.Id { bits: b.anchors[i].id })
+            let rect = now ?? ui.Rect.zero()
+            if (now is .Some(_)) != b.anchors[i].found || rect != b.anchors[i].rect {
+                b.anchors[i].rect = rect
+                b.anchors[i].found = now is .Some(_)
+                again = true
+            }
+        }
+        for i in 0..b.listings.len() {
+            let each = b.listings[i]
+            let at = w.scroll_of(ui.Id { bits: each.id })
+            if at < each.lo || at > each.hi {
+                b.offsets.insert(each.id, at)
+                again = true
+            }
+        }
+        again
+    }
+}
+
+/// The pictures the draw wanted and does not have.
+pub fn Look.take_wanted(cx: Look) -> Vec<str> {
+    std.hot.with_box_mut<Book, Vec<str>>(cx.book) { mut b => std.mem.take(mut b.wanted) }
+}
+
+/// Names the control whose tooltip is due, 0 for none.
+pub fn Look.set_tip(cx: Look, id: u64) {
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b => b.tip = id }
+}
+
+/// The due tooltip: its control and its words, once a draw has met the control.
+pub fn Look.due_tip(cx: Look) -> Option<(ui.Id, str)> {
+    std.hot.with_box<Book, Option<(ui.Id, str)>>(cx.book) { b =>
+        if b.tip == 0 || b.tip_text == "" { .None } else { .Some((ui.Id { bits: b.tip }, b.tip_text.clone())) }
+    }
+}
+
+/// Whether the last draw still asked for a picture that is on its way.
+pub fn Look.still_wanted(cx: Look, key: str) -> bool {
+    std.hot.with_box<Book, bool>(cx.book) { b => b.textures.still_wanted(key) }
+}
+
+/// Lends the pictures out, for a mode's `on_event`; `give_textures` puts them back.
+pub fn Look.take_textures(cx: Look) -> Textures {
+    std.hot.with_box_mut<Book, Textures>(cx.book) { mut b => std.mem.take(mut b.textures) }
+}
+
+pub fn Look.give_textures(cx: Look, move t: Textures) {
+    std.hot.with_box_mut<Book, ()>(cx.book) { mut b => b.textures = move t }
+}
+
+/// Whether the last draw put a tooltip on screen.
+pub fn Look.showed_tip(cx: Look) -> bool { std.hot.with_box<Book, bool>(cx.book) { b => b.tip_text != "" } }

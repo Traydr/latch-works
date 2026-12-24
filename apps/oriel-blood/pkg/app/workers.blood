@@ -1,0 +1,154 @@
+/// The worker threads and what the window's thread knows of them.
+///
+/// Each lane is a channel with its own threads: several decode pictures, and one each runs Tidy's
+/// work, Sync's work and everything else that may block. A mode's `run` answers into the mode's
+/// own channel and wakes the window, which reads all of them before its next frame.
+namespace oriel.app
+
+/// How many pictures are decoded at once: the decoders `main` starts.
+pub const DECODERS: u64 = 4
+
+/// A job as a worker gets it.
+pub struct Task { id: u64, job: AnyJob, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken }
+
+/// Where the window's thread puts work, one way in for each lane.
+///
+/// `main` keeps the channels themselves in locals: Blood lends a channel to a fork, but not a
+/// struct that holds one.
+pub linear struct Lanes {
+    priv decode: std.sync.Sink<Task>
+    priv tidy: std.sync.Sink<Task>
+    priv sync: std.sync.Sink<Task>
+    priv general: std.sync.Sink<Task>
+}
+
+pub fn Lanes.into(decode: std.sync.Channel<Task>, tidy: std.sync.Channel<Task>, sync: std.sync.Channel<Task>, general: std.sync.Channel<Task>) -> Lanes {
+    Lanes { decode: decode.sink(), tidy: tidy.sink(), sync: sync.sink(), general: general.sink() }
+}
+
+pub fn Lanes.release(move l: Lanes) {
+    let Lanes { decode, tidy, sync, general } = move l
+    std.sync.Sink.release(move decode)
+    std.sync.Sink.release(move tidy)
+    std.sync.Sink.release(move sync)
+    std.sync.Sink.release(move general)
+}
+
+/// One worker: runs what comes down its lane until that is closed and empty. `ended` gets the id
+/// of each job that is over. A mode whose `run` needs another service adds it here and in `main`.
+pub fn work(
+    lane: std.sync.Channel<Task>, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>, host: u64
+) needs { oriel.runtime.Sys, oriel.kit.Waker } {
+    let view = oriel.kit.Post.new<oriel.view.Event>(from_view, host)
+    let tidy = oriel.kit.Post.new<oriel.tidyui.Event>(from_tidy, host)
+    let sync = oriel.kit.Post.new<oriel.syncui.Event>(from_sync, host)
+    loop {
+        let got: Option<Task> = try { Option.Some(lane.recv()?) } catch { std.sync.ChannelClosed {} => Option.None }
+        let .Some(task) = move got else { break }
+        let Task { id, job, cancel, pause } = move task
+        match move job {
+            .View { job } => oriel.view.run(move job, view, cancel, pause)
+            .Tidy { job } => oriel.tidyui.run(move job, tidy, cancel, pause)
+            .Sync { job } => oriel.syncui.run(move job, sync, cancel, pause)
+        }
+        let _ = ended.send(id)
+        oriel.kit.wake(host)
+    }
+    view.release()
+    tidy.release()
+    sync.release()
+}
+
+/// A job on a worker or waiting for one.
+priv struct Active { id: u64, mode: oriel.kit.ModeId, key: str, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken, decodes: bool }
+
+priv struct Waiting { mode: oriel.kit.ModeId, spec: oriel.kit.JobSpec, job: AnyJob }
+
+/// The jobs under way, as the window's thread keeps them.
+pub struct Crew {
+    priv next: u64 = 1
+    priv active: Vec<Active> = []
+    /// Pictures to decode, the newest wanted last: they are taken from the end, since the owner
+    /// looks at what came on screen last.
+    priv waiting: Vec<Waiting> = []
+    priv decoding: u64 = 0
+}
+
+pub fn AnyJob.spec(j: AnyJob) -> (oriel.kit.ModeId, oriel.kit.JobSpec) {
+    match j {
+        .View { job } => (.View, oriel.view.spec(job))
+        .Tidy { job } => (.Tidy, oriel.tidyui.spec(job))
+        .Sync { job } => (.Sync, oriel.syncui.spec(job))
+    }
+}
+
+/// Takes on a job: to its lane, or for a picture to the pile the decoders are fed from.
+pub fn Crew.start(mut c: Crew, l: Lanes, move job: AnyJob) needs { oriel.runtime.Sys } {
+    let (mode, spec) = job.spec()
+    if spec.lane is .Decode { c.waiting.push(Waiting { mode, spec, job }) } else { c.hand(l, mode, move spec, move job) }
+}
+
+priv fn Crew.hand(mut c: Crew, l: Lanes, mode: oriel.kit.ModeId, move spec: oriel.kit.JobSpec, move job: AnyJob) needs { oriel.runtime.Sys } {
+    let cancel = oriel.runtime.CancelToken.new()
+    let pause = oriel.runtime.PauseToken.new(cancel)
+    let id = c.next
+    c.next += 1
+    let decodes = spec.lane is .Decode
+    if decodes { c.decoding += 1 }
+    c.active.push(Active { id, mode, key: spec.key.clone(), cancel, pause, decodes })
+    let task = Task { id, job, cancel, pause }
+    let _ = match spec.lane {
+        .Decode => l.decode.send(move task)
+        .Tidy => l.tidy.send(move task)
+        .Sync => l.sync.send(move task)
+        .General => l.general.send(move task)
+    }
+}
+
+/// Feeds the decoders the newest waiting pictures, two a thread so none runs dry between frames.
+/// A picture no longer on screen is dropped, and asked for again when it comes back.
+pub fn Crew.feed(mut c: Crew, l: Lanes, cx: oriel.kit.Look, mut sh: ui.Window) needs { oriel.runtime.Sys, ui.WindowHost } {
+    while c.decoding < DECODERS * 2 {
+        let w = c.waiting.pop() catch { _ => break }
+        let Waiting { mode, spec, job } = move w
+        if spec.picture != "" && !cx.still_wanted(spec.picture) {
+            let t = cx.take_textures()
+            t.release(mut sh, spec.picture)
+            cx.give_textures(move t)
+            continue
+        }
+        c.hand(l, mode, move spec, move job)
+    }
+}
+
+pub fn Crew.ended(mut c: Crew, id: u64) {
+    for i in 0..c.active.len() {
+        if c.active[i].id == id {
+            if c.active[i].decodes { c.decoding -= 1 }
+            let _ = c.active.remove(i) catch { _ => return }
+            return
+        }
+    }
+}
+
+pub fn Crew.cancel(c: Crew, mode: oriel.kit.ModeId, key: str) needs { oriel.runtime.Sys } {
+    for each in c.active { if each.mode == mode && each.key == key { each.cancel.cancel() } }
+}
+
+pub fn Crew.pause(c: Crew, mode: oriel.kit.ModeId, key: str, paused: bool) needs { oriel.runtime.Sys } {
+    for each in c.active { if each.mode == mode && each.key == key { let _ = each.pause.set_paused(paused) } }
+}
+
+/// Stops the paused jobs, which would otherwise hold a quit for ever.
+pub fn Crew.stop_paused(c: Crew) needs { oriel.runtime.Sys } {
+    for each in c.active { if each.pause.is_paused() { each.cancel.cancel() } }
+}
+
+pub fn Crew.stop_all(mut c: Crew) needs { oriel.runtime.Sys } {
+    c.waiting.clear()
+    for each in c.active { each.cancel.cancel() }
+}
+
+/// Nothing is being decoded or waits to be.
+pub fn Crew.is_still(c: Crew) -> bool { c.waiting.is_empty() && c.decoding == 0 }

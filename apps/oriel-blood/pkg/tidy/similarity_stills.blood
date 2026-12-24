@@ -1,0 +1,64 @@
+/// Prints and closer looks of files that libvips decodes: stills and animations.
+namespace oriel.tidy
+
+/// Why a file has no fingerprint; the pass records it as the file's `fingerprint_error`.
+@derive(Eq)
+pub enum FingerprintError {
+    /// The pass was stopped while ffmpeg ran; nothing is recorded for the file.
+    Cancelled
+    /// Something outside the app stopped ffmpeg; nothing is recorded, and the pass goes on.
+    Interrupted
+    /// The file could not be decoded.
+    Failed { message: str }
+}
+
+impl std.Show for FingerprintError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Cancelled => s.push("cancelled"),
+            .Interrupted => s.push("ffmpeg was stopped from outside the app"),
+            .Failed { message } => s.push(message),
+        }
+    }
+}
+
+/// The fingerprint of a still.
+pub fn fingerprint_still(vips: oriel.media.Vips, path: str) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
+    .Still { hash: page_hash(vips, path, .None)? }
+}
+
+/// Fingerprints an animated GIF, WebP or PNG from the frames on screen at the sample positions.
+pub fn fingerprint_animation(vips: oriel.media.Vips, path: str, frame_times_ms: [u64]) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
+    let frames: Vec<Hash64> = []
+    for page in sampled_pages(frame_times_ms) { frames.push(page_hash(vips, path, .Some(page.to_u32()))?) }
+    .Motion { duration_ms: animation_duration_ms(frame_times_ms), frames }
+}
+
+priv fn page_hash(vips: oriel.media.Vips, path: str, page: Option<u32>) -> Hash64 needs { oriel.media.Native } fails { FingerprintError } {
+    let pixels = vips.grey_pixels(path, PHASH_INPUT_SIZE.to_u32(), page) catch {
+        oriel.media.Error { message } => fail FingerprintError.Failed { message }
+    }
+    hash_of(pixels)?
+}
+
+priv fn hash_of(pixels: [u8]) -> Hash64 fails { FingerprintError } {
+    let .Some(hash) = perceptual_hash(pixels) else {
+        fail FingerprintError.Failed { message: "A pHash needs 32×32 grey pixels, not ${pixels.len()} bytes." }
+    }
+    hash
+}
+
+/// A still file as a closer look holds it, read through libvips' own loaders. An answer of "copy"
+/// can lead to a file's removal, and other decoders read damaged files that these refuse.
+pub fn look_at_still(vips: oriel.media.Vips, path: str) -> StillLook needs { oriel.media.Native } fails { oriel.media.Error } {
+    let still = vips.rgba_pixels(path)?
+    let .Some(look) = StillLook.from_rgba(still.width.to_u64(), still.height.to_u64(), still.rgba) else {
+        fail oriel.media.Error { message: "The pixels were the wrong size." }
+    }
+    look
+}
+
+/// The detail print of a still file.
+pub fn detail_of_still(vips: oriel.media.Vips, path: str) -> Vec<u8> needs { oriel.media.Native } fails { oriel.media.Error } {
+    look_at_still(vips, path)?.print()
+}

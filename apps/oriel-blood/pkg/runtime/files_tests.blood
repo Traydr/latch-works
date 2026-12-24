@@ -1,0 +1,110 @@
+/// On real files in a temporary folder, against what `stat` says of them.
+namespace oriel.runtime
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+test "a folder reads as readdir and stat read it" {
+    provide { std.sys.Host, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-folder")?
+        defer std.r#test.TempDir.close(move temp)?
+        for i in 0..1500u64 {
+            let path = temp.join("still $i é.jpg")?
+            let filler = ""
+            for _ in 0..(i % 97) { filler.push("x") }
+            put(path, filler)?
+            set_modified(path, (1_700_000_000 + i.to_i64()) * 1_000_000_000 + i.to_i64() * 7_919)?
+        }
+        std.sys.Fs.make_dir_all(temp.join("sub")?)?
+        std.sys.Fs.symlink(temp.join("still 1 é.jpg")?, temp.join("link.jpg")?)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temp.join("still 2 é.jpg")?), std.path.OsPath.from_str(temp.join("twin.jpg")?))?
+
+        let listing = read_folder(temp.path())?
+        assert listing.skipped == 0
+        assert listing.entries.len() == 1503
+        for entry in listing.entries {
+            let path = temp.join(entry.name)?
+            let st = std.sys.Fs.stat(path)?
+            let got = entry.facts
+            assert got.kind == st.kind
+            assert got.mtime_ns == st.modified.ns
+            assert got.ctime_ns == st.changed.ns
+            assert got.dev == st.dev
+            assert got.ino == st.inode
+            assert got.mode == (st.mode & 0xFFF)
+            if got.is_file() {
+                assert got.size == st.len
+                assert got.links == st.nlink
+            }
+            assert facts(path)? == got
+            // `stat` can't say it, so this is the bulk read and not the fallback.
+            assert got.birth_ns != 0
+        }
+        let twin = facts(temp.join("twin.jpg")?)?
+        assert twin.links == 2
+        assert twin.same_file(facts(temp.join("still 2 é.jpg")?)?)
+        assert !twin.same_file(facts(temp.join("still 3 é.jpg")?)?)
+        assert facts(temp.join("link.jpg")?)?.kind == std.sys.FileKind.Symlink
+        assert facts_followed(temp.join("link.jpg")?)?.same_file(facts(temp.join("still 1 é.jpg")?)?)
+        let missing = try facts(temp.join("missing")?)
+        assert missing.err() == Option.Some(std.sys.io(.NotFound, temp.join("missing")?))
+    }
+}
+
+test "the times are Node's milliseconds" {
+    assert node_ms(1_700_000_000_123_456_789) == 1_700_000_000_000.0 + 123_456_789.0 / 1_000_000.0
+    assert node_ms(-1) == -1000.0 + 999_999_999.0 / 1_000_000.0
+    let old = Facts { kind: .File, mtime_ns: -5, ctime_ns: -5 }
+    assert old.modified_ms() == 0.0
+    assert old.changed_ms() < 0.0
+}
+
+test "a rename never replaces what is there" {
+    provide { std.sys.Host, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-rename")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (a, b, c) = (temp.join("a é.txt")?, temp.join("b.txt")?, temp.join("c.txt")?)
+        put(a, "first")?
+        put(b, "second")?
+        let refused = try rename_new(a, b)
+        assert refused.err() == Option.Some(std.sys.io(.Exists, b))
+        assert std.sys.Fs.read_text(a)? == "first"
+        assert std.sys.Fs.read_text(b)? == "second"
+        let before = facts(a)?
+        rename_new(a, c)?
+        assert !std.sys.Fs.exists(a)?
+        assert facts(c)?.same_file(before)
+        std.sys.Fs.make_dir_all(temp.join("folder")?)?
+        assert (try rename_new(c, temp.join("folder")?)).is_err()
+        assert std.sys.Fs.read_text(c)? == "first"
+        assert (try rename_new(temp.join("nothing")?, temp.join("d")?)).is_err()
+    }
+}
+
+test "a clone keeps the bytes, the time and the flags, and is another file" {
+    provide { std.sys.Host, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-clone")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (a, b, c) = (temp.join("a.txt")?, temp.join("b.txt")?, temp.join("c.txt")?)
+        put(a, "bytes")?
+        set_modified(a, 1_600_000_000_987_654_321)?
+        let hide = std.sys.command("/usr/bin/chflags")
+        std.sys.arg(mut hide, "hidden")
+        std.sys.arg(mut hide, a)
+        let _ = std.sys.Process.run(hide)?
+        assert (facts(a)?.flags & FLAG_HIDDEN) != 0
+        clone_file(a, b)?
+        let (was, is) = (facts(a)?, facts(b)?)
+        assert !was.same_file(is)
+        assert is.mtime_ns == 1_600_000_000_987_654_321
+        assert is.flags == was.flags
+        assert is.size == 5
+        put(c, "kept")?
+        assert (try clone_file(a, c)).is_err()
+        assert (try copy_new(a, c)).is_err()
+        assert std.sys.Fs.read_text(c)? == "kept"
+        write_atomic(temp.join("new/folder/settings.json")?, std.bytes.of_str("{}"))?
+        assert std.sys.Fs.read_text(temp.join("new/folder/settings.json")?)? == "{}"
+    }
+}

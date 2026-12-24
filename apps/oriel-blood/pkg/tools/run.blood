@@ -1,0 +1,261 @@
+/// Running ffmpeg and ffprobe: killed at the timeout or when the token is cancelled, held still
+/// while it is held, stdout kept as bytes up to a bound, the end of stderr kept for messages. A
+/// non-zero exit is not an error: callers read the exit.
+///
+/// The Rust gives each pipe a thread and a channel. Here one thread waits on both pipes in short
+/// slices and looks at the token between them, so a cancel is heard within a slice.
+///
+/// The Rust also keeps a registry of running tools to kill as the app quits. Blood has no global
+/// state, so the app cancels every job's token and joins its workers before it exits.
+namespace oriel.tools
+
+/// Most output the engines read is a small frame or a JSON probe; this bounds a runaway. A run
+/// that writes more is killed, and keeps this much.
+pub const MAX_STDOUT_BYTES: u64 = 67_108_864
+/// ffmpeg's interesting lines are at the end of stderr.
+pub const MAX_STDERR_BYTES: u64 = 65_536
+
+pub const SECOND_NS: u64 = 1_000_000_000
+/// How long a wait on the pipes lasts before the token is looked at.
+priv const SLICE_NS: u64 = 20_000_000
+
+priv const SIGTERM: u8 = 15
+priv const SIGKILL: u8 = 9
+/// macOS's numbers, not Linux's.
+priv const SIGSTOP: i32 = 17
+priv const SIGCONT: i32 = 19
+
+/// One run of a tool.
+pub struct ToolRun {
+    /// The program's full path.
+    pub program: str,
+    pub args: Vec<str>,
+    /// The run is killed when it lasts longer. Time it is held does not count.
+    pub timeout_ns: u64,
+    pub cancel: Option<oriel.runtime.CancelToken> = .None,
+}
+
+/// What a finished run produced.
+pub struct ToolOutput {
+    pub exit: std.sys.Exit,
+    pub stdout: std.bytes.Bytes,
+    /// The last `MAX_STDERR_BYTES` of stderr, as UTF-8 with bad bytes replaced.
+    pub stderr: str,
+    /// Whether the run was killed for lasting longer than its timeout.
+    pub timed_out: bool,
+}
+
+/// Why a run produced no output.
+@derive(std.Eq)
+pub enum ToolError {
+    /// Missing, not executable, or the system out of processes.
+    Start { program: str, error: std.sys.IoError },
+    /// The token was cancelled before the run or during it; the tool was killed.
+    Cancelled,
+    /// Something other than this app stopped the tool: the system, short of memory, or the owner.
+    /// That says nothing about what it was reading, so a pass records nothing and goes on.
+    Killed,
+    /// Reading from the tool or waiting for it failed.
+    Io { error: std.sys.IoError },
+    /// The tool ran and said why it gave no answer.
+    Failed { message: str },
+}
+
+impl std.Show for ToolError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Start { program, .. } => s.push("starting $program"),
+            .Cancelled => s.push("cancelled"),
+            .Killed => s.push("the tool was stopped from outside the app"),
+            .Io { .. } => s.push("running the tool"),
+            .Failed { message } => s.push(message),
+        }
+    }
+}
+
+pub fn ToolError.is_cancelled(e: ToolError) -> bool { e is .Cancelled }
+
+pub fn ToolRun.new(program: str, move args: Vec<str>, timeout_ns: u64) -> ToolRun {
+    ToolRun { program: program.clone(), args, timeout_ns }
+}
+
+/// The exit code, `None` when the tool was killed.
+pub fn ToolOutput.code(o: ToolOutput) -> Option<u8> { if o.exit is .Code(code) { .Some(code) } else { .None } }
+
+pub fn ToolOutput.success(o: ToolOutput) -> bool { o.exit is .Code(0) }
+
+/// Runs the tool to its end on this thread, so only a worker calls it. Fails only when the tool
+/// can't start, when reading from it fails, or when it was cancelled or killed from outside.
+pub fn ToolRun.run(r: ToolRun) -> ToolOutput needs { std.sys.Process, oriel.runtime.Sys } fails { ToolError } {
+    run_reading(r, true) { _ => () }?
+}
+
+/// `run` for a tool that reports as it goes: `on_line` hears each line of stdout, ended by `\n` or
+/// `\r`, as it arrives, and none is kept, so a run of any length stays within the bound.
+pub fn ToolRun.run_lines(r: ToolRun, on_line: |str| -> () from { on_line }) -> ToolOutput needs { std.sys.Process, oriel.runtime.Sys } fails { ToolError } {
+    let partial = std.bytes.Bytes.new()
+    let output = run_reading(r, false) { piece =>
+        let start: u64 = 0
+        for i in 0..piece.len() {
+            if piece[i] != '\n' && piece[i] != '\r' { continue }
+            partial.push_bytes(piece[start..i])
+            if !partial.is_empty() { on_line(std.sys.decode_utf8_lossy(partial.view_of().to_vec())) }
+            partial.clear()
+            start = i + 1
+        }
+        // A tool that never ends a line can't grow this past the bound.
+        if partial.len() < MAX_STDERR_BYTES { partial.push_bytes(piece[start..piece.len()]) }
+    }?
+    if !partial.is_empty() { on_line(std.sys.decode_utf8_lossy(partial.view_of().to_vec())) }
+    output
+}
+
+priv fn is_cancelled(r: ToolRun) -> bool needs { oriel.runtime.Sys } {
+    if r.cancel is .Some(token) { token.is_cancelled() } else { false }
+}
+
+priv fn is_held(r: ToolRun) -> bool needs { oriel.runtime.Sys } {
+    if r.cancel is .Some(token) { token.is_held() } else { false }
+}
+
+/// Reads the tool's output to its end. With `keep`, stdout is kept; otherwise `on_piece` hears it.
+priv fn run_reading(r: ToolRun, keep: bool, on_piece: |[u8]| -> () from { on_piece }) -> ToolOutput needs { std.sys.Process, oriel.runtime.Sys } fails { ToolError } {
+    if is_cancelled(r) { fail ToolError.Cancelled }
+    let command = std.sys.command(r.program)
+    command.args = r.args.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        error => fail ToolError.Start { program: r.program.clone(), error },
+    }
+    let started = oriel.runtime.uptime_ns()
+    let held_ns: u64 = 0
+    let kept = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    let cut = false
+    let (timed_out, killed, ended) = (false, false, false)
+    let trouble: Option<std.sys.IoError> = .None
+    // A killed tool's own children can still hold its pipes, so its end is waited for, not theirs.
+    let last: Option<std.sys.Exit> = .None
+    loop {
+        if killed && last.is_none() { last = child.try_wait() ?? Option.None }
+        let quiet = true
+        if is_cancelled(r) { break }
+        if !killed && is_held(r) { held_ns += hold(r, child.pid()) }
+        if !killed && oriel.runtime.uptime_ns() - started > r.timeout_ns + held_ns {
+            timed_out = true
+            killed = true
+            kill(child.pid(), SIGKILL.to_i32())
+        }
+        if !ended {
+            piece.clear()
+            match read_slice(mut child, mut piece, true, SLICE_NS) {
+                .Read => {
+                    quiet = false
+                    if !keep { on_piece(piece.view_of()) }
+                    else if kept.len() + piece.len() <= MAX_STDOUT_BYTES { kept.push_bytes(piece.view_of()) }
+                    else if !killed {
+                        kept.push_bytes(piece.view_of()[0..MAX_STDOUT_BYTES - kept.len()])
+                        killed = true
+                        kill(child.pid(), SIGKILL.to_i32())
+                    }
+                },
+                .Nothing => (),
+                .End => { ended = true },
+                .Trouble { error } => {
+                    trouble = .Some(error)
+                    break
+                },
+            }
+        }
+        // Reading stdout has already moved what stderr had into the child's own buffer, so this
+        // only takes it from there and keeps its end.
+        match read_slice(mut child, mut tail, false, if ended { SLICE_NS } else { 0 }) {
+            .Read => {
+                quiet = false
+                if tail.len() > 2 * MAX_STDERR_BYTES { cut = trim(mut tail) }
+            },
+            .Nothing => (),
+            .End => { if ended { break } },
+            .Trouble { error } => {
+                trouble = .Some(error)
+                break
+            },
+        }
+        if quiet && last.is_some() { break }
+    }
+    if is_cancelled(r) || trouble.is_some() {
+        std.sys.IoChild.abort(move child)
+        if trouble is .Some(error) { if !is_cancelled(r) { fail ToolError.Io { error: error.clone() } } }
+        fail ToolError.Cancelled
+    }
+    let exit = if last is .Some(exit) {
+        // Closes the pipes and ends what is left of its group.
+        std.sys.IoChild.abort(move child)
+        exit
+    } else {
+        try { std.sys.IoChild.close_exit(move child)? } catch { error => fail ToolError.Io { error } }
+    }
+    if !killed && exit is .Signal(number) {
+        // A stop, rather than a crash on a bad file, which stays that file's failure.
+        if number == SIGKILL || number == SIGTERM { fail ToolError.Killed }
+    }
+    if tail.len() > MAX_STDERR_BYTES { cut = trim(mut tail) }
+    ToolOutput { exit, stdout: kept, stderr: decode_tail(tail.view_of(), cut), timed_out }
+}
+
+priv enum Slice { Read, Nothing, End, Trouble { error: std.sys.IoError } }
+
+/// Adds what one pipe has to `into`, waiting for it at most `wait_ns`.
+priv fn read_slice(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, out: bool, wait_ns: u64) -> Slice {
+    try {
+        let read = if out { child.read_stdout_within(mut into, wait_ns)? } else { child.read_stderr_within(mut into, wait_ns)? }
+        if read == 0 { .End } else { .Read }
+    } catch {
+        error => if error.kind is .TimedOut || error.is_interrupted() { .Nothing } else { .Trouble { error } },
+    }
+}
+
+/// Signals a tool this process started and has not reaped, so its id is still its own.
+priv fn kill(pid: u32, signal: i32) needs { std.sys.Process } {
+    if pid == 0 { return }
+    // One that has just ended is as stopped as it was asked to be.
+    try { std.sys.Process.kill(pid.to_u64(), signal)? } catch { std.os.Errno { .. } => () }
+}
+
+/// Suspends the tool until its token is let go or cancelled, and says for how long. Suspended, it
+/// would outlive this app for good if the app died, so a small shell waits on a pipe only the app
+/// holds: when that closes, the shell kills the tool.
+priv fn hold(r: ToolRun, pid: u32) -> u64 needs { std.sys.Process, oriel.runtime.Sys } {
+    let .Some(token) = r.cancel else { return 0 }
+    let since = oriel.runtime.uptime_ns()
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "read -r _; kill -KILL \"$$1\"", "oriel-tool-watch", "$pid"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    let watcher = try std.sys.spawn_io(command, options)
+    kill(pid, SIGSTOP)
+    token.wait_while_held()
+    // The watcher goes first, so that it can't take its own end for the app's.
+    if move watcher is .Ok(watching) { std.sys.IoChild.abort(move watching) }
+    kill(pid, SIGCONT)
+    oriel.runtime.uptime_ns() - since
+}
+
+/// Drops all but the last `MAX_STDERR_BYTES`.
+priv fn trim(mut tail: std.bytes.Bytes) -> bool {
+    let kept = std.bytes.Bytes.with_capacity(2 * MAX_STDERR_BYTES)
+    kept.push_bytes(tail.view_of()[tail.len() - MAX_STDERR_BYTES..tail.len()])
+    tail = kept
+    true
+}
+
+/// The kept end of stderr as text. A cut can land inside a character, whose leftover bytes are
+/// dropped rather than shown as a replacement character.
+priv fn decode_tail(tail: [u8], cut: bool) -> str {
+    let start: u64 = 0
+    if cut { while start < 3 && start < tail.len() && (tail[start] & 0xC0) == 0x80 { start += 1 } }
+    std.sys.decode_utf8_lossy(tail[start..tail.len()].to_vec())
+}

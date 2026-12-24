@@ -1,0 +1,208 @@
+/// The one C service of this package: libraries opened at run time, and calls through the
+/// addresses they give.
+///
+/// Oriel loads libvips, libavif and libmpv with `dlopen`, as the Rust app does, so a build needs
+/// none of them and an app without one still starts. Blood calls a loaded function through an
+/// `@indirect` operation, whose first argument is its address; each shape below is named for
+/// what it passes.
+///
+/// libvips' operations are C variadic. On Apple arm64 the named arguments go in registers and
+/// every variadic one in its own 8-byte stack slot, so a call with all eight integer registers
+/// filled puts what follows exactly where the callee's `va_arg` reads it: the `va_*` shapes
+/// spell that out. A `double` option is passed as its bits, since it sits in a slot like any
+/// other. This holds on Apple arm64 only, the one platform this port runs on.
+namespace oriel.media
+
+pub shareable extern service Native {
+    priv fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    priv fn dlsym(handle: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    priv fn dlerror() -> u64 = "dlerror";
+    priv fn read_memory(@ptr mut to: [u8], from: u64, count: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn write_memory(to: u64, @ptr from: [u8], count: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    priv fn aligned_alloc(alignment: u64, size: u64) -> u64 = "aligned_alloc";
+    priv fn free(memory: u64) = "free";
+    priv fn strlen(text: u64) -> std.ffi.CSize = "strlen";
+
+    // Grand Central Dispatch's semaphore, from libSystem.
+    priv fn semaphore_create(value: i64) -> u64 = "dispatch_semaphore_create";
+    priv fn semaphore_signal(semaphore: u64) -> i64 = "dispatch_semaphore_signal";
+    priv fn semaphore_wait(semaphore: u64, until: u64) -> i64 = "dispatch_semaphore_wait";
+    priv fn semaphore_release(semaphore: u64) = "dispatch_release";
+    priv fn dispatch_time(base: u64, nanoseconds: i64) -> u64 = "dispatch_time";
+    priv fn set_thread_class(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np";
+
+    // Core Foundation, Core Graphics and ImageIO, linked as frameworks.
+    priv fn cf_release(object: u64) = "CFRelease";
+    priv fn cf_url(allocator: u64, @ptr path: [u8], length: i64, folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    priv fn cf_data(allocator: u64, @ptr bytes: [u8], length: i64) -> u64 = "CFDataCreate";
+    priv fn cf_number(allocator: u64, kind: i64, @ptr value: [i64]) -> u64 = "CFNumberCreate";
+    priv fn cf_number_value(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+    priv fn cf_boolean_value(boolean: u64) -> u8 = "CFBooleanGetValue";
+    priv fn cf_dictionary(allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, key_calls: u64, value_calls: u64) -> u64 = "CFDictionaryCreate";
+    priv fn cf_dictionary_value(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    priv fn cf_text(text: u64, @ptr mut to: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    priv fn source_with_url(url: u64, options: u64) -> u64 = "CGImageSourceCreateWithURL";
+    priv fn source_with_data(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData";
+    priv fn source_count(source: u64) -> u64 = "CGImageSourceGetCount";
+    priv fn source_primary(source: u64) -> u64 = "CGImageSourceGetPrimaryImageIndex";
+    priv fn source_type(source: u64) -> u64 = "CGImageSourceGetType";
+    priv fn source_properties(source: u64, index: u64, options: u64) -> u64 = "CGImageSourceCopyPropertiesAtIndex";
+    priv fn source_thumbnail(source: u64, index: u64, options: u64) -> u64 = "CGImageSourceCreateThumbnailAtIndex";
+    priv fn image_width(image: u64) -> u64 = "CGImageGetWidth";
+    priv fn image_height(image: u64) -> u64 = "CGImageGetHeight";
+    priv fn image_alpha(image: u64) -> u32 = "CGImageGetAlphaInfo";
+    priv fn color_space(name: u64) -> u64 = "CGColorSpaceCreateWithName";
+    priv fn bitmap(@ptr mut pixels: [u8], width: u64, height: u64, bits: u64, stride: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate";
+    priv fn set_interpolation(context: u64, quality: i32) = "CGContextSetInterpolationQuality";
+    /// The rectangle is a `CGRect` by value: four doubles in registers.
+    priv fn draw_image(context: u64, x: f64, y: f64, width: f64, height: f64, image: u64) = "CGContextDrawImage";
+
+    @indirect priv fn i_0(fp: u64) -> i32;
+    @indirect priv fn i_1(fp: u64, a: u64) -> i32;
+    @indirect priv fn i_2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn i_3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn i_4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn i_int(fp: u64, a: i32) -> i32;
+    @indirect priv fn i_text(fp: u64, @ptr a: [u8]) -> i32;
+    @indirect priv fn i_p_text(fp: u64, a: u64, @ptr b: [u8]) -> i32;
+    @indirect priv fn i_p_text_text(fp: u64, a: u64, @ptr b: [u8], @ptr c: [u8]) -> i32;
+    @indirect priv fn i_text_p_text(fp: u64, @ptr a: [u8], b: u64, @ptr c: [u8]) -> i32;
+    @indirect priv fn i_p_text_int(fp: u64, a: u64, @ptr b: [u8], mut c: i32) -> i32;
+    @indirect priv fn i_p_text_out_int(fp: u64, a: u64, @ptr b: [u8], mut c: u64, mut d: i32) -> i32;
+    @indirect priv fn i_p_u_text_int(fp: u64, a: u64, b: u64, @ptr c: [u8], d: i32) -> i32;
+    @indirect priv fn i_p_u_text_int_p(fp: u64, a: u64, b: u64, @ptr c: [u8], d: i32, e: u64) -> i32;
+    @indirect priv fn i_out_p_p(fp: u64, mut a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn u_p_double(fp: u64, a: u64, b: f64) -> u64;
+    @indirect priv fn v_3(fp: u64, a: u64, b: u64, c: u64);
+    @indirect priv fn u_0(fp: u64) -> u64;
+    @indirect priv fn u_1(fp: u64, a: u64) -> u64;
+    @indirect priv fn u_int(fp: u64, a: i32) -> u64;
+    @indirect priv fn u_int_int(fp: u64, a: i32, b: i32) -> u64;
+    @indirect priv fn u_text(fp: u64, @ptr a: [u8]) -> u64;
+    @indirect priv fn u_p_text(fp: u64, a: u64, @ptr b: [u8]) -> u64;
+    @indirect priv fn u_p_out(fp: u64, a: u64, mut b: u64) -> u64;
+    @indirect priv fn u_doubles(fp: u64, @ptr a: [f64], b: i32) -> u64;
+    @indirect priv fn u_pixels(fp: u64, @ptr a: [u8], size: u64, width: i32, height: i32, bands: i32, format: i32) -> u64;
+    @indirect priv fn u_image(fp: u64, width: u32, height: u32, depth: u32, format: i32) -> u64;
+    @indirect priv fn v_2(fp: u64, a: u64, b: u64);
+    @indirect priv fn v_0(fp: u64);
+    @indirect priv fn v_1(fp: u64, a: u64);
+    @indirect priv fn v_int(fp: u64, a: i32);
+    @indirect priv fn d_int(fp: u64, a: i32) -> f64;
+
+    /// `(const char *, ...) -> pointer`.
+    @indirect priv fn va_open(
+        fp: u64, @ptr file: [u8], r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
+        s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64,
+    ) -> u64;
+    /// `(const char *, VipsImage **, ...) -> int`.
+    @indirect priv fn va_load(
+        fp: u64, @ptr file: [u8], mut out: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
+        s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64, s9: u64, s10: u64,
+    ) -> i32;
+    /// `(VipsImage *, VipsImage **, [int or pointer,] [double,] ...) -> int`: `r2` is the third
+    /// named argument when it is an integer or pointer, `d0` when it is a double, and whichever
+    /// the operation does not take is a register it does not read.
+    @indirect priv fn va_op(
+        fp: u64, input: u64, mut out: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64, d0: f64,
+        s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64,
+    ) -> i32;
+    /// `(VipsImage *, void **, size_t *, ...) -> int`.
+    @indirect priv fn va_save(
+        fp: u64, input: u64, mut out: u64, mut size: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
+        s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64,
+    ) -> i32;
+}
+
+priv const RTLD_NOW: i32 = 2
+/// `RTLD_DEFAULT`: every image already loaded.
+priv const EVERY_IMAGE: u64 = 0xffff_ffff_ffff_fffe
+
+/// `text` as a C string's bytes. A NUL inside it is refused, as C would stop there.
+priv fn c_bytes(text: str) -> Vec<u8> fails { Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(text.len() + 1)
+    for b in std.bytes.of_str(text) {
+        if b == 0 { fail Error { message: "A path with a NUL byte cannot be opened." } }
+        bytes.push(b)
+    }
+    bytes.push(0)
+    bytes
+}
+
+/// The address of a static C string, for a variadic slot.
+@inline
+priv fn addr(text: std.ffi.CStr) -> u64 { text.as_ptr() }
+
+/// Copies `count` bytes from C memory at `from`.
+priv fn read_bytes(from: u64, count: u64) -> Vec<u8> needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(count, 0u8)
+    if count > 0 { let _ = Native.read_memory(mut bytes.view_of_mut(), from, std.ffi.CSize.from_u64(count)) }
+    bytes
+}
+
+/// A NUL-terminated string C lends, copied; empty for NULL.
+priv fn read_text(from: u64) -> str needs { Native } {
+    if from == 0 { return "" }
+    std.text.from_utf8_lossy(read_bytes(from, Native.strlen(from).to_u64()))
+}
+
+priv fn read_u64(from: u64) -> u64 needs { Native } {
+    let bytes: [u8; 8] = [0; 8]
+    let _ = Native.read_memory(mut bytes, from, std.ffi.CSize.from_u64(8))
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn read_i32(from: u64) -> i32 needs { Native } {
+    let bytes: [u8; 4] = [0; 4]
+    let _ = Native.read_memory(mut bytes, from, std.ffi.CSize.from_u64(4))
+    std.bytes.load_u32_le(bytes, 0).to_i32()
+}
+
+/// Opens the library at `path`. It is never closed: libvips and libmpv keep threads of their own.
+priv fn open_library(path: str) -> u64 needs { Native } fails { Error } {
+    let handle = Native.dlopen(c_bytes(path)?, RTLD_NOW)
+    if handle == 0 {
+        fail Error { message: "could not load $path: ${read_text(Native.dlerror())}" }
+    }
+    handle
+}
+
+/// The address of `name` in `library`.
+priv fn symbol(library: u64, name: str) -> u64 needs { Native } fails { Error } {
+    let found = Native.dlsym(library, c_bytes(name)?)
+    if found == 0 { fail Error { message: "the library has no $name" } }
+    found
+}
+
+/// Zeroed C memory for a struct or a buffer C keeps the address of. Blood's own buffers have no
+/// address to put in a C struct, so what such a struct points at lives here. Free it with
+/// `Native.free`.
+priv fn allocate(size: u64) -> u64 needs { Native } fails { Error } {
+    let memory = Native.calloc(1, size)
+    if memory == 0 { fail Error { message: "out of memory" } }
+    memory
+}
+
+priv fn put_u32(at: u64, value: u32) needs { Native } {
+    let bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut bytes, 0, value)
+    let _ = Native.write_memory(at, bytes, std.ffi.CSize.from_u64(4))
+}
+
+priv fn put_u64(at: u64, value: u64) needs { Native } {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, value)
+    let _ = Native.write_memory(at, bytes, std.ffi.CSize.from_u64(8))
+}
+
+priv fn put_f64(at: u64, value: f64) needs { Native } { put_u64(at, value.to_bits()) }
+
+priv fn read_f64(from: u64) -> f64 needs { Native } { std.f64.from_bits(read_u64(from)) }
+
+priv fn put_i32(at: u64, value: i32) needs { Native } { put_u32(at, value.to_u32()) }
+
+priv fn put_u16(at: u64, value: u16) needs { Native } {
+    let bytes: [u8; 2] = [value.to_u8(), (value >> 8).to_u8()]
+    let _ = Native.write_memory(at, bytes, std.ffi.CSize.from_u64(2))
+}

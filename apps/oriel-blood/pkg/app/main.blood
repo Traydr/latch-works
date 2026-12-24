@@ -1,0 +1,91 @@
+/// Oriel in Blood. See `AGENTS.md` for how the app fits together and `script.blood` for driving it.
+namespace oriel.app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
+    try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
+    let launch = Launch.read(move data)
+    provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks } { start(move launch) }
+}
+
+/// The size `ORIEL_WINDOW=<w>x<h>` asks for.
+priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {
+    let sides = launch.variable("ORIEL_WINDOW").split("x")
+    if sides.len() != 2 { return .None }
+    .Some((parse_number(sides[0])?, parse_number(sides[1])?))
+}
+
+priv fn start(move launch: Launch) -> u8 needs {
+    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.kit.Waker
+} {
+    let prefs = oriel.kit.Prefs.open(launch.data.local_storage())
+    let book = oriel.kit.open_book(oriel.kit.PICTURE_BUDGET)
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    let place = WindowState.read(launch.data.window_state())
+    let a = App.new(move launch, move prefs, book, wall_ms)
+    a.system_dark = if a.theme is .System { system_is_dark() } else { true }
+    let size = asked_size(a.launch)
+    if size is .Some((w, h)) { a.resized(w, h) }
+    else if a.launch.headless { a.resized(1440.0, 900.0) }
+    else if place is .Some(p) { a.resized(p.bounds.width.to_f32(), p.bounds.height.to_f32()) }
+    if a.launch.is_on("ORIEL_WELCOME") || (!a.launch.is_check() && !(std.sys.Fs.exists(a.launch.data.welcomed()) ?? true)) { a.dialog = .Welcome }
+    let theme: ui.tokens.Theme = if a.is_dark() { .Dark } else { .Light }
+    let mode: ui.SurfaceMode = if a.launch.headless { .Headless {} } else { .Standard { min_w_pt: 800.0, min_h_pt: 560.0 } }
+    let sh = ui.Window.open(a.w, a.h, "Oriel", theme, mode)
+    if !sh.is_open() { warn("No window could be opened."); return 2 }
+    if place is .Some(p) { put_window(a, mut sh, p) }
+    let decode = std.sync.Channel.unbounded<Task>()
+    let tidy = std.sync.Channel.unbounded<Task>()
+    let sync = std.sync.Channel.unbounded<Task>()
+    let general = std.sync.Channel.unbounded<Task>()
+    let from_view = std.sync.Channel.unbounded<oriel.view.Event>()
+    let from_tidy = std.sync.Channel.unbounded<oriel.tidyui.Event>()
+    let from_sync = std.sync.Channel.unbounded<oriel.syncui.Event>()
+    let ended = std.sync.Channel.unbounded<u64>()
+    let host = sh.host_handle()
+    scope {
+        // A fork that borrows a channel has to be joined by name, so each worker has one.
+        let decoder_1 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_2 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_3 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_4 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let tidier = fork { work(tidy, from_view, from_tidy, from_sync, ended, host) }
+        let syncer = fork { work(sync, from_view, from_tidy, from_sync, ended, host) }
+        let other = fork { work(general, from_view, from_tidy, from_sync, ended, host) }
+        let lanes = Lanes.into(decode, tidy, sync, general)
+        run_loop(mut sh, mut a, lanes, from_view, from_tidy, from_sync, ended)
+        lanes.release()
+        // Each worker ends after the job it is on, which the loop has cancelled.
+        std.sync.Channel.close(decode)
+        std.sync.Channel.close(tidy)
+        std.sync.Channel.close(sync)
+        std.sync.Channel.close(general)
+        decoder_1.join_ok()
+        decoder_2.join_ok()
+        decoder_3.join_ok()
+        decoder_4.join_ok()
+        tidier.join_ok()
+        syncer.join_ok()
+        other.join_ok()
+    }
+    std.sync.Channel.release(move decode)
+    std.sync.Channel.release(move tidy)
+    std.sync.Channel.release(move sync)
+    std.sync.Channel.release(move general)
+    std.sync.Channel.release(move from_view)
+    std.sync.Channel.release(move from_tidy)
+    std.sync.Channel.release(move from_sync)
+    std.sync.Channel.release(move ended)
+    let t = a.look().take_textures()
+    t.release_all(mut sh)
+    sh.close()
+    oriel.kit.close_book(book)
+    0
+}
+
+/// Puts the window back where it was, unless that is off every screen now.
+priv fn put_window(a: App, mut sh: ui.Window, p: WindowState) needs { ui.WindowHost } {
+    if a.launch.headless { return }
+    let .Some(d) = sh.window_display() else { return }
+    if d.is_primary() { let _ = sh.set_panel_origin(p.bounds.x.to_f32(), d.frame_rect().h - p.bounds.y.to_f32() - p.bounds.height.to_f32()) }
+}

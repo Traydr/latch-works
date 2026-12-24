@@ -1,0 +1,103 @@
+/// `ORIEL_SCRIPT`: plays input into the window the way the owner would, and takes pictures of it.
+///
+/// Steps are split by `;` and run one after another once the window has drawn:
+///
+/// | Step | Does |
+/// | --- | --- |
+/// | `wait <ms>` | waits |
+/// | `idle` | waits until no mode reports work, the activity panel is empty and every picture on screen is there or can't be made |
+/// | `move <x>,<y>` | moves the pointer, for hovers; a tooltip needs `wait 600` after it |
+/// | `click <x>,<y>`, `double <x>,<y>` | presses there |
+/// | `scroll <x>,<y>,<dy>` | turns the wheel there; a negative `dy` goes down the page |
+/// | `key <keystroke>` | `key cmd-,`, `key ?`, `key alt-cmd-5`, `key shift-down` |
+/// | `type <words>` | types into the field that has the keyboard |
+/// | `action <name>` | runs a command by name: `action view::OpenFolder`, `action oriel::About` |
+/// | `toast <words> \| <detail>`, `fault <words> \| <detail>` | shows a toast with Undo that stays, or a fault; Undo takes a press only after `wait 500` |
+/// | `theme light`, `theme dark`, `theme system` | sets the theme, as Settings does |
+/// | `size <w>x<h>` | sizes the window, in points |
+/// | `shot <file.png>` | waits for motion to end, then writes the window at twice its size in points |
+/// | `quit` | quits, as ⌘Q does |
+///
+/// `ORIEL_HEADLESS=1` draws the same frames through the graphics card with no window, and quits
+/// after the last step. So one screen in both themes is:
+///
+/// ```sh
+/// ORIEL_DATA_DIR=/tmp/scratch ORIEL_HEADLESS=1 \
+///   ORIEL_SCRIPT='idle; key cmd-,; shot /tmp/dark.png; theme light; shot /tmp/light.png' build/oriel
+/// ```
+///
+/// Clicks, keys and actions go through the window's own event queue, so they do what the owner's
+/// would: always give a scratch `ORIEL_DATA_DIR`. An unknown step is skipped with a warning.
+/// `ORIEL_WINDOW=1440x900` sets the size at start.
+namespace oriel.app
+
+pub enum Step {
+    Wait { ms: u64 }
+    Idle
+    Move { x: f32, y: f32 }
+    Click { x: f32, y: f32 }
+    Double { x: f32, y: f32 }
+    Scroll { x: f32, y: f32, dy: f32 }
+    Key { stroke: oriel.kit.Stroke }
+    Type { words: str }
+    Action { name: str }
+    Toast { words: str, detail: str }
+    Fault { words: str, detail: str }
+    Theme { choice: oriel.kit.ThemeChoice }
+    Size { w: f32, h: f32 }
+    Shot { path: str }
+    Quit
+}
+
+/// The steps, and the ones that can't be read.
+pub fn parse_script(text: str) -> (Vec<Step>, Vec<str>) {
+    let steps: Vec<Step> = []
+    let unread: Vec<str> = []
+    for part in text.split(";") {
+        let words = part.trim()
+        if words == "" { continue }
+        match move parse_step(words) {
+            .Some(step) => steps.push(move step)
+            .None => unread.push(words.clone())
+        }
+    }
+    (steps, unread)
+}
+
+priv fn parse_step(text: str) -> Option<Step> {
+    let (name, rest) = halves(text, " ")
+    match name {
+        "wait" => .Some(.Wait { ms: std.text.parse_u64(rest) catch { _ => return .None } })
+        "idle" => .Some(.Idle)
+        "quit" => .Some(.Quit)
+        "move" => { let n = numbers(rest, 2)?; .Some(.Move { x: n[0], y: n[1] }) }
+        "click" => { let n = numbers(rest, 2)?; .Some(.Click { x: n[0], y: n[1] }) }
+        "double" => { let n = numbers(rest, 2)?; .Some(.Double { x: n[0], y: n[1] }) }
+        "scroll" => { let n = numbers(rest, 3)?; .Some(.Scroll { x: n[0], y: n[1], dy: n[2] }) }
+        "size" => { let n = numbers(rest.replace("x", ","), 2)?; .Some(.Size { w: n[0], h: n[1] }) }
+        "key" => { let stroke = oriel.kit.Stroke.parse(rest)?; .Some(.Key { stroke }) }
+        "type" => if rest == "" { .None } else { .Some(.Type { words: rest }) }
+        "action" => if rest == "" { .None } else { .Some(.Action { name: rest }) }
+        "shot" => if rest == "" { .None } else { .Some(.Shot { path: rest }) }
+        "theme" => { let choice = oriel.kit.ThemeChoice.from_key(rest)?; .Some(.Theme { choice }) }
+        "toast" => { let (words, detail) = halves(rest, "|"); .Some(.Toast { words, detail }) }
+        "fault" => { let (words, detail) = halves(rest, "|"); .Some(.Fault { words, detail }) }
+        _ => .None
+    }
+}
+
+/// The text before the first `mark` and after it, trimmed.
+priv fn halves(text: str, mark: str) -> (str, str) {
+    let parts = text.split(mark)
+    let first = parts[0].trim().clone()
+    if parts.len() == 1 { return (first, "") }
+    let after = parts[0].len() + mark.len()
+    (first, text[after..text.len()].trim().clone())
+}
+
+/// Exactly `n` numbers with commas between.
+priv fn numbers(text: str, n: u64) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    for part in text.split(",") { out.push(parse_number(part.trim())?) }
+    if out.len() == n { .Some(out) } else { .None }
+}

@@ -1,0 +1,231 @@
+/// The window's loop: takes in what the workers and the owner did, draws, and sleeps.
+///
+/// Each turn runs what is due, works off the state's `todo`, feeds the workers, draws if anything
+/// changed, and then waits in the system's event queue until there is input, an answer (a worker
+/// wakes it with `oriel.kit.wake`) or the next deadline. With nothing under way there is no
+/// deadline, so an idle window uses no processor time.
+namespace oriel.app
+
+/// What the loop keeps beside the state.
+struct Loop {
+    crew: Crew = Crew {}
+    player: Player
+    /// The control under the pointer, and when its tooltip is due.
+    hovered: u64 = 0
+    tip_at: Option<u64> = .None
+    /// When to write where the window is: a moment after it last changed.
+    save_at: Option<u64> = .None
+    saved: Option<WindowState> = .None
+    /// The size to go back to from a zoom.
+    normal: Option<SavedBounds> = .None
+    main_h: f32 = 900.0
+    /// When the mark of a mode at work next breathes.
+    breathe_at: Option<u64> = .None
+    done: bool = false
+}
+
+pub fn now_ms() -> u64 needs { ui.WindowHost } { ui.WindowHost.now_ns() / 1_000_000 }
+
+/// Runs until the app quits. The workers are still running when it returns, their jobs cancelled.
+pub fn run_loop(
+    mut sh: ui.Window, mut a: App, l: Lanes, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
+) needs {
+    ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker
+} {
+    let w = ui.Scene.new<oriel.msg.Msg>(a.w, a.h)
+    let s = Loop { player: Player.new(std.mem.take(mut a.launch.script)) }
+    if sh.window_display() is .Some(d) { if d.is_primary() { s.main_h = d.frame_rect().h } }
+    s.saved = WindowState.read(a.launch.data.window_state())
+    // Offscreen, the host only waits for events once it has been sent one.
+    oriel.kit.wake(sh.host_handle())
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        a.now_ms = now_ms()
+        let next = a.due()
+        take_answers(mut a, mut s, mut sh, from_view, from_tidy, from_sync, ended)
+        while !a.todo.is_empty() { do_todo(mut a, mut s, mut sh, mut w, l) }
+        if a.quitting && !a.holds_quit() { s.done = true }
+        if s.done { break }
+        s.crew.feed(l, a.look(), mut sh)
+        draw_frame(mut a, mut s, mut sh, mut w)
+        ask_for_pictures(mut a)
+        let typing = w.field_route(w.focused()) is .Some(_)
+        if typing != a.typing { a.typing = typing; a.dirty = true }
+        if !a.todo.is_empty() { continue }
+        next = s.own_deadlines(mut a, w, sh, next)
+        let wait = play_step(mut a, mut s, mut sh, w, next)
+        if s.done { break }
+        if s.player.resized is .Some(e) { s.player.resized = .None; take_event(mut a, mut s, mut sh, mut w, e); continue }
+        let n = sh.poll_window(wait, mut events[..], mut w, ui.OutlineText {}, false)
+        for i in 0..n { take_event(mut a, mut s, mut sh, mut w, events[i]) }
+        // Offscreen there is no display to beat time for what moves.
+        if a.launch.headless && w.wants_frame_now() { let _ = sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
+    }
+    s.crew.stop_all()
+    save_window(a, mut s, sh)
+}
+
+/// Every answer the workers have queued, in order.
+priv fn take_answers(
+    mut a: App, mut s: Loop, mut sh: ui.Window, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
+) needs { ui.WindowHost } {
+    let cx = a.look()
+    let any = false
+    let tex = cx.take_textures()
+    loop {
+        let e = match move from_view.try_recv() { .Ok(e) => e, .Err(_) => break }
+        let out = oriel.view.Out {}
+        oriel.view.on_event(mut a.view, move e, mut out, mut tex, mut sh)
+        a.take_view(move out)
+        any = true
+    }
+    loop {
+        let e = match move from_tidy.try_recv() { .Ok(e) => e, .Err(_) => break }
+        let out = oriel.tidyui.Out {}
+        oriel.tidyui.on_event(mut a.tidy, move e, mut out, mut tex, mut sh)
+        a.take_tidy(move out)
+        any = true
+    }
+    loop {
+        let e = match move from_sync.try_recv() { .Ok(e) => e, .Err(_) => break }
+        let out = oriel.syncui.Out {}
+        oriel.syncui.on_event(mut a.sync, move e, mut out, mut tex, mut sh)
+        a.take_sync(move out)
+        any = true
+    }
+    cx.give_textures(move tex)
+    loop {
+        let id = match ended.try_recv() { .Ok(id) => id, .Err(_) => break }
+        s.crew.ended(id)
+    }
+    if any { a.refresh() }
+}
+
+/// Draws the state if it changed, and again when the layout says so: a menu's button moved, or a
+/// list scrolled past what was drawn of it. Only the last of these is shown.
+priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>) needs { ui.WindowHost } {
+    let breathes = if s.breathe_at is .Some(at) { a.now_ms >= at } else { false }
+    if breathes { s.breathe_at = .None }
+    if a.dirty || breathes { redraw(a, mut w); a.dirty = false }
+    let kind = w.step_host_with(a, mut sh) { a, mut v => draw(a, mut v) }
+    for _ in 0..4 {
+        if !a.look().settle(w) { break }
+        redraw(a, mut w)
+        kind = w.step_host_with(a, mut sh) { a, mut v => draw(a, mut v) }
+    }
+    let active = w.wants_frame()
+    if a.launch.headless {
+        if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, active); s.player.drawn += 1 }
+    } else if !(kind is .Idle) || sh.has_pending_submit() || active {
+        let _ = sh.present(mut w, kind, active)
+        s.player.drawn += 1
+    }
+}
+
+/// Has the next step draw anew. Not the draw's own to say: `ui` also runs it, in part, to find what
+/// a click means, and that must not count as a new page of the book.
+priv fn redraw(a: App, mut w: ui.Scene<oriel.msg.Msg>) {
+    a.look().begin()
+    w.invalidate()
+}
+
+/// Tells the modes which pictures the draw missed. Their jobs go to the decoders next turn.
+priv fn ask_for_pictures(mut a: App) {
+    let keys = a.look().take_wanted()
+    if keys.is_empty() { return }
+    let mode = a.mode
+    let was = a.dirty
+    a.tell(mode, .Wanted { keys })
+    // Asking changes nothing on screen.
+    a.dirty = was
+}
+
+/// The tooltip, the breathing mark and the window's saved place; the soonest of all deadlines.
+priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, sh: ui.Window, soonest: Option<u64>) -> Option<u64> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let next = soonest
+    let now = a.now_ms
+    let cx = a.look()
+    let over = w.hovered().bits
+    if over != s.hovered {
+        s.hovered = over
+        cx.set_tip(0)
+        a.dirty = a.dirty || cx.showed_tip()
+        s.tip_at = if over == 0 { .None } else { .Some(now + 500) }
+    }
+    if s.tip_at is .Some(at) {
+        if now >= at { cx.set_tip(over); a.dirty = true; s.tip_at = .None } else { next = sooner(next, at) }
+    }
+    if s.save_at is .Some(at) { if now >= at { save_window(a, mut s, sh) } else { next = sooner(next, at) } }
+    if !cx.still {
+        for m in oriel.kit.ModeId.all() {
+            if m == a.mode || a.marks[m.index().to_u64()] != .Some(oriel.kit.Activity.Working) { continue }
+            let at = s.breathe_at ?? now + 100
+            s.breathe_at = .Some(at)
+            next = sooner(next, at)
+        }
+    }
+    if a.dirty { sooner(next, now) } else { next }
+}
+
+/// One event from the host. Quitting is the app's to decide, so that one never reaches the scene.
+priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>, e: ui.engine.HostEvent) needs {
+    ui.WindowHost, std.sys.Process, oriel.runtime.Sys
+} {
+    a.now_ms = now_ms()
+    if e.kind == ui.engine.EV_QUIT { ask_quit(mut a, mut s, mut sh); return }
+    if e.kind == ui.EV_REOPEN {
+        a.quitting = false
+        sh.set_visible(true)
+        a.dirty = true
+        return
+    }
+    if e.kind == oriel.kit.WAKE_EVENT { return }
+    if e.kind == ui.engine.EV_RESIZE {
+        a.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+        s.save_at = .Some(a.now_ms + 250)
+    }
+    if e.kind == ui.engine.EV_BLUR { s.save_at = .Some(a.now_ms + 250) }
+    if e.kind == ui.engine.EV_FOCUS && a.theme is .System { note_system_theme(mut a) }
+    if e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_SCROLL {
+        a.look().set_tip(0)
+        a.dirty = a.dirty || a.look().showed_tip()
+        s.tip_at = .None
+    }
+    let _ = sh.route_event_with(e, mut w, mut a, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
+}
+
+/// Quits at once, or, while a mode is changing files, hides the window and quits when that ends.
+/// Asked a second time it does not wait.
+pub fn ask_quit(mut a: App, mut s: Loop, mut sh: ui.Window) needs { ui.WindowHost, oriel.runtime.Sys } {
+    if a.quitting || !a.holds_quit() { s.done = true; return }
+    a.quitting = true
+    s.crew.stop_paused()
+    sh.set_visible(false)
+}
+
+priv fn note_system_theme(mut a: App) needs { std.sys.Process } {
+    let dark = system_is_dark()
+    if dark != a.system_dark { a.system_dark = dark; a.todo.push(.ApplyTheme) }
+}
+
+/// `ui` does not say which appearance macOS is in, so this asks the system's own preference. A
+/// light system has no value there, and the tool fails.
+pub fn system_is_dark() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    c.args = ["read", "-g", "AppleInterfaceStyle"]
+    let got = std.sys.Process.run(c) catch { _ => return false }
+    got.stdout.trim() == "Dark"
+}
+
+/// Keeps where the window is, once it has a place worth keeping.
+pub fn save_window(a: App, mut s: Loop, sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    s.save_at = .None
+    if a.launch.headless { return }
+    let .Some(now) = WindowState.of(sh, a.w, a.h, s.main_h) else { return }
+    if now.maximized { now.bounds = s.normal ?? now.bounds } else { s.normal = .Some(now.bounds) }
+    if s.saved == .Some(now) { return }
+    s.saved = .Some(now)
+    try { now.write(a.launch.data.window_state())? } catch { std.sys.IoError { .. } => warn("The window's place could not be saved.") }
+}

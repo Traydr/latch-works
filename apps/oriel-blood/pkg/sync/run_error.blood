@@ -1,0 +1,68 @@
+/// What a run's items came to, and what it tells Pane View and the caller.
+namespace oriel.sync
+
+/// Every finalization attempt failed, so Pane View still shows the run as running and blocks
+/// library maintenance until it is cancelled on its management page (`UnfinalizedSyncRunError`).
+@derive(std.Eq, std.Show)
+pub struct UnfinalizedSyncRun {
+    pub action: RunAction
+    pub intended_status: RunStatus
+    pub message: str
+    pub sync_run_id: str
+    /// The run as it ended, failed, with this error as its message.
+    pub summary: RunSummary
+}
+
+/// How a run's items went.
+struct RunOutcome {
+    applied: u64
+    /// How many items the run took on, after the max-changes cap.
+    capped: u64
+    failed: u64
+    skipped: u64 = 0
+    /// What ended the run early: a cancel, or an error that stops every remaining item.
+    interruption: Option<SyncError> = .None
+}
+
+fn RunOutcome.status(o: RunOutcome) -> RunStatus {
+    match o.interruption {
+        .Some(.Cancelled) => .Cancelled,
+        .Some(_) => .Failed,
+        .None => if o.failed > 0 { .Failed } else { .Completed },
+    }
+}
+
+/// Why a planned delete was left alone; shown beside the path.
+priv const BACK_IN_SOURCE_REASON: str = "the file is back in the source folder"
+
+priv fn applied_text(action: RunAction, count: u64) -> str {
+    if action is .Prune { "$count delete(s) applied" } else { "$count item(s) pushed" }
+}
+
+priv fn failed_text(action: RunAction, count: u64) -> str {
+    if action is .Prune { "$count delete(s) failed during prune" } else { "$count item(s) failed during push" }
+}
+
+/// The request that opens a run over `plan`.
+priv fn create_run_body(plan: LockstepPlan) -> CreateSyncRunRequest {
+    CreateSyncRunRequest { counts: plan.counts, source_root: plan.source_root.clone() }
+}
+
+/// The finalize request recording how a run over `plan` ended.
+priv fn outcome_body(action: RunAction, plan: LockstepPlan, outcome: RunOutcome) -> CompleteSyncRunRequest {
+    let counts = plan.counts
+    CompleteSyncRunRequest {
+        counts: SyncRunOutcomeCounts {
+            delete: counts.delete, keep: counts.keep, update: counts.update, upload: counts.upload,
+            capped: outcome.capped,
+            failed: outcome.failed,
+            planned: counts.changes(),
+            pushed: outcome.applied,
+        },
+        error: match outcome.interruption {
+            .Some(e) => .Some(e.message()),
+            .None => if outcome.failed > 0 { .Some(failed_text(action, outcome.failed)) } else { .None },
+        },
+        status: outcome.status(),
+    }
+}

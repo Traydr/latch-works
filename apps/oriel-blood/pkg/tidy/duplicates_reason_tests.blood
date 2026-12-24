@@ -1,0 +1,50 @@
+/// The words for why a copy is kept.
+namespace oriel.tidy
+
+priv fn reason_set(kind: DuplicateKind, reason: KeepReason, first: FileRecord, second: FileRecord) -> DuplicateSet {
+    let rows: Vec<FileRow> = [first.to_file_row(), second.to_file_row()]
+    let versions: Vec<DuplicateVersion> = if kind == .Exact { [DuplicateVersion { files: rows }] } else { [DuplicateVersion { files: [rows[0].clone()] }, DuplicateVersion { files: [rows[1].clone()] }] }
+    DuplicateSet {
+        key: "set:1", kind, versions, pictures: .None, keep: [first.id], keep_reason: reason, reclaimable_bytes: 0, hard_linked_ids: []
+        distance: .None, dismissal_id: .None
+        folders: [SetFolder { root_id: 1, dir: first.dir.clone(), standing: .None }, SetFolder { root_id: 1, dir: second.dir.clone(), standing: .Some(.Record { won: 1, lost: 4 }) }]
+    }
+}
+
+priv fn reason_text(kind: DuplicateKind, reason: KeepReason) -> str needs { std.sys.Clock } {
+    let first = FileRecord { duration_ms: .Some(65_000.0), ..sized_still(1, "pages/one.png", "aa", 0, 5000) }
+    let second = FileRecord { duration_ms: .Some(5_000.0), width: .Some(500), ..sized_still(2, "other/two.png", "bb", 0, 2000) }
+    suggestion_reason(reason_set(kind, reason, first, second)).text
+}
+
+test "each rule says what decided it" {
+    provide { std.sys.Host } {
+        assert reason_text(.Similar, .PreferredFolder) == "Keeping 1: pages is a preferred folder"
+        assert reason_text(.Similar, .HasSound) == "Keeping 1: it has sound, 2 does not"
+        assert reason_text(.Similar, .FolderPriority) == "Keeping 1: you usually keep folder 1's copy (4\u{2013}1)"
+        assert reason_text(.Similar, .MorePixels) == "Keeping 1: most pixels (1000\u{D7}750 against 500\u{D7}750)"
+        assert reason_text(.Similar, .Longer) == "Keeping 1: longest (1:05 against 0:05)"
+        assert reason_text(.Similar, .HomeFolder) == "Keeping 1: pages holds the rest of this set"
+        assert reason_text(.Similar, .RightExtension) == "Keeping 1: its extension matches its contents"
+        assert reason_text(.Exact, .OriginalName) == "Keeping 1: two.png looks like a copy"
+        assert reason_text(.Similar, .LargerFile) == "Keeping 1: the largest file, so the least compressed"
+        assert reason_text(.Similar, .Oldest) == "Close call: 1 is the oldest"
+        assert reason_text(.Exact, .Oldest).starts_with("Keeping 1: the oldest copy (")
+        assert reason_text(.Exact, .ShorterPath) == "Keeping 1: the shortest path"
+        assert reason_text(.Similar, .ShorterPath) == "Close call: 1 has the shortest path"
+        assert reason_text(.Exact, .NameOrder) == "Keeping 1: first by name"
+        assert reason_text(.Similar, .NameOrder) == "Close call: 1 comes first by name"
+        assert reason_text(.Similar, .DifferentPictures) == "Every version differs in one area, so each one stays"
+    }
+}
+
+test "a close call names the few bytes and pictures are counted" {
+    provide { std.sys.Host } {
+        let set = reason_set(.Similar, .LargerFile, sized_still(1, "a/1.png", "aa", 0, 10_500), sized_still(2, "b/1.png", "bb", 0, 10_000))
+        assert suggestion_reason(set) == SuggestionReason { text: "Close call: 1 is only 500 B larger", close_call: true }
+        let third = DuplicateVersion { files: [test_still(3, "a/2.png", "cc", 0).to_file_row()] }
+        set.versions.push(third)
+        set.pictures = .Some([0, 0, 1])
+        assert suggestion_reason(set).text == "2 different pictures, each kept once. Close call: 1 is only 500 B larger"
+    }
+}

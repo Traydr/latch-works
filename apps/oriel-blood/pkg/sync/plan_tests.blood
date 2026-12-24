@@ -1,0 +1,73 @@
+/// `plan.json`, written from `createSyncPlan` and what push, prune and hashing take from a plan.
+namespace oriel.sync
+
+@derive(std.Json)
+priv struct EntryCase { path: str, size: u64, sha256: Option<str> = .None }
+
+@derive(std.Json, std.Eq, std.Show) @std.Json(rename_all: "camelCase")
+priv struct PlanItemCase {
+    action: str
+    path: str
+    local_path: Option<str> = .None
+    local_size: Option<u64> = .None
+    remote_path: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show) @std.Json(rename_all: "camelCase")
+priv struct Selection { max_changes: Option<u64> = .None, paths: Vec<str>, omitted_count: u64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct HashPaths { all: Vec<str>, remote_aware: Vec<str> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PlanCase {
+    name: str
+    local: Vec<EntryCase>
+    remote: Vec<EntryCase>
+    items: Vec<PlanItemCase>
+    counts: PlanCounts
+    hash_paths: HashPaths
+    push: Vec<Selection>
+    prune: Vec<Selection>
+    planned_local_paths: Vec<str>
+}
+
+@derive(std.Json)
+priv struct PlanVectors { cases: Vec<PlanCase> }
+
+priv fn plan_item_case(item: SyncPlanItem) -> PlanItemCase {
+    let c = PlanItemCase { action: item.action.as_str(), path: item.path.clone() }
+    if item.local is .Some(local) {
+        c.local_path = .Some(local.path.clone())
+        c.local_size = .Some(local.size)
+    }
+    if item.remote is .Some(remote) { c.remote_path = .Some(remote.path.clone()) }
+    c
+}
+
+test "plan.json" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let vectors: PlanVectors = std.json.decode(vector_file("plan.json")?)?
+        assert vectors.cases.len() > 5
+        for c in vectors.cases {
+            let local = [media_item(e.path, e.size, e.sha256) for e in c.local]
+            let remote = [RemoteEntrySnapshot { path: e.path.clone(), sha256: e.sha256.clone(), size: e.size } for e in c.remote]
+            let items = create_sync_plan(local, remote)
+            std.r#test.assert_eq("${c.name}: the items", [plan_item_case(item) for item in items], c.items)
+            std.r#test.assert_eq("${c.name}: the counts", PlanCounts.of(items), c.counts)
+            for (mode, expected) in [(HashMode.All, c.hash_paths.all.clone()), (HashMode.RemoteAware, c.hash_paths.remote_aware.clone()), (HashMode.None, [])] {
+                let picked = select_planning_hashes(mode, local, remote)
+                std.r#test.assert_eq("${c.name}: what $mode hashes", [local[i].path.clone() for i in picked], expected)
+            }
+            for expected in c.push {
+                let (picked, omitted_count) = planned_uploads(items, expected.max_changes)
+                std.r#test.assert_eq("${c.name}: what a push takes", Selection { max_changes: expected.max_changes, paths: [items[i].path.clone() for i in picked], omitted_count }, expected)
+            }
+            for expected in c.prune {
+                let (picked, omitted_count) = planned_deletes(items, expected.max_changes)
+                std.r#test.assert_eq("${c.name}: what a prune takes", Selection { max_changes: expected.max_changes, paths: [items[i].path.clone() for i in picked], omitted_count }, expected)
+            }
+            std.r#test.assert_eq("${c.name}: local paths", [item.path.clone() for item in items if item.local is .Some(_)], c.planned_local_paths)
+        }
+    }
+}

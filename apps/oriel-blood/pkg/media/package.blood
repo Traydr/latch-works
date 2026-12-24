@@ -2,9 +2,36 @@
 Package {
     name: "oriel.media"
     deps: [
-        Dep { name: "oriel.paths", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "oriel.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "oriel.format" }
+        Dep { name: "oriel.paths", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.runtime", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.format", allow_ffi: true }
         Dep { name: "image", source: .Blood }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "dlopen",
+            "dlsym",
+            "dlerror",
+            "memcpy",
+            "strlen",
+            "free",
+            "calloc",
+            "aligned_alloc",
+            "dispatch_semaphore_*",
+            "dispatch_time",
+            "dispatch_release",
+            "pthread_set_qos_class_self_np",
+            "CF*",
+            "CG*",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO"]
+        }
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/media/*_tests.blood"] }
+        Batch { name: "media", include: ["pkg/media/*.blood"] }
     ]
 }

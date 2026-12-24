@@ -1,0 +1,772 @@
+/// The engine's string enums, each with the text the catalog stores for it.
+namespace oriel.tidy
+
+/// What a file is, from its bytes first and its extension second.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileKind {
+    Image
+    Video
+    Audio
+    Pdf
+    Other
+    Junk
+}
+
+/// Every value, in order.
+pub fn FileKind.all() -> Vec<FileKind> {
+    [.Image, .Video, .Audio, .Pdf, .Other, .Junk]
+}
+
+/// The name the catalog uses.
+pub fn FileKind.as_str(value: FileKind) -> str {
+    match value {
+        .Image => "image"
+        .Video => "video"
+        .Audio => "audio"
+        .Pdf => "pdf"
+        .Other => "other"
+        .Junk => "junk"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn FileKind.parse(text: str) -> Option<FileKind> {
+    match text {
+        "image" => .Some(.Image)
+        "video" => .Some(.Video)
+        "audio" => .Some(.Audio)
+        "pdf" => .Some(.Pdf)
+        "other" => .Some(.Other)
+        "junk" => .Some(.Junk)
+        _ => .None
+    }
+}
+
+/// The format a file's first bytes identify, which can differ from what its extension claims.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileFormat {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    Tiff
+    Avif
+    Heic
+    Psd
+    Svg
+    Mp4
+    Mov
+    Matroska
+    Webm
+    Mpegts
+    Avi
+    Flv
+    Asf
+    Mp3
+    M4a
+    Wav
+    Flac
+    Ogg
+    Pdf
+    Zip
+    Rar
+    SevenZ
+    Empty
+    Unknown
+}
+
+/// Every value, in order.
+pub fn FileFormat.all() -> Vec<FileFormat> {
+    [.Png, .Jpeg, .Gif, .Webp, .Bmp, .Tiff, .Avif, .Heic, .Psd, .Svg, .Mp4, .Mov, .Matroska, .Webm, .Mpegts, .Avi, .Flv, .Asf, .Mp3, .M4a, .Wav, .Flac, .Ogg, .Pdf, .Zip, .Rar, .SevenZ, .Empty, .Unknown]
+}
+
+/// The name the catalog uses.
+pub fn FileFormat.as_str(value: FileFormat) -> str {
+    match value {
+        .Png => "png"
+        .Jpeg => "jpeg"
+        .Gif => "gif"
+        .Webp => "webp"
+        .Bmp => "bmp"
+        .Tiff => "tiff"
+        .Avif => "avif"
+        .Heic => "heic"
+        .Psd => "psd"
+        .Svg => "svg"
+        .Mp4 => "mp4"
+        .Mov => "mov"
+        .Matroska => "matroska"
+        .Webm => "webm"
+        .Mpegts => "mpegts"
+        .Avi => "avi"
+        .Flv => "flv"
+        .Asf => "asf"
+        .Mp3 => "mp3"
+        .M4a => "m4a"
+        .Wav => "wav"
+        .Flac => "flac"
+        .Ogg => "ogg"
+        .Pdf => "pdf"
+        .Zip => "zip"
+        .Rar => "rar"
+        .SevenZ => "7z"
+        .Empty => "empty"
+        .Unknown => "unknown"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn FileFormat.parse(text: str) -> Option<FileFormat> {
+    match text {
+        "png" => .Some(.Png)
+        "jpeg" => .Some(.Jpeg)
+        "gif" => .Some(.Gif)
+        "webp" => .Some(.Webp)
+        "bmp" => .Some(.Bmp)
+        "tiff" => .Some(.Tiff)
+        "avif" => .Some(.Avif)
+        "heic" => .Some(.Heic)
+        "psd" => .Some(.Psd)
+        "svg" => .Some(.Svg)
+        "mp4" => .Some(.Mp4)
+        "mov" => .Some(.Mov)
+        "matroska" => .Some(.Matroska)
+        "webm" => .Some(.Webm)
+        "mpegts" => .Some(.Mpegts)
+        "avi" => .Some(.Avi)
+        "flv" => .Some(.Flv)
+        "asf" => .Some(.Asf)
+        "mp3" => .Some(.Mp3)
+        "m4a" => .Some(.M4a)
+        "wav" => .Some(.Wav)
+        "flac" => .Some(.Flac)
+        "ogg" => .Some(.Ogg)
+        "pdf" => .Some(.Pdf)
+        "zip" => .Some(.Zip)
+        "rar" => .Some(.Rar)
+        "7z" => .Some(.SevenZ)
+        "empty" => .Some(.Empty)
+        "unknown" => .Some(.Unknown)
+        _ => .None
+    }
+}
+
+/// Whether a video can be heard: no audio track, a silent track, a track with sound, or a
+/// track the loudness pass has not measured yet.
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioState {
+    None
+    Silent
+    Sound
+    Unmeasured
+}
+
+/// Every value, in order.
+pub fn AudioState.all() -> Vec<AudioState> {
+    [.None, .Silent, .Sound, .Unmeasured]
+}
+
+/// The name the catalog uses.
+pub fn AudioState.as_str(value: AudioState) -> str {
+    match value {
+        .None => "none"
+        .Silent => "silent"
+        .Sound => "sound"
+        .Unmeasured => "unmeasured"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn AudioState.parse(text: str) -> Option<AudioState> {
+    match text {
+        "none" => .Some(.None)
+        "silent" => .Some(.Silent)
+        "sound" => .Some(.Sound)
+        "unmeasured" => .Some(.Unmeasured)
+        _ => .None
+    }
+}
+
+/// A Library filter flag; a file matches when it has any of the flags asked for.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileFlag {
+    ExtensionMismatch
+    Undecodable
+    ZeroByte
+    Junk
+    Animated
+    Duplicate
+    Unsupported
+    Convertible
+}
+
+/// Every value, in order.
+pub fn FileFlag.all() -> Vec<FileFlag> {
+    [.ExtensionMismatch, .Undecodable, .ZeroByte, .Junk, .Animated, .Duplicate, .Unsupported, .Convertible]
+}
+
+/// The name the catalog uses.
+pub fn FileFlag.as_str(value: FileFlag) -> str {
+    match value {
+        .ExtensionMismatch => "extension-mismatch"
+        .Undecodable => "undecodable"
+        .ZeroByte => "zero-byte"
+        .Junk => "junk"
+        .Animated => "animated"
+        .Duplicate => "duplicate"
+        .Unsupported => "unsupported"
+        .Convertible => "convertible"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn FileFlag.parse(text: str) -> Option<FileFlag> {
+    match text {
+        "extension-mismatch" => .Some(.ExtensionMismatch)
+        "undecodable" => .Some(.Undecodable)
+        "zero-byte" => .Some(.ZeroByte)
+        "junk" => .Some(.Junk)
+        "animated" => .Some(.Animated)
+        "duplicate" => .Some(.Duplicate)
+        "unsupported" => .Some(.Unsupported)
+        "convertible" => .Some(.Convertible)
+        _ => .None
+    }
+}
+
+/// The Library's sort columns.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileSortColumn {
+    Name
+    Path
+    Size
+    Mtime
+    Kind
+    Duration
+}
+
+/// Every value, in order.
+pub fn FileSortColumn.all() -> Vec<FileSortColumn> {
+    [.Name, .Path, .Size, .Mtime, .Kind, .Duration]
+}
+
+/// The name the catalog uses.
+pub fn FileSortColumn.as_str(value: FileSortColumn) -> str {
+    match value {
+        .Name => "name"
+        .Path => "path"
+        .Size => "size"
+        .Mtime => "mtime"
+        .Kind => "kind"
+        .Duration => "duration"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn FileSortColumn.parse(text: str) -> Option<FileSortColumn> {
+    match text {
+        "name" => .Some(.Name)
+        "path" => .Some(.Path)
+        "size" => .Some(.Size)
+        "mtime" => .Some(.Mtime)
+        "kind" => .Some(.Kind)
+        "duration" => .Some(.Duration)
+        _ => .None
+    }
+}
+
+/// Things a scan finds that need a look but that Tidy has no single fix for.
+@derive(Copy, Eq, Hash, Show)
+pub enum FindingKind {
+    Undecodable
+    ZeroByte
+    Unsupported
+    PresignedDelivery
+    UnconvertibleVideo
+}
+
+/// Every value, in order.
+pub fn FindingKind.all() -> Vec<FindingKind> {
+    [.Undecodable, .ZeroByte, .Unsupported, .PresignedDelivery, .UnconvertibleVideo]
+}
+
+/// The name the catalog uses.
+pub fn FindingKind.as_str(value: FindingKind) -> str {
+    match value {
+        .Undecodable => "undecodable"
+        .ZeroByte => "zero-byte"
+        .Unsupported => "unsupported"
+        .PresignedDelivery => "presigned-delivery"
+        .UnconvertibleVideo => "unconvertible-video"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn FindingKind.parse(text: str) -> Option<FindingKind> {
+    match text {
+        "undecodable" => .Some(.Undecodable)
+        "zero-byte" => .Some(.ZeroByte)
+        "unsupported" => .Some(.Unsupported)
+        "presigned-delivery" => .Some(.PresignedDelivery)
+        "unconvertible-video" => .Some(.UnconvertibleVideo)
+        _ => .None
+    }
+}
+
+/// Why the suggestion keeps a set's copy: the first keeper rule that decided, or
+/// `different-pictures` when Spot variants keeps every version as a picture of its own.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeepReason {
+    PreferredFolder
+    HasSound
+    FolderPriority
+    MorePixels
+    Longer
+    HomeFolder
+    ArchiveFormat
+    RightExtension
+    AlreadyReencoded
+    LargerFile
+    OriginalName
+    Oldest
+    ShorterPath
+    NameOrder
+    DifferentPictures
+}
+
+/// Every value, in order.
+pub fn KeepReason.all() -> Vec<KeepReason> {
+    [.PreferredFolder, .HasSound, .FolderPriority, .MorePixels, .Longer, .HomeFolder, .ArchiveFormat, .RightExtension, .AlreadyReencoded, .LargerFile, .OriginalName, .Oldest, .ShorterPath, .NameOrder, .DifferentPictures]
+}
+
+/// The name the catalog uses.
+pub fn KeepReason.as_str(value: KeepReason) -> str {
+    match value {
+        .PreferredFolder => "preferred-folder"
+        .HasSound => "has-sound"
+        .FolderPriority => "folder-priority"
+        .MorePixels => "more-pixels"
+        .Longer => "longer"
+        .HomeFolder => "home-folder"
+        .ArchiveFormat => "archive-format"
+        .RightExtension => "right-extension"
+        .AlreadyReencoded => "already-reencoded"
+        .LargerFile => "larger-file"
+        .OriginalName => "original-name"
+        .Oldest => "oldest"
+        .ShorterPath => "shorter-path"
+        .NameOrder => "name-order"
+        .DifferentPictures => "different-pictures"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn KeepReason.parse(text: str) -> Option<KeepReason> {
+    match text {
+        "preferred-folder" => .Some(.PreferredFolder)
+        "has-sound" => .Some(.HasSound)
+        "folder-priority" => .Some(.FolderPriority)
+        "more-pixels" => .Some(.MorePixels)
+        "longer" => .Some(.Longer)
+        "home-folder" => .Some(.HomeFolder)
+        "archive-format" => .Some(.ArchiveFormat)
+        "right-extension" => .Some(.RightExtension)
+        "already-reencoded" => .Some(.AlreadyReencoded)
+        "larger-file" => .Some(.LargerFile)
+        "original-name" => .Some(.OriginalName)
+        "oldest" => .Some(.Oldest)
+        "shorter-path" => .Some(.ShorterPath)
+        "name-order" => .Some(.NameOrder)
+        "different-pictures" => .Some(.DifferentPictures)
+        _ => .None
+    }
+}
+
+/// Which open duplicate sets to list. `variants` are similar sets Spot variants found to hold
+/// only variants; they are not duplicates, so `all` and `similar` leave them out.
+@derive(Copy, Eq, Hash, Show)
+pub enum DuplicateScope {
+    All
+    Exact
+    Similar
+    Variants
+}
+
+/// Every value, in order.
+pub fn DuplicateScope.all() -> Vec<DuplicateScope> {
+    [.All, .Exact, .Similar, .Variants]
+}
+
+/// The name the catalog uses.
+pub fn DuplicateScope.as_str(value: DuplicateScope) -> str {
+    match value {
+        .All => "all"
+        .Exact => "exact"
+        .Similar => "similar"
+        .Variants => "variants"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn DuplicateScope.parse(text: str) -> Option<DuplicateScope> {
+    match text {
+        "all" => .Some(.All)
+        "exact" => .Some(.Exact)
+        "similar" => .Some(.Similar)
+        "variants" => .Some(.Variants)
+        _ => .None
+    }
+}
+
+/// How close two prints must be to count as one picture.
+@derive(Copy, Eq, Hash, Show)
+pub enum SimilarityLevel {
+    Strict
+    Balanced
+    Loose
+}
+
+/// Every value, in order.
+pub fn SimilarityLevel.all() -> Vec<SimilarityLevel> {
+    [.Strict, .Balanced, .Loose]
+}
+
+/// The name the catalog uses.
+pub fn SimilarityLevel.as_str(value: SimilarityLevel) -> str {
+    match value {
+        .Strict => "strict"
+        .Balanced => "balanced"
+        .Loose => "loose"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn SimilarityLevel.parse(text: str) -> Option<SimilarityLevel> {
+    match text {
+        "strict" => .Some(.Strict)
+        "balanced" => .Some(.Balanced)
+        "loose" => .Some(.Loose)
+        _ => .None
+    }
+}
+
+/// What Convert would do to a file.
+@derive(Copy, Eq, Hash, Show)
+pub enum OptimizeCategory {
+    StillToAvif
+    AnimationToMp4
+    VideoRemux
+    VideoConvert
+    RenameAvif
+    RenameMp4
+}
+
+/// Every value, in order.
+pub fn OptimizeCategory.all() -> Vec<OptimizeCategory> {
+    [.StillToAvif, .AnimationToMp4, .VideoRemux, .VideoConvert, .RenameAvif, .RenameMp4]
+}
+
+/// The name the catalog uses.
+pub fn OptimizeCategory.as_str(value: OptimizeCategory) -> str {
+    match value {
+        .StillToAvif => "still-to-avif"
+        .AnimationToMp4 => "animation-to-mp4"
+        .VideoRemux => "video-remux"
+        .VideoConvert => "video-convert"
+        .RenameAvif => "rename-avif"
+        .RenameMp4 => "rename-mp4"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn OptimizeCategory.parse(text: str) -> Option<OptimizeCategory> {
+    match text {
+        "still-to-avif" => .Some(.StillToAvif)
+        "animation-to-mp4" => .Some(.AnimationToMp4)
+        "video-remux" => .Some(.VideoRemux)
+        "video-convert" => .Some(.VideoConvert)
+        "rename-avif" => .Some(.RenameAvif)
+        "rename-mp4" => .Some(.RenameMp4)
+        _ => .None
+    }
+}
+
+/// The quality every re-encode uses.
+@derive(Copy, Eq, Hash, Show)
+pub enum VideoQuality {
+    Medium
+    High
+    VeryHigh
+}
+
+/// Every value, in order.
+pub fn VideoQuality.all() -> Vec<VideoQuality> {
+    [.Medium, .High, .VeryHigh]
+}
+
+/// The name the catalog uses.
+pub fn VideoQuality.as_str(value: VideoQuality) -> str {
+    match value {
+        .Medium => "medium"
+        .High => "high"
+        .VeryHigh => "very-high"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn VideoQuality.parse(text: str) -> Option<VideoQuality> {
+    match text {
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "very-high" => .Some(.VeryHigh)
+        _ => .None
+    }
+}
+
+/// Whether a duplicate set's files hold the same bytes or differ.
+@derive(Copy, Eq, Hash, Show)
+pub enum DuplicateKind {
+    Exact
+    Similar
+}
+
+/// Every value, in order.
+pub fn DuplicateKind.all() -> Vec<DuplicateKind> {
+    [.Exact, .Similar]
+}
+
+/// The name the catalog uses.
+pub fn DuplicateKind.as_str(value: DuplicateKind) -> str {
+    match value {
+        .Exact => "exact"
+        .Similar => "similar"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn DuplicateKind.parse(text: str) -> Option<DuplicateKind> {
+    match text {
+        "exact" => .Some(.Exact)
+        "similar" => .Some(.Similar)
+        _ => .None
+    }
+}
+
+/// The codec a re-encode writes.
+@derive(Copy, Eq, Hash, Show)
+pub enum VideoCodecChoice {
+    Avc
+    Hevc
+    Av1
+}
+
+/// Every value, in order.
+pub fn VideoCodecChoice.all() -> Vec<VideoCodecChoice> {
+    [.Avc, .Hevc, .Av1]
+}
+
+/// The name the catalog uses.
+pub fn VideoCodecChoice.as_str(value: VideoCodecChoice) -> str {
+    match value {
+        .Avc => "avc"
+        .Hevc => "hevc"
+        .Av1 => "av1"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn VideoCodecChoice.parse(text: str) -> Option<VideoCodecChoice> {
+    match text {
+        "avc" => .Some(.Avc)
+        "hevc" => .Some(.Hevc)
+        "av1" => .Some(.Av1)
+        _ => .None
+    }
+}
+
+/// Every plan request's kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanKind {
+    Hold
+    Move
+    Rename
+    FixExtension
+    Optimize
+    Reencode
+    StripAudio
+    ResolveDuplicates
+    CleanJunk
+    RemoveEmptyFolders
+    Cleanup
+    ShrinkVideos
+}
+
+/// Every value, in order.
+pub fn PlanKind.all() -> Vec<PlanKind> {
+    [.Hold, .Move, .Rename, .FixExtension, .Optimize, .Reencode, .StripAudio, .ResolveDuplicates, .CleanJunk, .RemoveEmptyFolders, .Cleanup, .ShrinkVideos]
+}
+
+/// The name the catalog uses.
+pub fn PlanKind.as_str(value: PlanKind) -> str {
+    match value {
+        .Hold => "hold"
+        .Move => "move"
+        .Rename => "rename"
+        .FixExtension => "fix-extension"
+        .Optimize => "optimize"
+        .Reencode => "reencode"
+        .StripAudio => "strip-audio"
+        .ResolveDuplicates => "resolve-duplicates"
+        .CleanJunk => "clean-junk"
+        .RemoveEmptyFolders => "remove-empty-folders"
+        .Cleanup => "cleanup"
+        .ShrinkVideos => "shrink-videos"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn PlanKind.parse(text: str) -> Option<PlanKind> {
+    match text {
+        "hold" => .Some(.Hold)
+        "move" => .Some(.Move)
+        "rename" => .Some(.Rename)
+        "fix-extension" => .Some(.FixExtension)
+        "optimize" => .Some(.Optimize)
+        "reencode" => .Some(.Reencode)
+        "strip-audio" => .Some(.StripAudio)
+        "resolve-duplicates" => .Some(.ResolveDuplicates)
+        "clean-junk" => .Some(.CleanJunk)
+        "remove-empty-folders" => .Some(.RemoveEmptyFolders)
+        "cleanup" => .Some(.Cleanup)
+        "shrink-videos" => .Some(.ShrinkVideos)
+        _ => .None
+    }
+}
+
+/// What one step of a plan does to one file or folder.
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanStepAction {
+    Hold
+    Move
+    Rename
+    ConvertAvif
+    ConvertAnimation
+    ConvertVideo
+    RemoveFolder
+}
+
+/// Every value, in order.
+pub fn PlanStepAction.all() -> Vec<PlanStepAction> {
+    [.Hold, .Move, .Rename, .ConvertAvif, .ConvertAnimation, .ConvertVideo, .RemoveFolder]
+}
+
+/// The name the catalog uses.
+pub fn PlanStepAction.as_str(value: PlanStepAction) -> str {
+    match value {
+        .Hold => "hold"
+        .Move => "move"
+        .Rename => "rename"
+        .ConvertAvif => "convert-avif"
+        .ConvertAnimation => "convert-animation"
+        .ConvertVideo => "convert-video"
+        .RemoveFolder => "remove-folder"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn PlanStepAction.parse(text: str) -> Option<PlanStepAction> {
+    match text {
+        "hold" => .Some(.Hold)
+        "move" => .Some(.Move)
+        "rename" => .Some(.Rename)
+        "convert-avif" => .Some(.ConvertAvif)
+        "convert-animation" => .Some(.ConvertAnimation)
+        "convert-video" => .Some(.ConvertVideo)
+        "remove-folder" => .Some(.RemoveFolder)
+        _ => .None
+    }
+}
+
+/// Where a plan is: drafted, running, finished in one of several ways, or undone.
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanStatus {
+    Draft
+    Applying
+    Applied
+    Partial
+    Failed
+    Cancelled
+    Undone
+}
+
+/// Every value, in order.
+pub fn PlanStatus.all() -> Vec<PlanStatus> {
+    [.Draft, .Applying, .Applied, .Partial, .Failed, .Cancelled, .Undone]
+}
+
+/// The name the catalog uses.
+pub fn PlanStatus.as_str(value: PlanStatus) -> str {
+    match value {
+        .Draft => "draft"
+        .Applying => "applying"
+        .Applied => "applied"
+        .Partial => "partial"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .Undone => "undone"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn PlanStatus.parse(text: str) -> Option<PlanStatus> {
+    match text {
+        "draft" => .Some(.Draft)
+        "applying" => .Some(.Applying)
+        "applied" => .Some(.Applied)
+        "partial" => .Some(.Partial)
+        "failed" => .Some(.Failed)
+        "cancelled" => .Some(.Cancelled)
+        "undone" => .Some(.Undone)
+        _ => .None
+    }
+}
+
+/// Where one step is.
+@derive(Copy, Eq, Hash, Show)
+pub enum StepStatus {
+    Pending
+    Done
+    Skipped
+    Failed
+    Undone
+}
+
+/// Every value, in order.
+pub fn StepStatus.all() -> Vec<StepStatus> {
+    [.Pending, .Done, .Skipped, .Failed, .Undone]
+}
+
+/// The name the catalog uses.
+pub fn StepStatus.as_str(value: StepStatus) -> str {
+    match value {
+        .Pending => "pending"
+        .Done => "done"
+        .Skipped => "skipped"
+        .Failed => "failed"
+        .Undone => "undone"
+    }
+}
+
+/// The value the catalog names `text`, if any.
+pub fn StepStatus.parse(text: str) -> Option<StepStatus> {
+    match text {
+        "pending" => .Some(.Pending)
+        "done" => .Some(.Done)
+        "skipped" => .Some(.Skipped)
+        "failed" => .Some(.Failed)
+        "undone" => .Some(.Undone)
+        _ => .None
+    }
+}
+

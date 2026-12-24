@@ -1,0 +1,59 @@
+/// What a start was asked for: the data root and the `ORIEL_*` variables. The runbook
+/// `docs/runbooks/oriel.md` says what each does.
+namespace oriel.app
+
+pub const VERSION: str = "1.4.1"
+
+pub struct Launch {
+    data: oriel.paths.DataRoot
+    /// The `ORIEL_*` variables; one set to nothing counts as unset.
+    variables: Map<str, str>
+    /// Offscreen, through the real graphics card.
+    headless: bool = false
+    /// `ORIEL_ACTIVITY`: made-up work on the mode switcher.
+    faked: Vec<(oriel.kit.ModeId, oriel.kit.Activity)> = []
+    /// `ORIEL_ACTIVITY_JOBS`: made-up rows on the activity panel.
+    pretend_jobs: u64 = 0
+    script: Vec<Step> = []
+}
+
+pub fn Launch.read(move data: oriel.paths.DataRoot) -> Launch needs { std.sys.Env, std.sys.Stdio } {
+    let variables: Map<str, str> = Map.new<str, str>()
+    for (name, value) in std.sys.Env.vars() {
+        if name.starts_with("ORIEL_") && value != "" { variables.insert(name.clone(), value.clone()) }
+    }
+    let l = Launch { data, variables }
+    l.headless = l.is_on("ORIEL_HEADLESS")
+    l.faked = parse_activity(l.variable("ORIEL_ACTIVITY"))
+    l.pretend_jobs = std.text.parse_u64(l.variable("ORIEL_ACTIVITY_JOBS")) catch { _ => 0 }
+    let (steps, unread) = parse_script(l.variable("ORIEL_SCRIPT"))
+    l.script = move steps
+    for each in unread { warn("ORIEL_SCRIPT: skipped \"$each\", which is not a step") }
+    l
+}
+
+/// The variable, or nothing.
+pub fn Launch.variable(l: Launch, name: str) -> str { l.variables.lookup(name) ?? "" }
+pub fn Launch.is_on(l: Launch, name: str) -> bool { l.variable(name) == "1" }
+/// A run on scratch data: a check, not the owner's own.
+pub fn Launch.is_check(l: Launch) -> bool { l.variable("ORIEL_DATA_DIR") != "" }
+
+/// `tidy=0.4,sync=working`. What can't be read is left out.
+pub fn parse_activity(text: str) -> Vec<(oriel.kit.ModeId, oriel.kit.Activity)> {
+    let out: Vec<(oriel.kit.ModeId, oriel.kit.Activity)> = []
+    for part in text.split(",") {
+        let sides = part.split("=")
+        if sides.len() != 2 { continue }
+        let .Some(mode) = oriel.kit.ModeId.from_key(sides[0].trim()) else { continue }
+        let word = sides[1].trim()
+        if word == "working" { out.push((mode, oriel.kit.Activity.Working)); continue }
+        let ratio = parse_number(word) ?? -1.0
+        if ratio >= 0.0 && ratio <= 1.0 { out.push((mode, oriel.kit.Activity.Progress { ratio })) }
+    }
+    out
+}
+
+/// One line on the terminal.
+pub fn warn(words: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(words) }
+
+pub fn parse_number(text: str) -> Option<f32> { .Some(std.num.parse_f32(text) catch { _ => return .None }) }

@@ -1,0 +1,74 @@
+/// The small rules a push applies, from lockstep-core's `push-helpers.ts` and sync-protocol's
+/// `objects.ts`; `conformance/lockstep-core/rules.json` pins them.
+namespace oriel.sync
+
+/// How many uploads run at once by default (plan 036).
+priv const DEFAULT_UPLOAD_CONCURRENCY: u64 = 3
+
+priv const MIN_UPLOAD_CONCURRENCY: u64 = 1
+priv const MAX_UPLOAD_CONCURRENCY: u64 = 8
+
+/// `resolveUploadConcurrency`.
+priv fn resolve_upload_concurrency(value: Option<u64>) -> u64 fails { SyncError } {
+    match value {
+        .None => DEFAULT_UPLOAD_CONCURRENCY,
+        .Some(value) => {
+            if value < MIN_UPLOAD_CONCURRENCY || value > MAX_UPLOAD_CONCURRENCY {
+                fail failed("uploadConcurrency must be an integer between $MIN_UPLOAD_CONCURRENCY and $MAX_UPLOAD_CONCURRENCY")
+            }
+            value
+        },
+    }
+}
+
+/// `contentTypeForExtension`: the type an upload declares, which Pane View signs into its URL.
+priv fn content_type_for_extension(extension: str) -> str {
+    match extension {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `resolveLocalFilePath`: an archive path under the source folder, refused when it leaves it.
+/// `source_root` is absolute, as `resolve` gives it.
+priv fn resolve_local_file_path(source_root: str, archive_path: str) -> str fails { SyncError } {
+    let root = fold_path(source_root)
+    let file = fold_path("${root}/${archive_path}")
+    if !is_within(file, root) { fail failed("Local path escapes source root: ${archive_path}") }
+    file
+}
+
+/// Whether `path` is `folder` or inside it, both already folded.
+priv fn is_within(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || (path.starts_with(folder) && path.byte(folder.len()) == '/')
+}
+
+/// `path.resolve`: absolute, with `.` and `..` folded lexically and no trailing separator.
+priv fn resolve(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return fold_path(path) }
+    let folder = std.sys.Fs.resolve(".") ?? "/"
+    fold_path("${folder}/${path}")
+}
+
+/// An absolute path without its `.`, `..` and empty segments.
+priv fn fold_path(path: str) -> str {
+    let folded = std.text.with_capacity(path.len())
+    for segment in path.split("/") {
+        if segment == "" || segment == "." { continue }
+        if segment == ".." {
+            folded = folded[0..std.bytes.rfind_byte(folded, '/') ?? 0].clone()
+            continue
+        }
+        folded.push("/")
+        folded.push(segment)
+    }
+    if folded.is_empty() { "/" } else { folded }
+}

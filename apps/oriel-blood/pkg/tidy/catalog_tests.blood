@@ -1,0 +1,136 @@
+/// The catalog in memory: what the Library asks, and what a walk resets.
+namespace oriel.tidy
+
+priv fn catalog_with_root() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_memory_catalog()?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+    db
+}
+
+priv fn walked(rel_path: str, size: i64, ctime_ms: i64, ino: str) -> WalkedFile {
+    let name = name_of(rel_path)
+    WalkedFile { rel_path: rel_path.clone(), dir: dir_of(rel_path), ext: extension_of(name), name, size, mtime_ms: 5, ctime_ms, dev: "1", ino: ino.clone(), junk: false }
+}
+
+// Every combination of what the condition reads, so the SQL is held to its twin in Blood.
+test "audio state in SQL and in Blood agree on every row" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        let id: i64 = 0
+        for kind in ["image", "video", "other"] {
+            for probe_version in 0..2 {
+                for sound in ["NULL, 0, NULL", "0, 1, NULL", "1, 0, NULL", "1, 1, NULL", "1, 1, -70.0", "1, 1, -60.0", "1, 1, -20.0", "1, 0, -20.0"] {
+                    id += 1
+                    let _ = db.exec("INSERT INTO files (id, root_id, rel_path, dir, name, ext, size, mtime_ms, ctime_ms, dev, ino,
+                      is_junk, last_seen_scan, kind, probe_version, audio_streams, loudness_version, loudness_max_db)
+                      VALUES ($id, 1, '$id', '', '$id', 'x', 1, 0, 0, '1', '$id', 0, 0, '$kind', $probe_version, $sound)")?
+                }
+            }
+        }
+        let rows = db.query("SELECT $FILE_COLUMNS, $AUDIO_STATE_SQL FROM $FILES_FROM")?
+        assert rows.len().to_i64() == id
+        for row in rows.rows {
+            let record = FileRecord.from_row(row)?
+            let state: Option<str> = if record.audio_state() is .Some(state) { .Some(state.as_str()) } else { .None }
+            std.test.assert_eq(record.name, state, cell_opt_text(row, FILE_COLUMN_COUNT)?)
+        }
+    }
+}
+
+test "a walk resets what new bytes make stale and nothing else" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        let files = [walked("same.png", 9, 5, "1"), walked("tagged.png", 9, 5, "2"), walked("moved.png", 9, 5, "3"), walked("grown.png", 9, 5, "4"), walked("gone.png", 9, 5, "5")]
+        upsert_walked_files(mut db, 1, 1, files)?
+        let _ = db.exec("UPDATE files SET format = 'jpeg', kind = 'image', width = 7, sha256 = 'aa', shrink_not_smaller = 1")?
+        let again = [walked("same.png", 9, 5, "1"), walked("tagged.png", 9, 6, "2"), walked("moved.png", 9, 6, "33"), walked("grown.png", 10, 5, "4")]
+        upsert_walked_files(mut db, 1, 2, again)?
+        assert delete_unseen_files(mut db, 1, 2)? == 1
+
+        let seen: Vec<str> = []
+        for file in query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.id", SqlParams.new())? {
+            seen.push("${file.name} ${if file.sha256.is_some() && file.width == .Some(7) { "read" } else { "stale" }} ${if file.shrink_not_smaller { "marked" } else { "-" }}")
+        }
+        // A changed ctime alone (a sync client's tag) keeps Tidy's own mark while the inode stands.
+        assert seen == ["same.png read marked", "tagged.png stale marked", "moved.png stale -", "grown.png stale -"]
+    }
+}
+
+/// The names a filter finds, by size.
+priv fn found(mut db: bsqlite.Database, filter: FileFilter) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = list_files(mut db, FileQuery { filter: filter.clone(), sort: .Size, descending: false, offset: 0, limit: 50 })?
+    std.text.join([row.name.clone() for row in page.rows], " ")
+}
+
+test "the Library filters, sorts, pages and counts" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        upsert_walked_files(mut db, 1, 1, [
+            walked("a/one.png", 10, 5, "1"), walked("a/b/one copy.png", 10, 5, "2"), walked("a/link.png", 10, 5, "1"),
+            walked("ab/clip.mp4", 40, 5, "4"), walked("100%_x.txt", 50, 5, "5"), walked("100 x.txt", 0, 5, "6"),
+        ])?
+        let _ = db.exec("UPDATE files SET sha256 = 'aa' WHERE size = 10")?
+        let _ = db.exec("UPDATE files SET sha256 = 'bb' WHERE name = 'clip.mp4'")?
+        let _ = db.exec("UPDATE files SET probe_version = 1, audio_streams = 0 WHERE kind = 'video'")?
+
+        assert found(mut db, FileFilter { dir: .Some("a") })? == "one.png one copy.png link.png"
+        // `%` and `_` are searched for as they are.
+        assert found(mut db, FileFilter { search: "%_" })? == "100%_x.txt"
+        assert found(mut db, FileFilter { kinds: [.Video, .Other] })? == "100 x.txt clip.mp4 100%_x.txt"
+        assert found(mut db, FileFilter { audio_states: [.None] })? == "clip.mp4"
+        // Any of the flags; a hard link's twin counts, as the set has a copy on another inode.
+        assert found(mut db, FileFilter { flags: [.Duplicate, .ZeroByte] })? == "100 x.txt one.png one copy.png link.png"
+        assert found(mut db, FileFilter { flags: [.Unsupported] })? == "100 x.txt 100%_x.txt"
+
+        let page = list_files(mut db, FileQuery { filter: FileFilter {}, sort: .Size, descending: true, offset: 1, limit: 2 })?
+        assert page.total == 6
+        assert page.total_bytes == 120
+        assert [row.name.clone() for row in page.rows] == ["clip.mp4", "link.png"]
+
+        let ids = [row.id for row in list_files(mut db, FileQuery { filter: FileFilter { kinds: [.Video] }, sort: .Name, descending: false, offset: 0, limit: 9 })?.rows]
+        let scratch = ScratchWrites {}
+        let before = catalog_state(db, scratch)
+        record_convertible(mut db, mut scratch, 1, [(ids[0], .VideoRemux)])?
+        assert catalog_state(db, scratch) == before
+        assert found(mut db, FileFilter { flags: [.Convertible] })? == "clip.mp4"
+
+        // A facet is counted under every filter but its own.
+        let facets = file_facets(mut db, FileFilter { kinds: [.Video] })?
+        assert [facet.value for facet in facets.kinds] == [.Image, .Other, .Video]
+        assert facets.audio_states.len() == 1
+    }
+}
+
+test "settings read back, and a missing or damaged setting is its default" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        assert read_settings(mut db)? == Settings {}
+        let settings = Settings {
+            preferred_folders: [PreferredFolder { root_id: 1, dir: "a \"b\"/c" }]
+            similarity: .Strict
+            spot_variants: false
+            reencode_quality: .Medium
+        }
+        write_settings(mut db, settings)?
+        assert read_settings(mut db)? == settings
+    }
+    assert parse_settings("{\"similarity\":\"nonsense\",\"autoAnalyze\":false}") == Settings { auto_analyze: false }
+    assert parse_settings("not json") == Settings {}
+}
+
+test "roots never overlap" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        assert add_root(mut db, "/rest")?.name == "rest"
+        for inside in ["/r", "/r/inner", "/"] {
+            let refused: Option<Root> = try add_root(mut db, inside)
+            assert refused.is_none()
+        }
+    }
+}

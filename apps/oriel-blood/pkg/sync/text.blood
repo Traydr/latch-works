@@ -1,0 +1,35 @@
+/// Text as lockstep-core writes it: Node's file errors.
+namespace oriel.sync
+
+/// The message Node gives a failed file call: `ENOENT: no such file or directory, stat '/a/b'`.
+/// lockstep-core shows these as they are, so the doctor's details read the same.
+priv fn node_error_message(kind: std.sys.IoKind, syscall: str, path: str) -> str {
+    match node_code(kind) {
+        .Some((code, description)) => "${code}: ${description}, ${syscall} '${path}'",
+        .None => "${kind.message()}, ${syscall} '${path}'",
+    }
+}
+
+/// Node's code and text for an error.
+priv fn node_code(kind: std.sys.IoKind) -> Option<(str, str)> {
+    match kind {
+        .NotFound => .Some(("ENOENT", "no such file or directory")),
+        .NotDir => .Some(("ENOTDIR", "not a directory")),
+        .Denied => .Some(("EACCES", "permission denied")),
+        .IsDir => .Some(("EISDIR", "illegal operation on a directory")),
+        .Other { code } => {
+            if code == std.os.EPERM {
+                .Some(("EPERM", "operation not permitted"))
+            } else if code == std.os.ELOOP {
+                .Some(("ELOOP", "too many symbolic links encountered"))
+            } else if code == std.os.ENAMETOOLONG {
+                .Some(("ENAMETOOLONG", "name too long"))
+            } else if code == std.os.EIO {
+                .Some(("EIO", "i/o error"))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,91 @@
+/// `prune.json`, written from `pruneDeleted`: prune must go ahead with and skip the same deletes of
+/// a plan, and reuse a folder listing no sooner.
+namespace oriel.sync
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PruneVectors { cases: Vec<PruneCase>, racy_listings: Vec<RacyListing> }
+
+@derive(std.Json)
+priv struct PruneCase { name: str, local: Vec<str>, remote: Vec<str>, tree: Vec<PruneTreeEntry>, deletes: Vec<PruneDelete> }
+
+@derive(std.Json)
+priv struct PruneTreeEntry { path: str, kind: str }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PruneDelete { path: str, outcome: str, reason: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct RacyListing { name: str, listed_at_ns: str, modified_ns: str, changed_ns: str, reused: bool }
+
+/// The source folder at prune time: files, folders, and links to a file outside it.
+priv fn make_prune_tree(root: str, outside: str, tree: Vec<PruneTreeEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    for entry in tree {
+        let path = "${root}/${entry.path}"
+        std.sys.Fs.make_dir_all(if entry.kind == "directory" { path } else { std.path.parent(path) ?? "/" })?
+        if entry.kind == "file" { std.sys.Fs.write(path, b"x")? }
+        if entry.kind == "symlink" { std.sys.Fs.symlink(outside, path)? }
+    }
+}
+
+test "prune.json" {
+    provide { std.sys.Host, oriel.runtime.Sys, oriel.domain.Unicode.Live } {
+        let vectors: PruneVectors = std.json.decode(vector_file("prune.json")?)?
+        assert vectors.cases.len() > 5 && vectors.racy_listings.len() > 2
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-aliases")?
+        defer temp.close()?
+        let outside = temp.join("outside.jpg")?
+        std.sys.Fs.write(outside, b"x")?
+        for i in 0..vectors.cases.len() {
+            let case = vectors.cases[i]
+            let root = temp.join("${i}/source")?
+            make_prune_tree(root, outside, case.tree)?
+            let items = create_sync_plan(
+                [media_item(path, 1, .None) for path in case.local],
+                [RemoteEntrySnapshot { path: path.clone(), size: 1 } for path in case.remote],
+            )
+            let planned = planned_local_paths(items)
+            let index = DirectoryAliasIndex.new(root)
+            let deletes: Vec<PruneDelete> = []
+            for item in items {
+                if !(item.action is .Delete) { continue }
+                let absent = is_absent_locally(root, item.path, planned, mut index)?
+                deletes.push(PruneDelete {
+                    path: item.path.clone(),
+                    outcome: if absent { "deleted" } else { "skipped" },
+                    reason: if absent { .None } else { .Some(BACK_IN_SOURCE_REASON) },
+                })
+            }
+            std.r#test.assert_eq(case.name, deletes, case.deletes)
+        }
+        for listing in vectors.racy_listings {
+            let reused = listing_is_reusable(std.text.parse_i64(listing.listed_at_ns)?, std.text.parse_i64(listing.modified_ns)?, std.text.parse_i64(listing.changed_ns)?)
+            std.r#test.assert_eq(listing.name, reused, listing.reused)
+        }
+    }
+}
+
+test "nothing is deleted once the source folder is another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-replaced")?
+        defer temp.close()?
+        let source = temp.join("source")?
+        std.sys.Fs.make_dir_all(source)?
+        let seen = root_identity(source)?
+        let context = PruneContext {
+            aliases: std.sync.Mutex.new(DirectoryAliasIndex.new(source)),
+            tally: std.sync.Mutex.new(RunOutcome { applied: 0, capped: 1, failed: 0 }),
+            identity: RootIdentity { dev: seen.dev, ino: seen.ino + 1 },
+            planned_local_paths: Set.new(),
+            sync_run_id: "run",
+            total: 1,
+        }
+        defer PruneContext.finish(move context)
+        // Nothing listens on this port, so a delete that was sent would fail differently.
+        let client = PaneViewClient.new(ApiTarget { url: "http://127.0.0.1:1", token: "t" })?
+        provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+            let .Err(e) = try delete_if_gone(context, source, "gone.jpg", 1, client) else { assert false; return }
+            std.r#test.assert_eq("the error", format_push_error(e), "Source folder is not available: ${source}. Prune needs it to confirm each file is still gone.")
+        }
+    }
+}

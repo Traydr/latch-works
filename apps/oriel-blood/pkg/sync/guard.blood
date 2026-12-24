@@ -1,0 +1,49 @@
+/// Running work under a job's cancel token.
+namespace oriel.sync
+
+/// How long the watcher parks before it looks whether the work ended.
+priv const WATCH_SLICE_NS: u64 = 20_000_000
+
+/// Runs `body` in a task scope that is cancelled as soon as `cancel` is, so the sockets, channels
+/// and sleeps the body waits on wake at once. A run opens one of these around its whole queue, not
+/// one a request, since ending it takes up to `WATCH_SLICE_NS`.
+priv fn guarded<T: std.Portable>(cancel: oriel.runtime.CancelToken, body: () -> Result<T, SyncError> from {}) -> T needs { std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys } fails { SyncError } {
+    guarded_after(cancel, 0, body)?
+}
+
+/// `guarded`, with the scope cancelled only once `grace_ns` more has passed since `cancel` was.
+/// `Tasks` can't make a foreign token a scope's parent (`scope_context` is sealed), so a task
+/// carries the cancel over.
+priv fn guarded_after<T: std.Portable>(cancel: oriel.runtime.CancelToken, grace_ns: u64, body: () -> Result<T, SyncError> from {}) -> T needs { std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys } fails { SyncError } {
+    let done = std.sync.Atomic.new<bool>(false)
+    let out: Result<T, SyncError> = .Err(.Cancelled)
+    // The token is the outer scope's, so the fork inside the inner one may borrow it.
+    scope {
+        let mine = std.tasks.scope_token()
+        scope {
+            let watcher = fork { watch(cancel, grace_ns, done, mine) }
+            out = body()
+            done.store(true, .Release)
+            watcher.cancel()
+        }
+    }
+    out?
+}
+
+priv fn watch(cancel: oriel.runtime.CancelToken, grace_ns: u64, done: std.sync.Atomic<bool>, mine: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys } {
+    while !done.load(.Acquire) {
+        if !cancel.sleep(WATCH_SLICE_NS) { continue }
+        let until = oriel.runtime.uptime_ns() + grace_ns
+        while !done.load(.Acquire) && oriel.runtime.uptime_ns() < until { pause(WATCH_SLICE_NS) }
+        mine.cancel()
+        return
+    }
+}
+
+/// Sleeps whatever is cancelled.
+priv fn pause(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+/// Fails once `cancel` is cancelled.
+priv fn check(cancel: oriel.runtime.CancelToken) needs { oriel.runtime.Sys } fails { SyncError } {
+    if cancel.is_cancelled() { fail SyncError.Cancelled }
+}

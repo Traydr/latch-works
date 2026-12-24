@@ -1,0 +1,171 @@
+/// The rules that belong to the contract's values, shared by the engine and the pages.
+namespace oriel.tidy
+
+/// The most rows one Library page carries.
+pub const MAX_PAGE_ROWS: u64 = 1000
+
+/// How many files a bulk action takes at once, such as Select All.
+pub const MAX_BULK_FILES: u64 = 50000
+
+/// The most rows a page of plans, steps or holding carries.
+pub const MAX_HISTORY_ROWS: i64 = 500
+
+/// Every file of a root, or of every root.
+pub fn FileFilter.root(root_id: Option<i64>) -> FileFilter {
+    FileFilter { root_id: root_id }
+}
+
+/// The versions the keep reason compares, by position: the kept one and the runner-up it beat.
+/// With pictures that is the first picture holding two versions; `.None` when none does.
+pub fn deciding_versions(versions: [DuplicateVersion], pictures: Option<Vec<i64>>) -> Option<(u64, u64)> {
+    let .Some(shown) = pictures else {
+        return if versions.len() > 1 { .Some((0, 1)) } else { .None }
+    }
+    for index in 1..std.num.max(shown.len(), 1) {
+        if shown[index] == shown[index - 1] { return .Some((index - 1, index)) }
+    }
+    .None
+}
+
+priv fn first_size(set: DuplicateSet, index: u64) -> i64 {
+    if index >= set.versions.len() || set.versions[index].files.is_empty() { return 0 }
+    set.versions[index].files[0].size
+}
+
+/// Whether a similar set's suggestion is a close call: its versions match on pixels, length,
+/// sound and format, and a tie-breaker chose (a file under a tenth larger, the oldest, the
+/// shortest path, the first name). The owner should look at those.
+pub fn is_close_call(set: DuplicateSet) -> bool {
+    if set.kind != .Similar { return false }
+    if set.keep_reason is .Oldest | .ShorterPath | .NameOrder { return true }
+    if set.keep_reason != .LargerFile { return false }
+    let .Some(pair) = deciding_versions(set.versions, set.pictures) else { return false }
+    let best = first_size(set, pair.0)
+    let next = first_size(set, pair.1)
+    next > 0 && best.to_f64() / next.to_f64() < 1.1
+}
+
+/// How many leading items a batch of `limit_bytes` takes: those whose encoded originals add up
+/// to it without going over, and always at least one; every item when it is `.None`. An identical
+/// copy costs no encode and always comes with the video it copies, so a batch never leaves a set
+/// half changed. Shrink's button and its plan both count a batch this way, so they agree.
+pub fn shrink_batch(items: [ShrinkItem], limit_bytes: Option<f64>) -> u64 {
+    let .Some(limit) = limit_bytes else { return items.len() }
+    let total: f64 = 0.0
+    let taken: u64 = 0
+    for item in items {
+        if item.copy_of.is_none() {
+            if taken > 0 && total + item.bytes.to_f64() > limit { break }
+            total += item.bytes.to_f64()
+        }
+        taken += 1
+    }
+    taken
+}
+
+/// Clean up, the silent soundtracks and Convert in `categories`, without AV1.
+pub fn TidyUpChoices.convert(move categories: Vec<OptimizeCategory>) -> TidyUpChoices {
+    TidyUpChoices { categories: move categories, clean_up: true, silent: true, av1: false }
+}
+
+/// Everything Clean up would do: when it is 0, Clean up has no work.
+pub fn CleanupCounts.count(counts: CleanupCounts) -> i64 {
+    counts.junk + counts.empty_folders + counts.extensions
+}
+
+/// With Spot variants each version shows a picture; without, the set is one picture.
+priv fn picture_of(set: DuplicateSet, id: i64) -> i64 {
+    let .Some(pictures) = set.pictures else { return 0 }
+    for index in 0..set.versions.len() {
+        for file in set.versions[index].files {
+            if file.id == id {
+                return if index < pictures.len() { pictures[index] } else { 0 }
+            }
+        }
+    }
+    0
+}
+
+/// A decision about a set as the page shows it.
+pub fn ResolveGroup.of_set(set: DuplicateSet, move keep: Vec<i64>, move remove: Vec<i64>) -> ResolveGroup {
+    let seen: Vec<SeenFile> = []
+    for version in set.versions {
+        for file in version.files {
+            if keep.contains(file.id) || remove.contains(file.id) {
+                seen.push(SeenFile {
+                    id: file.id
+                    size: file.size
+                    mtime_ms: file.mtime_ms
+                    ctime_ms: file.ctime_ms
+                    sha256: file.sha256.clone()
+                })
+            }
+        }
+    }
+    let kept_for: Vec<(i64, i64)> = []
+    for removed in remove {
+        let picture = picture_of(set, removed)
+        for kept in keep {
+            if picture_of(set, kept) == picture {
+                kept_for.push((removed, kept))
+                break
+            }
+        }
+    }
+    ResolveGroup { keep: move keep, remove: move remove, seen: move seen, suggested: set.keep.clone(), kept_for: move kept_for }
+}
+
+/// Whether a file now of this size, date, change time and hash can be what the page showed.
+/// Replaced bytes of the same size and date differ by hash. A hash gone means a scan saw the
+/// file change and has not read it again, so it counts as changed. Without a hash then, as
+/// most stills are, the change time tells: a scan that saw it move read the file afresh, so a
+/// hash that has only arrived or a new print agrees with the file and not with the page.
+pub fn SeenFile.still_holds(seen: SeenFile, size: i64, mtime_ms: f64, ctime_ms: f64, sha256: Option<str>) -> bool {
+    if seen.size != size || seen.mtime_ms.to_i64() != mtime_ms.to_i64() { return false }
+    match seen.sha256 {
+        .Some(_) => sha256 == seen.sha256
+        .None => seen.ctime_ms.to_i64() == ctime_ms.to_i64()
+    }
+}
+
+pub fn PlanRequest.kind(request: PlanRequest) -> PlanKind {
+    match request {
+        .Hold { .. } => .Hold
+        .Move { .. } => .Move
+        .Rename { .. } => .Rename
+        .FixExtension { .. } => .FixExtension
+        .Optimize { .. } => .Optimize
+        .Reencode { .. } => .Reencode
+        .StripAudio { .. } => .StripAudio
+        .ResolveDuplicates { .. } => .ResolveDuplicates
+        .CleanJunk { .. } => .CleanJunk
+        .RemoveEmptyFolders { .. } => .RemoveEmptyFolders
+        .Cleanup { .. } => .Cleanup
+        .ShrinkVideos { .. } => .ShrinkVideos
+    }
+}
+
+/// Whether ⌘Z or History can take the plan back.
+pub fn PlanSummary.can_undo(plan: PlanSummary) -> bool {
+    plan.done > 0 && plan.status is .Applied | .Partial | .Cancelled
+}
+
+/// How a duplicate decision words why it held a copy; holding keeps the words, and
+/// `kept_rel_path_of` reads the copy that stayed back out of them.
+priv const DUPLICATE_OF: str = "Duplicate of "
+
+/// Why a duplicate decision held a copy: the copy kept instead, by its path in the root.
+pub fn duplicate_hold_reason(kept_rel_path: str) -> str {
+    "$DUPLICATE_OF$kept_rel_path"
+}
+
+/// The copy kept instead that a duplicate hold reason names, by its path in the root.
+pub fn kept_rel_path_of(reason: str) -> Option<str> {
+    if !reason.starts_with(DUPLICATE_OF) { return .None }
+    .Some(reason[DUPLICATE_OF.len()..].clone())
+}
+
+/// The copy a duplicate decision kept instead of this one, by its path in the root.
+pub fn HoldingItem.kept_rel_path(item: HoldingItem) -> Option<str> {
+    kept_rel_path_of(item.reason)
+}

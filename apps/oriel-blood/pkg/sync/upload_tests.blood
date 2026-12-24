@@ -1,0 +1,39 @@
+/// The upload's own checks, against a store that accepts whatever it is sent: the fake Pane View
+/// refuses bytes that don't match their signed checksum, so there these would never be reached.
+namespace oriel.sync
+
+test "an upload fails on its own checks even when the store accepts it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-upload")?
+        defer temp.close()?
+        let path = temp.join("a.jpg")?
+        std.sys.Fs.write(path, b"one")?
+        let roots = TrustedRoots.new()
+        defer TrustedRoots.finish(move roots)
+        for (declared, expected) in [("one", ""), ("two", "Uploaded bytes do not match declared sha256.")] {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
+            let listener = std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move fd))
+            let message = ""
+            scope {
+                let store = fork { answer_doctor(listener, DoctorApi { kind: "answer", status: 200 }) }
+                let sent = try upload_file(put_to(port), promised(path, declared, 3), roots) { sent => () }
+                if sent is .Err(e) { message = format_push_error(e) }
+                store.join_ok()
+            }
+            if std.sync.Mutex.into_inner(move listener) is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+            std.r#test.assert_eq(declared, message, expected)
+        }
+        // Another size is refused before anything is sent: nothing listens on this port.
+        let sent = try upload_file(put_to(1), promised(path, "one", 2), roots) { sent => () }
+        let .Err(e) = sent else { assert false; return }
+        std.r#test.assert_eq("size", format_push_error(e), "File changed during sync; retry this item.")
+    }
+}
+
+priv fn put_to(port: u16) -> UploadTarget { UploadTarget { headers: .None, object_key: "k", upload_url: "http://127.0.0.1:${port}/k" } }
+
+/// The file at `path`, promised to hold `text` and `size` bytes.
+priv fn promised(path: str, text: str, size: u64) -> Upload {
+    Upload { file_path: path.clone(), content_type: "image/jpeg", sha256: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))), size }
+}

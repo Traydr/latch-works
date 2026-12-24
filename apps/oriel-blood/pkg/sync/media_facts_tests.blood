@@ -1,0 +1,83 @@
+/// Videos' audio, end to end with the pinned ffprobe: registered with an upload, and reported for
+/// kept videos Pane View does not know. Skipped where the pinned tools have not been fetched.
+namespace oriel.sync
+
+/// `folder` with a clip that has a tone, a silent one and a photo, or `false` without the tools.
+priv fn put_clips(folder: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let found = try oriel.tools.MediaTools.locate()
+    let .Ok(tools) = move found else {
+        dbg("skipped: no pinned ffmpeg")
+        return false
+    }
+    std.sys.Fs.make_dir_all("${folder}/clips")?
+    for (name, sound) in [("talk", true), ("loop", false)] {
+        let args: Vec<str> = ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1"]
+        if sound { for arg in ["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac"] { args.push(arg.clone()) } }
+        for arg in ["-pix_fmt", "yuv420p", "-y", "${folder}/clips/${name}.mp4"] { args.push(arg.clone()) }
+        let made = oriel.tools.ToolRun.new(tools.ffmpeg, move args, 60_000_000_000).run()?
+        assert made.success()
+    }
+    std.sys.Fs.write("${folder}/photo.jpg", b"a photo")?
+    true
+}
+
+priv fn known_audio(fake: FakePaneView) -> Vec<(str, Option<bool>)> {
+    let library = fake.library()
+    let known: Vec<(str, Option<bool>)> = []
+    for path in fake.paths() { if library.lookup(path) is .Some(entry) { known.push((path.clone(), entry.has_audio)) } }
+    known
+}
+
+test "an uploaded video registers whether it has audio" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-audio")?
+        defer temp.close()?
+        let at = place(temp, [])?
+        if !put_clips(at.source)? { return }
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let plan = plan_of(at, fake, .None)?
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [])
+            assert result.summary.applied == 3
+            std.r#test.assert_eq("audio", known_audio(fake), [("clips/loop.mp4", .Some(false)), ("clips/talk.mp4", .Some(true)), ("photo.jpg", .None)])
+            // The uploads said it all, so there was nothing left to report.
+            assert fake.media_fact_reports().is_empty() && result.summary.media_facts_reported == 0
+        }
+    }
+}
+
+test "a push reports the audio of kept videos Pane View does not know" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-facts")?
+        defer temp.close()?
+        let at = place(temp, [])?
+        if !put_clips(at.source)? { return }
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            // Synced before Pane View knew videos' audio.
+            for path in ["clips/talk.mp4", "clips/loop.mp4", "photo.jpg"] { fake.seed(path, std.sys.Fs.read("${at.source}/${path}")?) }
+            let plan = plan_of(at, fake, .RemoteAware)?
+            assert plan.counts.keep == 3 && plan.counts.upload == 0
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.media_facts_reported == 2
+            assert statuses(Recorder.events()).contains("Checking 2 synced video(s) for audio.")
+            // Nothing was uploaded, so no sync run was opened for the facts.
+            assert fake.runs().is_empty()
+            assert fake.media_fact_reports().len() == 1
+            std.r#test.assert_eq("audio", known_audio(fake), [("clips/loop.mp4", .Some(false)), ("clips/talk.mp4", .Some(true)), ("photo.jpg", .None)])
+
+            // Once Pane View knows, a later push has nothing to report.
+            let again = push_changes(plan_of(at, fake, .RemoteAware)?, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert again.summary.media_facts_reported == 0 && fake.media_fact_reports().len() == 1
+        }
+    }
+}

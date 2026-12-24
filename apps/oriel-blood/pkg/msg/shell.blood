@@ -1,0 +1,36 @@
+namespace oriel.msg
+
+/// What the shell's own controls send. A mode is its place among View, Tidy and Sync, 0 to 2, and
+/// a section of Settings is 0 for General and 1 to 3 for the modes'.
+pub enum ShellMsg {
+    /// Nothing to do: a control that only takes the click.
+    None
+    Go { mode: u8 }
+    ToggleRail
+    OpenSettings { section: u8 }
+    CloseSettings
+    /// 0 the system's, 1 light, 2 dark.
+    Theme { choice: u8 }
+    /// Runs a command by name: the shell's own, or else the current mode's.
+    Command { name: str }
+    ToastAction
+    ToastClose
+    Panel { open: bool }
+    /// Asks `ask` of the job at `place` on the activity panel: 0 pause, 1 resume, 2 stop.
+    Job { place: u64, ask: u8 }
+    DialogClose
+    Licences
+    RevealData
+    WelcomeChoose
+    WelcomeTidy { on: bool }
+    WelcomeSync { on: bool }
+    WelcomeUrl { text: str }
+    WelcomeToken { text: str }
+    WelcomeSkip
+    WelcomeStart
+    /// A list was scrolled or a control was pressed that needs a new draw and nothing else.
+    Redraw
+    /// Moves the keyboard to a control, by its id's bits.
+    Focus { id: u64 }
+    FullScreen
+}

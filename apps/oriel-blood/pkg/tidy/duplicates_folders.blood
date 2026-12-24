@@ -1,0 +1,252 @@
+/// Folder priority: which folder's copy the owner keeps, learned from the duplicate resolutions
+/// they confirmed, and the order they set by hand in Settings, which goes first. Each copy a
+/// resolution held names the copy kept instead, so it says one folder won over another. Only steps
+/// done and not undone count, so an Undo takes its decision back.
+namespace oriel.tidy
+
+/// How many path parts below the root a folder is told apart by: `nsfw/twitter/croove`.
+pub const FOLDER_DEPTH: u64 = 3
+
+/// A folder of a root, as a full path inside it.
+@derive(Eq, Hash, Show)
+pub struct RootFolder { pub root_id: i64, pub dir: str }
+
+/// One folder kept over another, both cut to the same depth.
+@derive(Eq, Hash)
+struct FolderWin { depth: u64, kept: RootFolder, removed: RootFolder }
+
+/// How often the owner kept one folder's copy over another's, at every depth up to
+/// `FOLDER_DEPTH`, and the orders they set by hand.
+pub struct FolderHistory {
+    priv wins: Map<FolderWin, i64>
+    priv orders: Vec<FolderOrder>
+}
+
+pub fn FolderHistory.new(orders: Vec<FolderOrder>) -> FolderHistory {
+    FolderHistory { wins: Map.new(), orders: orders.clone() }
+}
+
+/// The first `depth` parts of a folder inside its root.
+priv fn folder_cut(dir: str, depth: u64) -> str {
+    let out: str = ""
+    let taken: u64 = 0
+    for part in dir.split("/") {
+        if part.is_empty() { continue }
+        if taken == depth { break }
+        if taken > 0 { out.push("/") }
+        out.push(part)
+        taken += 1
+    }
+    out
+}
+
+priv fn folder_win(depth: u64, kept_root: i64, kept: str, removed_root: i64, removed: str) -> FolderWin {
+    FolderWin {
+        depth
+        kept: RootFolder { root_id: kept_root, dir: kept.clone() }
+        removed: RootFolder { root_id: removed_root, dir: removed.clone() }
+    }
+}
+
+/// The owner kept a copy in `kept` over one in `removed`, both folders of `root_id`.
+pub fn FolderHistory.record(mut history: FolderHistory, root_id: i64, kept: str, removed: str) {
+    let counted: Vec<(str, str)> = []
+    for depth in 1..=FOLDER_DEPTH {
+        let pair = (folder_cut(kept, depth), folder_cut(removed, depth))
+        // A folder shallower than the depth is the same pair again: it counts at the first.
+        if pair.0 == pair.1 || counted.contains(pair) { continue }
+        let win = folder_win(depth, root_id, pair.0, root_id, pair.1)
+        let times = history.wins.get_cloned(win) ?? 0
+        history.wins.insert(win, times + 1)
+        counted.push(pair)
+    }
+}
+
+pub fn FolderHistory.is_empty(history: FolderHistory) -> bool {
+    history.wins.is_empty() && history.orders.is_empty()
+}
+
+priv fn position_in(folders: Vec<str>, dir: str) -> Option<u64> {
+    for index in 0..folders.len() {
+        if folders[index] == dir { return .Some(index) }
+    }
+    .None
+}
+
+/// The owner's order holding both folders at `depth`, as whether `one` comes first.
+priv fn FolderHistory.ordered(history: FolderHistory, depth: u64, root_id: i64, one: str, other: str) -> Option<bool> {
+    for order in history.orders {
+        if order.root_id != root_id || order.depth != depth { continue }
+        let .Some(first) = position_in(order.folders, one) else { continue }
+        let .Some(second) = position_in(order.folders, other) else { continue }
+        return .Some(first < second)
+    }
+    .None
+}
+
+/// How `left` stands against `right`. The owner's order goes first: the deepest depth where an
+/// order holds both folders decides, whatever Tidy learned at any depth. Without one, the deepest
+/// depth where the owner decided between them does. `.None` when neither, or the folders are one
+/// at `FOLDER_DEPTH`.
+pub fn FolderHistory.standing_between(history: FolderHistory, left: RootFolder, right: RootFolder) -> Option<FolderStanding> {
+    let same_root = left.root_id == right.root_id
+    // The depths where the two differ, deepest first: once one at a depth, they are one at every
+    // shallower depth too.
+    let depths: Vec<(u64, str, str)> = []
+    for up in 0..FOLDER_DEPTH {
+        let depth = FOLDER_DEPTH - up
+        let cut = (depth, folder_cut(left.dir, depth), folder_cut(right.dir, depth))
+        if same_root && cut.1 == cut.2 { break }
+        depths.push(cut)
+    }
+    if same_root {
+        for at in depths {
+            if history.ordered(at.0, left.root_id, at.1, at.2) is .Some(first) { return .Some(.Ordered { first }) }
+        }
+    }
+    for at in depths {
+        let won = history.wins.get_cloned(folder_win(at.0, left.root_id, at.1, right.root_id, at.2)) ?? 0
+        let lost = history.wins.get_cloned(folder_win(at.0, right.root_id, at.2, left.root_id, at.1)) ?? 0
+        if won + lost > 0 { return .Some(.Record { won, lost }) }
+    }
+    .None
+}
+
+/// Each folder's score among `folders`: one up for every other folder it comes before or usually
+/// wins over, one down for every one it comes after or usually loses to. Higher is the folder to
+/// keep from.
+pub fn FolderHistory.scores(history: FolderHistory, folders: [RootFolder]) -> Vec<i64> {
+    let scores: Vec<i64> = Vec.with_capacity(folders.len())
+    for folder in folders {
+        let score: i64 = 0
+        for other in folders {
+            score += match history.standing_between(folder, other) {
+                .Some(.Ordered { first }) => if first { 1 } else { -1 }
+                .Some(.Record { won, lost }) => sign_of(won - lost)
+                .None => 0
+            }
+        }
+        scores.push(score)
+    }
+    scores
+}
+
+priv fn sign_of(value: i64) -> i64 {
+    if value > 0 { 1 } else if value < 0 { -1 } else { 0 }
+}
+
+/// What the owner did and set between a root's folders at one depth.
+struct FolderLinks {
+    /// Each folder, with those it was decided against or ordered beside.
+    links: Map<str, Vec<str>>
+    /// How often each folder's copy was kept, and another's kept over it.
+    tally: Map<str, (i64, i64)>
+}
+
+priv fn FolderLinks.link(mut found: FolderLinks, one: str, other: str) {
+    for pair in [(one.clone(), other.clone()), (other.clone(), one.clone())] {
+        let known = found.links.get_cloned(pair.0) ?? []
+        if known.contains(pair.1) { continue }
+        known.push(pair.1.clone())
+        found.links.insert(pair.0.clone(), known)
+    }
+}
+
+priv fn FolderLinks.count(mut found: FolderLinks, folder: str, won: i64, lost: i64) {
+    let tally = found.tally.get_cloned(folder) ?? (0, 0)
+    found.tally.insert(folder.clone(), (tally.0 + won, tally.1 + lost))
+}
+
+/// The folders of a root the owner has chosen between, as Settings lists them: at each depth, each
+/// group of folders linked by their decisions or an order, best first. A group the owner ordered
+/// keeps that order, with folders learned since after it in learned order.
+pub fn FolderHistory.groups(history: FolderHistory, root_id: i64) -> Vec<FolderGroup> {
+    let groups: Vec<FolderGroup> = []
+    for depth in 1..=FOLDER_DEPTH {
+        let found = FolderLinks { links: Map.new(), tally: Map.new() }
+        for win in history.wins.keys_view() {
+            if win.depth != depth || win.kept.root_id != root_id || win.removed.root_id != root_id { continue }
+            let times = history.wins.get_cloned(win) ?? 0
+            found.link(win.kept.dir, win.removed.dir)
+            found.count(win.kept.dir, times, 0)
+            found.count(win.removed.dir, 0, times)
+        }
+        for order in history.orders {
+            if order.root_id != root_id || order.depth != depth { continue }
+            for index in 1..std.num.max(order.folders.len(), 1) { found.link(order.folders[index - 1], order.folders[index]) }
+        }
+        let starts = found.links.keys()
+        starts.sort()
+        let seen: Map<str, bool> = Map.new()
+        for start in starts {
+            if seen.contains(start) { continue }
+            let members = linked_folders(found.links, start, mut seen)
+            groups.push(history.ranked_group(root_id, depth, found, members))
+        }
+    }
+    groups.sort_by { left, right =>
+        left.depth.cmp(right.depth)
+            .then(right.folders.len().cmp(left.folders.len()))
+            .then(left.folders[0].dir.cmp(right.folders[0].dir))
+    }
+    groups
+}
+
+/// Every folder linked to `start`, near or far.
+priv fn linked_folders(links: Map<str, Vec<str>>, start: str, mut seen: Map<str, bool>) -> Vec<str> {
+    let members: Vec<str> = [start.clone()]
+    seen.insert(start.clone(), true)
+    let at: u64 = 0
+    while at < members.len() {
+        for other in links.get_cloned(members[at]) ?? [] {
+            if seen.contains(other) { continue }
+            seen.insert(other.clone(), true)
+            members.push(other.clone())
+        }
+        at += 1
+    }
+    members
+}
+
+/// A folder of a group, with what its place in it goes by.
+struct FolderRank { dir: str, score: i64, won: i64, lost: i64 }
+
+/// The group as Settings lists it: the owner's order first, then what Tidy learned.
+priv fn FolderHistory.ranked_group(history: FolderHistory, root_id: i64, depth: u64, found: FolderLinks, members: Vec<str>) -> FolderGroup {
+    let ranks: Vec<FolderRank> = []
+    for dir in members {
+        let score: i64 = 0
+        for other in found.links.get_cloned(dir) ?? [] {
+            let won = history.wins.get_cloned(folder_win(depth, root_id, dir, root_id, other)) ?? 0
+            let lost = history.wins.get_cloned(folder_win(depth, root_id, other, root_id, dir)) ?? 0
+            score += sign_of(won - lost)
+        }
+        let tally = found.tally.get_cloned(dir) ?? (0, 0)
+        ranks.push(FolderRank { dir: dir.clone(), score, won: tally.0, lost: tally.1 })
+    }
+    ranks.sort_by { left, right =>
+        right.score.cmp(left.score)
+            .then((right.won - right.lost).cmp(left.won - left.lost))
+            .then(left.dir.cmp(right.dir))
+    }
+    let folders: Vec<RankedFolder> = []
+    let ordered = false
+    for order in history.orders {
+        if ordered || order.root_id != root_id || order.depth != depth { continue }
+        for dir in order.folders {
+            for rank in ranks {
+                if rank.dir == dir {
+                    ordered = true
+                    folders.push(RankedFolder { dir: dir.clone(), won: rank.won, lost: rank.lost })
+                }
+            }
+        }
+    }
+    let by_hand = folders.len()
+    for rank in ranks {
+        let listed = false
+        for index in 0..by_hand { if folders[index].dir == rank.dir { listed = true } }
+        if !listed { folders.push(RankedFolder { dir: rank.dir.clone(), won: rank.won, lost: rank.lost }) }
+    }
+    FolderGroup { depth, folders, ordered }
+}

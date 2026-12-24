@@ -1,0 +1,57 @@
+/// A file's identity for "has it changed", and its SHA-256.
+namespace oriel.sync
+
+/// A file's size and its times in whole milliseconds, as `normalizeFingerprint` truncates them.
+@derive(Copy, std.Eq, std.Show)
+struct Fingerprint { ctime_ms: Option<f64> = .None, mtime_ms: f64, size: u64 }
+
+pub fn Fingerprint.of(facts: oriel.runtime.Facts) -> Fingerprint {
+    Fingerprint { ctime_ms: .Some(trunc(facts.changed_ms())), mtime_ms: trunc(facts.modified_ms()), size: facts.size }
+}
+
+priv fn trunc(x: f64) -> f64 { std.f64.trunc(x) }
+
+/// `fingerprintsMatch`: the same size and the same whole-millisecond modified time, and the same
+/// change time when both have one.
+pub fn Fingerprint.matches(left: Fingerprint, right: Fingerprint) -> bool {
+    if left.size != right.size || trunc(left.mtime_ms) != trunc(right.mtime_ms) { return false }
+    if left.ctime_ms is .Some(a) {
+        if right.ctime_ms is .Some(b) { return trunc(a) == trunc(b) }
+    }
+    true
+}
+
+/// How much of a file is read, hashed and sent at a time.
+priv const READ_CHUNK: u64 = 65_536
+
+/// `hashFileContents`: the file's SHA-256 in hex. With `expected`, the file is stated again
+/// afterwards and a change since `expected` fails the hash, so a file written during the read is
+/// never recorded under a hash it no longer has.
+priv fn hash_file(path: str, expected: Option<Fingerprint>, cancel: oriel.runtime.CancelToken, on_bytes: u64 -> ()) -> str needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
+    check(cancel)?
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { kind, .. } => fail cannot("open", path, kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let digest = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let hashed: u64 = 0
+    loop {
+        check(cancel)?
+        chunk.clear()
+        let read = try { std.sys.Fs.read_at(fd, hashed, READ_CHUNK, mut chunk)? } catch { std.sys.IoError { kind, .. } => fail cannot("read", path, kind) }
+        if read == 0 { break }
+        digest.update(chunk.view_of())
+        hashed += read
+        on_bytes(hashed)
+    }
+    check(cancel)?
+    if expected is .Some(expected) {
+        let after = try { oriel.runtime.facts_followed(path)? } catch { std.sys.IoError { kind, .. } => fail cannot("stat", path, kind) }
+        if !expected.matches(Fingerprint.of(after)) { fail failed("File changed while hashing: $path") }
+    }
+    let sum = digest.finish()
+    std.enc.hex_str(sum)
+}
+
+priv fn cannot(what: str, path: str, kind: std.sys.IoKind) -> SyncError {
+    .Failed { failure: Failure { message: "cannot $what $path", cause: .Some(kind.message()) } }
+}

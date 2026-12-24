@@ -1,0 +1,187 @@
+/// Pane View's sync API: its routes, its protocol's constants, and the bodies it takes and answers.
+/// `conformance/lockstep-core/api-schema.json` describes the types and `wire.json` pins the bodies.
+namespace oriel.sync
+
+/// Pane View's sync routes, sync-protocol's `SYNC_ROUTES`.
+priv const SNAPSHOT_ROUTE: str = "/api/sync/snapshot"
+priv const RUNS_ROUTE: str = "/api/sync/runs"
+priv const UPLOAD_URL_ROUTE: str = "/api/sync/upload-url"
+priv const COMPLETE_OBJECT_ROUTE: str = "/api/sync/complete-object"
+priv const MEDIA_FACTS_ROUTE: str = "/api/sync/media-facts"
+
+/// `completeSyncRunRoute`.
+priv fn complete_run_route(sync_run_id: str) -> str { "${RUNS_ROUTE}/${sync_run_id}/complete" }
+
+/// How long run creation may still take once the run is cancelled: it cannot be aborted outright,
+/// since only the id it returns lets the run be finalized.
+priv const CREATE_RUN_CANCEL_GRACE_MS: u64 = 10_000
+
+/// The waits between finalization attempts; Pane View accepts an exact replay of an outcome.
+priv const FINALIZE_RETRY_DELAYS_MS: [u64; 2] = [250, 1000]
+
+/// How long one finalize attempt may take. A finalize is a single row update, so a slower answer
+/// counts as a failed attempt and is retried.
+priv const FINALIZE_ATTEMPT_TIMEOUT_MS: u64 = 5000
+
+/// The most facts one media-facts request may carry, `MAX_MEDIA_FACTS_PER_REQUEST`.
+priv const MAX_MEDIA_FACTS_PER_REQUEST: u64 = 500
+
+/// The server a profile syncs to: its URL and its sync token. It has no `Show`, so the token never
+/// reaches a log.
+pub struct ApiTarget { pub url: str, pub token: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct CreateSyncRunRequest { counts: PlanCounts, source_root: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SyncRunAnswer { sync_run_id: str }
+
+@derive(Copy, std.Json)
+struct SyncRunOutcomeCounts {
+    delete: u64, keep: u64, update: u64, upload: u64
+    /// How many items the run took on, after the max-changes cap.
+    capped: u64
+    failed: u64
+    planned: u64
+    pushed: u64
+}
+
+@derive(std.Json)
+struct CompleteSyncRunRequest {
+    counts: SyncRunOutcomeCounts
+    @std.Json(omit_empty) error: Option<str>
+    status: RunStatus
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct UploadUrlRequest { content_type: str, filename: str, sha256: str, size: u64 }
+
+/// Where to put a file's bytes, with the headers Pane View signed.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct UploadTarget { headers: Option<Map<str, str>> = .None, object_key: str, upload_url: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct CompleteObjectRequest {
+    content_type: str
+    extension: str
+    filename: str
+    /// Sent only when known: for a video whose probe succeeded.
+    @std.Json(omit_empty) has_audio: Option<bool>
+    logical_path: str
+    media_type: oriel.domain.MediaType
+    mtime_ms: JsNumber
+    object_key: str
+    sha256: str
+    size: u64
+    sync_run_id: str
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DeleteObjectRequest { action: str, logical_path: str, sync_run_id: str }
+
+priv fn delete_body(logical_path: str, sync_run_id: str) -> DeleteObjectRequest {
+    DeleteObjectRequest { action: "delete", logical_path: logical_path.clone(), sync_run_id: sync_run_id.clone() }
+}
+
+/// What a push learned about a video Pane View holds.
+@derive(std.Eq, std.Show, std.Json) @std.Json(rename_all: "camelCase")
+struct MediaFact { has_audio: bool, sha256: str, size: u64 }
+
+@derive(std.Json)
+struct ReportMediaFactsRequest { facts: Vec<MediaFact> }
+
+@derive(std.Json)
+struct ReportMediaFactsAnswer { updated: JsNumber }
+
+/// A file's registration under `logical_path`: what asks Pane View for its signed upload URL, and
+/// what then records it in the library, once given the storage key Pane View signed.
+priv fn registration(item: oriel.domain.MediaItem, logical_path: str, sha256: str, size: u64, has_audio: Option<bool>, sync_run_id: str) -> (UploadUrlRequest, CompleteObjectRequest) fails { SyncError } {
+    // The scan lists only supported media, and Pane View refuses anything else.
+    if item.media_type is .Unknown { fail failed("unsupported media type") }
+    let filename = oriel.domain.get_base_name(logical_path)
+    let extension = oriel.domain.get_extension(filename)
+    let content_type = content_type_for_extension(extension)
+    let signing = UploadUrlRequest { content_type: content_type.clone(), filename: filename.clone(), sha256: sha256.clone(), size }
+    let recording = CompleteObjectRequest {
+        content_type,
+        extension,
+        filename,
+        has_audio,
+        logical_path: logical_path.clone(),
+        media_type: item.media_type,
+        mtime_ms: JsNumber { value: item.mtime_ms },
+        object_key: "",
+        sha256: sha256.clone(),
+        size,
+        sync_run_id: sync_run_id.clone(),
+    }
+    (signing, recording)
+}
+
+priv const NO_ENTRIES: str = "Remote sync snapshot response must include an entries array."
+priv const BAD_ENTRY: str = "Remote snapshot entries must include path and size."
+
+/// `RemoteSnapshotResponseSchema`: a snapshot answer's entries. Fields it does not know are
+/// ignored, and a hash that is not a string or an audio flag that is not a boolean is dropped
+/// (`.catch(undefined)`).
+priv fn parse_snapshot(text: str) -> Vec<RemoteEntrySnapshot> fails { SyncError } {
+    try { read_snapshot(text)? } catch {
+        std.json.Bad { .. } => fail failed(NO_ENTRIES),
+        e => fail e,
+    }
+}
+
+priv fn read_snapshot(text: str) -> Vec<RemoteEntrySnapshot> fails { std.json.Bad, SyncError } {
+    let entries: Option<Vec<RemoteEntrySnapshot>> = .None
+    let pull = std.json.Pull.new(text)
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key, "entries") {
+            pull.skip_value()?
+            continue
+        }
+        let read: Vec<RemoteEntrySnapshot> = []
+        pull.enter_array()?
+        while pull.next_elem_kind()? is .Some(kind) {
+            if kind != .Object { fail failed(BAD_ENTRY) }
+            read.push(read_entry(mut pull)?)
+        }
+        entries = .Some(move read)
+    }
+    if !pull.at_end() { fail failed(NO_ENTRIES) }
+    entries ?? fail failed(NO_ENTRIES)
+}
+
+priv fn read_entry(mut pull: std.json.Pull) -> RemoteEntrySnapshot fails { std.json.Bad, SyncError } {
+    let path: Option<str> = .None
+    let size: Option<f64> = .None
+    let sha256: Option<str> = .None
+    let has_audio: Option<bool> = .None
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        let field = entry_field(key)
+        let kind = pull.peek_kind()?
+        match (field, kind) {
+            (.Path, .Str) => { path = .Some(pull.read_str()?) },
+            (.Size, .Number) => { size = .Some(pull.read_f64()?) },
+            (.Path | .Size, _) => fail failed(BAD_ENTRY),
+            (.Sha256, .Str) => { sha256 = .Some(pull.read_str()?) },
+            (.HasAudio, .Bool) => { has_audio = .Some(pull.read_bool()?) },
+            _ => pull.skip_value()?,
+        }
+    }
+    let .Some(path) = move path else { fail failed(BAD_ENTRY) }
+    let .Some(size) = size else { fail failed(BAD_ENTRY) }
+    RemoteEntrySnapshot { has_audio, path, sha256, size: size.to_u64() }
+}
+
+@derive(Copy)
+priv enum EntryField { Path, Size, Sha256, HasAudio, Other }
+
+priv fn entry_field(key: [u8]) -> EntryField {
+    if std.json.key_eq(key, "path") { return .Path }
+    if std.json.key_eq(key, "size") { return .Size }
+    if std.json.key_eq(key, "sha256") { return .Sha256 }
+    if std.json.key_eq(key, "hasAudio") { return .HasAudio }
+    .Other
+}

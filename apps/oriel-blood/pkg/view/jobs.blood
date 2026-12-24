@@ -1,0 +1,93 @@
+/// View's work on the workers, and its answers. A placeholder, as `state.blood` says.
+namespace oriel.view
+
+/// The key the demo job is stopped and paused by.
+pub const DEMO: str = "demo"
+
+/// Work for a worker. It owns everything it needs: a worker sees no state.
+pub enum Job {
+    Count { upto: u64 }
+    /// Makes the picture `key` names.
+    Picture { key: str }
+}
+
+/// What a worker answers. Pixels travel here, never in a message.
+pub enum Event {
+    Counted { done: u64 }
+    CountEnded { stopped: bool }
+    Made { key: str, pixels: oriel.kit.Pixels }
+    NotMade { key: str }
+}
+
+/// Where a job runs, and what it is called there.
+pub fn spec(j: Job) -> oriel.kit.JobSpec {
+    match j {
+        .Count { .. } => oriel.kit.JobSpec { lane: .General, key: DEMO }
+        .Picture { key } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+    }
+}
+
+/// Runs one job on a worker. `post` queues an event and wakes the window.
+pub fn run(
+    move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
+) needs { oriel.runtime.Sys, oriel.kit.Waker } {
+    match move j {
+        .Count { upto } => {
+            let ended = try { count(upto, post, cancel, pause)?; false } catch { oriel.runtime.Cancelled {} => true }
+            let _ = post.send(.CountEnded { stopped: ended })
+        }
+        .Picture { key } => {
+            let made: Option<oriel.kit.Pixels> = try { Option.Some(tile_picture(key)?) } catch { oriel.kit.BadPicture {} => Option.None }
+            match move made {
+                .Some(pixels) => { let _ = post.send(.Made { key, pixels }) }
+                .None => { let _ = post.send(.NotMade { key }) }
+            }
+        }
+    }
+}
+
+priv fn count(
+    upto: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken
+) needs { oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.runtime.Cancelled } {
+    for i in 1..upto + 1 {
+        pause.wait()?
+        let _ = cancel.sleep(50_000_000)
+        cancel.check()?
+        let _ = post.send(.Counted { done: i })
+    }
+}
+
+/// A picture of its own for each tile: a gradient, written as a PNG and decoded again, so the
+/// workers do real decoding.
+priv fn tile_picture(key: str) -> oriel.kit.Pixels fails { oriel.kit.BadPicture } {
+    let n: u32 = (std.text.parse_u64(key[5..key.len()]) catch { _ => fail oriel.kit.BadPicture {} }).to_u32()
+    let w: u32 = 480
+    let h: u32 = 320
+    let pixels = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    let hue = (n * 47) % 360
+    for y in 0..h {
+        for x in 0..w {
+            let t = x * 255 / w
+            let u = y * 255 / h
+            pixels.push(((t * (hue % 5 + 1) / 6 + hue / 2) % 256).to_u8())
+            pixels.push(((u * (hue % 3 + 1) / 4 + hue / 3) % 256).to_u8())
+            pixels.push((200 - (t + u) / 4).to_u8())
+            pixels.push(255)
+        }
+    }
+    let png = oriel.kit.encode_picture(oriel.kit.Pixels { w, h, rgba: pixels })?
+    oriel.kit.decode_picture(png, 480)?
+}
+
+/// Takes a worker's answer in, on the window's thread, which alone may touch the textures.
+pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
+    match move e {
+        .Counted { done } => if s.demo is .Some(d) { s.demo = .Some(Demo { done, ..d }) }
+        .CountEnded { stopped } => {
+            s.demo = .None
+            out.shell.push(.Toast(if stopped { oriel.kit.Toast.info("Demo job stopped") } else { oriel.kit.Toast.done("Demo job finished") }))
+        }
+        .Made { key, pixels } => tex.put(mut sh, key, pixels.rgba, pixels.w, pixels.h)
+        .NotMade { key } => tex.fail(key)
+    }
+}

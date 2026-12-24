@@ -1,0 +1,159 @@
+/// Comic mode, from `media-domain`'s `comics.ts`: each folder of images becomes one comic, its pages
+/// in natural order and its first page the cover.
+namespace oriel.domain
+
+/// An item that can be a comic's page.
+pub trait ComicMediaItem {
+    fn id(item: Self) -> view str
+    fn media_type(item: Self) -> MediaType
+}
+
+/// One comic: a folder's images, in natural order, the first of them its cover. Pages are indices
+/// into the items the comics were built from.
+@derive(Eq, Show)
+pub struct ComicEntry {
+    pub cover: u64
+    pub folder_path: str
+    /// The folder's path as the pages give it, which is what identifies the comic.
+    pub id: str
+    pub name: str
+    pub pages: Vec<u64>
+}
+
+pub impl NamedPath for ComicEntry {
+    fn name(comic: ComicEntry) -> view str { comic.name }
+    fn path(comic: ComicEntry) -> view str { comic.folder_path }
+}
+
+/// How a comic's folder is found from its pages' paths and shown. The Rust takes any adapter; a
+/// Blood trait may not declare `needs`, so the two rules Oriel has are listed here.
+@derive(Copy, Eq, Show)
+pub enum ComicPaths {
+    /// Archive paths, with `paths.blood`'s rules.
+    Archive,
+    /// View's absolute OS paths, whose parent folders stay as written.
+    Absolute,
+}
+
+pub fn ComicPaths.display_name(paths: ComicPaths, path: str) -> str {
+    match paths {
+        .Archive => display_name_from_path(path)
+        .Absolute => {
+            let slashed = path.replace_ascii_byte('\\', '/')
+            let normalized = trim_trailing_slash(slashed)
+            let start = match std.bytes.rfind_byte(normalized, '/') {
+                .Some(separator) => separator + 1
+                .None => 0
+            }
+            normalized[start..].clone().replace_ascii_byte('_', ' ').replace_ascii_byte('-', ' ')
+        }
+    }
+}
+
+pub fn ComicPaths.parent_path(paths: ComicPaths, path: str) -> str {
+    match paths {
+        .Archive => get_parent_path(path)
+        .Absolute => {
+            let slashed = path.replace_ascii_byte('\\', '/')
+            // Everything before the last separator, as written; `""` for a file at the top.
+            match std.bytes.rfind_byte(slashed, '/') {
+                .Some(separator) => path[0..separator].clone()
+                .None => ""
+            }
+        }
+    }
+}
+
+priv fn ComicPaths.normalize(paths: ComicPaths, path: str) -> str needs { Unicode } {
+    match paths {
+        .Archive => normalize_path_for_compare(path)
+        .Absolute => {
+            let slashed = path.replace_ascii_byte('\\', '/')
+            lowercase(trim_trailing_slash(slashed))
+        }
+    }
+}
+
+pub struct ComicOptions {
+    /// Skip folders that hold other folders, so only leaf folders become comics.
+    pub leaf_folders_only: bool = false
+    /// The parent paths of the folders listed beside the items, which say which folders hold folders.
+    /// They are compared with the pages' folders as written, as in the TypeScript.
+    pub folder_parent_paths: Vec<str> = []
+    pub paths: ComicPaths = .Archive
+}
+
+/// Groups the images and GIFs among `items` into one comic per folder, sorted by name in natural
+/// order, then by path.
+///
+/// Items directly in `root_path`, or in no folder at all, are not pages. The root is compared through
+/// the paths' normalization, so case, NFC and separators do not matter there; an empty root, or one
+/// that normalizes to nothing, excludes nothing. Folders themselves are keyed as their parent path
+/// gives them, so `Series/A` and `series/a` are two comics.
+pub fn build_comic_entries<T: NamedPath + ComicMediaItem>(
+    items: Vec<T>, root_path: Option<str>, options: ComicOptions,
+) -> Vec<ComicEntry> needs { Unicode } {
+    let paths = options.paths
+    let root = match root_path {
+        .Some(root) => if root.is_empty() { "" } else { paths.normalize(root) }
+        .None => ""
+    }
+    // Folders in the order their first page appears, as a JavaScript `Map` iterates. A folder that
+    // cannot be a comic keeps its place with no pages, so it is judged once.
+    let folders: Vec<ComicEntry> = []
+    let allowed: Vec<bool> = []
+    let folder_of_path: Map<str, u64> = Map.new()
+    for index in 0..items.len() {
+        if !(items[index].media_type() is .Image | .Gif) { continue }
+        let folder_path = paths.parent_path(items[index].path())
+        if folder_path.is_empty() { continue }
+        let folder = match folder_of_path.lookup(folder_path) {
+            .Some(folder) => folder
+            .None => {
+                let is_root = !root.is_empty() && paths.normalize(folder_path) == root
+                let holds_folders = options.leaf_folders_only && options.folder_parent_paths.contains(folder_path)
+                allowed.push(!is_root && !holds_folders)
+                folder_of_path.insert(folder_path.clone(), folders.len())
+                folders.push(ComicEntry { cover: 0, id: folder_path.clone(), name: paths.display_name(folder_path), folder_path, pages: [] })
+                folders.len() - 1
+            }
+        }
+        if allowed[folder] { folders[folder].pages.push(index) }
+    }
+
+    let page_ranks = name_ranks(items)
+    let comics: Vec<ComicEntry> = []
+    for entry in move folders {
+        let comic = move entry
+        if comic.pages.is_empty() { continue }
+        comic.pages.sort_by { a, b => page_ranks[a].cmp(page_ranks[b]) }
+        comic.cover = comic.pages[0]
+        comics.push(move comic)
+    }
+    let comic_ranks = name_ranks(comics)
+    let order: Vec<u64> = [index for index in 0..comics.len()]
+    order.sort_by { a, b => comic_ranks[a].cmp(comic_ranks[b]) }
+    [comics[index].clone() for index in order]
+}
+
+/// The indices of `comics` ordered by their covers, as [[sort_media_items]] orders items, for `mode`
+/// and `seed`. `items` are the ones the comics were built from.
+///
+/// Covers are matched back to comics by id. Comics whose covers share an id all become the last comic
+/// with that id, as the TypeScript's map of covers keeps the last.
+pub fn sort_comic_entries<T: NamedPath + SortableMediaItem + ComicMediaItem>(
+    comics: Vec<ComicEntry>, items: Vec<T>, mode: GallerySortMode, seed: i64,
+) -> Vec<u64> needs { Unicode } {
+    let comic_of_cover: Map<str, u64> = Map.new()
+    let covers: Vec<SortRow> = []
+    for index in 0..comics.len() {
+        let cover = comics[index].cover
+        comic_of_cover.insert(items[cover].id().to_owned(), index)
+        covers.push(SortRow { name: items[cover].name(), path: items[cover].path(), mtime_ms: items[cover].mtime_ms() })
+    }
+    let sorted: Vec<u64> = []
+    for index in order_rows(covers, mode, seed) {
+        if comic_of_cover.lookup(items[comics[index].cover].id()) is .Some(comic) { sorted.push(comic) }
+    }
+    sorted
+}

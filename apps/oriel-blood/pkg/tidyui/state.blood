@@ -1,0 +1,62 @@
+/// Tidy, as a placeholder that follows the contract in `AGENTS.md`. `pkg/view` shows every part of
+/// it at work; the Tidy agent replaces the insides and keeps the `pub` names, which `app` calls.
+namespace oriel.tidyui
+
+pub struct State { known: Vec<oriel.kit.KnownFolder> = [] }
+
+pub enum Job { None }
+
+pub enum Event { None }
+
+/// What a call asks for beside its change of state.
+@derive(std.Default)
+pub struct Out {
+    jobs: Vec<Job> = []
+    shell: Vec<oriel.kit.Request> = []
+}
+
+pub fn State.new(_boot: oriel.kit.Boot, mut _out: Out) -> State { State {} }
+
+pub fn commands() -> Vec<oriel.kit.Command> { [] }
+pub fn enabled(_s: State, _name: str) -> bool { true }
+pub fn folders(_s: State) -> Vec<str> { [] }
+pub fn foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
+pub fn work(_s: State) -> oriel.kit.Work { oriel.kit.Work {} }
+
+/// Until Tidy is here it hands the folder to View.
+pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
+    match m {
+        .Offered { at } => if at < s.known.len() { out.shell.push(.HandOff { to: .View, what: .Folder { path: s.known[at].path.clone() } }) }
+    }
+}
+
+pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut _out: Out) {
+    if n is .Folders { folders } { s.known = folders.clone() }
+}
+
+pub fn on_event(mut _s: State, move _e: Event, mut _out: Out, mut _tex: oriel.kit.Textures, mut _sh: ui.Window) needs { ui.WindowHost } {}
+
+pub fn spec(_j: Job) -> oriel.kit.JobSpec { oriel.kit.JobSpec { lane: .Tidy } }
+
+pub fn run(
+    move _j: Job, _post: oriel.kit.Post<Event>, _cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken
+) needs { oriel.runtime.Sys, oriel.kit.Waker } {}
+
+pub fn draw_sidebar(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    oriel.kit.nav_item(mut v, cx, "overview", oriel.kit.NavItem { label: "Overview", icon: .WandSparkles, current: true }, .Shell(.None))
+}
+
+pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut _v => }
+    oriel.kit.notice(mut v, cx, "empty", .WandSparkles, "Tidy is not here yet", "This page is a placeholder.") { mut v =>
+        oriel.kit.offered_folders(mut v, cx, "offered", s.known) { i => .Tidy(.Offered { at: i }) }
+    }
+}
+
+pub fn draw_overlay(_s: State, _cx: oriel.kit.Look, mut _v: ui.View<oriel.msg.Msg>) {}
+
+pub fn draw_settings(_s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    oriel.kit.settings_group(mut v, cx, "none", "Tidy") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "none", "Nothing to set yet", "Tidy's settings go here.", true) { mut _v => }
+    }
+}

@@ -1,0 +1,43 @@
+/// Settings pages: titled cards of rows.
+namespace oriel.kit
+
+/// The widest a settings page gets.
+pub const SETTINGS_WIDTH: f32 = 880.0
+
+/// How wide a card is now, for a row that lays out its own text.
+pub fn Look.settings_width(cx: Look) -> f32 { std.num.min<f32>(SETTINGS_WIDTH, cx.page_w()) - 48.0 }
+
+@inline
+pub fn settings_group<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    let p = cx.p
+    v.col(key, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 32.0 } }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 28.0 }, pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 8.0 } }) { mut v =>
+            text(mut v, "words", title, semibold(SMALL), p.foreground)
+        }
+        let st = v.style(ui.Style { radius: RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
+        v.col("card", ui.Box { style: st }) { mut v => body(mut v) }
+    }
+}
+
+/// A row: what it sets, a line on what that means, and its control from `body`. `last` leaves out
+/// the line under it.
+@inline
+pub fn settings_row<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, words: str, last: bool, body: |mut ui.View<Msg>| -> ()) {
+    let p = cx.p
+    v.col(key, ui.Box {}) { mut v =>
+        v.row("row", ui.Box { min_h: 60.0, gap: 16.0, align: .Center, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+            v.col("text", ui.Box { gap: 7.0, pad: ui.Insets { left: 0.0, top: if words == "" { 0.0 } else { 4.0 }, right: 0.0, bottom: if words == "" { 0.0 } else { 4.0 } } }) { mut v =>
+                text(mut v, "label", label, regular(BODY), p.foreground)
+                if words != "" {
+                    let st = v.style(ui.Style { font: regular(CAPTION), color: .Some(p.muted) })
+                    v.text_box("words", words, .Fill, .Hug, st)
+                }
+            }
+            body(mut v)
+        }
+        if !last {
+            let st = v.style(ui.Style { bg: .Some(p.card_border) })
+            v.rect("line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
+    }
+}

@@ -1,0 +1,309 @@
+/// Spot variants: which versions are pictures of their own, with the Rust's cases.
+namespace oriel.tidy
+
+test "spot variants keeps a copy of each picture from the folder holding most" {
+    provide { PlainUnicode } {
+        // Another site's copy of the plain page, larger, with its tones shifted by a re-encode: a
+        // copy of the first picture, not a picture of its own.
+        let archive = test_archive([
+            test_still(1, "fanbox/101_jp.png", "aa", 0), test_still(2, "fanbox/101_clean.png", "bb", 0b1)
+            sized_still(3, "pixiv/900_p0.png", "cc", 0b10, 3000)
+        ])
+        archive.prints.insert(1, .Some(detail_ramp()))
+        archive.prints.insert(2, .Some(detail_ramp_with_patch()))
+        archive.prints.insert(3, .Some(detail_ramp().map { value => value + 3 }))
+
+        // Off, it is one set that keeps one file.
+        let off = archive.sets(.Balanced, false)
+        assert off[0].set.keep == [3]
+        assert off[0].set.pictures == .None
+
+        // The print calls the other site's file a copy, but nothing is offered for removal on its
+        // word alone: until a closer look agrees, the set keeps everything and is being checked.
+        let waiting = archive.sets(.Balanced, true)
+        assert waiting[0].awaiting == [(1, 3)]
+        assert waiting[0].checking && !waiting[0].variants
+        assert waiting[0].set.keep.len() == 3
+        assert waiting[0].extra_copies == 0 && waiting[0].set.reclaimable_bytes == 0
+        assert waiting[0].comparable == 3 && waiting[0].compared == 1
+
+        archive.look(1, 3, .Copies)
+        let on = archive.sets(.Balanced, true)
+        assert on.len() == 1
+        assert on[0].awaiting.is_empty() && !on[0].checking
+        // The folder that holds both pictures is home: its copy of the plain page beats the
+        // larger one elsewhere.
+        assert version_ids(on[0].set) == "1 | 3 | 2"
+        assert on[0].set.pictures == .Some([0, 0, 1])
+        assert on[0].set.keep == [1, 2]
+        assert on[0].set.keep_reason == .HomeFolder
+        assert !on[0].variants
+        assert on[0].comparable == 3 && on[0].compared == 3
+        assert on[0].extra_copies == 1
+    }
+}
+
+test "a set of nothing but variants keeps every version" {
+    provide { PlainUnicode } {
+        let archive = printed_archive([test_still(1, "alt/outfit-a.png", "aa", 0), test_still(2, "alt/outfit-b.png", "bb", 0b1111)])
+        archive.prints.insert(2, .Some(detail_ramp_with_patch()))
+        let on = archive.sets(.Balanced, true)
+        assert on[0].variants
+        assert on[0].set.pictures == .Some([0, 1])
+        assert on[0].set.keep.len() == 2
+        assert on[0].set.keep_reason == .DifferentPictures
+        assert on[0].set.reclaimable_bytes == 0
+    }
+}
+
+test "a closer look overrules a print" {
+    provide { PlainUnicode } {
+        let archive = printed_archive([test_still(1, "alt/eyes-open.png", "aa", 0), test_still(2, "alt/eyes-closed.png", "bb", 0b1)])
+        archive.look(1, 2, .Different)
+        let on = archive.sets(.Balanced, true)
+        assert on[0].variants && on[0].awaiting.is_empty()
+        assert on[0].set.keep.len() == 2
+    }
+}
+
+test "a print that failed is a final answer that keeps the file" {
+    provide { PlainUnicode } {
+        let archive = printed_archive([test_still(1, "alt/a.png", "aa", 0), test_still(2, "alt/b.png", "bb", 0b1), test_still(3, "alt/unreadable.png", "cc", 0b11)])
+        archive.prints.insert(3, .None)
+        archive.look(1, 2, .Copies)
+        let computed = archive.sets(.Balanced, true)
+        assert !computed[0].checking
+        assert computed[0].comparable == 3 && computed[0].compared == 3
+        // The two that compare are one picture; the unreadable one stays, as one of its own.
+        assert computed[0].set.keep.len() == 2
+        assert computed[0].set.keep.contains(3)
+        assert computed[0].extra_copies == 1
+    }
+}
+
+// Two videos of one size, with these frames: their one set.
+priv fn two_videos(frames: Vec<u64>, other: Vec<u64>, second_length_ms: f64) -> ComputedSet needs { oriel.domain.Unicode } {
+    let archive = test_archive([test_still(1, "clips/cut-a.mp4", "aa", 0), test_still(2, "clips/cut-b.mp4", "bb", 0)])
+    archive.moves([1], frames, 60_000.0)
+    archive.moves([2], other, second_length_ms)
+    archive.sets(.Balanced, true)[0].clone()
+}
+
+test "videos of one size and length are sorted by their frames" {
+    provide { PlainUnicode } {
+        // A re-encode moves a frame or two a little, and stays one set that keeps one.
+        let copy = two_videos([0, 0, 0, 0, 0], [0b11_1111, 0b1111, 0b11, 0, 0], 60_000.0)
+        assert copy.set.pictures == .None
+        assert copy.set.keep.len() == 1
+        // Another cut moves most of them, but still matches well enough to be found.
+        let cut = two_videos([0, 0, 0, 0, 0], [0b11_1111, 0b11_1111, 0b11_1111, 0, 0], 60_000.0)
+        assert cut.variants
+        assert cut.set.keep.len() == 2
+        // A second off, the frames do not line up, so they say nothing.
+        let trimmed = two_videos([0, 0, 0, 0, 0], [0b11_1111, 0b11_1111, 0b11_1111, 0, 0], 59_000.0)
+        assert trimmed.set.pictures == .None
+        assert trimmed.set.keep.len() == 1
+    }
+}
+
+test "a new copy without a print leaves two cuts of a video apart" {
+    provide { PlainUnicode } {
+        let older = FileRecord { mtime_ms: 1_000_000_000_000.0, ..test_still(3, "clips/cut-a-older.mp4", "aa", 0) }
+        let archive = test_archive([test_still(1, "clips/cut-a.mp4", "aa", 0), test_still(2, "clips/cut-b.mp4", "bb", 0), older])
+        archive.moves([1, 3], [0, 0, 0, 0, 0], 60_000.0)
+        archive.moves([2], [0b11_1111, 0b11_1111, 0b11_1111, 0, 0], 60_000.0)
+        archive.files[2].fingerprint = .None
+        archive.files[2].fingerprint_version = 0
+        let computed = archive.sets(.Balanced, true)
+        // One copy of each cut.
+        assert computed[0].set.keep.len() == 2 && computed[0].set.keep.contains(2)
+        assert computed[0].removable.len() == 1 && !computed[0].removable.contains(2)
+    }
+}
+
+// Three stills a closer look found all different pictures, then what Convert leaves of the third
+// until the analysis after it: no print, and the clusters still holding it.
+priv fn converted_variant(fingerprint_version: i64) -> ComputedSet needs { oriel.domain.Unicode } {
+    let archive = printed_archive([test_still(1, "alt/a.png", "aa", 0), test_still(2, "alt/b.png", "bb", 0b1), test_still(3, "alt/c.png", "cc", 0b11)])
+    archive.look(1, 2, .Different)
+    archive.look(1, 3, .Different)
+    archive.look(2, 3, .Different)
+    let clusters = archive.clusters(.Balanced)
+    let before = archive.built(clusters, true)
+    assert before[0].variants && before[0].set.keep == [1, 2, 3]
+    archive.files[2] = FileRecord {
+        ext: "avif", format: .Some(.Avif), fingerprint: .None, fingerprint_version
+        ..sized_still(3, "alt/c.avif", "dd", 0, 500)
+    }
+    archive.built(clusters, true)[0].clone()
+}
+
+test "a version due a print holds its set and offers nothing" {
+    provide { PlainUnicode } {
+        let set = converted_variant(0)
+        assert set.checking
+        assert set.set.keep == [1, 2, 3]
+        assert set.removable.is_empty()
+        assert !in_scope(set, .All)
+    }
+}
+
+test "a version whose print failed for good is a picture of its own" {
+    provide { PlainUnicode } {
+        let set = converted_variant(FINGERPRINT_VERSION)
+        // It would wait for ever.
+        assert !set.checking
+        assert set.set.keep.len() == 3 && set.removable.is_empty()
+    }
+}
+
+// A mixed set, which nothing makes today: stills are still compared, and a video among them is a
+// picture of its own, rather than the whole set keeping one file.
+test "a motion only version is a picture of its own among stills" {
+    provide { PlainUnicode } {
+        let archive = printed_archive([test_still(1, "a/photo.png", "aa", 0), sized_still(2, "b/photo.png", "bb", 0b1, 3000), sized_still(3, "c/clip.mp4", "mm", 0, 9000), sized_still(4, "d/clip.mp4", "mm", 0, 9000)])
+        archive.moves([3, 4], [0, 0, 0, 0, 0], 60_000.0)
+        let clusters: Vec<SimilarCluster> = [SimilarCluster { kind: .Image, distance: 1, ids: [1, 2, 3, 4] }]
+        let waiting = archive.built(clusters, true)
+        assert waiting[0].awaiting == [(1, 2)]
+        assert waiting[0].removable.is_empty()
+
+        archive.look(1, 2, .Copies)
+        let settled = archive.built(clusters, true)
+        assert !settled[0].checking
+        // One of the two copies of the clip, and the smaller of the two stills; never a picture.
+        assert settled[0].removable.len() == 2
+        assert settled[0].set.keep.contains(2)
+        assert settled[0].set.keep.contains(3) || settled[0].set.keep.contains(4)
+    }
+}
+
+// B, the head at first by its size, and C each a copy of A only; D another picture in B's folder,
+// which makes that folder home and B the file kept.
+priv fn copies_of_a_copy() -> TestArchive {
+    let archive = printed_archive([sized_still(1, "a/photo.png", "aa", 0, 9000), sized_still(2, "b/photo.png", "bb", 0b1, 5000), sized_still(3, "c/photo.png", "cc", 0b11, 3000), sized_still(4, "b/other.png", "dd", 0b111, 2000)])
+    archive.prints.insert(4, .Some(detail_ramp_with_patch()))
+    archive.look(1, 2, .Copies)
+    archive.look(1, 3, .Copies)
+    archive
+}
+
+test "a file goes only after a closer look against the file kept" {
+    provide { PlainUnicode } {
+        let archive = copies_of_a_copy()
+        // C may only go once it has been compared with B, what it would go in favour of.
+        let held = archive.sets(.Balanced, true)
+        assert held[0].awaiting == [(2, 3)]
+        assert held[0].checking && held[0].removable.is_empty()
+
+        // A copy of the file kept: it goes.
+        archive.look(2, 3, .Copies)
+        let settled = archive.sets(.Balanced, true)
+        assert settled[0].awaiting.is_empty()
+        assert settled[0].set.keep == [2, 4]
+        assert sorted_ids(settled[0].removable) == [1, 3]
+    }
+}
+
+test "a copy of a copy can be a picture of its own" {
+    provide { PlainUnicode } {
+        // The file kept shows C to be a picture of its own: thresholds do not chain.
+        let archive = copies_of_a_copy()
+        archive.look(2, 3, .Different)
+        let found = archive.sets(.Balanced, true)
+        assert !found[0].checking
+        assert found[0].set.keep.contains(3)
+        assert found[0].removable == [1]
+    }
+}
+
+// `count` versions of one still, in folders of their own.
+priv fn versions_of_one_still(count: i64, ext: str) -> TestArchive {
+    let stills: Vec<FileRecord> = []
+    for index in 0..count { stills.push(sized_still(index + 1, "f$index/photo.$ext", "sha$index", 0, 1000 + index)) }
+    printed_archive(stills)
+}
+
+// Answers everything the set waits for, as each round of closer looks does, until it waits for
+// nothing: how many pairs it asked about, and in how many rounds.
+priv fn looks_until_settled(mut archive: TestArchive, spot_variants: bool, found: CloserLook) -> (u64, u64) needs { oriel.domain.Unicode } {
+    let asked: u64 = 0
+    let rounds: u64 = 0
+    loop {
+        let waiting = archive.sets(.Balanced, spot_variants)[0].awaiting.clone()
+        if waiting.is_empty() { return (asked, rounds) }
+        rounds += 1
+        asked += waiting.len()
+        for pair in waiting { archive.look(pair.0, pair.1, found) }
+    }
+}
+
+// Versions that are copies take one look each: what a decision waits for grows with the set, and
+// not with its square.
+test "a first look asks once for each version that is a copy" {
+    provide { PlainUnicode } {
+        let on = versions_of_one_still(60, "png")
+        assert looks_until_settled(mut on, true, .Copies) == (59, 1)
+        assert on.sets(.Balanced, true)[0].removable.len() == 59
+
+        // Reading is all it needs with Spot variants off, whatever the look thought of them.
+        for found in [CloserLook.Copies, CloserLook.Different] {
+            let off = versions_of_one_still(60, "avif")
+            for file in 0..off.files.len() { off.files[file].format = .Some(.Avif) }
+            assert looks_until_settled(mut off, false, found) == (59, 1)
+        }
+    }
+}
+
+test "versions that all differ are asked about until each is a picture" {
+    provide { PlainUnicode } {
+        // Every pair, a round for each picture, and nothing removed.
+        let archive = versions_of_one_still(8, "png")
+        assert looks_until_settled(mut archive, true, .Different) == (28, 7)
+        let settled = archive.sets(.Balanced, true)
+        assert settled[0].removable.is_empty()
+        assert settled[0].set.keep.len() == 8
+    }
+}
+
+// Answering what a set waits for, however it answers, ends in a set that waits for nothing and
+// removes a file only for a copy kept that it was compared with.
+test "every set settles and every removal rests on a look at the file kept" {
+    provide { PlainUnicode } {
+        let seed = 0x0123_4567_89ab_cdefu64
+        let paths = ["a/1.png", "a/2.png", "b/1.png", "b/2.png", "c/1.png", "c/2.png"]
+        for _ in 0..40 {
+            let stills: Vec<FileRecord> = []
+            let patched: Vec<i64> = []
+            for index in 0u64..6 {
+                let id = index.to_i64() + 1
+                stills.push(sized_still(id, paths[index], "sha$index", index, 1000 + random_below(mut seed, 5).to_i64() * 500))
+                if random_below(mut seed, 4) == 0 { patched.push(id) }
+            }
+            let archive = printed_archive(stills)
+            for id in patched { archive.prints.insert(id, .Some(detail_ramp_with_patch())) }
+            let asked: u64 = 0
+            let settled = archive.sets(.Balanced, true)
+            assert settled.len() == 1
+            while !settled[0].awaiting.is_empty() {
+                for pair in settled[0].awaiting {
+                    // Never asked twice.
+                    assert !archive.looks.contains(pair)
+                    let different = random_below(mut seed, 3) == 0
+                    archive.look(pair.0, pair.1, if different { .Different } else { .Copies })
+                    asked += 1
+                }
+                assert asked <= 15
+                settled = archive.sets(.Balanced, true)
+            }
+            assert !settled[0].checking
+            for removed in settled[0].removable {
+                let looked = false
+                for kept in settled[0].set.keep {
+                    if archive.looks.get_cloned(pair_of(kept, removed)) == .Some(.Copies) { looked = true }
+                }
+                assert looked
+            }
+        }
+    }
+}

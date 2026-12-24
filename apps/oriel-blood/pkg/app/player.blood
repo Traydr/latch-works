@@ -1,0 +1,124 @@
+/// Plays the script `script.blood` describes, one step a turn of the loop, through the window's own
+/// event queue.
+namespace oriel.app
+
+/// The pause before a step that is input, so the last one's effect is on screen.
+priv const BEFORE_INPUT_MS: u64 = 120
+/// The longest a shot waits for motion to end: a spinner never does.
+priv const SETTLES_MS: u64 = 900
+
+struct Player {
+    steps: Vec<Step>
+    at: u64 = 0
+    /// When the step at `at` may run; none until it is looked at.
+    due_ms: Option<u64> = .None
+    /// Frames shown so far.
+    drawn: u64 = 0
+    /// Where the pointer was left.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    resized: Option<ui.engine.HostEvent> = .None
+}
+
+fn Player.new(move steps: Vec<Step>) -> Player { Player { steps } }
+
+/// Runs the next step if it is time, and says how long the loop may sleep.
+fn play_step(mut a: App, mut s: Loop, mut sh: ui.Window, w: ui.Scene<oriel.msg.Msg>, next: Option<u64>) -> u64 needs {
+    ui.WindowHost, std.sys.Stdio, oriel.runtime.Sys
+} {
+    let now = a.now_ms
+    let moving = w.wants_frame_now()
+    let rest: u64 = if next is .Some(at) { if at > now { at - now } else { 0 } } else { 3_600_000 }
+    if a.launch.headless && moving { rest = std.num.min<u64>(rest, 8) }
+    if s.player.at >= s.player.steps.len() {
+        // Offscreen, nobody else will end the run.
+        if a.launch.headless && !s.player.steps.is_empty() { s.done = true }
+        return rest
+    }
+    if s.player.drawn == 0 { return std.num.min<u64>(rest, 10) }
+    let step = s.player.steps[s.player.at].clone()
+    let .Some(due) = s.player.due_ms else {
+        let hold: u64 = match step { .Wait { ms } => ms, .Idle | .Shot { .. } | .Quit => 0, _ => BEFORE_INPUT_MS }
+        s.player.due_ms = .Some(now + hold)
+        return std.num.min<u64>(rest, hold)
+    }
+    if now < due { return std.num.min<u64>(rest, due - now) }
+    let ready = match step {
+        .Idle => a.is_idle() && s.crew.is_still() && !a.dirty
+        .Shot { .. } => !a.dirty && (!moving || now >= due + SETTLES_MS)
+        _ => true
+    }
+    if !ready { return std.num.min<u64>(rest, 15) }
+    s.player.at += 1
+    s.player.due_ms = .None
+    let speaks = step is .Toast { .. } | .Fault { .. }
+    do_step(mut a, mut s, mut sh, move step)
+    a.dirty = a.dirty || speaks
+    if !a.todo.is_empty() || a.dirty { 0 } else { std.num.min<u64>(rest, 1) }
+}
+
+/// A coordinate as the host counts it, in sixteenths of a point.
+priv fn fixed(v: f32) -> i32 { std.f32.round(v * 16.0).to_i32() }
+
+priv fn do_step(mut a: App, mut s: Loop, mut sh: ui.Window, move step: Step) needs { ui.WindowHost, std.sys.Stdio, oriel.runtime.Sys } {
+    match move step {
+        .Wait { ms: _ } | .Idle => {}
+        .Move { x, y } => point(mut s, sh, x, y)
+        .Click { x, y } => { point(mut s, sh, x, y); press(sh, x, y) }
+        .Double { x, y } => { point(mut s, sh, x, y); press(sh, x, y); press(sh, x, y) }
+        .Scroll { x, y, dy } => {
+            point(mut s, sh, x, y)
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, fixed(dy))
+        }
+        .Key { stroke } => send_key(sh, stroke)
+        .Type { words } => {
+            let i: u64 = 0
+            while i < words.len() {
+                let c = std.text.decode_char(words, i)
+                let ch: u32 = c.c
+                let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, ch.to_i32())
+                i += c.len
+            }
+        }
+        .Action { name } => { if !a.command(name) { warn("ORIEL_SCRIPT: no action \"$name\" here") } }
+        .Toast { words, detail } => a.show_toast(oriel.kit.Toast { text: words, detail, action: "Undo", stays: true }, .None)
+        .Fault { words, detail } => a.show_toast(oriel.kit.Toast.fault(words, detail), .None)
+        .Theme { choice } => a.set_theme(choice)
+        .Size { w, h } => {
+            sh.set_logical_size(w.to_u32(), h.to_u32())
+            // The host keeps quiet about a size the app set itself.
+            s.player.resized = .Some(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: fixed(w), b: fixed(h), t_ns: 0 })
+        }
+        .Shot { path } => if !sh.screenshot(path) { warn("ORIEL_SCRIPT: \"$path\" could not be written") }
+        .Quit => ask_quit(mut a, mut s, mut sh)
+    }
+}
+
+priv fn point(mut s: Loop, sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } {
+    s.player.x = x
+    s.player.y = y
+    let _ = sh.post_event(ui.engine.EV_MOVE, 0, fixed(x), fixed(y))
+}
+
+priv fn press(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } {
+    let _ = sh.post_event(ui.engine.EV_DOWN, 0, fixed(x), fixed(y))
+    let _ = sh.post_event(ui.engine.EV_UP, 0, fixed(x), fixed(y))
+}
+
+/// The host's codes for keys, and its modifier bits.
+priv fn send_key(sh: ui.Window, stroke: oriel.kit.Stroke) needs { ui.WindowHost } {
+    let ways = stroke.pressed()
+    let k = ways[ways.len() - 1]
+    let code: u32 = match k.key {
+        .Tab => 9, .Enter => 13, .Escape => 27, .Space => 32, .Backspace => 127
+        .Up => 0xF700, .Down => 0xF701, .Left => 0xF702, .Right => 0xF703
+        .Delete => 0xF728, .Home => 0xF729, .End => 0xF72B, .PageUp => 0xF72C, .PageDown => 0xF72D
+        .Char { ch } => ch
+        .F { n } => 0xF703 + n.to_u32()
+        .Hotkey { id: _ } => 0
+    }
+    let mods = (if k.mods.cmd { 1u32 } else { 0u32 }) | (if k.mods.shift { 2u32 } else { 0u32 }) | (if k.mods.opt { 4u32 } else { 0u32 }) | (if k.mods.ctrl { 8u32 } else { 0u32 })
+    // As the host does it: a bare character comes as text, a chord as a key.
+    let typed = k.key is .Char { ch: _ } && !(k.mods.cmd || k.mods.opt || k.mods.ctrl)
+    let _ = if typed { sh.post_event(ui.engine.EV_TEXT, mods, 0, code.to_i32()) } else { sh.post_event(ui.engine.EV_KEY, mods, code.to_i32(), 0) }
+}

@@ -1,0 +1,144 @@
+/// What the passes learn about a file, written only to a row that still describes the bytes read.
+namespace oriel.tidy
+
+/// A row as a pass selected it; the pass works on it only while the catalog still agrees.
+@derive(Eq, Show)
+pub struct SelectedFile {
+    id: i64
+    root_id: i64
+    rel_path: str
+    size: i64
+    mtime_ms: f64
+}
+
+pub fn SelectedFile.of(file: FileRecord) -> SelectedFile {
+    SelectedFile { id: file.id, root_id: file.root_id, rel_path: file.rel_path.clone(), size: file.size, mtime_ms: file.mtime_ms }
+}
+
+/// True when the file's row still has the path, size and mtime the pass selected it with. A
+/// background pass can resume after a change moved, held or converted the file.
+pub fn still_selected(mut db: bsqlite.Database, file: SelectedFile) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !query_named(mut db, "SELECT 1 FROM files WHERE $SAME_ROW_SQL", same_row_params(file))?.is_empty()
+}
+
+/// The WHERE condition that writes a pass's result only to the row it selected, unchanged.
+pub const SAME_ROW_SQL: str = "id = :id AND root_id = :root_id AND rel_path = :rel_path AND size = :size AND mtime_ms = :mtime_ms"
+
+pub fn same_row_params(file: SelectedFile) -> SqlParams {
+    let params = SqlParams.new()
+    params.int("id", file.id)
+    params.int("root_id", file.root_id)
+    params.text("rel_path", file.rel_path)
+    params.int("size", file.size)
+    params.real("mtime_ms", file.mtime_ms)
+    params
+}
+
+/// At most 500 UTF-16 code units of an error, cut at a character.
+pub fn error_text(message: str) -> str {
+    let units: u64 = 0
+    let end: u64 = 0
+    for character in message.chars() {
+        units += if character > 0xffff { 2 } else { 1 }
+        if units > 500 { return message[0..end].clone() }
+        end += if character < 0x80 { 1 } else if character < 0x800 { 2 } else if character < 0x10000 { 3 } else { 4 }
+    }
+    message.clone()
+}
+
+/// A file's real format, and the kind and extension mismatch that follow from it.
+@derive(Copy, Eq, Show)
+pub struct SniffedFormat { id: i64, format: FileFormat, kind: FileKind, mismatch: bool }
+
+pub fn record_formats(mut db: bsqlite.Database, found: [SniffedFormat]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        run_each(mut db, "UPDATE files SET format = ?1, kind = ?2, ext_mismatch = ?3 WHERE id = ?4", found.len()) { index =>
+            [
+                bsqlite.OwnedVal.text(found[index].format.as_str())
+                bsqlite.OwnedVal.text(found[index].kind.as_str())
+                .Int(if found[index].mismatch { 1 } else { 0 })
+                .Int(found[index].id)
+            ]
+        }?
+    }?
+}
+
+/// What libvips read of a still or an animation.
+@derive(Copy, Eq, Show)
+pub struct StillProbe { width: i64, height: i64, frames: i64, has_alpha: bool, duration_ms: Option<f64> }
+
+pub fn record_still_probe(mut db: bsqlite.Database, id: i64, version: i64, probe: StillProbe) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE files SET probe_version = ?1, probe_error = NULL, width = ?2, height = ?3,
+      frames = ?4, has_alpha = ?5, duration_ms = ?6 WHERE id = ?7", [
+        .Int(version), .Int(probe.width), .Int(probe.height), .Int(probe.frames),
+        .Int(if probe.has_alpha { 1 } else { 0 }), sql_opt_real(probe.duration_ms), .Int(id),
+    ])?
+}
+
+/// What ffprobe read of a video.
+@derive(Eq, Show)
+pub struct VideoFacts {
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    video_codec: Option<str> = .None
+    audio_codec: Option<str> = .None
+    audio_streams: i64 = 0
+    bitrate: Option<f64> = .None
+}
+
+/// Records what ffprobe read of a video. One with sound and no picture becomes audio.
+pub fn record_video_probe(mut db: bsqlite.Database, id: i64, version: i64, probe: VideoFacts) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", version)
+    params.opt_int("width", probe.width)
+    params.opt_int("height", probe.height)
+    params.opt_real("duration", probe.duration_ms)
+    params.opt_text("video", probe.video_codec)
+    params.opt_text("audio", probe.audio_codec)
+    params.int("streams", probe.audio_streams)
+    params.opt_real("bitrate", probe.bitrate)
+    params.int("id", id)
+    let _ = execute_named(mut db, "UPDATE files SET probe_version = :version, probe_error = NULL, width = :width,
+      height = :height, duration_ms = :duration, video_codec = :video, audio_codec = :audio,
+      audio_streams = :streams, bitrate = :bitrate,
+      kind = CASE WHEN :video IS NULL AND :streams > 0 THEN 'audio' ELSE kind END
+      WHERE id = :id", params)?
+}
+
+/// Records why a file could not be probed, which the "won't decode" finding lists.
+pub fn record_probe_error(mut db: bsqlite.Database, id: i64, version: i64, message: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE files SET probe_version = ?1, probe_error = ?2 WHERE id = ?3", [.Int(version), bsqlite.OwnedVal.text(error_text(message)), .Int(id)])?
+}
+
+/// Records the hash of a file's two ends, and its whole SHA-256 when reading the ends read it all.
+pub fn record_edge_hash(mut db: bsqlite.Database, id: i64, edge: str, sha256: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if sha256 is .Some(whole) {
+        let _ = db.exec_params("UPDATE files SET head_hash = ?1, sha256 = ?2 WHERE id = ?3", [bsqlite.OwnedVal.text(edge), bsqlite.OwnedVal.text(whole), .Int(id)])?
+    } else {
+        let _ = db.exec_params("UPDATE files SET head_hash = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(edge), .Int(id)])?
+    }
+}
+
+pub fn record_sha256(mut db: bsqlite.Database, id: i64, sha256: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE files SET sha256 = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(sha256), .Int(id)])?
+}
+
+/// Records a soundtrack's peak level, or that it was tried and has none, on the row the pass
+/// selected while it is unchanged.
+pub fn record_loudness(mut db: bsqlite.Database, file: SelectedFile, version: i64, peak: Option<f64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = same_row_params(file)
+    params.int("version", version)
+    params.opt_real("peak", peak)
+    let _ = execute_named(mut db, "UPDATE files SET loudness_version = :version, loudness_max_db = :peak WHERE $SAME_ROW_SQL", params)?
+}
+
+/// Records a file's fingerprint, or why there is none, on the row the pass selected while it is
+/// unchanged. Says whether it was; the pass moves the fingerprints' generation once it ends.
+pub fn record_fingerprint(mut db: bsqlite.Database, file: SelectedFile, version: i64, print: Option<str>, error: Option<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = same_row_params(file)
+    params.int("version", version)
+    params.opt_text("print", print)
+    params.opt_text("error", match error { .Some(message) => .Some(error_text(message)), .None => .None })
+    execute_named(mut db, "UPDATE files SET fingerprint_version = :version, fingerprint = :print, fingerprint_error = :error WHERE $SAME_ROW_SQL", params)? > 0
+}

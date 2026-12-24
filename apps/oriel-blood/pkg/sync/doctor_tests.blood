@@ -1,0 +1,94 @@
+/// `doctor.json`: the doctor's checks, with the temp folder as `<root>` and a loopback port as
+/// `<address>`.
+namespace oriel.sync
+
+@derive(std.Json)
+priv struct DoctorVectors { cases: Vec<DoctorCase> }
+
+@derive(std.Json)
+priv struct DoctorCase {
+    name: str
+    options: DoctorCaseOptions
+    api: Option<DoctorApi> = .None
+    checks: Vec<DoctorCheckCase>
+    ok: bool
+    summary: DoctorSummary
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct DoctorCaseOptions { source_root: Option<str> = .None, api_url: Option<str> = .None, api_token: Option<str> = .None }
+
+/// The loopback port a case points the doctor at: `closed`, or one that answers every request with
+/// this status and body.
+@derive(std.Json)
+priv struct DoctorApi { kind: str, status: u16 = 0, body: str = "" }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct DoctorCheckCase { detail: Option<str> = .None, label: str, ok: bool }
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct DoctorSummary { failed: u64, message: str, status: str }
+
+/// Answers one connection with the case's answer.
+priv fn answer_doctor(listener: std.sync.Mutex<Option<std.os.Fd>>, api: DoctorApi) needs { Serving } {
+    let .Some(listener) = listener.with({ mut held => std.mem.replace<Option<std.os.Fd>>(mut held, .None) }) else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    let connection = std.sys.Net.accept(listener) catch { _ => return }
+    let socket = http.Socket.from_fd(move connection) catch { _ => return }
+    defer http.Socket.close(move socket)
+    let _ = try read_request(mut socket)
+    let text = "HTTP/1.1 ${api.status} Answer\r\ncontent-type: text/plain\r\ncontent-length: ${api.body.len()}\r\nconnection: close\r\n\r\n${api.body}"
+    let _: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+}
+
+priv fn check_doctor(case: DoctorCase, root: str, address: str) needs { Io, std.r#test.Asserts } {
+    let fill = [(value ?? "").replace("<root>", root).replace("<address>", address) for value in [case.options.source_root.clone(), case.options.api_url.clone()]]
+    let options = DoctorOptions {
+        source_root: if case.options.source_root.is_some() { .Some(fill[0].clone()) } else { .None },
+        api_url: if case.options.api_url.is_some() { .Some(fill[1].clone()) } else { .None },
+        api_token: case.options.api_token.clone(),
+    }
+    provide { Observer.Quiet } {
+        let result = doctor(options, oriel.runtime.CancelToken.new())
+        let checks: Vec<DoctorCheckCase> = []
+        for found in result.checks {
+            let detail: Option<str> = if found.detail is .Some(text) { .Some(text.replace(root, "<root>").replace(address, "<address>")) } else { .None }
+            checks.push(DoctorCheckCase { detail, label: found.label.clone(), ok: found.ok })
+        }
+        std.r#test.assert_eq(case.name, checks, case.checks)
+        std.r#test.assert_eq(case.name, result.ok, case.ok)
+        std.r#test.assert_eq(case.name, DoctorSummary { failed: result.summary.failed, message: result.summary.message ?? "", status: result.summary.status.as_str() }, case.summary)
+    }
+}
+
+test "doctor.json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        let vectors: DoctorVectors = std.json.decode(vector_file("doctor.json")?)?
+        assert vectors.cases.len() > 8
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-doctor")?
+        defer temp.close()?
+        let root = temp.join("doctor")?
+        std.sys.Fs.make_dir_all("${root}/archive")?
+        std.sys.Fs.write("${root}/file.jpg", b"x")?
+        for case in vectors.cases {
+            let .Some(api) = case.api else {
+                check_doctor(case, root, "<address>")
+                continue
+            }
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let address = "127.0.0.1:${std.sys.Net.local_port(fd) catch { _ => 0 }}"
+            if api.kind == "closed" {
+                std.sys.Net.close_quiet(move fd)
+                check_doctor(case, root, address)
+                continue
+            }
+            let listener = std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move fd))
+            scope {
+                let server = fork { answer_doctor(listener, api) }
+                check_doctor(case, root, address)
+                server.join_ok()
+            }
+            if std.sync.Mutex.into_inner(move listener) is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/// The doctor, from `doctor.ts`: "Check connection" on a profile. It checks the source folder, that
+/// a URL and a token are there, and that the snapshot endpoint answers with them.
+namespace oriel.sync
+
+/// `DoctorOptions`: whatever the profile has.
+pub struct DoctorOptions {
+    pub source_root: Option<str> = .None
+    pub api_url: Option<str> = .None
+    pub api_token: Option<str> = .None
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DoctorCheck {
+    @std.Json(omit_empty) pub detail: Option<str>
+    pub label: str
+    pub ok: bool
+}
+
+pub struct DoctorResult { pub checks: Vec<DoctorCheck>, pub ok: bool, pub summary: RunSummary }
+
+/// `doctor`. The snapshot check is the only one that waits.
+pub fn doctor(options: DoctorOptions, cancel: oriel.runtime.CancelToken) -> DoctorResult needs { Io, Observer } {
+    let checks: Vec<DoctorCheck> = []
+    if filled(options.source_root) is .Some(root) { checks.push(check_source(root)) }
+    let url = filled(options.api_url)
+    let token = filled(options.api_token)
+    checks.push(DoctorCheck { label: "API URL", ok: url.is_some(), detail: url.clone() })
+    checks.push(DoctorCheck { label: "API token", ok: token.is_some(), detail: .None })
+    if url is .Some(url) {
+        if token is .Some(token) {
+            status("Checking API snapshot endpoint...")
+            checks.push(match try remote_entries(ApiTarget { url, token }, cancel) {
+                .Ok(count) => DoctorCheck { label: "API snapshot", ok: true, detail: .Some("${count} remote entries") },
+                .Err(e) => DoctorCheck { label: "API snapshot", ok: false, detail: .Some(e.message()) },
+            })
+        }
+    }
+    let ok = true
+    for item in checks { if !item.ok { ok = false } }
+    let summary = RunSummary.checked(ok)
+    Observer.emit(.Complete { summary: summary.clone() })
+    DoctorResult { checks, ok, summary }
+}
+
+/// An option left out or empty is not there.
+priv fn filled(option: Option<str>) -> Option<str> {
+    if option is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+}
+
+priv fn check_source(root: str) -> DoctorCheck needs { std.sys.Fs, oriel.runtime.Sys } {
+    match try oriel.runtime.facts_followed(root) {
+        .Ok(facts) => DoctorCheck { label: "Source path", ok: facts.is_folder(), detail: .Some(root.clone()) },
+        .Err(e) => DoctorCheck { label: "Source path", ok: false, detail: .Some("${root} (${node_error_message(e.kind, "stat", root)})") },
+    }
+}
+
+priv fn remote_entries(target: ApiTarget, cancel: oriel.runtime.CancelToken) -> u64 needs { Io } fails { SyncError } {
+    let client = PaneViewClient.new(target)?
+    fetch_snapshot(client, cancel)?.len()
+}

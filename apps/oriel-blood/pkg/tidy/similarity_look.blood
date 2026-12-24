@@ -1,0 +1,307 @@
+/// The closer look at two stills a set's prints call copies, and the detail print made from it.
+namespace oriel.tidy
+
+/// The side of the grey pixels a closer look compares.
+pub const LOOK_SIZE: u64 = 512
+
+/// A print's pixels are means of this many of a look's on a side.
+const LOOK_AVERAGED: u64 = 8
+
+/// A closer look compares grey in blocks of this many pixels on a side, about 0.006% of the
+/// picture.
+const LOOK_SPOT_BLOCK: u64 = 4
+
+/// Two files of one size match when at least this share of their pixels is within a grey level.
+/// Versions exported together do, since the encoder treats what they share alike; a re-encode
+/// that sharpens or shifts tones does not.
+const LOOK_MATCHING_SHARE: f64 = 0.8
+
+const LOOK_MATCHING_LEVELS: f32 = 1.0
+
+/// How far a matching pair's most changed block may stray from the other picture's nearby pixels
+/// for them to still be one picture.
+const LOOK_MATCHING_SPOT: f32 = 4.0
+
+/// A spot this far off is another picture even when the files do not match elsewhere: no
+/// re-encode of the owner's stills went past 16, even sharpened.
+const LOOK_ANY_SPOT: f32 = 20.0
+
+/// Colour is compared in blocks of this many pixels on a side, a 32×32 grid: coarse enough that
+/// recompression's blurred colour cancels out.
+const LOOK_COLOUR_BLOCK: u64 = 16
+
+const LOOK_COLOUR_GRID: u64 = 32
+
+/// How far one colour block may move for two files to still be one picture; a recoloured area
+/// (hair, skin) can leave grey alone. Generated copies stayed under it, resized ones too.
+const LOOK_COLOUR_SPOT: f32 = 12.0
+
+/// A still as a closer look holds it. A still is always read whole and averaged down, whatever
+/// its format: resized by the decoder, a JPEG decoded at an eighth and an AVIF of the same picture
+/// alias differently, and on generated copies the print then called one in nine of them variants.
+pub struct StillLook {
+    pub width: u64
+    pub height: u64
+    /// `LOOK_SIZE`² grey levels.
+    grey: Vec<f32>
+    /// Blue difference per colour block, then red.
+    blue: Vec<f32>
+    red: Vec<f32>
+}
+
+/// Each cell's share of the source pixels it overlaps: cell `c` starts at pixel `first[c]` and its
+/// weights, summing to one, are `weights[from[c]..from[c + 1]]`. Rounding a cell's edges to whole
+/// pixels would alias a still only a little larger than a look, which on generated copies called
+/// one in eight of those a third the size variants.
+struct LookCells { first: Vec<u64>, from: Vec<u64>, weights: Vec<f32> }
+
+priv fn look_cells(length: u64) -> LookCells {
+    let cells = LookCells { first: [], from: [0], weights: [] }
+    let per_cell = length.to_f64() / LOOK_SIZE.to_f64()
+    for cell in 0..LOOK_SIZE {
+        let start = cell.to_f64() * per_cell
+        let end = (cell + 1).to_f64() * per_cell
+        let first = start.to_u64()
+        let last = end.to_u64()
+        if last.to_f64() < end { last += 1 }
+        last = std.num.min(last, length)
+        for pixel in first..last {
+            let overlap = std.f64.min(end, (pixel + 1).to_f64()) - std.f64.max(start, pixel.to_f64())
+            cells.weights.push((overlap / per_cell).to_f32())
+        }
+        cells.first.push(first)
+        cells.from.push(cells.weights.len())
+    }
+    cells
+}
+
+/// One row of RGBA as red, green, blue and an unused lane, with transparency laid on white.
+priv fn look_lay_row(pixels: [u8], levels: [f32], mut laid: [f32]) {
+    let at: u64 = 0
+    while at < pixels.len() {
+        let alpha_byte = pixels[at + 3]
+        if alpha_byte == 255 {
+            laid[at] = levels[pixels[at].to_u64()]
+            laid[at + 1] = levels[pixels[at + 1].to_u64()]
+            laid[at + 2] = levels[pixels[at + 2].to_u64()]
+        } else {
+            let alpha: f32 = levels[alpha_byte.to_u64()] / 255.0
+            let white: f32 = 255.0 * (1.0 - alpha)
+            laid[at] = levels[pixels[at].to_u64()] * alpha + white
+            laid[at + 1] = levels[pixels[at + 1].to_u64()] * alpha + white
+            laid[at + 2] = levels[pixels[at + 2].to_u64()] * alpha + white
+        }
+        at += 4
+    }
+}
+
+/// Averages 8-bit RGBA, rows top to bottom, laying transparency on white as prints always
+/// have. `.None` when `rgba` is not `width`×`height` of them.
+pub fn StillLook.from_rgba(width: u64, height: u64, rgba: [u8]) -> Option<StillLook> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 { return .None }
+    let across = look_cells(width)
+    let down = look_cells(height)
+    let levels: Vec<f32> = Vec.with_capacity(256)
+    for level in 0..256 { levels.push(level.to_f32()) }
+    let laid: Vec<f32> = Vec.filled(width * 4, 0.0)
+    let grey: Vec<f32> = Vec.with_capacity(LOOK_SIZE * LOOK_SIZE)
+    let blue: Vec<f32> = Vec.filled(LOOK_COLOUR_GRID * LOOK_COLOUR_GRID, 0.0)
+    let red: Vec<f32> = Vec.filled(LOOK_COLOUR_GRID * LOOK_COLOUR_GRID, 0.0)
+    let means: Vec<f32> = Vec.filled(LOOK_SIZE * 4, 0.0)
+    for cell_y in 0..LOOK_SIZE {
+        for i in 0..LOOK_SIZE * 4 { means[i] = 0.0 }
+        let row = down.first[cell_y]
+        for at in down.from[cell_y]..down.from[cell_y + 1] {
+            look_lay_row(rgba[row * width * 4..(row + 1) * width * 4], levels, mut laid)
+            look_add_row(laid, across, down.weights[at], mut means)
+            row += 1
+        }
+        for cell_x in 0..LOOK_SIZE {
+            let r = means[cell_x * 4]
+            let g = means[cell_x * 4 + 1]
+            let b = means[cell_x * 4 + 2]
+            grey.push(0.299 * r + 0.587 * g + 0.114 * b)
+            let block = (cell_y / LOOK_COLOUR_BLOCK) * LOOK_COLOUR_GRID + cell_x / LOOK_COLOUR_BLOCK
+            blue[block] += -0.169 * r - 0.331 * g + 0.5 * b
+            red[block] += 0.5 * r - 0.419 * g - 0.081 * b
+        }
+    }
+    for i in 0..blue.len() {
+        blue[i] = blue[i] / 256.0
+        red[i] = red[i] / 256.0
+    }
+    .Some(StillLook { width, height, grey, blue, red })
+}
+
+/// Adds a row's share to each cell's mean, all channels at once.
+priv fn look_add_row(laid: [f32], across: LookCells, row_weight: f32, mut means: [f32]) {
+    let row = std.simd.f32x4.splat(row_weight)
+    for cell in 0..LOOK_SIZE {
+        let mean = std.simd.f32x4.load_slice(means, cell * 4)
+        let pixel = across.first[cell] * 4
+        for at in across.from[cell]..across.from[cell + 1] {
+            let weight = std.simd.f32x4.splat(across.weights[at])
+            mean = mean + std.simd.f32x4.load_slice(laid, pixel) * weight * row
+            pixel += 4
+        }
+        std.simd.f32x4.store_slice(mean, mut means, cell * 4)
+    }
+}
+
+/// The still's detail print: each print pixel's mean of the look's grey, rounded half up.
+pub fn StillLook.print(look: StillLook) -> Vec<u8> {
+    let print: Vec<u8> = Vec.with_capacity(DETAIL_SIZE * DETAIL_SIZE)
+    for row in 0..DETAIL_SIZE {
+        for column in 0..DETAIL_SIZE {
+            let sum: f64 = 0.0
+            for y in 0..LOOK_AVERAGED {
+                let start = (row * LOOK_AVERAGED + y) * LOOK_SIZE + column * LOOK_AVERAGED
+                // Each line is summed alone first, as the Rust sums it.
+                let line: f64 = 0.0
+                for x in start..start + LOOK_AVERAGED { line += look.grey[x].to_f64() }
+                sum += line
+            }
+            // A mean of bytes is at most 255, so it fits.
+            print.push((sum / 64.0 + 0.5).to_u8())
+        }
+    }
+    print
+}
+
+/// How far `left` strays from what `right` holds nearby, pixel by pixel: nothing while it stays
+/// within the range of the 3×3 pixels around it, which is all a shift of an edge or a resize
+/// leaves. Each pixel of `strays` keeps the larger of what it held and this.
+priv fn look_outside_neighbours(left: [f32], right: [f32], mut strays: [f32]) {
+    // The range of each pixel and its left and right neighbours; a 3×3 range is three of those.
+    let lows: Vec<f32> = Vec.filled(LOOK_SIZE * LOOK_SIZE, 0.0)
+    let highs: Vec<f32> = Vec.filled(LOOK_SIZE * LOOK_SIZE, 0.0)
+    for y in 0..LOOK_SIZE {
+        let line = y * LOOK_SIZE
+        for x in 0..LOOK_SIZE {
+            let low = right[line + x]
+            let high = low
+            if x > 0 {
+                let value = right[line + x - 1]
+                if value < low { low = value }
+                if value > high { high = value }
+            }
+            if x + 1 < LOOK_SIZE {
+                let value = right[line + x + 1]
+                if value < low { low = value }
+                if value > high { high = value }
+            }
+            lows[line + x] = low
+            highs[line + x] = high
+        }
+    }
+    let zero = std.simd.f32x4.splat(0.0)
+    for y in 0..LOOK_SIZE {
+        let above = if y > 0 { (y - 1) * LOOK_SIZE } else { 0 }
+        let here = y * LOOK_SIZE
+        let below = if y + 1 < LOOK_SIZE { (y + 1) * LOOK_SIZE } else { here }
+        let x: u64 = 0
+        while x < LOOK_SIZE {
+            let low = look_min(look_min(std.simd.f32x4.load_slice(lows, above + x), std.simd.f32x4.load_slice(lows, here + x)), std.simd.f32x4.load_slice(lows, below + x))
+            let high = look_max(look_max(std.simd.f32x4.load_slice(highs, above + x), std.simd.f32x4.load_slice(highs, here + x)), std.simd.f32x4.load_slice(highs, below + x))
+            let value = std.simd.f32x4.load_slice(left, here + x)
+            let stray = look_max(look_max(value - high, low - value), zero)
+            let held = std.simd.f32x4.load_slice(strays, here + x)
+            std.simd.f32x4.store_slice(look_max(held, stray), mut strays, here + x)
+            x += 4
+        }
+    }
+}
+
+@inline priv fn look_min(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+@inline priv fn look_max(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+
+/// A look's grey scaled like a print's.
+priv fn look_scaled(grey: [f32]) -> Vec<f32> {
+    let length = grey.len().to_f64()
+    let sum: f64 = 0.0
+    for value in grey { sum += value.to_f64() }
+    let mean = sum / length
+    let squares: f64 = 0.0
+    for value in grey {
+        let offset = value.to_f64() - mean
+        squares += offset * offset
+    }
+    let variance = squares / length
+    let deviation = if variance > 0.0 { variance.sqrt() } else { 1.0 }
+    let out: Vec<f32> = Vec.with_capacity(grey.len())
+    for value in grey { out.push(((value.to_f64() - mean) / deviation * DETAIL_SPREAD).to_f32()) }
+    out
+}
+
+/// The mean of the most changed block in grey, in a print's scale.
+priv fn look_largest_spot(left: StillLook, right: StillLook) -> f32 {
+    let one = look_scaled(left.grey)
+    let other = look_scaled(right.grey)
+    let strays: Vec<f32> = Vec.filled(LOOK_SIZE * LOOK_SIZE, 0.0)
+    look_outside_neighbours(one, other, mut strays)
+    look_outside_neighbours(other, one, mut strays)
+    let largest: f32 = 0.0
+    let grid = LOOK_SIZE / LOOK_SPOT_BLOCK
+    for row in 0..grid {
+        for column in 0..grid {
+            let sum: f32 = 0.0
+            for y in 0..LOOK_SPOT_BLOCK {
+                let start = (row * LOOK_SPOT_BLOCK + y) * LOOK_SIZE + column * LOOK_SPOT_BLOCK
+                for x in start..start + LOOK_SPOT_BLOCK { sum += strays[x] }
+            }
+            if sum > largest { largest = sum }
+        }
+    }
+    largest / 16.0
+}
+
+/// The share of two looks' pixels within a grey level of each other.
+priv fn look_matching_share(left: StillLook, right: StillLook) -> f64 {
+    let matching: u64 = 0
+    for i in 0..left.grey.len() {
+        if std.f32.abs(left.grey[i] - right.grey[i]) <= LOOK_MATCHING_LEVELS { matching += 1 }
+    }
+    matching.to_f64() / left.grey.len().to_f64()
+}
+
+/// How far the most moved colour block moved.
+priv fn look_largest_colour_shift(left: StillLook, right: StillLook) -> f32 {
+    let largest: f32 = 0.0
+    for i in 0..left.blue.len() {
+        largest = std.f32.max(largest, std.f32.abs(left.blue[i] - right.blue[i]))
+        largest = std.f32.max(largest, std.f32.abs(left.red[i] - right.red[i]))
+    }
+    largest
+}
+
+/// What a closer look measures of two stills, each against its threshold above.
+@derive(Copy, Eq, Show)
+pub struct LookMeasures {
+    pub same_size: bool
+    pub colour_shift: f32
+    pub spot: f32
+    pub matching: f64
+}
+
+/// Measures two looks. Costs a few milliseconds, nearly all of it in the spot.
+pub fn look_measures(left: StillLook, right: StillLook) -> LookMeasures {
+    LookMeasures {
+        same_size: left.width == right.width && left.height == right.height
+        colour_shift: look_largest_colour_shift(left, right)
+        spot: look_largest_spot(left, right)
+        matching: look_matching_share(left, right)
+    }
+}
+
+/// Whether a closer look shows two stills the prints call copies to be variants: a colour moved
+/// in one area, or, between files of one size, a spot of grey no re-encode would change. A resized
+/// copy can differ from its original by more than a small changed spot, so between files of
+/// different sizes only colour counts. In doubt the thresholds lean to variants: one wrongly
+/// removed risks losing a picture, while a copy wrongly kept costs only its bytes.
+pub fn look_shows_variant(left: StillLook, right: StillLook) -> bool {
+    let measures = look_measures(left, right)
+    if measures.colour_shift > LOOK_COLOUR_SPOT { return true }
+    if !measures.same_size { return false }
+    measures.spot > LOOK_ANY_SPOT || (measures.spot > LOOK_MATCHING_SPOT && measures.matching >= LOOK_MATCHING_SHARE)
+}

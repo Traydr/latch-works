@@ -1,0 +1,60 @@
+/// One sync run's life on Pane View, shared by push and prune, as lockstep-core's `sync-run.ts`:
+/// open it, let the caller's queue apply the items, then finish it, which records the outcome
+/// (retrying a failed attempt) and turns it into the run's summary or error.
+namespace oriel.sync
+
+/// A run Pane View has opened, until it is finished.
+struct SyncRun { action: RunAction, id: str }
+
+/// A cancel does not abort creation (see `create_sync_run`); the run then applies nothing and
+/// finishes as cancelled.
+priv fn open_run(action: RunAction, plan: LockstepPlan, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> SyncRun needs { Calls, oriel.runtime.Sys, Observer } fails { SyncError } {
+    status("Creating sync run...")
+    SyncRun { action, id: client.create_sync_run(create_run_body(plan), cancel)? }
+}
+
+/// Records the outcome, then returns the run's summary, or what ended it. A run left unfinalized
+/// outranks a cancel or a stopping error: it is the one the user must act on. A run that ends
+/// without an interruption is not yet reported complete: the caller sends its `Complete` once its
+/// own work after the run is done, as a push does once it has reported its videos' audio.
+priv fn finish_run(run: SyncRun, plan: LockstepPlan, client: PaneViewClient, outcome: RunOutcome) -> RunSummary needs { Calls, oriel.runtime.Sys, Observer } fails { SyncError } {
+    if client.finalize_sync_run(run.id, outcome_body(run.action, plan, outcome)) is .Some(error) {
+        status("Warning: failed to finalize sync run: ${format_push_error(error)}")
+        fail unfinalized(run, plan, outcome, error)
+    }
+    match outcome.interruption {
+        .Some(.Cancelled) => {
+            Observer.emit(.Complete { summary: run_summary(run.action, plan, outcome, .Cancelled, .None) })
+            fail SyncError.Cancelled
+        },
+        .Some(error) => fail error.clone(),
+        .None => {
+            let left_alone = run.action is .Prune && outcome.skipped > 0
+            let message: Option<str> = if left_alone { .Some("${outcome.skipped} delete(s) skipped because ${BACK_IN_SOURCE_REASON}.") } else { .None }
+            run_summary(run.action, plan, outcome, outcome.status(), message)
+        },
+    }
+}
+
+priv fn run_summary(action: RunAction, plan: LockstepPlan, outcome: RunOutcome, ended: RunStatus, message: Option<str>) -> RunSummary needs { std.sys.Clock } {
+    let summary = RunSummary.ended(action, ended, .Some(plan.counts))
+    summary.applied = outcome.applied
+    summary.failed = outcome.failed
+    summary.skipped = if action is .Prune { .Some(outcome.skipped) } else { .None }
+    summary.message = message.clone()
+    summary
+}
+
+/// Reports the run as failed, naming it so it can be cancelled in Pane View.
+priv fn unfinalized(run: SyncRun, plan: LockstepPlan, outcome: RunOutcome, error: SyncError) -> SyncError needs { std.sys.Clock, Observer } {
+    let done = applied_text(run.action, outcome.applied)
+    let ending = match outcome.interruption {
+        .Some(.Cancelled) => "Run cancelled after ${done}",
+        .Some(e) => "${e.message()} Stopped after ${done}",
+        .None => done,
+    }
+    let message = "${ending}, but sync run ${run.id} could not be finalized: ${format_push_error(error)}. Pane View shows it as running until it is cancelled on the management page."
+    let summary = run_summary(run.action, plan, outcome, .Failed, .Some(message.clone()))
+    Observer.emit(.Complete { summary: summary.clone() })
+    .Unfinalized { run: UnfinalizedSyncRun { action: run.action, intended_status: outcome.status(), message, sync_run_id: run.id.clone(), summary } }
+}

@@ -1,0 +1,165 @@
+/// The native libraries and programs the app loads or runs, and the one search that finds each:
+///
+/// 1. in the bundle, when the app runs from one: a bundle looks nowhere else, so one packed
+///    without a library says so rather than loading a development copy;
+/// 2. what the set's variable names, when it is set;
+/// 3. the copy the Rust workspace's xtask fetched or built.
+///
+/// Once one is chosen, failing to load it is the caller's error, so a broken copy shows instead of
+/// another running in its place. The Rust app falls back to IINA's GPL libmpv in development; this
+/// port does not, since the LGPL set is there to load.
+namespace oriel.paths
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NativeSet {
+    /// sharp's own libvips build, the one Tidy's fingerprints were tuned on.
+    Libvips,
+    /// libavif with aom, for Convert's AVIF encode.
+    Libavif,
+    /// The LGPL libmpv set, for video.
+    Libmpv,
+    /// The pinned ffmpeg and ffprobe. Never from `PATH`: a Homebrew ffmpeg is another build.
+    MediaTools,
+}
+
+/// Where a set was found.
+@derive(Copy, std.Eq, std.Show)
+pub enum NativeSource { Packaged, Variable, Development }
+
+/// The file to load, or for `MediaTools` the folder holding both programs.
+@derive(std.Eq, std.Show)
+pub struct Located { pub path: str, pub source: NativeSource }
+
+/// Why a set was not found.
+@derive(std.Eq)
+pub enum LocateError {
+    PackagedWithout { set: NativeSet, folder: str },
+    /// The set's variable names a folder without it.
+    VariableIncomplete { set: NativeSet, folder: str },
+    /// The development copy has not been made.
+    NotInDevelopment { set: NativeSet, folder: str },
+}
+
+impl std.Show for LocateError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .PackagedWithout { set, folder } => s.push("the app was packaged without ${set.name()} in $folder"),
+            .VariableIncomplete { set, folder } => s.push("${set.variable()} names $folder, which lacks ${set.name()}"),
+            .NotInDevelopment { set, folder } => s.push("no ${set.name()} in $folder: run `${set.fetch()}` in apps/oriel, or set ${set.variable()} to one"),
+        }
+    }
+}
+
+/// What messages call it.
+pub fn NativeSet.name(set: NativeSet) -> str {
+    match set { .Libvips => "libvips", .Libavif => "libavif", .Libmpv => "libmpv", .MediaTools => "ffmpeg and ffprobe" }
+}
+
+/// Names the file, or for `MediaTools` the folder, to use instead.
+pub fn NativeSet.variable(set: NativeSet) -> str {
+    match set {
+        .Libvips => "ORIEL_LIBVIPS", .Libavif => "ORIEL_LIBAVIF", .Libmpv => "ORIEL_LIBMPV", .MediaTools => "ORIEL_MEDIA_TOOLS",
+    }
+}
+
+/// The command that makes the development copy.
+pub fn NativeSet.fetch(set: NativeSet) -> str {
+    match set {
+        .Libvips => "cargo run -p xtask -- vendor libvips",
+        .Libavif => "cargo run -p xtask -- vendor libavif",
+        .Libmpv => "cargo run -p xtask -- libmpv",
+        .MediaTools => "cargo run -p xtask -- fetch-media-tools",
+    }
+}
+
+/// The folder of the development copy, inside the Rust workspace.
+pub fn NativeSet.development(set: NativeSet) -> str {
+    match set {
+        .Libvips => ".vendor/libvips/$CURRENT/lib",
+        .Libavif => ".vendor/libavif/$CURRENT",
+        .Libmpv => ".libmpv/$CURRENT",
+        .MediaTools => ".media-tools/darwin-arm64",
+    }
+}
+
+/// What a search looks at, so tests can stand in for the process's own.
+pub struct Places { pub bundle: Option<Bundle>, pub variable: Option<str>, pub development: str }
+
+pub fn Places.of_this_process(set: NativeSet) -> Places needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Places {
+        bundle: Bundle.of_running_app(),
+        variable: std.sys.Env.var(set.variable()),
+        development: std.path.join(workspace_or_guess(), set.development()),
+    }
+}
+
+/// Finds the set for this process.
+pub fn NativeSet.locate(set: NativeSet) -> Located needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LocateError } {
+    set.locate_in(Places.of_this_process(set))?
+}
+
+/// Finds the set in `places`.
+pub fn NativeSet.locate_in(set: NativeSet, places: Places) -> Located needs { std.sys.Fs } fails { LocateError } {
+    if places.bundle is .Some(bundle) {
+        let folder = if set is .MediaTools { bundle.media_tools() } else { bundle.libraries() }
+        let .Some(path) = set.find(folder) else { fail LocateError.PackagedWithout { set, folder } }
+        return Located { path, source: .Packaged }
+    }
+    if places.variable is .Some(chosen) {
+        if !chosen.is_empty() {
+            if !(set is .MediaTools) { return Located { path: chosen.clone(), source: .Variable } }
+            let .Some(path) = set.find(chosen) else { fail LocateError.VariableIncomplete { set, folder: chosen.clone() } }
+            return Located { path, source: .Variable }
+        }
+    }
+    let .Some(path) = set.find(places.development) else {
+        fail LocateError.NotInDevelopment { set, folder: places.development.clone() }
+    }
+    Located { path, source: .Development }
+}
+
+/// What to load in `folder`: the library, or the folder itself when it holds both programs.
+priv fn NativeSet.find(set: NativeSet, folder: str) -> Option<str> needs { std.sys.Fs } {
+    match set {
+        .Libavif => existing(folder, "libavif.16.dylib"),
+        .MediaTools => {
+            let both = is_file(std.path.join(folder, "ffmpeg")) && is_file(std.path.join(folder, "ffprobe"))
+            if both { .Some(folder.clone()) } else { .None }
+        },
+        // Client API 2's name first, if there are several.
+        .Libmpv => {
+            let second = existing(folder, "libmpv.2.dylib")
+            if second.is_some() { second } else { named(folder, "libmpv", false) }
+        },
+        // sharp's, the newest first.
+        .Libvips => named(folder, "libvips-cpp.", true),
+    }
+}
+
+priv fn existing(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(folder, name)
+    if is_file(path) { .Some(path) } else { .None }
+}
+
+/// The first (or last) `prefix*.dylib` file in `folder`, by name.
+priv fn named(folder: str, prefix: str, last: bool) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? []
+    if last { entries.reverse() }
+    for entry in entries {
+        if entry.name.starts_with(prefix) && entry.name.ends_with(".dylib") {
+            if existing(folder, entry.name) is .Some(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+/// The ffmpeg release the development cache must hold.
+pub const MEDIA_TOOLS_VERSION: str = "9.0.2"
+
+/// The version `pin.json` in the development cache records, if it is there and reads.
+pub fn media_tools_pin(folder: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(std.path.join(folder, "pin.json"))?
+        std.json.Value.parse(text)?.get_view("version")?.as_str()
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+}

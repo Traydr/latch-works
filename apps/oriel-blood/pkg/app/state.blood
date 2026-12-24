@@ -1,0 +1,285 @@
+/// Everything the window shows, but for textures: the shell's own state and the three modes'.
+///
+/// Changes come in as messages (`on`), as what the modes ask of the shell (`take`), and as time
+/// passing (`due`). None does I/O: what needs some goes on `todo`, which `loop.blood` works off.
+namespace oriel.app
+
+pub const MODE_KEY: str = "oriel.mode"
+pub const SIDEBAR_KEY: str = "oriel.sidebar"
+
+@derive(Copy, Eq, Show)
+pub enum DialogId { None, About, Shortcuts, Welcome }
+
+/// A mode's work, on its way to a worker.
+pub enum AnyJob {
+    View { job: oriel.view.Job }
+    Tidy { job: oriel.tidyui.Job }
+    Sync { job: oriel.syncui.Job }
+}
+
+/// What the loop has to do for the state: everything that touches a file, the window or a worker.
+pub enum Todo {
+    Run { job: AnyJob }
+    Cancel { mode: oriel.kit.ModeId, key: str }
+    Pause { mode: oriel.kit.ModeId, key: str, paused: bool }
+    SavePrefs
+    ApplyTheme
+    PickFolder { mode: oriel.kit.ModeId, ask: u32, prompt: str }
+    PickFile { mode: oriel.kit.ModeId, ask: u32, prompt: str, extensions: Vec<str> }
+    PickWelcome
+    ShowInFinder { path: str }
+    OpenUrl { url: str }
+    Copy { text: str }
+    DropPicture { key: str }
+    ScrollTo { list: str, y: f32 }
+    Reveal { list: str, y: f32, h: f32 }
+    Focus { name: str }
+    FullScreen
+    MarkWelcomed
+    Quit
+}
+
+/// A toast on screen: whose it is, and when it goes.
+pub struct ShownToast { toast: oriel.kit.Toast, from: Option<oriel.kit.ModeId>, since_ms: u64, until_ms: Option<u64> }
+
+/// A wake a mode asked for.
+@derive(Copy)
+priv struct Waking { mode: oriel.kit.ModeId, ask: u32, at_ms: u64 }
+
+pub struct App {
+    launch: Launch
+    prefs: oriel.kit.Prefs
+    book: u64
+    now_ms: u64 = 0
+    w: f32 = 1320.0
+    h: f32 = 860.0
+    system_dark: bool = true
+    theme: oriel.kit.ThemeChoice = .System
+    mode: oriel.kit.ModeId = .View
+    /// Settings' section, while it is open: 0 General, 1 to 3 the modes'.
+    settings: Option<u8> = .None
+    /// The owner wants the sidebar as a rail, however wide the window.
+    rail_choice: bool = false
+    /// The owner opened the sidebar in a window too narrow for it.
+    expanded_while_narrow: bool = false
+    dialog: DialogId = .None
+    welcome: Welcome = Welcome {}
+    toast: Option<ShownToast> = .None
+    jobs: oriel.kit.Jobs = oriel.kit.Jobs {}
+    marks: [Option<oriel.kit.Activity>; 3] = [Option.None, Option.None, Option.None]
+    holds: [bool; 3] = [false, false, false]
+    /// A text field has the keyboard.
+    typing: bool = false
+    /// A mode really works, the made-up work of `ORIEL_ACTIVITY` aside.
+    busy: bool = false
+    /// Quitting was asked for and waits for a change under way to end.
+    quitting: bool = false
+    folders: Vec<oriel.kit.KnownFolder> = []
+    view: oriel.view.State
+    tidy: oriel.tidyui.State
+    sync: oriel.syncui.State
+    todo: Vec<Todo> = []
+    priv wakes: Vec<Waking> = []
+    /// Something changed that the next frame must show.
+    dirty: bool = true
+}
+
+pub fn App.new(move launch: Launch, move prefs: oriel.kit.Prefs, book: u64, wall_ms: i64) -> App {
+    let view_out: oriel.view.Out = oriel.view.Out {}
+    let tidy_out: oriel.tidyui.Out = oriel.tidyui.Out {}
+    let sync_out: oriel.syncui.Out = oriel.syncui.Out {}
+    let boot = oriel.kit.Boot { data: launch.data.clone(), prefs: prefs.clone(), variables: launch.variables.clone(), now_ms: wall_ms }
+    let mode: oriel.kit.ModeId = if launch.variable("ORIEL_OPEN") != "" { .View } else {
+        oriel.kit.ModeId.from_key(prefs.get(MODE_KEY) ?? "") ?? .View
+    }
+    let a = App {
+        book, mode
+        theme: oriel.kit.ThemeChoice.from_key(prefs.get(oriel.kit.THEME_KEY) ?? "") ?? .System
+        rail_choice: prefs.get(SIDEBAR_KEY) == .Some("rail")
+        view: oriel.view.State.new(boot, mut view_out)
+        tidy: oriel.tidyui.State.new(boot, mut tidy_out)
+        sync: oriel.syncui.State.new(boot, mut sync_out)
+        launch, prefs
+    }
+    a.take_view(move view_out)
+    a.take_tidy(move tidy_out)
+    a.take_sync(move sync_out)
+    a.refresh()
+    a.tell(mode, .Shown { on: true })
+    a
+}
+
+pub fn App.is_dark(a: App) -> bool { a.theme.is_dark(a.system_dark) }
+
+pub fn App.is_rail(a: App) -> bool { a.rail_choice || (a.w < oriel.kit.NARROW_WINDOW && !a.expanded_while_narrow) }
+
+/// What the draw functions get.
+pub fn App.look(a: App) -> oriel.kit.Look {
+    oriel.kit.Look {
+        p: oriel.kit.Palette.of(a.is_dark()), w: a.w, h: a.h, mode: a.mode, rail: a.is_rail(), now_ms: a.now_ms
+        still: a.launch.headless, book: a.book
+    }
+}
+
+pub fn App.resized(mut a: App, w: f32, h: f32) {
+    if (w < oriel.kit.NARROW_WINDOW) != (a.w < oriel.kit.NARROW_WINDOW) { a.expanded_while_narrow = false }
+    a.w = w
+    a.h = h
+    a.dirty = true
+}
+
+pub fn App.toggle_rail(mut a: App) {
+    if a.w < oriel.kit.NARROW_WINDOW && !a.rail_choice {
+        a.expanded_while_narrow = !a.expanded_while_narrow
+        return
+    }
+    a.rail_choice = !a.rail_choice
+    a.prefer(SIDEBAR_KEY, if a.rail_choice { "rail" } else { "full" })
+}
+
+pub fn App.prefer(mut a: App, key: str, value: str) { if a.prefs.set(key, value) { a.todo.push(.SavePrefs) } }
+
+pub fn App.go(mut a: App, mode: oriel.kit.ModeId) {
+    a.settings = .None
+    if a.mode == mode { return }
+    let was = a.mode
+    a.tell(was, .Shown { on: false })
+    a.mode = mode
+    a.prefer(MODE_KEY, mode.key())
+    a.tell(mode, .Shown { on: true })
+}
+
+pub fn App.open_settings(mut a: App, section: u8) {
+    if section > 0 { a.go(oriel.kit.ModeId.at(section - 1)) }
+    a.settings = .Some(section)
+}
+
+pub fn App.set_theme(mut a: App, choice: oriel.kit.ThemeChoice) {
+    a.theme = choice
+    a.prefer(oriel.kit.THEME_KEY, choice.key())
+    a.todo.push(.ApplyTheme)
+}
+
+pub fn App.show_toast(mut a: App, move toast: oriel.kit.Toast, from: Option<oriel.kit.ModeId>) {
+    let long = toast.action != "" || toast.detail != ""
+    let until_ms: Option<u64> = if toast.stays || toast.tone is .Fault { .None } else { .Some(a.now_ms + if long { 10_000 } else { 4_000 }) }
+    a.toast = .Some(ShownToast { toast, from, since_ms: a.now_ms, until_ms })
+}
+
+/// Says something to a mode and takes in what it asks for in turn.
+pub fn App.tell(mut a: App, mode: oriel.kit.ModeId, move n: oriel.kit.Notice) {
+    match mode {
+        .View => { let out = oriel.view.Out {}; oriel.view.on_shell(mut a.view, move n, mut out); a.take_view(move out) }
+        .Tidy => { let out = oriel.tidyui.Out {}; oriel.tidyui.on_shell(mut a.tidy, move n, mut out); a.take_tidy(move out) }
+        .Sync => { let out = oriel.syncui.Out {}; oriel.syncui.on_shell(mut a.sync, move n, mut out); a.take_sync(move out) }
+    }
+}
+
+pub fn App.take_view(mut a: App, move out: oriel.view.Out) {
+    let oriel.view.Out { jobs, shell } = move out
+    for job in move jobs { a.todo.push(.Run { job: .View { job } }) }
+    for r in move shell { a.take(.View, move r) }
+    a.dirty = true
+}
+
+pub fn App.take_tidy(mut a: App, move out: oriel.tidyui.Out) {
+    let oriel.tidyui.Out { jobs, shell } = move out
+    for job in move jobs { a.todo.push(.Run { job: .Tidy { job } }) }
+    for r in move shell { a.take(.Tidy, move r) }
+    a.dirty = true
+}
+
+pub fn App.take_sync(mut a: App, move out: oriel.syncui.Out) {
+    let oriel.syncui.Out { jobs, shell } = move out
+    for job in move jobs { a.todo.push(.Run { job: .Sync { job } }) }
+    for r in move shell { a.take(.Sync, move r) }
+    a.dirty = true
+}
+
+/// Does what a mode asked of the shell, or puts it on `todo`.
+priv fn App.take(mut a: App, mode: oriel.kit.ModeId, move r: oriel.kit.Request) {
+    match move r {
+        .Toast(toast) => a.show_toast(move toast, .Some(mode))
+        .Prefer { key, value } => a.prefer(key, value)
+        .Go { mode: to } => a.go(to)
+        .HandOff { to, what } => { a.go(to); a.tell(to, .HandOff(move what)) }
+        .Settings => a.open_settings(mode.index() + 1)
+        .ShowInFinder { path } => a.todo.push(.ShowInFinder { path })
+        .OpenUrl { url } => a.todo.push(.OpenUrl { url })
+        .Copy { text } => a.todo.push(.Copy { text })
+        .PickFolder { ask, prompt } => a.todo.push(.PickFolder { mode, ask, prompt })
+        .PickFile { ask, prompt, extensions } => a.todo.push(.PickFile { mode, ask, prompt, extensions })
+        .Cancel { key } => a.todo.push(.Cancel { mode, key })
+        .Pause { key, paused } => a.todo.push(.Pause { mode, key, paused })
+        .DropPicture { key } => a.todo.push(.DropPicture { key })
+        .ScrollTo { list, y } => a.todo.push(.ScrollTo { list, y })
+        .Reveal { list, y, h } => a.todo.push(.Reveal { list, y, h })
+        .Focus { name } => a.todo.push(.Focus { name })
+        .Wake { ask, ms } => a.wakes.push(Waking { mode, ask, at_ms: a.now_ms + ms.to_u64() })
+        .FullScreen => a.todo.push(.FullScreen)
+    }
+}
+
+/// Asks every mode again what it is doing and which folders it uses. After any change.
+pub fn App.refresh(mut a: App) {
+    let was_idle = a.jobs.is_idle()
+    let works: [oriel.kit.Work; 3] = [oriel.view.work(a.view), oriel.tidyui.work(a.tidy), oriel.syncui.work(a.sync)]
+    a.busy = false
+    for i in 0..3 {
+        let mode = oriel.kit.ModeId.at(i.to_u8())
+        a.busy = a.busy || works[i].shown is .Some(_) || works[i].holds_quit || !works[i].jobs.is_empty()
+        a.marks[i] = works[i].shown
+        a.holds[i] = works[i].holds_quit
+        for (m, activity) in a.launch.faked {
+            if m == mode {
+                a.marks[i] = .Some(activity)
+                if activity is .Progress { ratio: _ } { a.holds[i] = true }
+            }
+        }
+        let rows = works[i].jobs.clone()
+        if mode is .Sync { for n in 0..a.launch.pretend_jobs { rows.push(pretend_job(n)) } }
+        if a.jobs.set(mode, move rows, a.now_ms) { a.dirty = true }
+    }
+    if was_idle && !a.jobs.is_idle() && a.launch.is_on("ORIEL_ACTIVITY_PANEL") { a.jobs.open = true }
+    let folders = oriel.kit.KnownFolder.collect([
+        (oriel.kit.ModeId.View, oriel.view.folders(a.view)), (oriel.kit.ModeId.Tidy, oriel.tidyui.folders(a.tidy)), (oriel.kit.ModeId.Sync, oriel.syncui.folders(a.sync))
+    ])
+    if folders != a.folders {
+        a.folders = folders.clone()
+        for m in oriel.kit.ModeId.all() { a.tell(m, .Folders { folders: folders.clone() }) }
+    }
+}
+
+/// `ORIEL_ACTIVITY_JOBS`' rows: running, paused, in the background and queued, in turn.
+priv fn pretend_job(i: u64) -> oriel.kit.JobRow {
+    let state: oriel.kit.JobState = match i % 4 { 1 => .Running, 2 => .Paused, 3 => .Background, _ => .Queued }
+    oriel.kit.JobRow {
+        id: "check-$i", label: "Pretend job $i", state, done: i * 10, total: 100, pausable: !(state is .Queued), stoppable: true
+    }
+}
+
+/// Whether a mode is changing files that a quit now would cut short.
+pub fn App.holds_quit(a: App) -> bool { a.holds[0] || a.holds[1] || a.holds[2] }
+
+/// No mode works, so a script may go on.
+pub fn App.is_idle(a: App) -> bool { !a.busy }
+
+/// Lets what has waited long enough happen, and says when to look again.
+pub fn App.due(mut a: App) -> Option<u64> {
+    let now = a.now_ms
+    let next: Option<u64> = .None
+    if a.toast is .Some(t) {
+        if t.until_ms is .Some(at) { if now >= at { a.toast = .None; a.dirty = true } else { next = sooner(next, at) } }
+    }
+    let waking = std.mem.take(mut a.wakes)
+    for each in waking {
+        if now >= each.at_ms { a.tell(each.mode, .Woke { ask: each.ask, now_ms: now.to_i64() }) } else { a.wakes.push(each) }
+    }
+    for each in a.wakes { next = sooner(next, each.at_ms) }
+    if a.jobs.shows_at(now) is .Some(at) {
+        if now >= at { a.dirty = true } else { next = sooner(next, at) }
+    }
+    next
+}
+
+pub fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(std.num.min<u64>(a ?? b, b)) }

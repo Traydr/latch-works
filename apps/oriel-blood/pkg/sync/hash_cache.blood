@@ -1,0 +1,218 @@
+/// The hash cache, from `hash-cache.ts`: each source folder's SHA-256s by archive path, kept with
+/// the size and times they were taken at, so a plan or a push hashes only what changed.
+///
+/// The file format is lockstep-core's: one JSON file per source folder,
+/// `<folder>/v1/<sha256 of the source folder's path>.json`, holding
+/// `{ entries, sourceRoot, version: 1 }`, the entries sorted by path as `localeCompare` sorts them.
+/// Oriel keeps its own under `DataRoot.hash_cache`.
+namespace oriel.sync
+
+/// The cache format's version, and the subfolder of the cache's folder its files sit in.
+priv const CACHE_VERSION: u64 = 1
+
+/// The most a cache file may come to when it is written: millions of files.
+priv const MAX_CACHE_BYTES: u64 = 4_294_967_296
+
+/// One cached hash, `HashCacheEntry`, in the order its keys are written.
+@derive(std.Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+struct HashCacheEntry {
+    @std.Json(omit_empty) ctime_ms: Option<JsNumber>
+    mtime_ms: JsNumber
+    path: str
+    sha256: str
+    size: u64
+}
+
+/// The hash, if the file still has the fingerprint it was taken at.
+pub fn HashCacheEntry.hash_at(e: HashCacheEntry, fingerprint: Fingerprint) -> Option<str> {
+    let taken_at = Fingerprint { ctime_ms: .None, mtime_ms: e.mtime_ms.value, size: e.size }
+    if e.ctime_ms is .Some(ctime) { taken_at.ctime_ms = .Some(ctime.value) }
+    if taken_at.matches(fingerprint) { .Some(e.sha256.clone()) } else { .None }
+}
+
+/// One source folder's cache. Entries keep the order they were added in, as a JavaScript `Map`
+/// does, so names the collation ranks equal save in the same order in both apps.
+struct HashCache { file_path: str, source_root: str, entries: Vec<HashCacheEntry>, index: Map<str, u64> }
+
+pub fn HashCache.new(file_path: str, source_root: str) -> HashCache {
+    HashCache { file_path: file_path.clone(), source_root: source_root.clone(), entries: [], index: Map.new() }
+}
+
+/// The hash kept for `path`, if its file still has `fingerprint`.
+pub fn HashCache.hash_of(c: HashCache, path: str, fingerprint: Fingerprint) -> Option<str> {
+    let .Some(at) = c.index.lookup(path) else { return .None }
+    c.entries[at].hash_at(fingerprint)
+}
+
+/// Records a hash. The modified time is truncated and the hash lower-cased; a value that is not a
+/// SHA-256 is refused.
+pub fn HashCache.set(mut c: HashCache, path: str, fingerprint: Fingerprint, sha256: str) fails { SyncError } {
+    if !is_sha256(sha256) { fail failed("Invalid SHA-256 for hash cache entry: $path") }
+    let ctime: Option<JsNumber> = .None
+    if fingerprint.ctime_ms is .Some(ms) { ctime = .Some(JsNumber { value: ms }) }
+    c.insert(HashCacheEntry {
+        ctime_ms: ctime,
+        mtime_ms: JsNumber { value: trunc(fingerprint.mtime_ms) },
+        path: path.clone(),
+        sha256: std.text.lower(sha256),
+        size: fingerprint.size,
+    })
+}
+
+pub fn HashCache.insert(mut c: HashCache, move entry: HashCacheEntry) {
+    if c.index.lookup(entry.path) is .Some(at) {
+        c.entries[at] = move entry
+        return
+    }
+    c.index.insert(entry.path.clone(), c.entries.len())
+    c.entries.push(move entry)
+}
+
+/// Gives each item whose file is unchanged its cached hash, as its id too; returns how many.
+pub fn HashCache.hydrate(c: HashCache, mut items: Vec<oriel.domain.MediaItem>, fingerprints: Map<str, Fingerprint>) -> u64 {
+    let hits: u64 = 0
+    for i in 0..items.len() {
+        let .Some(fingerprint) = fingerprints.lookup(items[i].path) else { continue }
+        let .Some(sha256) = c.hash_of(items[i].path, fingerprint) else { continue }
+        hits += 1
+        set_hash(mut items[i], sha256)
+    }
+    hits
+}
+
+/// Records the hash of every item that has one.
+pub fn HashCache.update_from_items(mut c: HashCache, items: Vec<oriel.domain.MediaItem>, fingerprints: Map<str, Fingerprint>) {
+    for item in items {
+        let .Some(fingerprint) = fingerprints.lookup(item.path) else { continue }
+        let .Some(sha256) = item.sha256.clone() else { continue }
+        // A scan's hashes are its own or the cache's, so always well formed.
+        let _ = try c.set(item.path, fingerprint, sha256)
+    }
+}
+
+/// Keeps only the entries of these items' paths.
+pub fn HashCache.retain(mut c: HashCache, paths: Vec<str>) {
+    let kept: Set<str> = Set.new()
+    for path in paths { kept.insert(path.clone()) }
+    c.entries.retain { entry => kept.contains(entry.path) }
+    c.index = Map.new()
+    for at in 0..c.entries.len() { c.index.insert(c.entries[at].path.clone(), at) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PersistedHashCache { entries: Vec<HashCacheEntry>, source_root: str, version: u64 }
+
+/// The file's contents: the entries sorted by path, as `JSON.stringify(…, null, 2)` writes them,
+/// with a final newline.
+pub fn HashCache.contents(c: HashCache) -> str needs { oriel.domain.Unicode } {
+    let order = oriel.domain.SortKeys.new(c.entries.len())
+    for entry in c.entries { order.push(.Locale, entry.path) }
+    let persisted = PersistedHashCache {
+        entries: [c.entries[at].clone() for at in order.sorted()],
+        source_root: c.source_root.clone(),
+        version: CACHE_VERSION,
+    }
+    let json = std.json.encode_pretty_with(persisted, std.json.PrettyOptions { max_output: MAX_CACHE_BYTES })
+    json.push("\n")
+    json
+}
+
+/// Writes the cache whole or not at all.
+pub fn HashCache.save(c: HashCache) needs { std.sys.Fs, oriel.domain.Unicode } fails { std.sys.IoError } {
+    oriel.runtime.write_atomic(c.file_path, c.contents())?
+}
+
+/// `/^[a-f0-9]{64}$/i`.
+priv fn is_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if std.enc.hex_nibble(byte) is .None { return false }
+    }
+    true
+}
+
+/// `hashCachePath`: the cache file of `source_root` in the cache's folder,
+/// `<hash_cache>/v1/<sha256 of the folder's absolute path>.json`.
+pub fn hash_cache_path(source_root: str, hash_cache: str) -> str needs { std.sys.Fs } {
+    let digest = std.crypto.Sha256.new()
+    digest.update(resolve(source_root))
+    let key = digest.finish()
+    "${hash_cache}/v${CACHE_VERSION}/${std.enc.hex_str(key)}.json"
+}
+
+/// A cache as `loadHashCache` reads it, with the warning it gives when it had to start over.
+struct HashCacheLoad { cache: HashCache, warning: Option<str> }
+
+/// `loadHashCache`: the source folder's cache in the cache's folder, or an empty one when there is
+/// none. A file that does not read as a version-1 cache of this source folder is replaced on the
+/// next save, with a warning.
+priv fn load_hash_cache(source_root: str, hash_cache: str) -> HashCacheLoad needs { std.sys.Fs } {
+    let root = resolve(source_root)
+    let cache = HashCache.new(hash_cache_path(root, hash_cache), root)
+    let reason = try {
+        read_persisted(mut cache)?
+        return HashCacheLoad { cache, warning: .None }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return HashCacheLoad { cache, warning: .None },
+        std.sys.IoError { kind, .. } => kind.message(),
+        std.Malformed { .. } => "it is not text",
+        std.json.Bad { .. } => "it is not a hash cache",
+        SyncError.Failed { failure } => failure.message,
+        _ => "it could not be read",
+    }
+    HashCacheLoad {
+        cache: HashCache.new(cache.file_path, root),
+        warning: .Some("Hash cache could not be read and will be rebuilt: $reason"),
+    }
+}
+
+/// A cache file as it is read, each field checked afterwards.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct StoredCache { entries: Vec<StoredEntry>, source_root: str, version: JsNumber }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct StoredEntry {
+    ctime_ms: PresentNumber = PresentNumber { value: .None }
+    mtime_ms: JsNumber
+    path: str
+    sha256: str
+    size: JsNumber
+}
+
+/// A number that may be missing, where `null` is refused rather than read as missing.
+@derive(Copy)
+struct PresentNumber { value: Option<JsNumber> }
+
+impl std.Json for PresentNumber {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.value.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> PresentNumber fails { std.json.Bad } {
+        PresentNumber { value: .Some(std.Json.from_json(bytes, mut at)?) }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PresentNumber fails { std.json.Bad } {
+        PresentNumber { value: .Some(std.Json.from_json_at(bytes, mut at, depth)?) }
+    }
+    fn absent() -> PresentNumber fails { std.json.Bad } { PresentNumber { value: .None } }
+}
+
+/// `PersistedHashCacheSchema` and the source check, into an empty cache.
+priv fn read_persisted(mut cache: HashCache) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, SyncError } {
+    let stored: StoredCache = std.json.decode(std.sys.Fs.read_text(cache.file_path)?)?
+    if stored.version.value != CACHE_VERSION.to_f64() { fail failed("the cache has another version") }
+    if resolve(stored.source_root) != cache.source_root { fail failed("cache source root does not match") }
+    for entry in move stored.entries {
+        let StoredEntry { ctime_ms, mtime_ms, path, sha256, size } = move entry
+        let .Some(size) = size.to_size() else { fail failed("an entry's size is not a whole number") }
+        if !is_sha256(sha256) { fail failed("an entry's sha256 is not a SHA-256") }
+        cache.insert(HashCacheEntry {
+            ctime_ms: ctime_ms.value,
+            mtime_ms: JsNumber { value: trunc(mtime_ms.value) },
+            path,
+            sha256: std.text.lower(sha256),
+            size,
+        })
+    }
+}

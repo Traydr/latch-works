@@ -1,0 +1,77 @@
+/// The JSON shape a request body must have, learnt from the examples in the conformance vectors'
+/// `wire.json`, for the fake Pane View.
+namespace oriel.sync
+
+/// An object's keys, each required when every example has it, and the kind of each value. No other
+/// key is allowed.
+enum Shape {
+    Object { keys: Vec<ShapeKey> }
+    /// A list whose items all have the one shape held.
+    Array { item: Vec<Shape> }
+    Text
+    Number
+    Bool
+}
+
+struct ShapeKey { key: str, shape: Shape, required: bool }
+
+priv fn shape_of(examples: Vec<std.json.Value>) -> Shape {
+    if examples.is_empty() { return .Array { item: [] } }
+    match examples[0] {
+        .Object { .. } => {
+            let names: Set<str> = Set.new()
+            let keys: Vec<ShapeKey> = []
+            for example in examples {
+                let .Object { keys: held, .. } = example else { continue }
+                for i in 0..held.len() {
+                    if !names.insert(held[i].clone()) { continue }
+                    let values: Vec<std.json.Value> = []
+                    for other in examples { if other.get_view(held[i]) is .Some(value) { values.push(value.to_owned()) } }
+                    let required = values.len() == examples.len()
+                    keys.push(ShapeKey { key: held[i].clone(), shape: shape_of(values), required })
+                }
+            }
+            .Object { keys }
+        },
+        .List { .. } => {
+            let items: Vec<std.json.Value> = []
+            for example in examples {
+                let .List { items: held } = example else { continue }
+                for i in 0..held.len() { items.push(held[i].clone()) }
+            }
+            .Array { item: [shape_of(items)] }
+        },
+        .Number { .. } => .Number,
+        .Bool { .. } => .Bool,
+        _ => .Text,
+    }
+}
+
+/// Why `value` does not have the shape, if it does not.
+priv fn misfit(shape: Shape, value: std.json.Value, at: str) -> Option<str> {
+    match (shape, value) {
+        (.Text, .Str { .. }) | (.Number, .Number { .. }) | (.Bool, .Bool { .. }) => .None,
+        (.Array { item }, .List { items }) => {
+            for i in 0..items.len() {
+                if misfit(item[0], items[i], "${at}${i}.") is .Some(why) { return .Some(why) }
+            }
+            .None
+        },
+        (.Object { keys }, .Object { keys: held, .. }) => {
+            for i in 0..held.len() {
+                let known = false
+                for entry in keys { if entry.key == held[i] { known = true } }
+                if !known { return .Some("${at}${held[i]} is not part of the body") }
+            }
+            for entry in keys {
+                if value.get_view(entry.key) is .Some(inner) {
+                    if misfit(entry.shape, inner, "${at}${entry.key}.") is .Some(why) { return .Some(why) }
+                } else if entry.required {
+                    return .Some("${at}${entry.key} is required")
+                }
+            }
+            .None
+        },
+        _ => .Some("${at} has the wrong type"),
+    }
+}

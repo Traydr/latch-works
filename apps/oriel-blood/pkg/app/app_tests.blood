@@ -1,0 +1,25 @@
+namespace oriel.app
+
+test "made-up activity is read, and what can't be read is left out" {
+    let got = oriel.app.parse_activity("tidy=0.4, sync=working, view=lots, frame=1")
+    assert got.len() == 2
+    assert got[0].0 is .Tidy && got[0].1 == oriel.kit.Activity.Progress { ratio: 0.4 }
+    assert got[1].0 is .Sync && got[1].1 is .Working
+}
+
+test "a script's steps are read, and an unknown one is told apart" {
+    let (steps, unread) = oriel.app.parse_script("wait 500; move 10,20; click 1,2; scroll 3,4,-300; key cmd-z; dance 1; toast Moved 3 files | Undo in History; shot /tmp/a b.png")
+    assert steps.len() == 7
+    assert steps[0] is .Wait { ms: 500 }
+    if steps[3] is .Scroll { x, y, dy } { assert x == 3.0 && y == 4.0 && dy == -300.0 } else { assert false }
+    if steps[4] is .Key { stroke } { assert stroke.mods.cmd } else { assert false }
+    if steps[5] is .Toast { words, detail } { assert words == "Moved 3 files" && detail == "Undo in History" } else { assert false }
+    if steps[6] is .Shot { path } { assert path == "/tmp/a b.png" } else { assert false }
+    assert unread.len() == 1 && unread[0] == "dance 1"
+}
+
+test "the window's place reads back as the Rust app writes it" {
+    let s = oriel.app.WindowState.parse("{\"bounds\":{\"x\":96,\"y\":56,\"width\":1300,\"height\":800},\"maximized\":true}")
+    if s is .Some(w) { assert w.maximized && w.bounds.x == 96 && w.bounds.width == 1300 } else { assert false }
+    assert oriel.app.WindowState.parse("{\"bounds\":3}") is .None
+}

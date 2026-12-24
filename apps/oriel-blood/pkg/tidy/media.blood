@@ -1,0 +1,61 @@
+/// The loudness pass's `volumedetect` (a video's probe is `oriel.tools`'); the conversions Convert
+/// and Shrink run are in `media_convert`, `media_transcode` (ffmpeg) and `media_still` (libavif).
+namespace oriel.tidy
+
+/// Decoding the audio of a long video is fast, but a feature-length file still takes a while.
+priv const LOUDNESS_TIMEOUT_NS: u64 = 600 * oriel.tools.SECOND_NS
+
+/// The loudest sample of a video's first audio track, in dBFS, from ffmpeg's `volumedetect`.
+pub fn measure_peak_volume(ffmpeg: str, path: str, cancel: Option<oriel.runtime.CancelToken>) -> f64 needs { std.sys.Process, oriel.runtime.Sys } fails { oriel.tools.ToolError } {
+    let run = oriel.tools.ToolRun.new(ffmpeg, [
+        "-hide_banner", "-nostats", "-i", path.clone(), "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-af", "volumedetect", "-f", "null", "-",
+    ], LOUDNESS_TIMEOUT_NS)
+    run.cancel = cancel
+    let output = run.run()?
+    if output.success() && parse_max_volume(output.stderr) is .Some(peak) { return peak }
+    fail oriel.tools.ToolError.Failed { message: "ffmpeg could not measure the audio." }
+}
+
+priv fn digits_from(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text[end] >= '0' && text[end] <= '9' { end += 1 }
+    end - at
+}
+
+priv fn past_spaces(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() && (text[end] == ' ' || (text[end] >= 9 && text[end] <= 13)) { end += 1 }
+    end
+}
+
+/// The number in `max_volume: <n> dB`: `-inf` is -120 dB, and a bare `inf` is not a number (NaN,
+/// stored as NULL).
+pub fn parse_max_volume(stderr: str) -> Option<f64> {
+    let label = "max_volume:"
+    let text: [u8] = stderr
+    let from: u64 = 0
+    while from < text.len() {
+        if !bytes_at(text, from, label) {
+            from += 1
+            continue
+        }
+        from += label.len()
+        let body = past_spaces(text, from)
+        let negative = body < text.len() && text[body] == '-'
+        if negative { body += 1 }
+        let end = body
+        if bytes_at(text, body, "inf") {
+            end += 3
+        } else {
+            end += digits_from(text, body)
+            if end == body { continue }
+            if end < text.len() && text[end] == '.' && digits_from(text, end + 1) > 0 { end += 1 + digits_from(text, end + 1) }
+        }
+        if !bytes_at(text, past_spaces(text, end), "dB") { continue }
+        if end == body + 3 && bytes_at(text, body, "inf") { return .Some(if negative { -120.0 } else { std.f64.NAN }) }
+        let number = std.num.parse_f64(stderr[body..end]) ?? 0.0
+        return .Some(if negative { -number } else { number })
+    }
+    .None
+}

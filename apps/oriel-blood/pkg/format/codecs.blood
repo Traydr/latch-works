@@ -1,0 +1,98 @@
+/// The codecs and containers the video policy knows, named as Mediabunny names them, with `Other` for
+/// a codec it does not.
+namespace oriel.format
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum VideoCodec { Avc, Hevc, Vp9, Av1, Vp8, Prores, Other }
+
+/// The codec of ffprobe's `codec_name`.
+pub fn VideoCodec.from_ffprobe(name: str) -> VideoCodec {
+    match name {
+        "h264" => .Avc
+        "hevc" => .Hevc
+        "av1" => .Av1
+        "vp9" => .Vp9
+        "vp8" => .Vp8
+        "prores" => .Prores
+        _ => .Other
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum AudioCodec {
+    Aac, Opus, Mp3, Vorbis, Flac, Ac3, Eac3, Dts,
+    PcmS16, PcmS16be, PcmS24, PcmS24be, PcmS32, PcmS32be, PcmF32, PcmF32be, PcmF64, PcmF64be, PcmU8, PcmS8,
+    Ulaw, Alaw, Other,
+}
+
+/// The codec of ffprobe's `codec_name`.
+pub fn AudioCodec.from_ffprobe(name: str) -> AudioCodec {
+    match name {
+        "aac" => .Aac
+        "mp3" => .Mp3
+        "opus" => .Opus
+        "vorbis" => .Vorbis
+        "flac" => .Flac
+        "ac3" => .Ac3
+        "eac3" => .Eac3
+        "dts" => .Dts
+        "pcm_s16le" => .PcmS16
+        "pcm_s16be" => .PcmS16be
+        "pcm_s24le" => .PcmS24
+        "pcm_s32le" => .PcmS32
+        "pcm_f32le" => .PcmF32
+        "pcm_u8" => .PcmU8
+        _ => .Other
+    }
+}
+
+/// The video codecs stored as they are when a file moves into MP4. H.264 plays everywhere, HEVC and
+/// AV1 only on newer devices, so nothing is re-encoded into them unless the owner asks.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ArchiveVideoCodec { Avc, Hevc, Av1 }
+
+/// The archive codec `codec` is, if it is one.
+pub fn ArchiveVideoCodec.from_codec(codec: VideoCodec) -> Option<ArchiveVideoCodec> {
+    match codec {
+        .Avc => .Some(.Avc)
+        .Hevc => .Some(.Hevc)
+        .Av1 => .Some(.Av1)
+        .Vp9 | .Vp8 | .Prores | .Other => .None
+    }
+}
+
+pub fn ArchiveVideoCodec.to_codec(codec: ArchiveVideoCodec) -> VideoCodec {
+    match codec {
+        .Avc => .Avc
+        .Hevc => .Hevc
+        .Av1 => .Av1
+    }
+}
+
+/// A video file's container as read from its first bytes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum VideoContainer { Mp4, Mov, Matroska, Webm, Mpegts, Avi, Flv, Asf }
+
+pub fn VideoContainer.name(container: VideoContainer) -> str {
+    match container {
+        .Mp4 => "mp4"
+        .Mov => "mov"
+        .Matroska => "matroska"
+        .Webm => "webm"
+        .Mpegts => "mpegts"
+        .Avi => "avi"
+        .Flv => "flv"
+        .Asf => "asf"
+    }
+}
+
+/// Whether a file in this container converts to MP4. These are the containers Mediabunny reads, which
+/// the policy was written for; ffmpeg reads AVI, FLV and ASF too, but Tidy reports them for a human
+/// look instead.
+pub fn VideoContainer.is_convertible(container: VideoContainer) -> bool {
+    container is .Mp4 | .Mov | .Matroska | .Webm | .Mpegts
+}

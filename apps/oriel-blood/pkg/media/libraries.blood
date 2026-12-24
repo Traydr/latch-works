@@ -1,0 +1,30 @@
+/// The three libraries, found by the search every native library is found by.
+namespace oriel.media
+
+priv fn located(set: oriel.paths.NativeSet) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    try { set.locate()?.path } catch { why => fail Error { message: "$why" } }
+}
+
+/// Finds and loads libvips. Open it once, before any worker starts, and hand each a clone.
+pub fn open_libvips() -> Vips needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = located(.Libvips)?
+    let vips = Vips.open(path)?
+    if !accepts_libvips_version(vips.version()) {
+        fail Error { message: "libvips ${vips.version()} ($path) is not 8.18.x, so its fingerprints would not match Electron Oriel's" }
+    }
+    vips
+}
+
+/// Whether Tidy's fingerprints agree through this release: sharp's libvips line, 8.18, any patch.
+/// 8.17 already prints CMYK differently.
+pub fn accepts_libvips_version(version: str) -> bool { version.starts_with("8.18.") }
+
+/// Finds and loads libavif.
+pub fn open_libavif() -> Libavif needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    Libavif.open(located(.Libavif)?)?
+}
+
+/// Finds and loads libmpv.
+pub fn open_libmpv() -> Libmpv needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    Libmpv.open(located(.Libmpv)?)?
+}

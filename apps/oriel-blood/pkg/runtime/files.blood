@@ -1,0 +1,76 @@
+/// The changes the engines make to files, each of which either happens whole or not at all, and
+/// none of which replaces a file by surprise.
+namespace oriel.runtime
+
+/// `CLONE_NOFOLLOW`: a symlink is cloned as itself.
+priv const CLONE_NOFOLLOW: u32 = 1
+
+/// Replaces `path` with `bytes`: a temporary file beside it, flushed, then renamed over it. Makes
+/// the folder first, as the settings and catalogs expect.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write_durable(path, bytes, .Stable)?
+}
+
+/// Renames `from` to `to` in one step, failing `Exists` when anything stands at `to`, and
+/// `Other(EXDEV)` when `to` is on another volume. A folder moves whole.
+pub fn rename_new(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
+    loop {
+        let code = provide { std.mem.Arena } {
+            try {
+                let _ = Sys.renamex_np(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, std.os.RENAME_EXCL)?
+                0
+            } catch { std.os.Errno { code } => code, std.Malformed { .. } => std.os.EINVAL }
+        }
+        if code != std.os.EINTR { return settle(code, from, to)? }
+    }
+}
+
+/// Makes `to` an APFS clone of the file `from`: its bytes shared until either changes, and its
+/// times, flags and extended attributes kept. Fails `Exists` when anything stands at `to`, and
+/// when the volume can't clone or `to` is on another one: see `can_copy_instead`.
+pub fn clone_file(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
+    loop {
+        let code = provide { std.mem.Arena } {
+            try {
+                let _ = Sys.clonefile(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, CLONE_NOFOLLOW)?
+                0
+            } catch { std.os.Errno { code } => code, std.Malformed { .. } => std.os.EINVAL }
+        }
+        if code != std.os.EINTR { return settle(code, from, to)? }
+    }
+}
+
+/// An `errno` of a call on two paths as its failure, naming the one that is in the way.
+priv fn settle(code: i32, from: str, to: str) fails { std.sys.IoError } {
+    if code == 0 { return }
+    fail std.sys.io_of(code, if code == std.os.EEXIST { to } else { from })
+}
+
+/// Whether a clone or a rename failed only because of where the two files are, so that copying
+/// the bytes would work.
+pub fn can_copy_instead(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Other { code } => code == std.os.EXDEV || code == std.os.ENOTSUP,
+        _ => false,
+    }
+}
+
+/// Copies the file `from` to `to`, which must not exist, keeping its modification time: a clone
+/// where the volume can, and otherwise its bytes.
+pub fn copy_new(from: str, to: str) needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let refused = try {
+        clone_file(from, to)?
+        return
+    } catch { e => e }
+    if !can_copy_instead(refused) { fail refused }
+    let before = facts(from)?
+    let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+    set_modified(to, before.mtime_ns)?
+}
+
+/// Sets the modification time of `path` itself to `ns` since 1970, leaving its access time.
+pub fn set_modified(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}

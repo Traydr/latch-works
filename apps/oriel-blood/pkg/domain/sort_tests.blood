@@ -1,0 +1,167 @@
+/// `sort.blood` against `conformance/media-domain/sort.json`, and the keyed sorts against the
+/// collator they stand in for.
+namespace oriel.domain
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SortVectors {
+    natural_order: NaturalOrder
+    compare_by_name: Vec<CompareCase>
+    hash_string: Vec<HashCase>
+    sort_media_items: SortCases
+}
+
+@derive(std.Json) priv struct NaturalOrder { names: Vec<str>, classes: Vec<Vec<str>> }
+@derive(std.Json) priv struct Named { name: str, path: str }
+@derive(std.Json) priv struct CompareCase { a: Named, b: Named, order: i64 }
+@derive(std.Json) priv struct HashCase { value: str, hash: u32 }
+@derive(std.Json) priv struct SortCases { items: Vec<SortItem>, orders: Vec<SortCase> }
+@derive(std.Json) priv struct SortCase { mode: GallerySortMode, seed: i64, ids: Vec<str> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SortItem { id: str, name: str, path: str, mtime_ms: f64 }
+
+impl NamedPath for Named {
+    fn name(item: Named) -> view str { item.name }
+    fn path(item: Named) -> view str { item.path }
+}
+
+impl NamedPath for SortItem {
+    fn name(item: SortItem) -> view str { item.name }
+    fn path(item: SortItem) -> view str { item.path }
+}
+
+impl SortableMediaItem for SortItem { fn mtime_ms(item: SortItem) -> f64 { item.mtime_ms } }
+
+test "names compare as the vectors rank them" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let order = read_vectors<SortVectors>("sort.json")?.natural_order
+        let rank_of: Map<str, u64> = Map.new()
+        for rank in 0..order.classes.len() {
+            for name in order.classes[rank] { rank_of.insert(name.clone(), rank) }
+        }
+        assert rank_of.len() == order.names.len()
+        let differences: Vec<str> = []
+        for i in 0..order.names.len() {
+            for j in i + 1..order.names.len() {
+                let (a, b) = (order.names[i].clone(), order.names[j].clone())
+                let expected = (rank_of.get(a)?).cmp(rank_of.get(b)?)
+                let actual = Collation.Natural.compare(a, b)
+                assert Collation.Natural.compare(b, a) == actual.reverse()
+                if actual != expected { differences.push("${describe(a)} against ${describe(b)}: vectors $expected, Blood $actual") }
+            }
+        }
+        assert_none(differences, "pairs differ")
+    }
+}
+
+test "names sort into the vectors' order" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let order = read_vectors<SortVectors>("sort.json")?.natural_order
+        let items: Vec<SortItem> = [SortItem { id: name.clone(), name: name.clone(), path: "", mtime_ms: 0.0 } for name in order.names]
+        let sorted = sort_media_items(move items, .NameAsc, 0)
+        let expected: Vec<str> = []
+        for names in order.classes {
+            for name in names { expected.push(name.clone()) }
+        }
+        assert sorted.len() == expected.len()
+        let problems: Vec<str> = []
+        for at in 0..expected.len() {
+            if sorted[at].id != expected[at] { problems.push("at $at: vectors ${describe(expected[at])}, Blood ${describe(sorted[at].id)}") }
+        }
+        assert_none(problems, "positions differ")
+    }
+}
+
+test "ties between names are broken by path" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<SortVectors>("sort.json")?.compare_by_name {
+            check(mut problems, "${describe(case.a.path)} against ${describe(case.b.path)}", case.order.cmp(0), compare_by_name(case.a, case.b))
+        }
+        assert_none(problems, "comparisons differ")
+    }
+}
+
+test "strings hash as the TypeScript hashes them" {
+    provide { std.sys.SystemFs } {
+        let problems: Vec<str> = []
+        for case in read_vectors<SortVectors>("sort.json")?.hash_string {
+            check(mut problems, describe(case.value), case.hash, hash_string(case.value))
+        }
+        assert_none(problems, "hashes differ")
+    }
+}
+
+test "media items sort as the vectors in every mode" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let cases = read_vectors<SortVectors>("sort.json")?.sort_media_items
+        let problems: Vec<str> = []
+        for order in cases.orders {
+            let ids: Vec<str> = [item.id.clone() for item in sort_media_items(cases.items.clone(), order.mode, order.seed)]
+            check(mut problems, "${order.mode} with seed ${order.seed}", order.ids, ids)
+        }
+        assert_none(problems, "orders differ")
+    }
+}
+
+/// Pieces that stress the collator: digit runs, case and accents, punctuation, ignorable and
+/// combining characters, other scripts' digits, Han and emoji.
+priv const FRAGMENTS: [str; 56] = [
+    "a", "A", "\u{E1}", "\u{C1}", "a\u{301}", "b", "z", "Z", "\u{E4}", "\u{E6}", "\u{DF}", "ss", "0", "00", "1", "01",
+    "001", "9", "10", "007", "42", "\u{663}", "\u{969}", "\u{FF13}", "\u{BD}", " ", "  ", "-", "_", ".", ",", "(", ")",
+    "~", "\u{AD}", "\u{200D}", "\u{301}", "\u{4E2D}", "\u{6587}", "\u{20000}", "\u{D55C}", "\u{AC00}", "\u{1F600}",
+    "\u{1F1F1}\u{1F1F9}", "\u{1C5}", "\u{3A9}", "\u{3C9}", "\u{451}", "\u{435}", "\u{FB01}", "fi", "\u{2163}", "IMG_",
+    "photo ", ".jpg", ".JPG",
+]
+
+/// Runs past the collator's 254-digit chunks too.
+priv const RUN_LENGTHS: [u64; 9] = [1, 2, 3, 12, 30, 253, 254, 255, 300]
+
+@overflow(wrap)
+priv fn next_random(mut seed: u64) -> u64 {
+    seed = seed ^ (seed >> 12)
+    seed = seed ^ (seed << 25)
+    seed = seed ^ (seed >> 27)
+    (seed * 0x2545_f491_4f6c_dd1d) >> 8
+}
+
+/// Names in a few folders, some of them twice over, so equal names are told apart by their paths and
+/// some items are equal outright.
+priv fn stress_items(count: u64) -> Vec<SortItem> {
+    let seed: u64 = 0x635eed
+    let items: Vec<SortItem> = []
+    for number in 0..count {
+        let name = ""
+        for _ in 0..1 + next_random(mut seed) % 5 {
+            if next_random(mut seed) % 8 == 0 {
+                if next_random(mut seed) % 3 == 0 { name.push("0") }
+                let digit = std.text.show(next_random(mut seed) % 10)
+                name.push(digit.repeat(RUN_LENGTHS[next_random(mut seed) % 9]))
+            } else {
+                name.push(FRAGMENTS[next_random(mut seed) % 56])
+            }
+        }
+        let folders: Vec<str> = if number % 4 == 0 { ["", "Roll 2/", "Roll 10/"] } else if number % 4 == 1 { ["roll 2/", "roll 2/"] } else { [""] }
+        for folder in folders {
+            items.push(SortItem { id: std.text.show(items.len()), path: "$folder$name", name: name.clone(), mtime_ms: (number % 3).to_f64() })
+        }
+    }
+    items
+}
+
+test "the sorts by key answer as the collator does" {
+    provide { Unicode.Live } {
+        let items = stress_items(2000)
+        let ranks = name_ranks(items)
+        // Along the collator's own order the ranks must step up exactly where it does. The order is
+        // transitive, so that settles every pair, not only the neighbours.
+        let order: Vec<u64> = [index for index in 0..items.len()]
+        order.sort_by { a, b => compare_by_name(items[a], items[b]) }
+        for at in 1..order.len() {
+            let (a, b) = (order[at - 1], order[at])
+            assert ranks[a].cmp(ranks[b]) == compare_by_name(items[a], items[b])
+        }
+        assert media_order(items, .NameAsc, 0) == order
+        order.sort_by { a, b => compare_by_name(items[b], items[a]).then(a.cmp(b)) }
+        assert media_order(items, .NameDesc, 0) == order
+    }
+}

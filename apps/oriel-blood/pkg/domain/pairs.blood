@@ -1,0 +1,69 @@
+/// Pairing local archive paths with the remote library paths they sync to, from `paths.ts`.
+namespace oriel.domain
+
+/// The paths of one key: how many there are on each side, and the last of each.
+@derive(Copy)
+priv struct PairGroup { locals: u64 = 0, remotes: u64 = 0, local: u64 = 0, remote: u64 = 0 }
+
+@derive(Copy)
+priv enum PairPass { Exact, Spelling, Alias }
+
+/// Pairs local archive paths with the remote library paths they sync to.
+///
+/// The server keys library entries by exact path, so exact matches pair first. Paths left over then
+/// pair across spellings, case and Unicode (NFC) first and the jpeg-jpg alias last, but only when
+/// exactly one leftover local and one leftover remote share the key. A key several paths could claim
+/// (`Photo.jpg` and `photo.jpg` on a case-sensitive archive) pairs nothing, so a local file never
+/// updates a remote entry that belongs to a different file. A path listed twice on one side claims
+/// its key twice, so it pairs nothing.
+///
+/// Returns each paired local path with its remote, by pass, then by the order the keys first appear,
+/// locals before remotes.
+pub fn pair_sync_paths(local_paths: Vec<str>, remote_paths: Vec<str>) -> Vec<(str, str)> needs { Unicode } {
+    let pairs: Vec<(str, str)> = []
+    let local_paired: Vec<bool> = Vec.filled(local_paths.len(), false)
+    let remote_paired: Vec<bool> = Vec.filled(remote_paths.len(), false)
+    for pass in [PairPass.Exact, PairPass.Spelling, PairPass.Alias] {
+        // Groups in the order their keys first appear, as a JavaScript `Map` iterates.
+        let groups: Vec<PairGroup> = []
+        let group_of_key: Map<str, u64> = Map.new()
+        for index in 0..local_paths.len() {
+            if local_paired[index] { continue }
+            let group = group_for(pair_key(pass, local_paths[index]), mut group_of_key, mut groups)
+            groups[group].locals += 1
+            groups[group].local = index
+        }
+        for index in 0..remote_paths.len() {
+            if remote_paired[index] { continue }
+            let group = group_for(pair_key(pass, remote_paths[index]), mut group_of_key, mut groups)
+            groups[group].remotes += 1
+            groups[group].remote = index
+        }
+        for group in groups {
+            if group.locals == 1 && group.remotes == 1 {
+                pairs.push((local_paths[group.local].clone(), remote_paths[group.remote].clone()))
+                local_paired[group.local] = true
+                remote_paired[group.remote] = true
+            }
+        }
+    }
+    pairs
+}
+
+priv fn group_for(move key: str, mut group_of_key: Map<str, u64>, mut groups: Vec<PairGroup>) -> u64 {
+    if group_of_key.lookup(key) is .Some(group) { return group }
+    groups.push(PairGroup {})
+    group_of_key.insert(move key, groups.len() - 1)
+    groups.len() - 1
+}
+
+priv fn pair_key(pass: PairPass, path: str) -> str needs { Unicode } {
+    match pass {
+        .Exact => {
+            let archive = to_archive_path(path)
+            trim_trailing_slash(archive).to_owned()
+        }
+        .Spelling => normalize_path_for_compare_keeping_extensions(path)
+        .Alias => normalize_path_for_compare(path)
+    }
+}

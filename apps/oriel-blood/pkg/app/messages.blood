@@ -1,0 +1,134 @@
+/// What a press, a key or a command does.
+namespace oriel.app
+
+/// The window's one message handler. Scrolling and focus go out through `ui`'s own commands.
+pub fn App.on(mut a: App, move m: oriel.msg.Msg, move c: ui.Cmds<oriel.msg.Msg>) -> ui.Cmds<oriel.msg.Msg> {
+    a.dirty = true
+    match move m {
+        .View(m) => { let out = oriel.view.Out {}; oriel.view.on(mut a.view, move m, mut out); a.take_view(move out) }
+        .Tidy(m) => { let out = oriel.tidyui.Out {}; oriel.tidyui.on(mut a.tidy, move m, mut out); a.take_tidy(move out) }
+        .Sync(m) => { let out = oriel.syncui.Out {}; oriel.syncui.on(mut a.sync, move m, mut out); a.take_sync(move out) }
+        .Shell(m) => {
+            match m {
+                .Focus { id } => c.focus(ui.Id { bits: id })
+                .FullScreen => c.fullscreen()
+                _ => {}
+            }
+            a.on_shell(move m)
+        }
+    }
+    a.refresh()
+    c
+}
+
+priv fn App.on_shell(mut a: App, move m: oriel.msg.ShellMsg) {
+    match move m {
+        .Go { mode } => a.go(oriel.kit.ModeId.at(mode))
+        .ToggleRail => a.toggle_rail()
+        .OpenSettings { section } => a.open_settings(section)
+        .CloseSettings => { a.settings = .None }
+        .Theme { choice } => a.set_theme(match choice { 1 => .Light, 2 => .Dark, _ => .System })
+        .Command { name } => { let _ = a.command(name) }
+        .ToastAction => a.press_toast()
+        .ToastClose => { a.toast = .None }
+        .Panel { open } => {
+            if a.jobs.open && !open { a.jobs.closed_ms = .Some(a.now_ms) }
+            a.jobs.open = open
+        }
+        .Job { place, ask } => a.ask_job(place, ask)
+        .DialogClose => { a.dialog = .None }
+        .Licences => a.todo.push(.OpenUrl { url: "https://blood-lang.org/" })
+        .RevealData => a.todo.push(.ShowInFinder { path: a.launch.data.root().to_owned() })
+        .WelcomeChoose => a.todo.push(.PickWelcome)
+        .WelcomeTidy { on } => { a.welcome.tidy = on }
+        .WelcomeSync { on } => { a.welcome.sync = on }
+        .WelcomeUrl { text } => { a.welcome.api_url = text; a.welcome.problem = "" }
+        .WelcomeToken { text } => { a.welcome.token = text; a.welcome.problem = "" }
+        .WelcomeSkip => { a.dialog = .None; a.todo.push(.MarkWelcomed) }
+        .WelcomeStart => a.start_welcomed()
+        .None | .Redraw | .Focus { .. } | .FullScreen => {}
+    }
+}
+
+/// A toast's action can't be pressed in its first half second: it may have come up under a press
+/// that was meant for something else.
+priv fn App.press_toast(mut a: App) {
+    let .Some(shown) = std.mem.take(mut a.toast) else { return }
+    if a.now_ms < shown.since_ms + 500 { a.toast = .Some(move shown); return }
+    if shown.from is .Some(mode) { a.tell(mode, .ToastAction { ask: shown.toast.ask }) }
+}
+
+priv fn App.ask_job(mut a: App, place: u64, ask: u8) {
+    if place >= a.jobs.rows.len() { return }
+    let mode = a.jobs.rows[place].mode
+    let id = a.jobs.rows[place].row.id.clone()
+    a.tell(mode, .Job { id, ask: match ask { 0 => .Pause, 1 => .Resume, _ => .Stop } })
+}
+
+priv fn App.start_welcomed(mut a: App) {
+    let problem = a.welcome.problem_with()
+    if problem != "" { a.welcome.problem = problem; return }
+    let w = a.welcome.clone()
+    a.dialog = .None
+    a.todo.push(.MarkWelcomed)
+    let set_up = oriel.kit.FolderSetUp { folder: w.folder, tidy: w.tidy, sync: w.sync, api_url: w.api_url, token: w.token }
+    for m in oriel.kit.ModeId.all() { a.tell(m, .SetUp(set_up.clone())) }
+    a.go(if w.tidy { .Tidy } else { .View })
+}
+
+/// The shell's own commands, in the order the shortcut sheet lists them.
+pub fn shell_commands() -> Vec<oriel.kit.Command> {
+    [
+        oriel.kit.Command { name: "oriel::OpenSettings", keys: oriel.kit.SETTINGS_KEYS, sheet: "Settings" }
+        oriel.kit.Command { name: "oriel::ToggleSidebar", keys: oriel.kit.SIDEBAR_KEYS, sheet: "Compact or expand the sidebar" }
+        oriel.kit.Command { name: "oriel::ShowShortcuts", keys: "?", sheet: "Shortcuts" }
+        oriel.kit.Command { name: "oriel::ShowView", keys: "cmd-1" }
+        oriel.kit.Command { name: "oriel::ShowTidy", keys: "cmd-2" }
+        oriel.kit.Command { name: "oriel::ShowSync", keys: "cmd-3" }
+        oriel.kit.Command { name: "oriel::About" }
+        oriel.kit.Command { name: "oriel::Dismiss", keys: "escape" }
+    ]
+}
+
+/// The commands of the mode on screen.
+pub fn App.mode_commands(a: App) -> Vec<oriel.kit.Command> {
+    match a.mode { .View => oriel.view.commands(), .Tidy => oriel.tidyui.commands(), .Sync => oriel.syncui.commands() }
+}
+
+/// Whether a key or a script may run this command now. A dialog of the shell's takes the keys, and
+/// so does Settings from the page under it.
+pub fn App.allows(a: App, name: str) -> bool {
+    if name == "oriel::Dismiss" { return (a.dialog is .About | .Shortcuts) || a.settings is .Some(_) }
+    if a.dialog is .Welcome { return false }
+    if name.starts_with("oriel::") { return a.dialog is .None || name == "oriel::ShowShortcuts" }
+    if !(a.dialog is .None) || a.settings is .Some(_) { return false }
+    match a.mode {
+        .View => oriel.view.enabled(a.view, name)
+        .Tidy => oriel.tidyui.enabled(a.tidy, name)
+        .Sync => oriel.syncui.enabled(a.sync, name)
+    }
+}
+
+/// Runs a command by name; false when there is none by it, or not now.
+pub fn App.command(mut a: App, name: str) -> bool {
+    if !a.allows(name) { return false }
+    match name {
+        "oriel::OpenSettings" => a.open_settings(if a.settings is .Some(at) { at } else { a.mode.index() + 1 })
+        "oriel::ToggleSidebar" => a.toggle_rail()
+        "oriel::ShowShortcuts" => { a.dialog = if a.dialog is .Shortcuts { .None } else { .Shortcuts } }
+        "oriel::ShowView" => a.go(.View)
+        "oriel::ShowTidy" => a.go(.Tidy)
+        "oriel::ShowSync" => a.go(.Sync)
+        "oriel::About" => { a.dialog = .About }
+        "oriel::Dismiss" => { if a.dialog is .None { a.settings = .None } else { a.dialog = .None } }
+        _ => {
+            let known = false
+            for each in a.mode_commands() { if each.name == name { known = true } }
+            if !known { return false }
+            let mode = a.mode
+            a.tell(mode, .Command { name: name.clone() })
+        }
+    }
+    a.dirty = true
+    true
+}

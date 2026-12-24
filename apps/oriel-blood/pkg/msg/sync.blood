@@ -1,0 +1,4 @@
+namespace oriel.msg
+
+/// What Sync's controls send. A placeholder: Sync's own messages replace these.
+pub enum SyncMsg { None }

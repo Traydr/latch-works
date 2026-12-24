@@ -1,0 +1,217 @@
+/// The archive scan, from lockstep-core's `scan.ts`: every media file under a source root as an
+/// archive-relative item, the entries it skipped and why, each file's size and modified time, and
+/// optionally its SHA-256.
+///
+/// The rules are the TypeScript's:
+/// - folders `media-domain` calls system folders (`.latch-works`, `__MACOSX`, `.Trashes`, …) are
+///   not entered, and its junk files (`.DS_Store`, `._*`, `Thumbs.db`, …) are skipped;
+/// - a symlink is neither a file nor a folder, so it is skipped and never followed;
+/// - folders are read, and files hashed, a bounded number at once (plan 035). A folder's read gives
+///   each file's size and times, so its files need no `stat` of their own;
+/// - items and skipped entries come out sorted by path in `localeCompare`'s order, whatever order
+///   the reads finished in, so a scan gives the same result at any width.
+namespace oriel.sync
+
+/// How many folders are read, or files hashed, at once when the caller does not say.
+priv const DEFAULT_SCAN_CONCURRENCY: u64 = 4
+priv const MAX_SCAN_CONCURRENCY: u64 = 16
+
+/// `concurrency()` in `scan.ts`.
+priv fn check_scan_concurrency(width: u64) fails { SyncError } {
+    if width == 0 || width > MAX_SCAN_CONCURRENCY { fail failed("Scan concurrency must be an integer between 1 and $MAX_SCAN_CONCURRENCY") }
+}
+
+/// `escapesRoot`: whether a relative path leaves the folder it is relative to. Only a leading `..`
+/// segment does; a name that merely starts with two dots (`..cover.jpg`) stays inside.
+priv fn escapes_root(relative: str) -> bool {
+    relative == ".." || relative.starts_with("../") || relative.starts_with("/")
+}
+
+/// Why the scan left an entry out.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum SkipReason { SystemFile, UnsupportedExtension, NotARegularFile }
+
+/// The reason as the scan's JSON names it.
+pub fn SkipReason.as_str(r: SkipReason) -> str {
+    match r {
+        .SystemFile => "system-file",
+        .UnsupportedExtension => "unsupported-extension",
+        .NotARegularFile => "not-a-regular-file",
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SkippedArchiveEntry { pub path: str, pub reason: SkipReason }
+
+/// What a running scan reports. Reports come from its tasks, in no fixed order.
+@derive(std.Eq, std.Show)
+pub enum ScanArchiveProgress {
+    Scanning { files_found: u64, path: Option<str>, skipped: u64 }
+    Hashing { bytes_hashed: u64, file_size: u64, files_found: u64, path: str, skipped: u64 }
+}
+
+/// A finished scan.
+struct ScanResult {
+    /// Each item's fingerprint, by its archive path.
+    fingerprints: Map<str, Fingerprint>
+    /// The media, sorted by path.
+    items: Vec<oriel.domain.MediaItem>
+    /// What was left out, sorted by path.
+    skipped_entries: Vec<SkippedArchiveEntry>
+    /// The root, absolute.
+    source_root: str
+}
+
+/// A file the scan takes, by its path under the root.
+struct Candidate { path: str, name: str, fingerprint: Fingerprint }
+
+/// What reading one folder found.
+struct FolderRead { folders: Vec<str>, files: Vec<Candidate>, skipped: Vec<SkippedArchiveEntry> }
+
+/// `scanArchive`, `width` folders at a time. A folder that cannot be read fails the whole scan, as
+/// it does in the TypeScript: a scan that missed files would plan their deletion.
+priv fn scan_archive(source_root: str, width: u64, progress: ProgressThrottle, cancel: oriel.runtime.CancelToken) -> ScanResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.domain.Unicode, Observer } fails { SyncError } {
+    check_scan_concurrency(width)?
+    let root = resolve(source_root)
+    let candidates: Vec<Candidate> = []
+    let skipped: Vec<SkippedArchiveEntry> = []
+    // Level by level: each folder's archive path, "" for the root itself.
+    let level: Vec<str> = [""]
+    while !level.is_empty() {
+        check(cancel)?
+        let reads = std.tasks.all_n(level.len(), width) { i => try read_archive_folder(root, level[i], cancel) }?
+        let next: Vec<str> = []
+        for read in move reads {
+            let FolderRead { folders, files, skipped: left_out } = move read
+            next.append_move(move folders)
+            candidates.append_move(move files)
+            skipped.append_move(move left_out)
+        }
+        progress.report(.Scanning { files_found: candidates.len(), path: .None, skipped: skipped.len() })
+        level = move next
+    }
+
+    let fingerprints: Map<str, Fingerprint> = Map.new()
+    let items: Vec<oriel.domain.MediaItem> = Vec.with_capacity(candidates.len())
+    let order = oriel.domain.SortKeys.new(candidates.len())
+    for candidate in candidates { order.push(.Locale, candidate.path) }
+    for at in order.sorted() {
+        let candidate = candidates[at]
+        fingerprints.insert(candidate.path.clone(), candidate.fingerprint)
+        items.push(candidate.item())
+        progress.report(.Scanning { files_found: items.len(), path: .Some(candidate.path.clone()), skipped: skipped.len() })
+    }
+    let skipped_order = oriel.domain.SortKeys.new(skipped.len())
+    for entry in skipped { skipped_order.push(.Locale, entry.path) }
+    let skipped_entries = [skipped[at].clone() for at in skipped_order.sorted()]
+    ScanResult { fingerprints: move fingerprints, items: move items, skipped_entries: move skipped_entries, source_root: move root }
+}
+
+priv fn read_archive_folder(root: str, folder: str, cancel: oriel.runtime.CancelToken) -> FolderRead needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
+    check(cancel)?
+    let on_disk = if folder.is_empty() { root.clone() } else { "${root}/${folder}" }
+    let listing = try { oriel.runtime.read_folder(on_disk)? } catch { std.sys.IoError { kind, .. } => fail cannot("read", on_disk, kind) }
+    if listing.skipped > 0 { fail failed("cannot read ${on_disk}: ${listing.skipped} of its entries could not be read") }
+    let read = FolderRead { folders: [], files: [], skipped: [] }
+    for entry in listing.entries {
+        let path = if folder.is_empty() { entry.name.clone() } else { "${folder}/${entry.name}" }
+        // An entry's kind is its own, so a link is neither a file nor a folder.
+        if entry.facts.is_folder() {
+            if !oriel.domain.is_system_junk_directory(entry.name) { read.folders.push(move path) }
+        } else if !entry.facts.is_file() {
+            read.skipped.push(SkippedArchiveEntry { path: oriel.domain.to_archive_path(path), reason: .NotARegularFile })
+        } else if oriel.domain.is_system_junk_file(entry.name) {
+            read.skipped.push(SkippedArchiveEntry { path: oriel.domain.to_archive_path(path), reason: .SystemFile })
+        } else if !oriel.domain.is_supported_media_file(entry.name) {
+            read.skipped.push(SkippedArchiveEntry { path: oriel.domain.to_archive_path(path), reason: .UnsupportedExtension })
+        } else {
+            read.files.push(Candidate {
+                path: oriel.domain.to_archive_path(path),
+                name: entry.name.clone(),
+                fingerprint: Fingerprint.of(entry.facts),
+            })
+        }
+    }
+    read
+}
+
+/// The candidate's item, as `scanArchive` makes it from the file's fingerprint.
+pub fn Candidate.item(c: Candidate) -> oriel.domain.MediaItem {
+    oriel.domain.MediaItem {
+        id: c.path.clone(),
+        path: c.path.clone(),
+        parent_path: oriel.domain.get_parent_path(c.path),
+        name: c.name.clone(),
+        extension: oriel.domain.get_extension(c.name),
+        media_type: oriel.domain.detect_media_type(c.name),
+        size: c.fingerprint.size,
+        mtime_ms: c.fingerprint.mtime_ms,
+    }
+}
+
+/// `hashArchiveItems`: gives the items at `picked` their SHA-256, `width` files at a time. Each
+/// file must still have the fingerprint it was scanned with once it is hashed.
+priv fn hash_items(source_root: str, mut items: Vec<oriel.domain.MediaItem>, picked: Vec<u64>, fingerprints: Map<str, Fingerprint>, width: u64, progress: ProgressThrottle, cancel: oriel.runtime.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, Observer } fails { SyncError } {
+    check_scan_concurrency(width)?
+    let hashes = hash_picked(source_root, items, picked, fingerprints, width, progress, cancel)?
+    for i in 0..picked.len() { set_hash(mut items[picked[i]], hashes[i]) }
+}
+
+priv fn hash_picked(source_root: str, items: Vec<oriel.domain.MediaItem>, picked: Vec<u64>, fingerprints: Map<str, Fingerprint>, width: u64, progress: ProgressThrottle, cancel: oriel.runtime.CancelToken) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, Observer } fails { SyncError } {
+    std.tasks.all_n(picked.len(), width) { i => try hash_item(source_root, items[picked[i]], items.len(), fingerprints, progress, cancel) }?
+}
+
+priv fn hash_item(source_root: str, item: oriel.domain.MediaItem, files_found: u64, fingerprints: Map<str, Fingerprint>, progress: ProgressThrottle, cancel: oriel.runtime.CancelToken) -> str needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, Observer } fails { SyncError } {
+    let file = resolve_local_file_path(source_root, item.path)?
+    let expected = fingerprints.lookup(item.path) ?? Fingerprint { mtime_ms: item.mtime_ms, size: item.size }
+    hash_file(file, .Some(expected), cancel) { hashed =>
+        progress.report(.Hashing { bytes_hashed: hashed, file_size: item.size, files_found, path: item.path.clone(), skipped: 0 })
+    }?
+}
+
+/// An item known by its hash.
+priv fn set_hash(mut item: oriel.domain.MediaItem, sha256: str) {
+    item.id = sha256.clone()
+    item.sha256 = .Some(sha256.clone())
+}
+
+/// `createScanProgressCoalescer`: at most one report every 200 ms for the same file, and every
+/// report at once when the file or the stage changes.
+linear struct ProgressThrottle { state: std.sync.Mutex<ThrottleState> }
+
+struct ThrottleState { pending: Option<ScanArchiveProgress>, last_key: Option<str>, last_emit: u64 }
+
+priv const PROGRESS_THROTTLE_NS: u64 = 200_000_000
+
+pub fn ProgressThrottle.new() -> ProgressThrottle {
+    ProgressThrottle { state: std.sync.Mutex.new(ThrottleState { pending: .None, last_key: .None, last_emit: 0 }) }
+}
+
+pub fn ProgressThrottle.report(p: ProgressThrottle, move progress: ScanArchiveProgress) needs { std.sys.Clock, Observer } {
+    let key = match progress {
+        .Hashing { path, .. } => "hashing:$path",
+        .Scanning { path: .Some(path), .. } => "scanning:$path",
+        .Scanning { path: .None, .. } => "scanning:",
+    }
+    let now = std.sys.Clock.now()
+    let due: Option<ScanArchiveProgress> = p.state.with { mut state =>
+        if state.last_key is .Some(last) && last == key && now - state.last_emit < PROGRESS_THROTTLE_NS {
+            state.pending = .Some(progress.clone())
+            .None
+        } else {
+            state.pending = .None
+            state.last_key = .Some(key.clone())
+            state.last_emit = now
+            .Some(progress.clone())
+        }
+    }
+    if move due is .Some(progress) { Observer.emit(.ScanProgress { progress }) }
+}
+
+/// Ends the reports with the one held back, if any.
+pub fn ProgressThrottle.finish(move p: ProgressThrottle) needs { Observer } {
+    let ProgressThrottle { state } = move p
+    let last = std.sync.Mutex.into_inner(move state)
+    if move last.pending is .Some(progress) { Observer.emit(.ScanProgress { progress }) }
+}

@@ -1,0 +1,66 @@
+/// Folder priority, with the Rust's cases.
+namespace oriel.tidy
+
+priv fn folder_history_of(pairs: [(str, str, u64)]) -> FolderHistory {
+    let history = FolderHistory.new([])
+    for pair in pairs {
+        for _ in 0..pair.2 { history.record(1, pair.0, pair.1) }
+    }
+    history
+}
+
+priv fn in_root(dir: str) -> RootFolder { RootFolder { root_id: 1, dir: dir.clone() } }
+
+test "an artist folder decided before wins by its own record" {
+    let history = folder_history_of([("nsfw/patreon/croove", "nsfw/twitter/croove", 3)])
+    assert history.standing_between(in_root("nsfw/patreon/croove/2024"), in_root("nsfw/twitter/croove")) == .Some(.Record { won: 3, lost: 0 })
+    assert history.scores([in_root("nsfw/twitter/croove"), in_root("nsfw/patreon/croove/2024")]) == [-1, 1]
+}
+
+test "a new artist pair falls back to the site's record" {
+    let history = folder_history_of([("nsfw/twitter/a", "nsfw/danbooru/a", 5), ("nsfw/danbooru/b", "nsfw/twitter/b", 1)])
+    assert history.standing_between(in_root("nsfw/twitter/c"), in_root("nsfw/danbooru/c")) == .Some(.Record { won: 5, lost: 1 })
+}
+
+test "folders one at the deepest depth or never compared have no preference" {
+    let history = folder_history_of([("nsfw/patreon/croove", "nsfw/twitter/croove", 3)])
+    assert history.standing_between(in_root("nsfw/patreon/croove/a"), in_root("nsfw/patreon/croove/b")) == .None
+    assert history.standing_between(in_root("nsfw/twitter/x"), in_root("nsfw/twitter/y")) == .None
+    assert history.standing_between(in_root("sfw/a"), in_root("sfw/b")) == .None
+    // The same folders of another root were never decided between.
+    assert history.standing_between(RootFolder { root_id: 2, dir: "nsfw/patreon/croove" }, RootFolder { root_id: 2, dir: "nsfw/twitter/croove" }) == .None
+}
+
+// The groups at a depth, best first: `a, b; c, d`.
+priv fn folder_groups_at(history: FolderHistory, depth: u64) -> str {
+    let out: str = ""
+    for group in history.groups(1) {
+        if group.depth != depth { continue }
+        if !out.is_empty() { out.push("; ") }
+        for index in 0..group.folders.len() {
+            if index > 0 { out.push(", ") }
+            out.push(group.folders[index].dir)
+        }
+    }
+    out
+}
+
+test "settings lists groups best first and the owner's order wins" {
+    let decided: Vec<(str, str, u64)> = [("nsfw/patreon/a", "nsfw/twitter/a", 4), ("nsfw/twitter/b", "nsfw/danbooru/b", 2)]
+    let learned = folder_history_of(decided)
+    assert folder_groups_at(learned, 1) == ""
+    assert folder_groups_at(learned, 2) == "nsfw/patreon, nsfw/twitter, nsfw/danbooru"
+    assert folder_groups_at(learned, 3) == "nsfw/patreon/a, nsfw/twitter/a; nsfw/twitter/b, nsfw/danbooru/b"
+
+    let history = FolderHistory.new([FolderOrder { root_id: 1, depth: 2, folders: ["nsfw/danbooru", "nsfw/patreon"] }])
+    for pair in decided {
+        for _ in 0..pair.2 { history.record(1, pair.0, pair.1) }
+    }
+    assert folder_groups_at(history, 2) == "nsfw/danbooru, nsfw/patreon, nsfw/twitter"
+    assert history.standing_between(in_root("nsfw/danbooru/x"), in_root("nsfw/patreon/y")) == .Some(.Ordered { first: true })
+    // A site order beats a record between artist folders a level deeper.
+    history.record(1, "nsfw/patreon/c", "nsfw/danbooru/c")
+    assert history.standing_between(in_root("nsfw/danbooru/c"), in_root("nsfw/patreon/c")) == .Some(.Ordered { first: true })
+    // Folders the order leaves out still go by what the owner did.
+    assert history.standing_between(in_root("nsfw/twitter/x"), in_root("nsfw/danbooru/y")) == .Some(.Record { won: 2, lost: 0 })
+}

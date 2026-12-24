@@ -1,0 +1,18 @@
+/// What a file's name alone says it is.
+namespace oriel.tidy
+
+/// Every extension a Latch Works app shows, as a SQL list; everything else is unsupported.
+priv fn supported_extensions_sql() -> str {
+    std.text.join([("'$ext'") for ext in oriel.domain.shown_extensions()], ", ")
+}
+
+/// What a file is before its bytes are read: its extension's media type, or junk.
+pub fn initial_kind(name: str, junk: bool) -> FileKind {
+    if junk { return .Junk }
+    match oriel.domain.detect_media_type(name) {
+        .Image | .Gif => .Image
+        .Video => .Video
+        .Pdf => .Pdf
+        .Unknown => .Other
+    }
+}

@@ -1,0 +1,114 @@
+/// The detail pass: detail prints for Spot variants, made only for the stills of similar sets,
+/// kept apart from `files` (in `catalog_details`) so 4 KB rows never slow its scans. A print counts
+/// while its file still has the size and mtime it was made from.
+///
+/// The comparison pass takes a closer look at the pairs those prints call copies and keeps only
+/// each pair's answer, since the looks themselves are too large to keep for every still.
+namespace oriel.tidy
+
+/// Makes detail prints for those of `file_ids` that are stills without a current one.
+pub fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let params = SqlParams.new()
+    params.text("ids", ids_param(file_ids))
+    params.int("version", DETAIL_VERSION)
+    let pending = catalog.ask { mut db => try located_files(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms
+      FROM files f JOIN roots r ON r.id = f.root_id
+      LEFT JOIN $CURRENT_DETAIL_JOIN
+      WHERE f.id IN (SELECT value FROM json_each(:ids)) AND ${still_print_sql("f.fingerprint")}
+        AND d.file_id IS NULL
+      ORDER BY f.id", params) }?
+    let vips = media.vips
+    for_each_concurrent(pending.len(), per_core(), 1, "Comparing similar versions") { index, _ => try {
+        let entry = pending[index]
+        let current = catalog.ask { mut db => try still_selected(mut db, entry.file) }?
+        if current {
+            // Recorded either way, so a file that fails is not tried again.
+            let print: Option<Vec<u8>> = .None
+            let error: Option<str> = .Some(NO_DECODER)
+            if vips is .Some(decoder) {
+                match try detail_of_still(decoder, entry.path) {
+                    .Ok(bytes) => { print = .Some(bytes.clone()); error = .None }
+                    .Err(why) => { error = .Some(why.message.clone()) }
+                }
+            }
+            catalog.ask { mut db => try record_detail(mut db, entry.file, print, error) }?
+        }
+    } }?
+}
+
+/// A file to look at: where it is and the state its answer depends on.
+@derive(Eq)
+priv struct LookedAt { path: str, state: ComparedFile }
+
+/// Takes a closer look at these pairs, smaller id first, and stores each answer. Files are read
+/// once a group of pairs that share them, since decoding is nearly all the cost. Without libvips it
+/// stores nothing, and the pairs wait for it.
+pub fn run_comparison_pass(catalog: Catalog, media: Media, pairs: [(i64, i64)]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let .Some(vips) = media.vips else { return }
+    let ids: Vec<i64> = []
+    for pair in pairs {
+        ids.push(pair.0)
+        ids.push(pair.1)
+    }
+    let files = catalog.ask { mut db => try looked_at_files(mut db, ids) }?
+    let groups = pairs_by_group(pairs)
+    for_each_concurrent(groups.len(), per_core(), 1, "Looking closer at similar versions") { index, _ => try {
+        let answers = compare_group(vips, groups[index], files)
+        catalog.ask { mut db => try record_comparisons(mut db, answers) }?
+    } }?
+}
+
+priv fn looked_at_files(mut db: bsqlite.Database, ids: [i64]) -> Map<i64, LookedAt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT f.id, r.path, f.rel_path, f.size, f.mtime_ms
+          FROM files f JOIN roots r ON r.id = f.root_id
+          WHERE f.id IN (SELECT value FROM json_each(?1))", [bsqlite.OwnedVal.text(ids_param(ids))])?
+    let files: Map<i64, LookedAt> = Map.new()
+    for row in rows.rows {
+        let id = cell_int(row, 0)?
+        files.insert(id, LookedAt { path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?), state: ComparedFile { id, size: cell_int(row, 3)?, mtime_ms: cell_real(row, 4)? } })
+    }
+    files
+}
+
+/// The pairs, together with every pair they are linked to through a file.
+priv fn pairs_by_group(pairs: [(i64, i64)]) -> Vec<Vec<(i64, i64)>> {
+    let links = DisjointSets.new()
+    for pair in pairs { links.union(pair.0, pair.1, 0) }
+    let group_of: Map<i64, u64> = Map.new()
+    let groups: Vec<Vec<(i64, i64)>> = []
+    for set in links.clusters() {
+        for id in set.ids { group_of.insert(id, groups.len()) }
+        groups.push([])
+    }
+    for pair in pairs {
+        if group_of.get_cloned(pair.0) is .Some(group) { groups[group].push(pair) }
+    }
+    groups
+}
+
+/// A pair that cannot be read keeps both files, until the next analysis asks again.
+priv fn compare_group(vips: oriel.media.Vips, pairs: [(i64, i64)], files: Map<i64, LookedAt>) -> Vec<Compared> needs { oriel.media.Native } {
+    // Each file's place in `states` and `looks`; one the catalog has dropped has none.
+    let places: Map<i64, u64> = Map.new()
+    let states: Vec<ComparedFile> = []
+    let looks: Vec<Option<StillLook>> = []
+    let answers: Vec<Compared> = []
+    for pair in pairs {
+        for id in [pair.0, pair.1] {
+            if places.contains(id) { continue }
+            if files.get_cloned(id) is .Some(file) {
+                places.insert(id, looks.len())
+                states.push(file.state)
+                looks.push((try look_at_still(vips, file.path)).ok())
+            }
+        }
+        let .Some(left) = places.get_cloned(pair.0) else { continue }
+        let .Some(right) = places.get_cloned(pair.1) else { continue }
+        let answer: CloserLook = .Unreadable
+        if looks[left] is .Some(left_look) && looks[right] is .Some(right_look) {
+            answer = if look_shows_variant(left_look, right_look) { .Different } else { .Copies }
+        }
+        answers.push(Compared { left: states[left], right: states[right], answer })
+    }
+    answers
+}

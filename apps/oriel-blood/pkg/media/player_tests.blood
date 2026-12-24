@@ -1,0 +1,137 @@
+/// The player on the real libmpv, with a clip written here: 2 seconds of grey, one shade per frame.
+namespace oriel.media
+
+priv const CLIP_FRAMES: i64 = 40
+priv const CLIP_RATE: i64 = 20
+priv const CLIP_LUMA: u64 = 64 * 48
+
+/// The luma of frame `n`, apart enough to tell each from the next once it is RGB.
+priv fn luma(n: i64) -> u8 { (30 + n * 4).to_u8() }
+
+/// Raw YUV4MPEG2, so no encoder is needed.
+priv fn write_clip(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clip = std.bytes.Bytes.new()
+    clip.push_str("YUV4MPEG2 W64 H48 F$CLIP_RATE:1 Ip A1:1 C420jpeg\n")
+    for n in 0..CLIP_FRAMES {
+        clip.push_str("FRAME\n")
+        for _ in 0..CLIP_LUMA { clip.push_byte(luma(n)) }
+        for _ in 0..CLIP_LUMA / 2 { clip.push_byte(128) }
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move clip))?
+}
+
+/// The clip's frame a picture shows, by its shade.
+priv fn frame_shown(frame: VideoFrame) -> i64 {
+    let shade = frame.bgra[(24 * 64 + 32) * 4 + 1].to_f64() * 219.0 / 255.0 + 16.0
+    ((shade - 30.0) / 4.0).round().to_i64()
+}
+
+/// Runs the player until `done` holds and a picture has been drawn, for five seconds at most.
+priv fn run_until(mut player: Player, mut frame: VideoFrame, done: |VideoState| -> bool) -> bool needs { Native } fails { Error } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    let drawn = false
+    while std.perf.now_ns() < end {
+        let _ = player.update()?
+        if player.render(mut frame)? { drawn = true }
+        if drawn && !player.frame_due() && !player.state.seeking && done(player.state) { return true }
+        player.wait()
+    }
+    false
+}
+
+priv fn drive(mut player: Player) needs { Native } fails { Error } {
+    let frame = VideoFrame { width: 0, height: 0, bgra: [] }
+    assert run_until(mut player, mut frame, |s| s.status == .Ready)?
+    assert (player.state.width, player.state.height, player.state.playing) == (64, 48, false)
+    assert (frame.width, frame.height, frame.bgra.len()) == (64, 48, 64 * 48 * 4)
+    assert frame_shown(frame) == 0 && frame.bgra[3] == 255
+
+    player.send(.Seek { seconds: 1.0, mode: .Exact })?
+    assert run_until(mut player, mut frame, |s| s.position > 0.9)?
+    assert frame_shown(frame) == 20
+    player.send(.Step { forward: true })?
+    assert run_until(mut player, mut frame, |s| s.position > 1.01)?
+    assert frame_shown(frame) == 21
+
+    player.send(.Rate(2.0))?
+    player.send(.Play)?
+    assert run_until(mut player, mut frame, |s| s.ended)?
+    assert frame_shown(frame) == CLIP_FRAMES - 1 && !player.state.playing
+}
+
+test "a clip opens, seeks, steps and plays to its end" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("clip.y4m")?
+        write_clip(path)?
+        let mpv = open_libmpv()?
+        let wake = Wake.new()
+        let player = Player.open(mpv, path, VideoOptions { sound: false }, wake)?
+        let driven = try { drive(mut player)?; "" } catch { why => "$why" }
+        player.close()
+        wake.release()
+        assert driven == ""
+    } }
+}
+
+test "a file that is not a video fails" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("clip.mp4")?
+        std.sys.write_text(path, "not a video")?
+        let (mpv, wake) = (open_libmpv()?, Wake.new())
+        let player = Player.open(mpv, path, VideoOptions { sound: false }, wake)?
+        let end = std.perf.now_ns() + 5_000_000_000
+        let failed = false
+        while !failed && std.perf.now_ns() < end {
+            let _ = try player.update()
+            failed = player.state.status is .Failed { .. }
+            if !failed { player.wait() }
+        }
+        player.close()
+        wake.release()
+        assert failed
+    } }
+}
+
+test "a worker plays while another thread commands it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("clip.y4m")?
+        write_clip(path)?
+        let (mpv, wake) = (open_libmpv()?, Wake.new())
+        let commands: std.sync.Channel<VideoCommand> = std.sync.Channel.unbounded()
+        let spare: std.sync.Channel<VideoFrame> = std.sync.Channel.unbounded()
+        let updates: std.sync.Channel<VideoUpdate> = std.sync.Channel.unbounded()
+        let landed = scope {
+            let worker = fork {
+                let played = try play_video(mpv, path, VideoOptions { sound: false }, wake, commands, spare, |move update| { let _ = updates.try_send(move update) })
+                played.is_ok()
+            }
+            let _ = commands.try_send(.Seek { seconds: 1.5, mode: .Exact })
+            wake.signal()
+            let landed = false
+            let end = std.perf.now_ns() + 5_000_000_000
+            while !landed && std.perf.now_ns() < end {
+                match updates.recv_timeout(100_000_000) {
+                    .Ok(.Frame(frame)) => {
+                        landed = frame_shown(frame) == 30
+                        let _ = spare.try_send(move frame)
+                    }
+                    _ => {}
+                }
+            }
+            let _ = commands.try_send(.Close)
+            wake.signal()
+            std.tasks.Task.join_ok(move worker) && landed
+        }
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move spare)
+        std.sync.Channel.release(move updates)
+        wake.release()
+        assert landed
+    } }
+}

@@ -1,0 +1,90 @@
+namespace oriel.paths
+
+test "every folder stays inside the root" {
+    let data = DataRoot.under_home("/Users/someone")?
+    assert data.root() == "/Users/someone/.latch-works/oriel-blood"
+    for folder in data.folders() { assert folder.starts_with("${data.root()}/") }
+    assert data.tidy_catalog() == "/Users/someone/.latch-works/oriel-blood/tidy/catalog.sqlite"
+}
+
+test "the Rust app's data is never a root" {
+    for path in ["/Users/someone/.latch-works/oriel", "/Users/someone/.latch-works/oriel/x", "/Users/someone/.latch-works", "/a/../Users/someone/.Latch-Works/ORIEL/", "/Users/someone/.latch-works/oriel-blood/../oriel"] {
+        assert (try DataRoot.at(path)).is_err()
+    }
+    assert (try DataRoot.at("/Users/someone/.latch-works/oriel-fixtures")).is_ok()
+    assert (try DataRoot.at("relative/root")).err() == Option.Some(RootError.NotAbsolute { path: "relative/root" })
+}
+
+test "the variable moves the root, and a link into the Rust app's data is refused" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-run")?
+        defer std.r#test.TempDir.close(move temp)?
+        let home = std.sys.Fs.resolve(temp.path())?
+        let (owners, link) = ("$home/.latch-works/oriel", "$home/link")
+        std.sys.Fs.make_dir_all(owners)?
+        std.sys.Fs.symlink(owners, link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            let usual = DataRoot.of_run()?
+            assert usual.root() == "$home/.latch-works/oriel-blood"
+            assert usual.is_sandboxed()
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
+            assert DataRoot.of_run()?.root() == "$home/elsewhere"
+            for bad in [link.clone(), "$link/tidy", home.clone(), owners.clone()] {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
+                assert (try DataRoot.of_run()).is_err()
+            }
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
+            std.sys.Env.Test.set("ORIEL_BLOOD_ANY_ROOT", "1")
+            let any = DataRoot.of_run()?
+            assert !any.is_sandboxed()
+            assert any.admits_tidy_root("/Users/someone/Pictures")
+            assert !any.admits_tidy_root("Pictures")
+            assert !any.admits_tidy_root(owners)
+            assert !any.admits_tidy_root("$link/tidy")
+        }
+    }
+}
+
+test "a sandboxed run keeps Tidy roots in the sandbox or the temp folder" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-sandbox")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = DataRoot.at("/Users/someone/scratch/data")?
+        assert data.admits_tidy_root("${data.sandbox()}/archive")
+        assert data.admits_tidy_root(temp.join("archive")?)
+        assert data.admits_tidy_root(std.sys.Fs.resolve(temp.path())?)
+        assert !data.admits_tidy_root(data.sandbox())
+        assert !data.admits_tidy_root(std.sys.temp_dir_for(std.path.host_flavor()))
+        assert !data.admits_tidy_root("/Users/someone/Pictures")
+        assert !data.admits_tidy_root("${data.sandbox()}/../view")
+        assert !data.admits_tidy_root("sandbox/archive")
+        std.sys.Fs.symlink("/usr/share", temp.join("out")?)?
+        assert !data.admits_tidy_root(temp.join("out")?)
+    }
+}
+
+test "holding on another volume is known by its three folders" {
+    assert volume_holding("/Volumes/Archive") == "/Volumes/Archive/.latch-works/oriel-blood/holding"
+    assert volume_holding_mount("/Volumes/Archive/.latch-works/oriel-blood/holding/b/a.jpg") == Option.Some("/Volumes/Archive")
+    assert volume_holding_mount("/.latch-works/oriel-blood/holding") == Option.Some("/")
+    assert volume_holding_mount("/Volumes/Archive/.latch-works/oriel-blood").is_none()
+}
+
+test "the sandbox trash keeps both of one name" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-paths-trash")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = DataRoot.at(temp.join("data")?)?
+        let folder = temp.join("batch")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/held.png", "first")?
+        let first = data.move_to_sandbox_trash(folder)?
+        assert first == "${data.sandbox_trash()}/batch"
+        assert !std.sys.Fs.exists(folder)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/held.png", "second")?
+        assert data.move_to_sandbox_trash(folder)? == "${data.sandbox_trash()}/batch 2"
+        assert std.sys.Fs.read_text("$first/held.png")? == "first"
+    }
+}

@@ -1,0 +1,108 @@
+namespace oriel.tidy
+
+// Pixels both languages can make alike: noise, a noisy ramp, or noisy blocks, by the seed.
+@overflow(wrap) priv fn drawn_next(state: u64) -> u64 {
+    let s = state ^ (state << 13)
+    s = s ^ (s >> 7)
+    s ^ (s << 17)
+}
+
+@overflow(wrap) priv fn drawn_start(seed: u64) -> u64 { (seed * 0x9e3779b97f4a7c15) | 1 }
+
+priv fn drawn_grey(seed: u64, side: u64) -> Vec<u8> {
+    let state = drawn_start(seed)
+    let out: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side {
+            state = drawn_next(state)
+            let value: u64 = match seed % 3 {
+                0 => state >> 8
+                1 => (x * 3 + y * 2) % 200 + ((state >> 9) % 40)
+                _ => ((x / 5 + y / 7) % 4) * 60 + ((state >> 11) % 8)
+            }
+            out.push(value.to_u8())
+        }
+    }
+    out
+}
+
+priv fn drawn_rgba(seed: u64, width: u64, height: u64) -> Vec<u8> {
+    let state = drawn_start(seed)
+    let out: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            state = drawn_next(state)
+            out.push((x * 255 / width).to_u8())
+            out.push((((x / 9 + y / 11) % 5) * 50).to_u8())
+            out.push((state >> 8).to_u8())
+            out.push(if seed % 2 == 0 { 255 } else { (state >> 20).to_u8() })
+        }
+    }
+    out
+}
+
+@overflow(wrap) priv fn drawn_digest(digest: u64, value: u64) -> u64 {
+    let h = digest
+    for i in 0..8 { h = (h ^ ((value >> (i * 8)) & 255)) * 0x100000001b3 }
+    h
+}
+
+const DRAWN_DIGEST: u64 = 0xcbf29ce484222325
+
+// The expected values in this file's first three tests are what the Rust makes of the same pixels.
+test "fingerprints equal the Rust's bit for bit" {
+    let digest = DRAWN_DIGEST
+    for seed in 1u64..=300 {
+        let .Some(hash) = perceptual_hash(drawn_grey(seed, 32)) else { assert false; return }
+        digest = drawn_digest(digest, hash.bits)
+    }
+    assert digest == 0xf1b0316f14212ea9
+}
+
+test "scaled prints and their differences equal the Rust's bit for bit" {
+    let digest = DRAWN_DIGEST
+    for seed in 1u64..=60 {
+        let one = normalize_detail(drawn_grey(seed, 64))
+        let other = normalize_detail(drawn_grey(seed + 3, 64))
+        let print = DRAWN_DIGEST
+        for value in one { print = drawn_digest_f32(print, value) }
+        let difference = detail_difference(one, other)
+        digest = drawn_digest(digest, print)
+        digest = drawn_digest(digest, difference.typical.to_bits())
+        digest = drawn_digest(digest, difference.local.to_bits())
+    }
+    assert digest == 0x3cc3faf397bfa950
+}
+
+@overflow(wrap) priv fn drawn_digest_f32(digest: u64, value: f32) -> u64 {
+    let bits = value.to_bits().to_u64()
+    let h = digest
+    for i in 0..4 { h = (h ^ ((bits >> (i * 8)) & 255)) * 0x100000001b3 }
+    h
+}
+
+@overflow(wrap) priv fn drawn_digest_bytes(bytes: [u8]) -> u64 {
+    let h = DRAWN_DIGEST
+    for byte in bytes { h = (h ^ byte.to_u64()) * 0x100000001b3 }
+    h
+}
+
+test "closer looks measure what the Rust's do, bit for bit" {
+    let sizes: Vec<(u64, u64)> = [(64, 64), (511, 300), (513, 700), (1024, 768), (1000, 1333), (37, 900)]
+    let looks: Vec<StillLook> = []
+    for index in 0u64..12 {
+        let (width, height) = sizes[index / 2]
+        let .Some(look) = StillLook.from_rgba(width, height, drawn_rgba(index + 1, width, height)) else { assert false; return }
+        looks.push(move look)
+    }
+    let digest = DRAWN_DIGEST
+    for index in 0u64..12 {
+        let measures = look_measures(looks[index], looks[(index + 1) % 12])
+        digest = drawn_digest(digest, drawn_digest_bytes(looks[index].print()))
+        digest = drawn_digest(digest, if measures.same_size { 1 } else { 0 })
+        digest = drawn_digest(digest, measures.colour_shift.to_bits().to_u64())
+        digest = drawn_digest(digest, measures.spot.to_bits().to_u64())
+        digest = drawn_digest(digest, measures.matching.to_bits())
+    }
+    assert digest == 0x9dd8bf026ef0d621
+}

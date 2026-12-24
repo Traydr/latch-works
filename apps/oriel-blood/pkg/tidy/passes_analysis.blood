@@ -1,0 +1,90 @@
+/// Analysing a root: fingerprints, the detail prints Spot variants needs, closer looks and
+/// loudness. Results are kept per file, so a stopped analysis goes on where it left off.
+namespace oriel.tidy
+
+/// What an analysis did.
+@derive(Copy, Eq, Show)
+pub struct AnalysisReport {
+    /// Files that needed a fingerprint when it started.
+    fingerprints: i64 = 0
+    /// Stills of similar sets offered to the detail pass, with Spot variants on.
+    detail_candidates: u64 = 0
+    /// Videos whose soundtrack needed measuring when it started.
+    soundtracks: i64 = 0
+}
+
+pub fn analyze_root(catalog: Catalog, media: Media, data: oriel.paths.DataRoot, root_id: i64) -> AnalysisReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let _ = admit_root(catalog, data, root_id)?
+    analyze_admitted(catalog, media, root_id)?
+}
+
+priv fn analyze_admitted(catalog: Catalog, media: Media, root_id: i64) -> AnalysisReport needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let report = AnalysisReport {
+        fingerprints: catalog.ask { mut db => try pending_fingerprints(mut db, root_id) }?
+        soundtracks: catalog.ask { mut db => try pending_loudness(mut db, root_id) }?
+    }
+    run_fingerprint_pass(catalog, media, .Some(root_id))?
+    // Spot variants compares the stills of the sets those fingerprints made.
+    let has_vips = media.vips.is_some()
+    let stills = catalog.ask { mut db => try stills_due_a_print(mut db, has_vips, root_id) }?
+    if !stills.is_empty() { run_detail_pass(catalog, media, stills)? }
+    report.detail_candidates = stills.len()
+    compare_closer(catalog, media, root_id)?
+    run_loudness_pass(catalog, media, .Some(root_id))?
+    report
+}
+
+/// The sets of a root as its settings have them.
+priv fn root_sets(mut db: bsqlite.Database, root_id: i64) -> Vec<ComputedSet> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let settings = read_settings(mut db)?
+    let clusters = compute_similar_clusters(mut db, .Some(root_id), settings.similarity)?
+    build_duplicate_sets(mut db, .Some(root_id), settings, clusters)?
+}
+
+priv fn stills_due_a_print(mut db: bsqlite.Database, has_vips: bool, root_id: i64) -> Vec<i64> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    // Before the stills are worked out: sets whose prints all failed count as variants, whose
+    // stills are not offered for prints, so they would never be asked again.
+    if has_vips { forget_unread(mut db, root_id)? }
+    if !read_settings(mut db)?.spot_variants { return [] }
+    forget_outdated_details(mut db, root_id)?
+    let sets = root_sets(mut db, root_id)?
+    stills_to_print(sets, load_dismissals(mut db)?)
+}
+
+priv fn pairs_waiting(mut db: bsqlite.Database, root_id: i64) -> Vec<(i64, i64)> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let sets = root_sets(mut db, root_id)?
+    pairs_to_compare(sets, load_dismissals(mut db)?)
+}
+
+/// Takes a closer look at the pairs that are waiting for one. Each answer can make a version join a
+/// picture rather than head one, which changes what the versions after it meet, so this goes round
+/// until nothing waits. Every read stores an answer, even one that fails, so the same pairs asked
+/// twice can only mean their files keep changing, and those wait for the analysis the change calls
+/// for.
+priv fn compare_closer(catalog: Catalog, media: Media, root_id: i64) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let asked: Vec<(i64, i64)> = []
+    loop {
+        let pairs = catalog.ask { mut db => try pairs_waiting(mut db, root_id) }?
+        if pairs.is_empty() || pairs == asked { return }
+        run_comparison_pass(catalog, media, pairs)?
+        asked = move pairs
+    }
+}
+
+/// Whether analysis of a root is due: background analysis is on, and files need fingerprints, or
+/// loudness when ffmpeg is there to measure it, or sets are held until Spot variants has compared
+/// them, or a pair could not be read before.
+pub fn analysis_due(mut db: bsqlite.Database, media: Media, root_id: i64) -> bool needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    if !read_settings(mut db)?.auto_analyze { return false }
+    analysis_left(mut db, media, root_id)? || (media.vips.is_some() && answers_wait_to_be_read(mut db, root_id)?)
+}
+
+/// Whether an analysis of a root would find anything to do, for after a decision, where a damaged
+/// file would otherwise ask every time.
+pub fn analysis_left(mut db: bsqlite.Database, media: Media, root_id: i64) -> bool needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    if pending_fingerprints(mut db, root_id)? > 0 { return true }
+    if media.ffmpeg.is_some() && pending_loudness(mut db, root_id)? > 0 { return true }
+    if read_settings(mut db)?.spot_variants && media.vips.is_some() && prints_wait_for_libvips(mut db)? { return true }
+    let sets = root_sets(mut db, root_id)?
+    checking_sets(sets, load_dismissals(mut db)?)
+}

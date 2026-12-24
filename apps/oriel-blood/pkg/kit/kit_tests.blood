@@ -1,0 +1,127 @@
+/// Tests for the kit's plain logic.
+namespace oriel.kit
+
+test "a stored theme choice reads back" {
+    for c in [ThemeChoice.System, ThemeChoice.Light, ThemeChoice.Dark] {
+        assert ThemeChoice.from_key(c.key()) == .Some(c)
+    }
+    assert ThemeChoice.from_key("sepia") is .None
+}
+
+test "preferences keep strings in key order and drop the rest" {
+    let p = Prefs.parse("{\"oriel.theme\":\"dark\",\"n\":3,\"a\\\"b\":\"line\\nbreak\"}") ?? Prefs {}
+    assert p.get("oriel.theme") == .Some("dark")
+    assert p.get("n") is .None
+    assert p.set("oriel.sidebar", "rail") && !p.set("oriel.sidebar", "rail")
+    assert p.text() == "{\"a\\\"b\":\"line\\nbreak\",\"oriel.sidebar\":\"rail\",\"oriel.theme\":\"dark\"}"
+    assert Prefs.parse("[1]") is .None && Prefs.parse("not json") is .None
+}
+
+test "preferences are written whole and read back" {
+    provide { std.sys.MemFs } {
+        let p = Prefs {}
+        let _ = p.set("k", "v")
+        assert try { p.save("/data/shell/local-storage.json")?; true } catch { std.sys.IoError { .. } => false }
+        assert Prefs.open("/data/shell/local-storage.json").get("k") == .Some("v")
+        assert Prefs.open("/data/none.json").get("k") is .None
+    }
+}
+
+test "keys read as the owner knows them" {
+    assert display("cmd-alt-1") == "⌥⌘1"
+    assert display("ctrl-cmd-f") == "⌃⌘F"
+    assert display("shift-escape") == "⇧Esc"
+    assert display("cmd--") == "⌘-" && display("-") == "-" && display("?") == "?"
+    assert labelled("Settings", SETTINGS_KEYS) == "Settings  ⌘,"
+    assert Stroke.parse("alt-cmd-5") == .Some(Stroke { key: .Char { ch: 53 }, mods: ui.Mods { cmd: true, opt: true } })
+    assert Stroke.parse("pagedown") == .Some(Stroke { key: .PageDown, mods: ui.Mods {} })
+    assert Stroke.parse("dance") is .None
+}
+
+test "folders are known once, with every mode that uses them" {
+    let known = KnownFolder.collect([
+        (ModeId.View, ["/a/photos", "/b"]),
+        (ModeId.Tidy, ["/a/./photos"]),
+        (ModeId.Sync, ["/a/photos/", "/c"]),
+    ])
+    assert known.len() == 3
+    assert known[0].name() == "photos" && known[0].describe_use() == "In View, Tidy and Sync"
+    assert known[2].describe_use() == "In Sync"
+    assert relative_inside("/a", "/a/b/c.jpg") == .Some("b/c.jpg")
+    assert relative_inside("/a", "/ab/c") is .None && relative_inside("/a", "/a") == .Some("")
+    assert closest_folder(["/a", "/a/b", "/x"], "/a/b/c") == .Some(1u64)
+}
+
+test "work says how far along it is" {
+    assert Activity.describe(.Progress { ratio: 0.404 }, .Tidy) == "Tidy · 40% done"
+    assert Activity.describe(.Working, .View) == "View · working"
+    assert Activity.percent(.Progress { ratio: 1.7 }) == 100
+}
+
+test "a long word in a toast loses its middle" {
+    assert shortened("Moved IMG_20260101_123456_HDR_portrait_original.jpeg away") == "Moved IMG_20260101_12345…inal.jpeg away"
+    assert shortened("Moved 3 files") == "Moved 3 files"
+}
+
+test "the board leads with running work and keeps a paused job's counts" {
+    let b = Jobs {}
+    assert b.set(.Sync, [
+        JobRow { id: "a", label: "Push", done: 10, total: 1234 },
+        JobRow { id: "b", label: "Pull", state: .Queued },
+    ], 1000)
+    assert !b.shows(1200) && b.shows_at(1200) == .Some(1300u64) && b.shows(1300)
+    assert b.set(.Tidy, [JobRow { id: "t", label: "Scan", state: .Background }], 1000)
+    assert b.describe() == "Sync · Push 10 of 1,234 · 1 more running · 1 queued"
+    assert b.heading() == "2 running · 1 queued"
+    assert b.set(.Sync, [JobRow { id: "a", label: "Push", state: .Paused }], 1500)
+    assert b.describe() == "Sync · Push 10 of 1,234 · Paused · 1 more running"
+    assert !b.set(.Sync, [JobRow { id: "a", label: "Push", state: .Paused }], 1500)
+    let _ = b.set(.Sync, [], 1600)
+    let _ = b.set(.Tidy, [], 1600)
+    assert b.is_idle() && !b.shows(9999)
+}
+
+test "a grid's rows hold every item once" {
+    let r = oriel.kit.Rows.grid(20_000, 7, 200.0, 8.0)
+    assert r.rows.len() == 2858
+    assert r.rows[2857].count == 1
+    assert r.height == 2858.0 * 208.0
+    assert r.at(0.0) == 0 && r.at(207.0) == 0 && r.at(208.0) == 1 && r.at(9.0e9) == 2857
+    assert r.holding(13) == .Some(1) && r.holding(19_999) == .Some(2857) && r.holding(20_000) is .None
+}
+
+test "justified rows fill the width and leave the last one alone" {
+    let ratios: Vec<f32> = [1.5, 1.5, 1.5, 0.6667, 1.0, 9.0, 1.0]
+    let r = oriel.kit.Rows.justified(ratios, 1000.0, 260.0, 8.0)
+    let next: u32 = 0
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        assert row.first == next
+        next += row.count
+        assert row.h <= 260.0
+        if i + 1 < r.rows.len() {
+            let w: f32 = 8.0 * (row.count - 1).to_f32()
+            for k in row.first..next { w += oriel.kit.shape(ratios[k.to_u64()]) * row.h }
+            assert std.f32.abs(w - 1000.0) < 0.5
+        }
+    }
+    assert next == 7
+}
+
+test "a heading's row holds no item" {
+    let r = oriel.kit.Rows {}
+    r.push(40.0, 0.0, 0, 0, 1)
+    r.push(100.0, 8.0, 0, 3, 0)
+    r.push(40.0, 0.0, 3, 0, 1)
+    r.push(100.0, 8.0, 3, 2, 0)
+    assert r.holding(2) == .Some(1) && r.holding(3) == .Some(3) && r.holding(5) is .None
+}
+
+test "a character is taken as the keyboard sends it, and left to a field that wants it" {
+    let ask = Stroke.parse("?") ?? Stroke { key: .Escape, mods: ui.Mods {} }
+    assert ask.pressed() == [Stroke { key: .Char { ch: 63 }, mods: ui.Mods {} }, Stroke { key: .Char { ch: 63 }, mods: ui.Mods { shift: true } }]
+    let g = Stroke.parse("shift-g") ?? ask
+    assert g.pressed() == [Stroke { key: .Char { ch: 71 }, mods: ui.Mods { shift: true } }]
+    for each in ["?", "g", "left", "space", "cmd-a", "cmd-up"] { assert (Stroke.parse(each) ?? ask).edits() }
+    for each in ["escape", "cmd-,", "cmd-1", "alt-cmd-5", "enter"] { assert !(Stroke.parse(each) ?? ask).edits() }
+}

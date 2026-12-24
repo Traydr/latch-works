@@ -1,0 +1,162 @@
+/// The bottom right corner: the activity panel or its indicator, with a toast standing on it.
+namespace oriel.app
+
+priv const MARGIN: f32 = 16.0
+priv const PANEL_WIDTH: f32 = 400.0
+
+pub fn draw_corner(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let works = a.jobs.shows(cx.now_ms) && a.settings is .None
+    if !works && a.toast is .None { return }
+    let foot = if a.settings is .Some(_) { oriel.kit.Foot {} } else {
+        match a.mode { .View => oriel.view.foot(a.view, cx), .Tidy => oriel.tidyui.foot(a.tidy, cx), .Sync => oriel.syncui.foot(a.sync, cx) }
+    }
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("corner", ui.Box {
+        style: st, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, gap: 8.0, align: .End, justify: .End
+        pad: ui.Insets { left: 0.0, top: 0.0, right: MARGIN, bottom: MARGIN + foot.height }
+    }) { mut v =>
+        if a.toast is .Some(shown) { draw_toast(mut v, cx, shown.toast) }
+        if works { if a.jobs.open { draw_panel(mut v, a, cx, foot) } else { draw_indicator(mut v, a, cx) } }
+    }
+}
+
+priv fn raised(cx: oriel.kit.Look, radius: f32) -> ui.Style {
+    let p = cx.p
+    ui.Style {
+        overlay: true, blocks_input: true, radius, bg: .Some(p.popover), border_w: 1.0, border: .Some(p.popover_border)
+        shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: if p.dark { 0.4 } else { 0.14 }, fade_enter: true
+    }
+}
+
+priv fn draw_toast(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, t: oriel.kit.Toast) {
+    let p = cx.p
+    let one_line = !(t.tone is .Fault) && t.detail == ""
+    let w: f32 = if one_line { 320.0 } else if cx.w < oriel.kit.NARROW_WINDOW { 340.0 } else { 400.0 }
+    let (which, ink): (oriel.kit.Icon, ui.Color) = match t.tone { .Done => (.CircleCheck, p.success), .Info => (.Info, p.info), .Fault => (.CircleX, p.danger) }
+    let action_w = if t.action == "" { 0.0 } else { v.measure_text(t.action, oriel.kit.medium(oriel.kit.SMALL)) + 30.0 }
+    let words_w = w - 24.0 - 28.0 - 40.0 - action_w - 4.0
+    let edge = ui.Style { border: .Some(ui.Color.over_srgb(p.popover, ink, 0.5)), ..raised(cx, oriel.kit.RADIUS_LG) }
+    let st = v.style(edge)
+    let words = oriel.kit.shortened(t.text)
+    let y: f32 = if one_line { 6.0 } else { 12.0 }
+    v.row("toast", ui.Box { style: st, w: .Fixed { pt: w }, gap: 8.0, align: if one_line { .Center } else { .Start }, pad: ui.Insets { left: 12.0, top: y, right: 12.0, bottom: y } }) { mut v =>
+        v.col("mark", ui.Box { w: .Fixed { pt: 20.0 }, pad: ui.Insets { left: 0.0, top: if one_line { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v => oriel.kit.icon(mut v, "icon", which, 20.0, ink) }
+        v.col("words", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: if one_line { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if one_line {
+                let line = oriel.kit.fit(mut v, words, oriel.kit.medium(oriel.kit.BODY), words_w, .End)
+                oriel.kit.text(mut v, "text", line, oriel.kit.medium(oriel.kit.BODY), p.foreground)
+            } else {
+                oriel.kit.paragraph(mut v, "text", words, oriel.kit.medium(oriel.kit.BODY), p.foreground, words_w)
+            }
+            if t.detail != "" { oriel.kit.paragraph(mut v, "detail", t.detail, oriel.kit.regular(oriel.kit.SMALL), p.muted, words_w) }
+        }
+        if t.action != "" { oriel.kit.button(mut v, cx, "action", oriel.kit.Button { label: t.action.clone(), size: .Row }, .Shell(.ToastAction)) }
+        oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Close", tone: .Some(p.muted) }, .Shell(.ToastClose))
+    }
+}
+
+/// What a job's state looks like, 16 square.
+priv fn state_mark(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, s: oriel.kit.JobState) {
+    match s {
+        .Paused => oriel.kit.icon(mut v, "mark", .Pause, 16.0, cx.p.muted)
+        .Queued => oriel.kit.icon(mut v, "mark", .Clock, 16.0, cx.p.muted)
+        _ => oriel.kit.spinner(mut v, "mark", 16.0, cx.p.primary)
+    }
+}
+
+priv fn chip(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.well) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
+    }
+}
+
+/// "10 of 100 · 10%".
+priv fn percent_after(counts: str, ratio: f32) -> str {
+    let percent = std.f32.round(ratio * 100.0).to_u32()
+    if counts == "" { "$percent%" } else { "$counts · $percent%" }
+}
+
+priv fn draw_indicator(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let .Some(at) = a.jobs.lead() else { return }
+    let mode = a.jobs.rows[at].mode
+    let row = a.jobs.rows[at].row.clone()
+    let st = v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(p.popover, p.foreground, 0.04)), ..raised(cx, oriel.kit.RADIUS_LG) })
+    let queued = a.jobs.count(.Queued)
+    let more = a.jobs.more()
+    let counts = if row.filled() is .Some(ratio) { percent_after(row.counts(), ratio) } else { row.counts() }
+    v.row("activity", ui.Box { style: st, w: .Hug, max_w: 440.0, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Shell(.Panel { open: true }))
+        v.describe(0u8, a.jobs.describe())
+        state_mark(mut v, cx, row.state)
+        oriel.kit.text(mut v, "mode", mode.label(), oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+        let name = oriel.kit.fit(mut v, row.label, oriel.kit.medium(oriel.kit.BODY), 170.0, .End)
+        oriel.kit.text(mut v, "label", name, oriel.kit.medium(oriel.kit.BODY), p.foreground)
+        if counts != "" { oriel.kit.text(mut v, "counts", counts, oriel.kit.regular(oriel.kit.CAPTION), p.muted) }
+        if more > 0 { chip(mut v, cx, "more", "+$more") }
+        if queued > 0 { chip(mut v, cx, "queued", "$queued queued") }
+        oriel.kit.icon(mut v, "open", .ChevronUp, 16.0, p.muted)
+    }
+    cx.tip(v.scope_id().child("activity"), "Show activity")
+}
+
+priv fn draw_panel(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, foot: oriel.kit.Foot) {
+    let p = cx.p
+    let st = v.style(ui.Style { clip_children: true, ..raised(cx, oriel.kit.RADIUS_LG) })
+    let room = std.num.max<f32>(120.0, std.num.min<f32>(400.0, cx.h - 220.0 - foot.height))
+    v.col("activity-panel", ui.Box { style: st, w: .Fixed { pt: PANEL_WIDTH } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.text(mut v, "title", "Activity", oriel.kit.semibold(oriel.kit.BODY), p.foreground)
+            oriel.kit.text(mut v, "counts", a.jobs.heading(), oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            oriel.kit.button(mut v, cx, "hide", oriel.kit.Button { icon: .Some(.ChevronDown), kind: .Ghost, size: .Row, tip: "Hide", tone: .Some(p.muted) }, .Shell(.Panel { open: false }))
+        }
+        oriel.kit.line(mut v, "line", 0.0, p.popover_border, 0.0)
+        v.scroll("jobs", ui.Box { max_h: room }) { mut v =>
+            for i in 0..a.jobs.rows.len() { draw_job(mut v, cx, i, a.jobs.rows[i].mode, a.jobs.rows[i].row, i + 1 == a.jobs.rows.len()) }
+        }
+    }
+}
+
+priv fn draw_job(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, i: u64, mode: oriel.kit.ModeId, row: oriel.kit.JobRow, last: bool) {
+    let p = cx.p
+    let width = PANEL_WIDTH - 34.0
+    let caption_font = oriel.kit.regular(oriel.kit.CAPTION)
+    v.col_ix(i, ui.Box {}) { mut v =>
+        v.col("job", ui.Box { gap: 6.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "mode", mode.label(), caption_font, p.muted)
+                let counts = row.counts()
+                let used = v.measure_text(counts, caption_font) + v.measure_text(mode.label(), caption_font) + 20.0
+                let name = oriel.kit.fit(mut v, row.label, oriel.kit.medium(oriel.kit.BODY), width - used, .End)
+                oriel.kit.text(mut v, "label", name, oriel.kit.medium(oriel.kit.BODY), p.foreground)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if counts != "" { oriel.kit.text(mut v, "counts", counts, caption_font, p.muted) }
+            }
+            if row.filled() is .Some(ratio) { oriel.kit.progress(mut v, cx, "bar", ratio, width) }
+            if row.item != "" {
+                let item = oriel.kit.fit(mut v, row.item, caption_font, width, .Middle)
+                oriel.kit.text(mut v, "item", item, caption_font, p.muted)
+            }
+            v.row("acts", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                state_mark(mut v, cx, row.state)
+                oriel.kit.text(mut v, "state", row.caption(), caption_font, p.muted)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if row.pausable {
+                    let paused = row.state is .Paused
+                    oriel.kit.button(mut v, cx, "pause", oriel.kit.Button {
+                        label: if paused { "Resume" } else { "Pause" }, icon: .Some(if paused { .Play } else { .Pause }), kind: .Ghost, size: .Row
+                    }, .Shell(.Job { place: i, ask: if paused { 1 } else { 0 } }))
+                }
+                if row.stoppable {
+                    let queued = row.state is .Queued
+                    oriel.kit.button(mut v, cx, "stop", oriel.kit.Button {
+                        icon: .Some(if queued { .Close } else { .Square }), kind: .Ghost, size: .Row, tip: if queued { "Remove from queue" } else { "Stop" }
+                    }, .Shell(.Job { place: i, ask: 2 }))
+                }
+            }
+        }
+        if !last { oriel.kit.line(mut v, "line", 0.0, p.popover_border, 0.0) }
+    }
+}

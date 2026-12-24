@@ -1,0 +1,81 @@
+/// Scanning a root: walking it, identifying formats, reading media details and hashing what could
+/// be a duplicate.
+namespace oriel.tidy
+
+/// What a scan did.
+@derive(Copy, Eq, Show)
+pub struct ScanReport {
+    files: u64 = 0
+    empty_folders: u64 = 0
+    /// Symlinks and other non-regular entries, never followed.
+    skipped_entries: u64 = 0
+    /// Files the catalog had that the walk did not see again.
+    removed: u64 = 0
+}
+
+/// Resolves a folder the owner chose and makes it a root, or says why it cannot be one.
+pub fn add_root_folder(catalog: Catalog, data: oriel.paths.DataRoot, folder: str) -> Root needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let resolved = resolve_root_folder(data, folder) catch { RootError { reason } => fail TidyError.Refused { reason } }
+    let added: Result<Root, TidyError> = catalog.with { mut db =>
+        try { .Ok(add_root(mut db, resolved)?) } catch {
+            RootError { reason } => .Err(.Refused { reason })
+            error => .Err(.Catalog { error })
+        }
+    }
+    match move added { .Ok(root) => root, .Err(error) => fail error }
+}
+
+/// The root with this id, while it is configured and this run may work in it.
+pub fn admit_root(catalog: Catalog, data: oriel.paths.DataRoot, root_id: i64) -> Root needs { std.sys.Env, std.sys.Fs } fails { TidyError } {
+    let found = catalog.ask { mut db => try find_root(mut db, root_id) }?
+    let .Some(root) = move found else { fail TidyError.Refused { reason: "That root is no longer configured." } }
+    if !data.admits_tidy_root(root.path) { fail TidyError.Refused { reason: "${root.path} is outside Tidy's sandbox, so Tidy leaves it alone." } }
+    root.clone()
+}
+
+/// Scans a root. Stopping it ends it between files and kills a running ffprobe; pausing it waits
+/// between folders and files. What was found so far stays in the catalog.
+pub fn scan_root(catalog: Catalog, media: Media, data: oriel.paths.DataRoot, root_id: i64) -> ScanReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let root = admit_root(catalog, data, root_id)?
+    let report = record_walk(catalog, root)?
+    let within: Option<i64> = .Some(root_id)
+    run_sniff_pass(catalog, within)?
+    run_probe_pass(catalog, media, within)?
+    run_hash_pass(catalog, within)?
+    catalog.ask { mut db => try mark_scanned(mut db, root_id) }?
+    report
+}
+
+/// Walks a root and brings its rows up to what is on disk.
+priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let facts = try oriel.runtime.facts_followed(root.path)
+    if !(facts is .Ok(found) && found.is_folder()) {
+        fail TidyError.Refused { reason: "${root.path} is not available. Is its drive connected?" }
+    }
+    Progress.phase("Walking ${root.name}", 0)
+    let walked = try walk_into_catalog(catalog, root)
+    // A walk stopped partway has dropped prints too.
+    catalog.ask { mut db => try prints_changed(mut db) }?
+    match walked { .Ok(report) => report, .Err(error) => fail error.clone() }
+}
+
+priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let scan_id = catalog.ask { mut db => try next_scan_id(mut db) }?
+    let root_id = root.id
+    let summary = walk_root(root.path, { files =>
+        catalog.ask { mut db => try upsert_walked_files(mut db, root_id, scan_id, files) }?
+    }, { files, _ =>
+        Progress.done(files)
+        progress_checkpoint()?
+    })?
+    let removed = catalog.ask { mut db => try delete_unseen_files(mut db, root_id, scan_id) }?
+    catalog.ask { mut db => try replace_empty_folders(mut db, root_id, summary.empty_folders) }?
+    ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: removed.to_u64() }
+}
+
+/// The time, or more than every scan before it when the clock has gone back, so no row from an
+/// earlier walk can look seen by this one.
+priv fn next_scan_id(mut db: bsqlite.Database) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let last = cell_sum(db.query("SELECT MAX(last_seen_scan) FROM files")?.rows[0], 0)?
+    std.num.max(catalog_now_ms(), last + 1)
+}

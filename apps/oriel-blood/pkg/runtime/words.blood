@@ -1,0 +1,36 @@
+/// The shared words behind the tokens. A word is 16 zeroed bytes from `calloc` that nothing frees,
+/// known by its address, so a handle on it is plain bits. `std`'s own atomics can't do this: an
+/// `Atomic` lives in one owner, and `Shared` is linear. libSystem's atomic and wait-on-address
+/// calls take any address.
+namespace oriel.runtime
+
+/// `OS_CLOCK_MACH_ABSOLUTE_TIME`, the clock a wait's timeout runs on.
+priv const WAIT_CLOCK: u32 = 32
+/// `CLOCK_UPTIME_RAW`, the same clock in nanoseconds.
+priv const UPTIME_CLOCK: u32 = 8
+
+/// Nanoseconds the machine has been awake: for measuring how long something took, never a date.
+pub fn uptime_ns() -> u64 needs { Sys } { Sys.clock_ns(UPTIME_CLOCK) }
+
+priv fn word_new() -> u64 needs { Sys } {
+    let at = Sys.calloc(1, 16)
+    // A cancel nobody can deliver is worse than a crash.
+    assert at != 0
+    at
+}
+
+priv fn word_load(at: u64) -> u32 needs { Sys } { Sys.or_word(0, at) }
+
+/// Sets or clears `bit` and wakes whoever waits on the word; the bits from before.
+priv fn word_put(at: u64, bit: u32, on: bool) -> u32 needs { Sys } {
+    let before = if on { Sys.or_word(bit, at) } else { Sys.and_word(bit ^ std.u32.MAX, at) }
+    if ((before & bit) != 0) != on { let _ = Sys.wake_all(at, 4, 0) }
+    before
+}
+
+/// Parks this thread until the word is no longer `seen`, for at most `timeout_ns`. It can return
+/// early, so the caller looks at the word again.
+priv fn word_wait(at: u64, seen: u32, timeout_ns: u64) needs { Sys } {
+    if timeout_ns == 0 { return }
+    let _ = Sys.wait_on(at, seen.to_u64(), 4, 0, WAIT_CLOCK, timeout_ns)
+}

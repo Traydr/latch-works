@@ -1,0 +1,95 @@
+/// `hash-cache.json`: where each source's cache lives, what a cache file reads as, which cached
+/// hashes a scan's fingerprints keep, and what a saved cache holds.
+namespace oriel.sync
+
+@derive(Copy, std.Json) @std.Json(rename_all: "camelCase")
+priv struct FingerprintCaseSide { ctime_ms: Option<f64> = .None, mtime_ms: f64, size: u64 }
+
+priv fn fingerprint_of(side: FingerprintCaseSide) -> Fingerprint {
+    Fingerprint { ctime_ms: side.ctime_ms, mtime_ms: side.mtime_ms, size: side.size }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct HashCacheVectors {
+    cache_root: str
+    cache_paths: Vec<CachePathCase>
+    reads: Vec<ReadCase>
+    fingerprints: Vec<FingerprintCase>
+    hydrate: HydrateCase
+    save: SaveCase
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct CachePathCase { source_root: str, file: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ReadCase { name: str, source_root: str, file: str, entries: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+priv struct FingerprintCase { left: FingerprintCaseSide, right: FingerprintCaseSide, @std.Json(rename: "match") matches: bool }
+
+@derive(std.Json)
+priv struct HydrateCase { entries: std.json.Value, items: Vec<HydrateItem>, hits: u64, hashes: Vec<Option<str>> }
+
+@derive(std.Json)
+priv struct HydrateItem { path: str, fingerprint: Option<FingerprintCaseSide> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SaveCase { source_root: str, sets: Vec<SetCase>, retain: Vec<str>, saved: std.json.Value }
+
+@derive(std.Json)
+priv struct SetCase { path: str, fingerprint: FingerprintCaseSide, sha256: str }
+
+test "hash-cache.json" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let vectors: HashCacheVectors = std.json.decode(vector_file("hash-cache.json")?)?
+        let folder = std.path.parent(vectors.cache_root) ?? ""
+        for c in vectors.cache_paths {
+            std.r#test.assert_eq(c.source_root, hash_cache_path(c.source_root, folder), c.file)
+        }
+
+        // Each file TypeScript wrote, read by Blood. A loaded cache shows its entries as it saves them.
+        let scratch = std.r#test.TempDir.with_prefix("oriel-sync-cache")?
+        defer std.r#test.TempDir.close(move scratch)?
+        let reads = scratch.join("reads")?
+        for c in vectors.reads {
+            let file = hash_cache_path(c.source_root, reads)
+            oriel.runtime.write_atomic(file, c.file)?
+            let loaded = load_hash_cache(c.source_root, reads)
+            let entries: Option<std.json.Value> = .None
+            if loaded.warning is .None {
+                let saved: std.json.Value = std.json.decode(loaded.cache.contents())?
+                entries = .Some(saved.get("entries")?)
+            }
+            std.r#test.assert_eq(c.name, entries, c.entries)
+            std.sys.Fs.remove(file)?
+        }
+
+        for c in vectors.fingerprints { assert fingerprint_of(c.left).matches(fingerprint_of(c.right)) == c.matches }
+
+        let root = scratch.join("hydrate")?
+        oriel.runtime.write_atomic(
+            hash_cache_path("/Volumes/Archive", root),
+            "{\"entries\":${std.json.encode(vectors.hydrate.entries)},\"sourceRoot\":\"/Volumes/Archive\",\"version\":1}",
+        )?
+        let loaded = load_hash_cache("/Volumes/Archive", root)
+        assert loaded.warning is .None
+        let fingerprints: Map<str, Fingerprint> = Map.new()
+        for item in vectors.hydrate.items {
+            if item.fingerprint is .Some(side) { fingerprints.insert(item.path.clone(), fingerprint_of(side)) }
+        }
+        let items = [media_item(item.path, 1, .None) for item in vectors.hydrate.items]
+        assert loaded.cache.hydrate(mut items, fingerprints) == vectors.hydrate.hits
+        std.r#test.assert_eq("hydrated", [item.sha256.clone() for item in items], vectors.hydrate.hashes)
+
+        // A cache Blood saves reads as the one TypeScript saved.
+        let save = vectors.save
+        let root = scratch.join("save")?
+        let cache = load_hash_cache(save.source_root, root).cache
+        for s in save.sets { cache.set(s.path, fingerprint_of(s.fingerprint), s.sha256)? }
+        cache.retain(save.retain)
+        cache.save()?
+        let saved: std.json.Value = std.json.decode(std.sys.Fs.read_text(hash_cache_path(save.source_root, root))?)?
+        std.r#test.assert_eq("saved", saved, save.saved)
+    }
+}

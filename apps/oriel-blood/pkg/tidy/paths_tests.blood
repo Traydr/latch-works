@@ -1,0 +1,23 @@
+namespace oriel.tidy
+
+test "a path is inside a root by whole names" {
+    assert relative_within("/r/a/b", "/r") == .Some("a/b")
+    assert relative_within("/r", "/r") == .Some("")
+    assert relative_within("/rb/a", "/r") == .None
+    // A folder whose name starts with two dots is a folder like any other.
+    assert relative_within("/r/..x", "/r") == .Some("..x")
+    assert relative_within("/r/../x", "/r") == .None
+    assert roots_overlap("/r", "/r/a")
+    assert !roots_overlap("/r/a", "/r/b")
+}
+
+test "names, folders and extensions of archive paths" {
+    assert name_of("a/b.png") == "b.png"
+    assert name_of("b.png") == "b.png"
+    assert dir_of("a/b/c.png") == "a/b"
+    assert dir_of("c.png") == ""
+    assert extension_of("photo.JPG") == "jpg"
+    assert extension_of(".hidden") == ""
+    assert extension_of("trailing.") == ""
+    assert extension_of("plain") == ""
+}

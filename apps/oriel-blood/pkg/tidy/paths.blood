@@ -1,0 +1,73 @@
+/// Tidy's path rules: what lies inside a root, and archive paths (forward slashes).
+namespace oriel.tidy
+
+/// The last segment of an archive path.
+pub fn name_of(rel_path: str) -> str {
+    let at = rel_path.len()
+    while at > 0 && rel_path.byte(at - 1) != '/' { at -= 1 }
+    rel_path[at..].clone()
+}
+
+/// The folder of an archive path, "" at the root.
+pub fn dir_of(rel_path: str) -> str {
+    let at = rel_path.len()
+    while at > 0 && rel_path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { "" } else { rel_path[0..at - 1].clone() }
+}
+
+/// The lowercased extension after the last dot, or "" for none, a leading dot or a trailing one.
+pub fn extension_of(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
+    // `at` is just past the last dot, or 0 without one.
+    if at < 2 || at >= name.len() { return "" }
+    oriel.domain.lowercase(name[at..])
+}
+
+/// `target`'s place inside `root` with `/` between names, `""` for the root itself, or `.None`
+/// when it lies outside. `.` and `..` are resolved by name first, as Node's `path.relative` does.
+pub fn relative_within(target: str, root: str) -> Option<str> {
+    let inner = path_names(target)
+    let outer = path_names(root)
+    if inner.len() < outer.len() { return .None }
+    for index in 0..outer.len() {
+        if inner[index] != outer[index] { return .None }
+    }
+    let rest: str = ""
+    for index in outer.len()..inner.len() {
+        if !rest.is_empty() { rest.push("/") }
+        rest.push(inner[index])
+    }
+    .Some(rest)
+}
+
+/// Whether `target` is `root` or inside it; see `relative_within`.
+pub fn is_within(target: str, root: str) -> bool {
+    relative_within(target, root).is_some()
+}
+
+/// Whether one folder holds the other, or they are one: roots never overlap, so every file
+/// belongs to exactly one.
+pub fn roots_overlap(left: str, right: str) -> bool {
+    is_within(left, right) || is_within(right, left)
+}
+
+/// Where a sandboxed run lets Tidy work, in one sentence, for wherever a folder or a move is
+/// refused by `DataRoot.admits_tidy_root`. Unlike the Rust app, this port is sandboxed unless
+/// `ORIEL_BLOOD_ANY_ROOT` is set.
+pub fn sandbox_rule(data: oriel.paths.DataRoot) -> str {
+    "Tidy works only on folders inside ${data.sandbox()} or the temp folder."
+}
+
+priv fn path_names(path: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in move path.split("/") {
+        if name.is_empty() || name == "." { continue }
+        if name == ".." {
+            if !names.is_empty() { names.truncate(names.len() - 1) }
+            continue
+        }
+        names.push(move name)
+    }
+    names
+}

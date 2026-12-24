@@ -1,0 +1,475 @@
+/// The engine's values: what a file is, what a query asks for, and what Overview, the Library and
+/// Duplicates are shown. The rules on them are in `contract_rules.blood`.
+/// Every id (`root_id`, `file_id`, `plan_id`, ...) is a row id in the catalog, an `i64`.
+namespace oriel.tidy
+
+/// A folder Tidy looks after.
+@derive(Eq, Show)
+pub struct Root {
+    id: i64
+    path: str
+    name: str
+    added_at: i64
+    last_scan_at: Option<i64>
+    file_count: i64
+    total_bytes: i64
+}
+
+/// A file as the Library and Duplicates show it.
+@derive(Eq, Show)
+pub struct FileRow {
+    id: i64
+    root_id: i64
+    /// Path inside the root with forward slashes, as Sync and Pane View name it.
+    rel_path: str
+    abs_path: str
+    name: str
+    dir: str
+    ext: str
+    size: i64
+    mtime_ms: f64
+    ctime_ms: f64
+    kind: FileKind
+    format: Option<FileFormat>
+    extension_mismatch: bool
+    width: Option<i64>
+    height: Option<i64>
+    frames: Option<i64>
+    duration_ms: Option<f64>
+    video_codec: Option<str>
+    audio_codec: Option<str>
+    audio_state: Option<AudioState>
+    bitrate: Option<f64>
+    probe_error: Option<str>
+    sha256: Option<str>
+}
+
+/// Which files the Library shows: each list matches any of its values, and the lists, the
+/// search and the folder all have to match together.
+@derive(Eq, Show)
+pub struct FileFilter {
+    root_id: Option<i64> = .None
+    search: str = ""
+    kinds: Vec<FileKind> = []
+    formats: Vec<FileFormat> = []
+    audio_states: Vec<AudioState> = []
+    flags: Vec<FileFlag> = []
+    /// Only files under this folder (relative to the root), when set.
+    dir: Option<str> = .None
+}
+
+/// A page of the Library: which files, in which order, from where.
+@derive(Eq, Show)
+pub struct FileQuery {
+    filter: FileFilter
+    sort: FileSortColumn
+    descending: bool
+    offset: u64
+    /// At most `MAX_PAGE_ROWS`.
+    limit: u64
+}
+
+@derive(Eq, Show)
+pub struct FilePage {
+    total: i64
+    total_bytes: i64
+    rows: Vec<FileRow>
+}
+
+/// File ids for a bulk action, and whether there were more than it can take.
+@derive(Eq, Show)
+pub struct FileIdList {
+    ids: Vec<i64>
+    truncated: bool
+}
+
+/// How many files, of how many bytes, a filter value matches.
+@derive(Eq, Show)
+pub struct FacetCount<T> {
+    value: T
+    files: i64
+    bytes: i64
+}
+
+/// File counts per filter value. Each facet is counted under every filter except its own, so the
+/// filter menu can show what choosing a value would match.
+@derive(Eq, Show)
+pub struct FileFacets {
+    kinds: Vec<FacetCount<FileKind>>
+    formats: Vec<FacetCount<Option<FileFormat>>>
+    audio_states: Vec<FacetCount<AudioState>>
+    flags: Vec<FacetCount<FileFlag>>
+}
+
+/// Files and bytes.
+@derive(Copy, Eq, Show)
+pub struct Count {
+    files: i64 = 0
+    bytes: i64 = 0
+}
+
+/// What a selection holds, so the selection bar offers only the actions that apply to it.
+@derive(Eq, Show)
+pub struct SelectionSummary {
+    files: i64
+    bytes: i64
+    /// Files the Convert step would convert or rename.
+    convertible: Count
+    videos: i64
+    /// Videos with an audio track, which Strip audio applies to.
+    with_audio: i64
+    extension_mismatches: i64
+    /// What Convert does to the selection's convertible files, when it does the same to all.
+    convert_as: Option<OptimizeCategory>
+}
+
+/// Something that needs a look, with how many files and bytes it covers.
+@derive(Eq, Show)
+pub struct Finding {
+    kind: FindingKind
+    count: i64
+    bytes: i64
+}
+
+/// Distinct contents of a duplicate set, each with its byte-identical copies, best first.
+@derive(Eq, Show)
+pub struct DuplicateVersion {
+    files: Vec<FileRow>
+}
+
+/// One picture or video and every version of it in the catalog. Byte-identical copies are one
+/// version, so a file belongs to one set only, whether its twins are exact or similar.
+@derive(Eq, Show)
+pub struct DuplicateSet {
+    /// `set:<lowest id>`, stable while the set's files stay: a conversion gives files new bytes
+    /// and keeps their ids, so what the owner chose in a set outlives it.
+    key: str
+    kind: DuplicateKind
+    /// Distinct contents, best first; each lists its byte-identical copies, best first.
+    versions: Vec<DuplicateVersion>
+    /// With Spot variants on, the picture each version shows, by position: versions that are
+    /// copies of one picture share a number. `None` when Spot variants is off, unless a version
+    /// could not be read, for videos and animations, and until every version has a detail print.
+    pictures: Option<Vec<i64>>
+    /// What resolving keeps unless told otherwise.
+    keep: Vec<i64>
+    /// Why the kept copy beat the runner-up (see `deciding_versions`).
+    keep_reason: KeepReason
+    /// Bytes the suggested resolution frees; files hard-linked to a kept file free nothing.
+    reclaimable_bytes: i64
+    /// Members that share their bytes on disk with another member (hard links).
+    hard_linked_ids: Vec<i64>
+    /// For similar sets, the largest fingerprint distance (of 64 bits) that joined them.
+    distance: Option<u64>
+    /// Set when the owner said these files are not duplicates; such sets are hidden by default.
+    dismissal_id: Option<i64>
+    /// The folders the set's tiles are in (a version's first file; every copy of identical
+    /// ones), in tile order, so the first holds the suggestion.
+    folders: Vec<SetFolder>
+}
+
+/// A folder a duplicate set's tiles are in, and how it stands against the set's first folder.
+@derive(Eq, Show)
+pub struct SetFolder {
+    root_id: i64
+    dir: str
+    /// `None` for the first folder, and for one neither ordered nor decided against it.
+    standing: Option<FolderStanding>
+}
+
+/// How one folder stands against another, at the deepest depth that says.
+@derive(Copy, Eq, Show)
+pub enum FolderStanding {
+    /// The owner's order in Settings holds both: whether this one comes first.
+    Ordered { first: bool }
+    /// How often the owner kept this folder's copy over the other's, and the other's over this.
+    Record { won: i64, lost: i64 }
+}
+
+/// An order of folders the owner set in Settings › Folder priority, first kept first. Its folders
+/// are one depth below the root (1 to 3 path parts) and go before what Tidy learned.
+@derive(Eq, Show)
+pub struct FolderOrder {
+    root_id: i64
+    depth: u64
+    folders: Vec<str>
+}
+
+/// Folders at one depth that the owner's decisions or order link, best first, as Settings lists
+/// them.
+@derive(Eq, Show)
+pub struct FolderGroup {
+    depth: u64
+    folders: Vec<RankedFolder>
+    /// The owner set this group's order.
+    ordered: bool
+}
+
+/// A folder in a `FolderGroup`: how often its copy was kept over another folder's of the group,
+/// and another's over it.
+@derive(Eq, Show)
+pub struct RankedFolder {
+    dir: str
+    won: i64
+    lost: i64
+}
+
+/// How many sets, the files their suggestions hold and the bytes that frees.
+@derive(Copy, Eq, Show)
+pub struct DuplicateTotals {
+    sets: i64 = 0
+    /// Files the suggested resolutions move to holding.
+    extra_copies: i64 = 0
+    reclaimable_bytes: i64 = 0
+}
+
+/// What Duplicates asks for.
+@derive(Eq, Show)
+pub struct DuplicateSetRequest {
+    root_id: Option<i64>
+    offset: u64
+    limit: u64
+    level: SimilarityLevel
+    scope: DuplicateScope
+    /// The sets the owner dismissed, instead of the open ones.
+    dismissed: bool
+}
+
+/// Counts of open sets by kind, and of dismissed sets.
+@derive(Copy, Eq, Show)
+pub struct DuplicateCounts {
+    exact: i64 = 0
+    similar: i64 = 0
+    variants: i64 = 0
+    dismissed: i64 = 0
+    /// Similar sets Spot variants has not finished comparing, held out of every queue.
+    checking: i64 = 0
+}
+
+/// One page of duplicate sets, with counts that ignore the scope.
+@derive(Eq, Show)
+pub struct DuplicateSetPage {
+    /// Sets matching the request's scope.
+    total: i64
+    reclaimable_bytes: i64
+    counts: DuplicateCounts
+    /// Bytes resolving every open set would free, identical and similar alike.
+    open_reclaimable_bytes: i64
+    /// Similar sets need fingerprints; how far the analysis has come.
+    fingerprinted: i64
+    fingerprintable: i64
+    /// With Spot variants on, how many stills in open similar sets have a detail print to
+    /// compare by; both zero when it is off.
+    compared: i64
+    comparable: i64
+    sets: Vec<DuplicateSet>
+}
+
+/// A set the owner marked as not duplicates by hand ("Keep both", "Keep all"), as History lists
+/// it. Dismissals a plan recorded (Spot variants' kept versions) are the plan's, and not listed.
+@derive(Eq, Show)
+pub struct DuplicateDismissal {
+    id: i64
+    /// When it was made, in milliseconds since the epoch, as the catalog records it.
+    created_at: i64
+    /// Whether its files are byte-identical copies ("Kept every copy"), as far as their hashes
+    /// tell; else similar versions ("Marked as not duplicates").
+    exact: bool
+    /// Its files still in the catalog, by path.
+    files: Vec<FileRow>
+}
+
+/// What Convert would change, by category, and why other files are left alone.
+@derive(Eq, Show)
+pub struct OptimizeSummary {
+    categories: Vec<CategoryCount>
+    skipped: Vec<SkipCount>
+}
+
+@derive(Eq, Show)
+pub struct CategoryCount {
+    category: OptimizeCategory
+    files: i64
+    /// Hard links of one file count once.
+    bytes: i64
+    /// Of those bytes, what the open duplicate sets' suggestions would remove anyway, which their
+    /// own totals already count.
+    duplicate_bytes: i64
+    /// What converting these files at the current video quality is estimated to save, once
+    /// `TidyEngine.estimate_optimize` has made an estimate for them.
+    estimate: Option<OptimizeEstimate>
+}
+
+/// How many files one reason left out of Convert or Shrink.
+@derive(Eq, Show)
+pub struct SkipCount {
+    reason: SkipReason
+    files: i64
+}
+
+/// Why Convert or Shrink leaves a file as it is.
+@derive(Eq, Hash, Show)
+pub enum SkipReason {
+    /// An earlier conversion came out no smaller.
+    NotSmaller,
+    /// An earlier AV1 re-encode came out no smaller.
+    NotSmallerAsAv1,
+    /// It will not decode.
+    WontDecode,
+    /// Its new name is taken, by a file or an earlier candidate.
+    NameTaken,
+    /// A still in a format the archive keeps as it is (TIFF, HEIC).
+    StillKept { format: FileFormat },
+    AlreadyAv1,
+    /// Its bitrate is low enough that AV1 would save little.
+    AlreadyCompact,
+    CannotReencode,
+    SizeUnknown,
+    /// The archive policy's own reason for a video it does not convert.
+    Unsupported { reason: str },
+}
+
+/// One video Shrink would re-encode to AV1, with the size it is expected to come out at.
+@derive(Eq, Show)
+pub struct ShrinkItem {
+    file_id: i64
+    bytes: i64
+    estimated_bytes: i64
+    duration_ms: f64
+    /// Roughly how long the encode takes, from its length and picture size; nothing for an
+    /// identical copy, which takes the result of `copy_of`.
+    encode_ms: f64
+    /// The video before this one in the list with the same bytes, encoded once for both.
+    copy_of: Option<i64>
+}
+
+/// The videos under a root Shrink should re-encode, the most bytes saved first, and why the others
+/// are left as they are. `preview` holds the first rows, for tiles.
+@derive(Eq, Show)
+pub struct ShrinkSummary {
+    items: Vec<ShrinkItem>
+    preview: Vec<FileRow>
+    skipped: Vec<SkipCount>
+    /// Encode times follow this machine's own SVT-AV1 encodes, not the M5 Pro's figures.
+    speed_measured: bool
+}
+
+/// Videos Shrink would re-encode: how many, their bytes, and the bytes expected after.
+@derive(Copy, Eq, Show)
+pub struct ShrinkTotals {
+    files: i64 = 0
+    /// Hard links of one file count once.
+    bytes: i64 = 0
+    estimated_bytes: i64 = 0
+    /// Of the bytes expected to go, those on copies the open duplicate sets' suggestions would
+    /// remove anyway, which their own totals already count.
+    duplicate_saving: i64 = 0
+    /// Roughly how long the encodes take, in milliseconds.
+    encode_ms: i64 = 0
+    /// Of these videos, the ones Convert would otherwise copy into MP4 (`VideoRemux`) or
+    /// re-encode into MP4 (`VideoConvert`), and their bytes: with AV1 on, Tidy up encodes them
+    /// once, straight to AV1 MP4, instead.
+    from_remux: i64 = 0
+    from_reencode: i64 = 0
+    convert_bytes: i64 = 0
+}
+
+/// What one Tidy up runs. Convert's `categories` run as they are, except that with `av1` on the
+/// videos AV1 would shrink are re-encoded once, straight to AV1 MP4, and only the videos it leaves
+/// are copied or re-encoded into MP4 by the video categories.
+@derive(Eq, Show)
+pub struct TidyUpChoices {
+    categories: Vec<OptimizeCategory>
+    /// Junk to holding, empty folders removed and extensions fixed.
+    clean_up: bool
+    /// Silent soundtracks stripped.
+    silent: bool
+    /// Videos re-encoded to AV1.
+    av1: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct DuplicateTotalsByKind {
+    exact: DuplicateTotals = DuplicateTotals {}
+    similar: DuplicateTotals = DuplicateTotals {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct CleanupCounts {
+    junk: i64 = 0
+    empty_folders: i64 = 0
+    /// Extensions that do not match the bytes, plus AVIF and MP4 under other extensions.
+    extensions: i64 = 0
+}
+
+/// How far the background analysis has come.
+@derive(Copy, Eq, Show)
+pub struct AnalysisProgress {
+    fingerprinted: i64 = 0
+    fingerprintable: i64 = 0
+    sound_measured: i64 = 0
+    sound_measurable: i64 = 0
+}
+
+/// Overview's to-do list for a root, in the order the work should happen: duplicates, then
+/// conversions, then silent soundtracks, then clean-up, then what needs a human look.
+@derive(Eq, Show)
+pub struct Tidy {
+    files: i64
+    bytes: i64
+    last_scan_at: Option<i64>
+    duplicates: DuplicateTotalsByKind
+    convert: OptimizeSummary
+    shrink: ShrinkTotals
+    /// Videos whose audio track was measured as silent.
+    silent_tracks: Count
+    cleanup: CleanupCounts
+    attention: Vec<Finding>
+    analysis: AnalysisProgress
+}
+
+/// A folder whose copies duplicate review keeps first, relative to its root.
+@derive(Eq, Show)
+pub struct PreferredFolder {
+    root_id: i64
+    dir: str
+}
+
+/// Tidy's settings, stored in the catalog in the form Electron Oriel's catalogs have them.
+@derive(Eq, Show)
+pub struct Settings {
+    preferred_folders: Vec<PreferredFolder> = []
+    /// The owner's orders in Settings › Folder priority, which go before what Tidy learned.
+    folder_orders: Vec<FolderOrder> = []
+    similarity: SimilarityLevel = .Balanced
+    /// Treat similar stills that differ in one area (a face, an outfit, a caption's language) as
+    /// pictures of their own: keep each, and pick among the copies of each picture by sound,
+    /// pixels and the folder holding most of the set.
+    spot_variants: bool = true
+    /// The quality every re-encode uses.
+    reencode_quality: VideoQuality = .High
+    /// Find similar versions and measure soundtracks in the background after each scan.
+    auto_analyze: bool = true
+}
+
+/// The video encoders a re-encode can use.
+@derive(Copy, Eq, Show)
+pub struct VideoEncoders {
+    avc: bool = false
+    hevc: bool = false
+    av1: bool = false
+}
+
+/// What this machine can encode with, for Settings › Encoders and the Library's Re-encode menu:
+/// the pinned ffmpeg's video encoders, and libavif for pictures.
+@derive(Copy, Eq, Show)
+pub struct EncoderCapabilities {
+    video: VideoEncoders = VideoEncoders {}
+    aac: bool = false
+    ffmpeg: bool = false
+    /// ffmpeg has SVT-AV1, which every AV1 encode uses.
+    svt_av1: bool = false
+    ffprobe: bool = false
+    /// libavif loads, which Oriel encodes AVIF pictures with.
+    avif: bool = false
+}

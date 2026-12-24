@@ -1,0 +1,164 @@
+/// What a push learns about a video's content beyond its type, from lockstep-core's
+/// `media-facts.ts`: whether it has audio, which Pane View's gallery filters on.
+namespace oriel.sync
+
+/// A kept video whose audio Pane View does not know: what a push probes and reports.
+@derive(std.Eq, std.Show, std.Json)
+struct MissingAudioFact { path: str, sha256: str, size: u64 }
+
+/// `videosMissingAudioFacts`: the kept videos whose remote entry carries no `hasAudio`. Only those
+/// whose local hash is known to match the remote one qualify, since a fact describes the bytes Pane
+/// View holds.
+priv fn videos_missing_audio_facts(items: Vec<SyncPlanItem>) -> Vec<MissingAudioFact> {
+    let missing: Vec<MissingAudioFact> = []
+    for item in items {
+        if !(item.action is .Keep) { continue }
+        let .Some(local) = item.local else { continue }
+        let .Some(remote) = item.remote else { continue }
+        let .Some(sha256) = remote.sha256 else { continue }
+        if !(local.media_type is .Video) || remote.has_audio is .Some(_) { continue }
+        if local.sha256 is .Some(ours) && ours == sha256 {
+            missing.push(MissingAudioFact { path: local.path.clone(), sha256: sha256.clone(), size: remote.size })
+        }
+    }
+    missing
+}
+
+/// `mediaFactsRequests`: the facts as the request bodies that carry them, in order, at most the
+/// route's limit each.
+priv fn media_facts_requests(move facts: Vec<MediaFact>) -> Vec<ReportMediaFactsRequest> {
+    let requests: Vec<ReportMediaFactsRequest> = []
+    for fact in move facts {
+        if requests.is_empty() || requests[requests.len() - 1].facts.len() == MAX_MEDIA_FACTS_PER_REQUEST {
+            requests.push(ReportMediaFactsRequest { facts: [] })
+        }
+        requests[requests.len() - 1].facts.push(move fact)
+    }
+    requests
+}
+
+/// How many videos are probed at once while reporting facts.
+priv const PROBE_CONCURRENCY: u64 = 4
+
+/// What one probe found.
+priv enum Probed {
+    Audio { has_audio: bool }
+    /// ffprobe cannot run here; the probe said so once.
+    Unavailable
+    /// This file could not be probed.
+    Failed { message: str }
+}
+
+/// The pinned ffprobe, asked whether videos have audio; never one on `PATH`. When it cannot be found
+/// or started it warns once and answers "unavailable" from then on without trying again, so neither
+/// the uploads nor the facts phase spawn a tool that cannot start. Without it a push still uploads,
+/// and Pane View leaves those videos' audio unknown until a later push can probe them.
+struct AudioProbe {
+    unavailable: std.sync.Atomic<bool>
+    /// Where ffprobe is, or why it was not found.
+    ffprobe: Result<str, str>
+}
+
+/// Finds ffprobe at once: `std.sys.Env` can't cross into the tasks that probe.
+pub fn AudioProbe.new() -> AudioProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ffprobe: Result<str, str> = match try oriel.tools.MediaTools.locate() {
+        .Ok(tools) => .Ok(tools.ffprobe),
+        .Err(e) => .Err(std.text.show(e)),
+    }
+    AudioProbe { unavailable: std.sync.Atomic.new<bool>(false), ffprobe }
+}
+
+/// What probing needs of its caller.
+priv bundle Probing = { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, Observer }
+
+/// Whether the file at `file_path` has at least one audio stream. Fails only when cancelled.
+priv fn probe_audio(probe: AudioProbe, file_path: str, cancel: oriel.runtime.CancelToken) -> Probed needs { Probing } fails { SyncError } {
+    if probe.unavailable.load(.Acquire) { return .Unavailable }
+    check(cancel)?
+    let ffprobe = match probe.ffprobe {
+        .Ok(path) => path,
+        .Err(reason) => return unavailable(probe, reason),
+    }
+    try {
+        .Audio { has_audio: oriel.tools.probe_video(ffprobe, file_path, .Some(cancel))?.audio_streams > 0 }
+    } catch {
+        oriel.tools.ToolError.Cancelled => fail SyncError.Cancelled,
+        oriel.tools.ToolError.Start { program, error } => unavailable(probe, "starting ${program}: ${error.kind.message()}"),
+        oriel.tools.ToolError.Io { error } => .Failed { message: "running the tool: ${error.kind.message()}" },
+        e => .Failed { message: std.text.show(e) },
+    }
+}
+
+priv fn unavailable(probe: AudioProbe, reason: str) -> Probed needs { Observer } {
+    if !probe.unavailable.swap(true, .AcqRel) {
+        status("Warning: ffprobe was not found (${reason}); videos' audio is not reported to Pane View.")
+    }
+    .Unavailable
+}
+
+/// A video's audio for its registration: `None` for other media, and for a video that could not be
+/// probed, with a warning.
+priv fn upload_audio(probe: AudioProbe, source_root: str, item: oriel.domain.MediaItem, cancel: oriel.runtime.CancelToken) -> Option<bool> needs { Probing } fails { SyncError } {
+    if !(item.media_type is .Video) { return .None }
+    match probe_audio(probe, resolve_local_file_path(source_root, item.path)?, cancel)? {
+        .Audio { has_audio } => .Some(has_audio),
+        .Unavailable => .None,
+        .Failed { message } => {
+            warn_unprobed(item.path, message)
+            .None
+        },
+    }
+}
+
+/// One video's fact, or `None` with a warning when it cannot be probed.
+priv fn audio_fact(probe: AudioProbe, source_root: str, video: MissingAudioFact, cancel: oriel.runtime.CancelToken) -> Option<MediaFact> needs { Probing } fails { SyncError } {
+    let file_path = try { resolve_local_file_path(source_root, video.path)? } catch {
+        e => {
+            warn_unprobed(video.path, format_push_error(e))
+            return .None
+        },
+    }
+    match probe_audio(probe, file_path, cancel)? {
+        .Audio { has_audio } => .Some(MediaFact { has_audio, sha256: video.sha256.clone(), size: video.size }),
+        .Unavailable => .None,
+        .Failed { message } => {
+            warn_unprobed(video.path, message)
+            .None
+        },
+    }
+}
+
+priv fn warn_unprobed(archive_path: str, error: str) needs { Observer } {
+    status("Warning: could not probe ${archive_path} for audio: ${error}")
+}
+
+/// `reportMissingAudioFacts`: probes the kept videos Pane View has no audio fact for, four at once,
+/// and reports what it learns; returns how many facts Pane View accepted. A failed report is a
+/// warning, not a failed push: the uploads are already done, and the next push tries again. A cancel
+/// stops the probing and reports nothing more.
+priv fn report_missing_audio_facts(plan: LockstepPlan, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> u64 needs { Probing, Calls } {
+    let missing = videos_missing_audio_facts(plan.items)
+    if missing.is_empty() || cancel.is_cancelled() { return 0 }
+    status("Checking ${missing.len()} synced video(s) for audio.")
+    let found = std.tasks.all_n(missing.len(), PROBE_CONCURRENCY) { i => try audio_fact(probe, plan.source_root, missing[i], cancel) } catch {
+        _ => return 0,
+    }
+    let facts: Vec<MediaFact> = []
+    for fact in move found { if move fact is .Some(fact) { facts.push(move fact) } }
+    let reported: u64 = 0
+    for body in media_facts_requests(move facts) {
+        match try report_facts(client, body, cancel) {
+            .Ok(updated) => { reported += updated },
+            .Err(.Cancelled) => break,
+            .Err(e) => {
+                status("Warning: videos' audio could not be reported: ${format_push_error(e)}")
+                break
+            },
+        }
+    }
+    reported
+}
+
+priv fn report_facts(client: PaneViewClient, body: ReportMediaFactsRequest, cancel: oriel.runtime.CancelToken) -> u64 needs { Calls, oriel.runtime.Sys } fails { SyncError } {
+    guarded(cancel) { => try client.report_media_facts(body) }?
+}

@@ -1,0 +1,26 @@
+/// How long this machine's SVT-AV1 encodes took, which Shrink's estimate of encode times learns
+/// from. The catalog lives in this machine's data folder, so these are this machine's speeds.
+namespace oriel.tidy
+
+/// Timings kept; older ones are dropped as new ones come in.
+priv const KEPT_TIMINGS: i64 = 500
+
+/// One timed SVT-AV1 encode.
+@derive(Copy, Eq, Show)
+pub struct EncodeTiming { pixels: f64, media_ms: f64, wall_ms: f64 }
+
+pub fn record_encode_timing(mut db: bsqlite.Database, timing: EncodeTiming) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO encode_timings (encoder, pixels, media_ms, wall_ms, at)
+      VALUES ('svt-av1', ?1, ?2, ?3, ?4)", [.Real(timing.pixels), .Real(timing.media_ms), .Real(timing.wall_ms), .Int(catalog_now_ms())])?
+    let _ = db.exec_params("DELETE FROM encode_timings WHERE id <= (SELECT MAX(id) FROM encode_timings) - ?1", [.Int(KEPT_TIMINGS)])?
+}
+
+/// The kept timings of encodes of at least `min_media_ms` of media, newest first.
+pub fn encode_timings(mut db: bsqlite.Database, min_media_ms: f64) -> Vec<EncodeTiming> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT pixels, media_ms, wall_ms FROM encode_timings
+      WHERE encoder = 'svt-av1' AND media_ms >= ?1 AND wall_ms > 0
+      ORDER BY id DESC LIMIT ?2", [.Real(min_media_ms), .Int(KEPT_TIMINGS)])?
+    let timings: Vec<EncodeTiming> = []
+    for row in rows.rows { timings.push(EncodeTiming { pixels: cell_real(row, 0)?, media_ms: cell_real(row, 1)?, wall_ms: cell_real(row, 2)? }) }
+    timings
+}

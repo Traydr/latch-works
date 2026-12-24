@@ -1,0 +1,141 @@
+/// Every policy against its file in `apps/oriel/conformance/media-format`. Plans are compared as JSON,
+/// so their form is checked too.
+namespace oriel.format
+
+priv fn read_vectors<T: std.Json>(file_name: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("../oriel/conformance/media-format/$file_name")?
+    std.json.decode<T>(text)?
+}
+
+/// Compares one result, adding a line to `problems` when Blood differs from the vectors.
+priv fn check<T: std.Eq + std.Show>(mut problems: Vec<str>, what: str, expected: T, actual: T) {
+    if expected != actual { problems.push("$what:\n  vectors $expected\n  Blood   $actual") }
+}
+
+/// [[check]] for a plan, whose vector is kept as the JSON it is.
+priv fn check_json<T: std.Json>(mut problems: Vec<str>, what: str, expected: str, actual: T) fails { std.json.Bad } {
+    check(mut problems, what, std.json.encode(std.json.decode<std.json.Value>(expected)?), std.json.encode(actual))
+}
+
+priv fn assert_none(problems: Vec<str>, what: str) needs { std.test.Asserts } {
+    if !problems.is_empty() { std.test.fail_msg("${problems.len()} $what:\n${std.text.join(problems, "\n")}") }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct FileNameVectors { names: Vec<NameCase>, replacement_extensions: Vec<str> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct NameCase { file_name: str, extension: str, replaced: Vec<str> }
+
+test "extensions read and swap as the vectors" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<FileNameVectors>("file-names.json")?
+        let problems: Vec<str> = []
+        for case in vectors.names {
+            check(mut problems, "extension of ${case.file_name}", case.extension, get_file_extension(case.file_name))
+            let replaced: Vec<str> = [replace_file_extension(case.file_name, extension) for extension in vectors.replacement_extensions]
+            check(mut problems, "swaps of ${case.file_name}", case.replaced, replaced)
+        }
+        assert_none(problems, "file names differ")
+    }
+}
+
+@derive(std.Json) priv struct StillVectors { images: Vec<ImageCase> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ImageCase { file_name: str, format: ArchiveImageFormat, frame_count: u32, @std.Json(raw) plan: str }
+
+test "images on disk are planned as the vectors" {
+    provide { std.sys.SystemFs } {
+        let problems: Vec<str> = []
+        for case in read_vectors<StillVectors>("still-policy.json")?.images {
+            let source = ArchiveImageSource { file_name: case.file_name.clone(), format: case.format, frame_count: case.frame_count }
+            check_json(mut problems, "$source", case.plan, plan_archive_image(source))?
+        }
+        assert_none(problems, "image plans differ")
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct AvifVectors { quality: i32, speed: i32, low_memory_speed: i32, @std.Json(raw) options: str, attempts: Vec<AttemptCase> }
+@derive(std.Json) priv struct AttemptCase { script: Vec<AttemptResult>, calls: Vec<AvifEncodeOptions>, outcome: Outcome }
+/// What the scripted encoder does on each call.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+priv enum AttemptResult { Encodes, ReturnsNothing, Throws }
+/// The TypeScript also reports the error's class, which has no counterpart here.
+@derive(std.Json, Eq, Show) @std.Json(tag: "kind", rename_all: "lowercase")
+priv enum Outcome { Encoded { bytes: u64 }, Failed { message: str } }
+
+test "stills encode with the vectors' settings" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<AvifVectors>("avif.json")?
+        assert vectors.quality == ARCHIVE_AVIF_QUALITY
+        assert vectors.speed == ARCHIVE_AVIF_SPEED
+        assert vectors.low_memory_speed == ARCHIVE_AVIF_LOW_MEMORY_SPEED
+        let problems: Vec<str> = []
+        check_json(mut problems, "options", vectors.options, ARCHIVE_AVIF_OPTIONS)?
+        assert_none(problems, "settings differ")
+    }
+}
+
+test "a failed encode falls back to the low memory speed once" {
+    provide { std.sys.SystemFs } {
+        let problems: Vec<str> = []
+        for case in read_vectors<AvifVectors>("avif.json")?.attempts {
+            let calls: Vec<AvifEncodeOptions> = []
+            let result: Result<u64, str> = encode_archive_avif { options =>
+                calls.push(options)
+                // The scripted codec encodes three bytes, or fails as the wasm codec does: by
+                // returning nothing, or by trapping.
+                match case.script.get_cloned(calls.len() - 1) {
+                    .Some(.Encodes) | .None => .Ok(3)
+                    .Some(.ReturnsNothing) => .Err("The AVIF encoder did not produce an image.")
+                    .Some(.Throws) => .Err("memory access out of bounds")
+                }
+            }
+            let outcome: Outcome = match result {
+                .Ok(bytes) => .Encoded { bytes }
+                .Err(message) => .Failed { message: message.clone() }
+            }
+            check(mut problems, "calls for ${case.script}", case.calls, calls)
+            check(mut problems, "outcome for ${case.script}", case.outcome, outcome)
+        }
+        assert_none(problems, "fallbacks differ")
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct VideoVectors {
+    is_archive_video_codec: Vec<CodecCase>
+    archive_video: Vec<PlanCase>
+    reencode: Vec<PlanCase>
+    strip_audio: Vec<PlanCase>
+}
+@derive(std.Json, Copy) priv struct CodecCase { codec: VideoCodec, archive: bool }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PlanCase {
+    file_name: str
+    container: VideoContainer
+    video_codec: Option<VideoCodec>
+    audio_codec: Option<AudioCodec>
+    /// The codec asked for, in the re-encodes alone.
+    codec: Option<ArchiveVideoCodec>
+    @std.Json(raw) plan: str
+}
+
+priv fn PlanCase.source(case: PlanCase) -> ArchiveVideoSource {
+    ArchiveVideoSource { file_name: case.file_name.clone(), container: case.container, video_codec: case.video_codec, audio_codec: case.audio_codec }
+}
+
+test "videos are planned as the vectors" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<VideoVectors>("video-policy.json")?
+        let problems: Vec<str> = []
+        for case in vectors.is_archive_video_codec { check(mut problems, "${case.codec}", case.archive, is_archive_video_codec(case.codec)) }
+        for case in vectors.archive_video { check_json(mut problems, "archive ${case.source()}", case.plan, plan_archive_video(case.source()))? }
+        for case in vectors.reencode {
+            let .Some(codec) = case.codec else { std.test.fail_msg("a re-encode names its codec"); return }
+            check_json(mut problems, "re-encode ${case.source()}", case.plan, plan_video_reencode(case.source(), codec))?
+        }
+        for case in vectors.strip_audio { check_json(mut problems, "strip ${case.source()}", case.plan, plan_strip_audio(case.source()))? }
+        assert_none(problems, "video plans differ")
+    }
+}

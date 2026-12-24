@@ -1,0 +1,262 @@
+/// The keeper rules, with the Rust's cases.
+namespace oriel.tidy
+
+// A 1000×1000 PNG of a megabyte, in a folder of no preference: the copy every case varies.
+priv fn keeper_copy(id: i64, rel_path: str) -> KeeperCandidate {
+    KeeperCandidate {
+        id, rel_path: rel_path.clone(), kind: .Image, format: .Some(.Png), ext: "png"
+        width: .Some(1000), height: .Some(1000), size: 1_000_000, mtime_ms: 1_700_000_000_000.0
+    }
+}
+
+priv fn keeper_video(id: i64, rel_path: str) -> KeeperCandidate {
+    KeeperCandidate { kind: .Video, format: .Some(.Mp4), ext: "mp4", video_codec: .Some("h264"), duration_ms: .Some(30_000.0), ..keeper_copy(id, rel_path) }
+}
+
+priv fn keeper_ids(candidates: [KeeperCandidate]) -> Vec<i64> needs { oriel.domain.Unicode } {
+    let ids: Vec<i64> = []
+    for at in rank_keepers(candidates) { ids.push(candidates[at].id) }
+    ids
+}
+
+// The ids best first, and why the first beat the second: `2 1 preferred-folder`.
+priv fn keeper_ranked(candidates: Vec<KeeperCandidate>) -> str needs { oriel.domain.Unicode } {
+    let ranked = rank_keepers(candidates)
+    let out: str = ""
+    for at in ranked { out.push("${candidates[at].id} ") }
+    match ranked_reason(candidates, ranked) {
+        .Some(reason) => out.push(reason.as_str())
+        .None => out.push("alone")
+    }
+    out
+}
+
+// Every order of `files`, by swapping.
+priv fn keeper_orders(files: Vec<KeeperCandidate>) -> Vec<Vec<KeeperCandidate>> {
+    let orders: Vec<Vec<KeeperCandidate>> = [files.clone()]
+    for index in 1..files.len() {
+        let next: Vec<Vec<KeeperCandidate>> = []
+        for order in orders {
+            for at in 0..=index {
+                let swapped = order.clone()
+                swapped[at] = order[index].clone()
+                swapped[index] = order[at].clone()
+                next.push(swapped)
+            }
+        }
+        orders = next
+    }
+    orders
+}
+
+// `Greater` when `left` is the better copy by every rule, a re-encode against its source too.
+priv fn compare_keepers(left: KeeperCandidate, right: KeeperCandidate) -> std.Ordering needs { oriel.domain.Unicode } {
+    for rule in KeepReason.all() {
+        let order = keeper_rule(rule, left, right)
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+test "a preferred folder beats every other rule" {
+    provide { PlainUnicode } {
+        let big = KeeperCandidate { width: .Some(4000), height: .Some(3000), ..keeper_copy(1, "copies/1.png") }
+        let preferred = KeeperCandidate { is_preferred: true, ..keeper_copy(2, "copies/2.png") }
+        assert keeper_ranked([big, preferred]) == "2 1 preferred-folder"
+    }
+}
+
+priv fn heard(id: i64, state: AudioState, width: i64) -> KeeperCandidate {
+    KeeperCandidate { audio_state: .Some(state), width: .Some(width), ..keeper_video(id, "clips/$id.mp4") }
+}
+
+test "a video you can hear beats more pixels and silence beats no track" {
+    provide { PlainUnicode } {
+        assert keeper_ranked([heard(1, .None, 1920), heard(2, .Silent, 1920), heard(3, .Sound, 1280), heard(4, .Unmeasured, 1280)]) == "3 4 2 1 has-sound"
+    }
+}
+
+test "the folder the owner keeps from beats pixels" {
+    provide { PlainUnicode } {
+        let sharp = KeeperCandidate { width: .Some(2000), ..keeper_copy(1, "a/photo.png") }
+        let usual = KeeperCandidate { folder_score: 1, ..keeper_copy(2, "b/photo.png") }
+        assert keeper_ranked([sharp, usual]) == "2 1 folder-priority"
+    }
+}
+
+test "pixels beat bytes" {
+    provide { PlainUnicode } {
+        let heavy = KeeperCandidate { size: 3_000_000, ..keeper_copy(1, "a/photo.png") }
+        let sharp = KeeperCandidate { width: .Some(2000), height: .Some(2000), ..keeper_copy(2, "b/photo.png") }
+        assert keeper_ranked([heavy, sharp]) == "2 1 more-pixels"
+    }
+}
+
+priv fn lasting(id: i64, duration_ms: f64) -> KeeperCandidate {
+    KeeperCandidate { duration_ms: .Some(duration_ms), ..keeper_video(id, "clips/$id.mp4") }
+}
+
+test "a longer video wins only by half a second" {
+    provide { PlainUnicode } {
+        // 30,249 ms rounds to the same half second as 30,000; 30,250 does not.
+        assert keeper_ranked([lasting(1, 30_000.0), lasting(2, 30_249.0), lasting(3, 30_250.0)]) == "3 1 2 longer"
+    }
+}
+
+test "the home folder beats format and size" {
+    provide { PlainUnicode } {
+        let home = KeeperCandidate { in_home_folder: true, ..keeper_copy(1, "pages/1.png") }
+        let avif = KeeperCandidate { format: .Some(.Avif), ext: "avif", size: 3_000_000, ..keeper_copy(2, "other/1.avif") }
+        assert keeper_ranked([home, avif]) == "1 2 home-folder"
+    }
+}
+
+test "the archive format beats bytes" {
+    provide { PlainUnicode } {
+        let png = KeeperCandidate { size: 2_000_000, ..keeper_copy(1, "a/photo.png") }
+        let avif = KeeperCandidate { format: .Some(.Avif), ext: "avif", size: 300_000, ..keeper_copy(2, "b/photo.avif") }
+        assert keeper_ranked([png, avif]) == "2 1 archive-format"
+        // MP4 counts only with a codec the archive keeps.
+        let mpeg4 = KeeperCandidate { video_codec: .Some("mpeg4"), size: 2_000_000, ..keeper_video(3, "a/clip.mp4") }
+        assert keeper_ranked([mpeg4, keeper_video(4, "b/clip.mp4")]) == "4 3 archive-format"
+    }
+}
+
+test "the format's own extension beats another it accepts" {
+    provide { PlainUnicode } {
+        let m4v = KeeperCandidate { ext: "m4v", ..keeper_video(1, "misc/loop.m4v") }
+        assert keeper_ranked([m4v, keeper_video(2, "clips/loop.mp4")]) == "2 1 right-extension"
+    }
+}
+
+test "at equal pixels more bytes is more detail" {
+    provide { PlainUnicode } {
+        let larger = KeeperCandidate { size: 1_200_000, ..keeper_copy(2, "b/photo.png") }
+        assert keeper_ranked([keeper_copy(1, "a/photo.png"), larger]) == "2 1 larger-file"
+    }
+}
+
+test "a re-encode beats only the bytes it was made from while they are held" {
+    provide { PlainUnicode } {
+        let source = KeeperCandidate { sha256: .Some("source"), ..keeper_video(2, "a/clip.mp4") }
+        let shrunk = KeeperCandidate {
+            video_codec: .Some("av1"), size: 400_000, sha256: .Some("result"), reencoded_from: .Some("source")
+            ..keeper_video(1, "b/clip.mp4")
+        }
+        assert keeper_ranked([source.clone(), shrunk.clone()]) == "1 2 already-reencoded"
+        // Its original gone from holding, or never known: the larger file stays.
+        let unbacked = KeeperCandidate { reencoded_from: .None, ..shrunk.clone() }
+        assert keeper_ranked([source.clone(), unbacked]) == "2 1 larger-file"
+        // Another file of those pixels, not its source: judged by its bytes.
+        let unrelated = KeeperCandidate { sha256: .Some("other"), ..keeper_video(3, "c/clip.mp4") }
+        assert keeper_ranked([unrelated.clone(), shrunk.clone()]) == "3 1 larger-file"
+        // It never wins over what the owner would miss: more pixels, or sound.
+        let sharper = KeeperCandidate { width: .Some(2000), ..source.clone() }
+        assert keeper_ranked([sharper, shrunk.clone()]) == "2 1 more-pixels"
+        // A file as large as the source, not it, stands between them: it beats the re-encode.
+        let order = keeper_ids([unrelated, source, shrunk])
+        assert order.index_of(3)? < order.index_of(1)?
+    }
+}
+
+// S beats T by size, T beats R by size, and R beats S as its re-encode, so one has to give, and
+// it is the re-encode, which loses nothing while its original is in holding.
+test "a re-encode never beats a larger file that is not its source" {
+    provide { PlainUnicode } {
+        let source = KeeperCandidate { size: 100, sha256: .Some("source"), ..keeper_video(1, "a/clip.mp4") }
+        let other = KeeperCandidate { size: 80, sha256: .Some("other"), ..keeper_video(2, "b/clip.mp4") }
+        let shrunk = KeeperCandidate { size: 50, sha256: .Some("result"), reencoded_from: .Some("source"), ..keeper_video(3, "c/clip.mp4") }
+        assert compare_keepers(other, shrunk) == .Greater
+        let files: Vec<KeeperCandidate> = [source.clone(), other, shrunk.clone()]
+        for order in keeper_orders(files) { assert keeper_ranked(order) == "1 2 3 larger-file" }
+
+        // A copy of the source between them is the source: the re-encode goes ahead of both.
+        let copy = KeeperCandidate { size: 100, sha256: .Some("source"), ..keeper_video(4, "d/clip.mp4") }
+        let copies: Vec<KeeperCandidate> = [source, copy, shrunk]
+        for order in keeper_orders(copies) { assert keeper_ranked(order) == "3 1 4 already-reencoded" }
+    }
+}
+
+// Over made-up sets of copies, re-encodes and unrelated files: the order does not depend on the
+// order they came in, and each file beats those after it, but for a re-encode that had to stay
+// behind its source.
+test "ranks are one order whatever order the files come in" {
+    provide { PlainUnicode } {
+        let seed = 0x9e37_79b9_7f4a_7c15u64
+        let jumps: u64 = 0
+        for _ in 0..300 {
+            let count = 2 + random_below(mut seed, 4)
+            let files: Vec<KeeperCandidate> = []
+            for index in 0..count {
+                let content = random_below(mut seed, 4)
+                let id = index.to_i64() + 1
+                let larger = random_below(mut seed, 2) == 0
+                files.push(KeeperCandidate {
+                    size: 100 + content.to_i64() * (if larger { 10 } else { 0 })
+                    sha256: .Some("content $content of $id")
+                    ..keeper_video(id, "${"abcdef"[index..index + 1]}/clip.mp4")
+                })
+            }
+            // Some share a hash, and some are re-encodes of another's, smaller or not.
+            for index in 1..count {
+                let pick = random_below(mut seed, 3)
+                if pick == 0 {
+                    files[index].sha256 = files[0].sha256.clone()
+                    files[index].size = files[0].size
+                } else if pick == 1 {
+                    files[index].reencoded_from = files[random_below(mut seed, index)].sha256.clone()
+                    files[index].size = 40 + random_below(mut seed, 80).to_i64()
+                }
+            }
+            let first = keeper_ranked(files)
+            for order in keeper_orders(files) { assert keeper_ranked(order) == first }
+            let ranked = rank_keepers(files)
+            for index in 0..ranked.len() {
+                for later in index + 1..ranked.len() {
+                    let ahead = files[ranked[index]]
+                    let behind = files[ranked[later]]
+                    if is_reencode_of(ahead, behind) { jumps += 1 }
+                    if !is_reencode_of(behind, ahead) { assert compare_keepers(ahead, behind) != .Less }
+                }
+            }
+        }
+        assert jumps > 0
+    }
+}
+
+test "a name with a copy suffix loses to the original" {
+    provide { PlainUnicode } {
+        for suffixed in ["photos/sunset (1).png", "photos/sunset copy.png", "photos/sunset copy 2.png", "photos/sunset-copy.png", "photos/sunset_copy3.png", "photos/sunset 2.png", "photos/Sunset Copy.png"] {
+            assert keeper_ranked([keeper_copy(1, suffixed), keeper_copy(2, "photos/sunset.png")]) == "2 1 original-name"
+        }
+        // Not a copy suffix: the shorter path decides instead.
+        assert keeper_ranked([keeper_copy(1, "photos/sunset-2024.png"), keeper_copy(2, "photos/sunset.png")]) == "2 1 shorter-path"
+    }
+}
+
+test "the oldest wins by whole milliseconds" {
+    provide { PlainUnicode } {
+        let newer = KeeperCandidate { mtime_ms: 1_700_000_000_999.9, ..keeper_copy(1, "copies/1.png") }
+        let older = KeeperCandidate { mtime_ms: 1_700_000_000_000.1, ..keeper_copy(2, "copies/2.png") }
+        assert keeper_ranked([newer, older]) == "2 1 oldest"
+        // The same millisecond is a tie, left to the rules after.
+        let same = KeeperCandidate { mtime_ms: 1_700_000_000_000.9, ..keeper_copy(3, "copies/3.png") }
+        assert keeper_ranked([keeper_copy(4, "copies/4.png"), same]) == "3 4 name-order"
+    }
+}
+
+test "the shorter path then name order break the last ties" {
+    provide { PlainUnicode } {
+        assert keeper_ranked([keeper_copy(1, "deep/er/path.png"), keeper_copy(2, "short/path.png")]) == "2 1 shorter-path"
+        // Natural order: 9 before 10, then case, then accents.
+        assert keeper_ranked([keeper_copy(1, "b/photo10.png"), keeper_copy(2, "b/photo9.png"), keeper_copy(3, "b/Photo9.png"), keeper_copy(4, "b/ph\u{F6}to9.png")]) == "2 3 4 1 name-order"
+    }
+}
+
+test "copies no rule tells apart keep their order" {
+    provide { PlainUnicode } {
+        // The same path in two roots.
+        assert keeper_ranked([keeper_copy(1, "same/path.png"), keeper_copy(2, "same/path.png")]) == "1 2 name-order"
+        assert keeper_ranked([keeper_copy(1, "only.png")]) == "1 alone"
+    }
+}

@@ -3,4 +3,21 @@ Package {
     name: "oriel.domain"
     deps: [
     ]
+    test_caps: [.Fs, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "ucol_open",
+            "ucol_close",
+            "ucol_setAttribute",
+            "ucol_strcoll",
+            "ucol_getSortKey",
+            "unorm2_getNFCInstance",
+            "unorm2_normalize",
+        ]
+        macos: Link { libs: ["icucore"] }
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/domain/*_tests.blood"] }
+        Batch { name: "domain", include: ["pkg/domain/*.blood"] }
+    ]
 }

@@ -1,0 +1,156 @@
+/// The hash pass: hashes only what could be a duplicate. Files sharing a size get a hash of their
+/// first and last 64 KiB; files that still collide get a full SHA-256, the same content id Sync
+/// uploads under. A small file is read once more as one SHA-256 and gets both. Most of an archive
+/// is never read in full.
+namespace oriel.tidy
+
+/// Bytes read from each end of a file for the cheap first comparison.
+priv const EDGE_BYTES: u64 = 65_536
+priv const READ_BYTES: u64 = 1_048_576
+
+/// A file to hash, and what it must still be once it has been read.
+priv struct HashCandidate { id: i64, path: str, expected: HashedState }
+
+/// Size, mtime and ctime (in whole milliseconds) of the bytes a hash describes.
+@derive(Copy, Eq, Show)
+pub struct HashedState { size: i64, mtime_ms: i64, ctime_ms: i64 }
+
+pub fn HashedState.of(facts: oriel.runtime.Facts) -> HashedState {
+    HashedState { size: facts.size.to_i64(), mtime_ms: whole_ms(facts.mtime_ns), ctime_ms: whole_ms(facts.ctime_ns) }
+}
+
+/// Why a file has no hash.
+@derive(Copy, Eq, Show)
+pub enum HashError {
+    Cancelled
+    /// Gone, or changed while it was read.
+    Unreadable
+}
+
+pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let edges = catalog.ask { mut db => try hash_candidates(mut db, root_id, "f.head_hash IS NULL AND f.is_junk = 0 AND f.size > 0
+        AND f.size IN (SELECT size FROM files WHERE is_junk = 0 AND size > 0
+          GROUP BY size HAVING COUNT(*) > 1)") }?
+    for_each_concurrent(edges.len(), 8, 1, "Comparing file edges") { index, _ => try {
+        let file = edges[index]
+        let size = std.num.max(file.expected.size, 0).to_u64()
+        // A file that cannot be read stays unhashed; the next scan tries again.
+        let read = try hash_ends_of(file.path, size)
+        if read is .Ok(hashes) {
+            catalog.ask { mut db => try record_edge_hash(mut db, file.id, hashes.0, hashes.1) }?
+        }
+    } }?
+
+    let whole = catalog.ask { mut db => try hash_candidates(mut db, root_id, "f.sha256 IS NULL AND f.head_hash IS NOT NULL
+        AND (f.size, f.head_hash) IN (SELECT size, head_hash FROM files
+          WHERE head_hash IS NOT NULL GROUP BY size, head_hash HAVING COUNT(*) > 1)") }?
+    for_each_concurrent(whole.len(), 4, 1, "Hashing possible duplicates") { index, _ => try {
+        let file = whole[index]
+        // A pause lets the read finish its file.
+        Progress.runs_through_pause(true)
+        let hashed = try hash_whole_file(file.path, file.expected)
+        Progress.runs_through_pause(false)
+        match hashed {
+            .Ok(sha256) => catalog.ask { mut db => try record_sha256(mut db, file.id, sha256) }?
+            .Err(.Cancelled) => fail TidyError.Cancelled
+            // Left for the next scan.
+            .Err(.Unreadable) => ()
+        }
+    } }?
+}
+
+priv fn hash_candidates(mut db: bsqlite.Database, root_id: Option<i64>, condition: str) -> Vec<HashCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let within = root_clause(mut params, root_id)
+    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms, f.ctime_ms
+      FROM files f JOIN roots r ON r.id = f.root_id
+      WHERE $condition $within", params)?
+    let found: Vec<HashCandidate> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        found.push(HashCandidate {
+            id: cell_int(row, 0)?
+            path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?)
+            expected: HashedState { size: cell_int(row, 3)?, mtime_ms: cell_real(row, 4)?.to_i64(), ctime_ms: cell_real(row, 5)?.to_i64() }
+        })
+    }
+    found
+}
+
+/// A file's edge hash, and its whole SHA-256 when the edges cover it.
+priv fn hash_ends_of(path: str, size: u64) -> (str, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edge = hash_edges(path, size)?
+    if size > EDGE_BYTES * 2 { return (edge, .None) }
+    let bytes = std.sys.Fs.read(path)?
+    (edge, .Some(hex_digest(std.crypto.sha256(bytes))))
+}
+
+/// SHA-256 of the size as decimal text, the first 64 KiB, and the last 64 KiB past those. A file
+/// shorter than `size` reads as zeros past its end, as Node's `handle.read` into a fresh buffer.
+pub fn hash_edges(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    hash.update("$size")
+    let head = read_exactly_at(fd, 0, std.num.min(EDGE_BYTES, size))?
+    hash.update(head)
+    if size > EDGE_BYTES {
+        let length = std.num.min(EDGE_BYTES, size - EDGE_BYTES)
+        let tail = read_exactly_at(fd, size - length, length)?
+        hash.update(tail)
+    }
+    hex_digest(hash.finish())
+}
+
+priv fn read_exactly_at(fd: std.os.Fd, at: u64, length: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    while bytes.len() < length {
+        if std.sys.Fs.read_at(fd, at + bytes.len(), length - bytes.len(), mut bytes)? == 0 { break }
+    }
+    while bytes.len() < length { bytes.push_byte(0) }
+    bytes
+}
+
+/// A file's SHA-256, the duplicate content id. Fails when the file is not as `expected` once it
+/// has been read, so a hash never describes bytes that changed underneath it.
+pub fn hash_whole_file(path: str, expected: HashedState) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { HashError } {
+    hash_whole_file_reporting(path, expected, false) { _ => () }?
+}
+
+/// `hash_whole_file` for one long read at a time, such as a large video's in a change: `on_read`
+/// hears how many bytes it has read after each piece. With `holds`, paused as a tool is
+/// (asked-for work, not background) it waits between pieces rather than reading on. Reads that
+/// run several at once do not hold and finish their file, to come to rest together at a
+/// checkpoint.
+pub fn hash_whole_file_reporting(path: str, expected: HashedState, holds: bool, on_read: (u64) -> () from { on_read }) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { HashError } {
+    let digest = try { digest_file(path, holds, on_read)? } catch {
+        std.sys.IoError { .. } => fail HashError.Unreadable
+        TidyError.Cancelled => fail HashError.Cancelled
+        TidyError.Refused { .. } => fail HashError.Unreadable
+        TidyError.Catalog { .. } => fail HashError.Unreadable
+    }
+    let after = try oriel.runtime.facts_followed(path)
+    if after is .Ok(facts) { if HashedState.of(facts) == expected { return digest } }
+    fail HashError.Unreadable
+}
+
+priv fn digest_file(path: str, holds: bool, on_read: (u64) -> () from { on_read }) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let read: u64 = 0
+    loop {
+        progress_check()?
+        // One read at a time, so it can say it is at rest wherever tools cannot be held.
+        if holds && Progress.pause_token().holds_tools() { progress_checkpoint()? }
+        bytes.clear()
+        let count = std.sys.Fs.read_at(fd, read, READ_BYTES, mut bytes)?
+        if count == 0 { break }
+        hash.update(bytes)
+        read += count
+        on_read(read)
+    }
+    hex_digest(hash.finish())
+}
+
+priv fn hex_digest(digest: [u8; 32]) -> str { std.text.to_hex(digest[0..32].to_vec()) }

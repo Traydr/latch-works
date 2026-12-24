@@ -1,0 +1,79 @@
+/// Stills through the real libraries: ImageIO, and libvips and libavif from `.vendor`.
+namespace oriel.media
+
+/// A picture whose every pixel tells where it is: red grows to the right, green downwards. The
+/// left half is half clear when `clear` is set.
+priv fn chart(width: u32, height: u32, clear: bool) -> Still {
+    let rgba: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height {
+        for x in 0..width {
+            rgba.push((x * 255 / (width - 1)).to_u8())
+            rgba.push((y * 255 / (height - 1)).to_u8())
+            rgba.push(if (x / 16 + y / 16) % 2 == 0 { 40u8 } else { 200u8 })
+            rgba.push(if clear && x < width / 2 { 128u8 } else { 255u8 })
+        }
+    }
+    Still { width, height, rgba, opaque: !clear }
+}
+
+/// The largest difference between two pictures' bytes.
+priv fn furthest(a: [u8], b: [u8]) -> i32 {
+    let most: i32 = 0
+    for i in 0..a.len() { most = std.num.max(most, (a[i].to_i32() - b[i].to_i32()).abs()) }
+    most
+}
+
+test "a missing library says why" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let failure = try { let _ = open_library("/nowhere/lib.dylib")?; "" } catch { Error { message } => message }
+        assert failure.contains("/nowhere/lib.dylib")
+    } }
+}
+
+test "a thumbnail comes back from its WebP" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let vips = open_libvips()?
+        let solid = chart(120, 80, false)
+        let read = decode_bytes(vips.encode_webp(solid, WebpSettings.lossless(0))?, 512)?
+        assert (read.width, read.height, read.opaque) == (120, 80, true)
+        assert furthest(read.rgba, solid.rgba) == 0
+
+        let half = decode_bytes(vips.encode_webp(chart(120, 80, true), WebpSettings.lossy(82, 4))?, 60)?
+        assert (half.width, half.height, half.opaque) == (60, 40, false)
+        assert half.rgba[3] == 128 && half.rgba[59 * 4 + 3] == 255
+    } }
+}
+
+test "an archive AVIF is close to its still, and is checked against its size" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-avif")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (vips, libavif) = (open_libvips()?, open_libavif()?)
+        let still = chart(320, 200, false)
+        let path = temp.join("still.avif")?
+        std.sys.Fs.write(path, libavif.encode_archive(still, 1)?)?
+        check_avif(vips, path, 320, 200)?
+        assert (try { check_avif(vips, path, 320, 240)?; true } catch { Error { .. } => false }) == false
+
+        let info = probe(path)?
+        assert (info.format, info.width, info.height) == (StillFormat.Avif, 320, 200)
+        let read = decode(path, 1000)?
+        // The middle of a square, away from the hard edges that a lossy encode softens.
+        let at: u64 = (104 * 320 + 168) * 4
+        assert furthest(read.rgba.slice(at, at + 4), still.rgba.slice(at, at + 4)) <= 6
+    } }
+}
+
+test "grey pixels are the ones the Rust app reads" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-media-grey")?
+        defer std.r#test.TempDir.close(move temp)?
+        let vips = open_libvips()?
+        let path = temp.join("chart.webp")?
+        std.sys.Fs.write(path, vips.encode_webp(chart(120, 80, false), WebpSettings.lossless(0))?)?
+        let expected: [u8; 16] = [42, 63, 87, 118, 89, 97, 115, 138, 141, 145, 156, 172, 195, 199, 206, 218]
+        assert vips.grey_pixels(path, 4)? == expected
+        let read = vips.probe(path)?
+        assert (read.width, read.height, read.frames, read.has_alpha) == (120, 80, 1, false)
+    } }
+}

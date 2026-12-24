@@ -1,0 +1,30 @@
+/// The one way a file is converted, for Convert's changes and for its estimates alike: a still to
+/// AVIF through libvips and libavif, or an animation or a video through ffmpeg.
+namespace oriel.tidy
+
+/// What a conversion makes of its source.
+@derive(Copy, Eq, Show)
+pub enum Conversion {
+    Still
+    Transcode { job: TranscodeJob }
+}
+
+/// Converts `src` into `out`. A long ffmpeg run reports the seconds it has encoded to
+/// `on_seconds`. A stop kills the tool and fails with `Cancelled`. A still's encode holds its whole
+/// picture in memory, so whoever runs several at once bounds them first.
+pub fn convert_file(media: Media, libavif: Option<oriel.media.Libavif>, conversion: Conversion, src: str, out: str, on_seconds: (f64) -> () from { on_seconds }) needs { std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let .Transcode { job } = conversion else {
+        let .Some(vips) = media.vips else { fail TidyError.Refused { reason: "libvips is unavailable, so stills cannot be converted." } }
+        let .Some(avif) = libavif else { fail TidyError.Refused { reason: "libavif is unavailable, so stills cannot be converted." } }
+        try { let _ = encode_still_to_avif(vips, avif, src, out)? } catch {
+            oriel.media.Error { message } => fail TidyError.Refused { reason: message }
+            std.sys.IoError { .. } => fail TidyError.Refused { reason: "$out could not be written." }
+        }
+        return
+    }
+    let .Some(ffmpeg) = media.ffmpeg else { fail TidyError.Refused { reason: "ffmpeg is unavailable, so the file cannot be converted." } }
+    try { transcode_with_ffmpeg(ffmpeg, job, src, out, .Some(progress_cancel_token()), on_seconds)? } catch {
+        oriel.tools.ToolError.Cancelled => fail TidyError.Cancelled
+        error => fail TidyError.Refused { reason: "$error" }
+    }
+}

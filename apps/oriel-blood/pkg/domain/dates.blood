@@ -1,0 +1,90 @@
+/// Dates and times of day in the local zone, as `Intl.DateTimeFormat` writes them in English.
+namespace oriel.domain.format
+
+/// A moment's fields in the local time zone.
+@derive(Copy, Eq, Show)
+pub struct LocalTime {
+    pub year: i64
+    pub month: u64
+    pub day: u64
+    pub hour: u64
+    pub minute: u64
+    pub second: u64
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The furthest seconds from 1970 `std.time.Timestamp` holds, in nanoseconds.
+priv const TIMESTAMP_SECONDS: i64 = 9_223_372_036
+
+/// Past this many seconds the C library stops too, and Rust shows 1970.
+priv const LOCAL_TIME_SECONDS: i64 = 60_000_000_000_000_000
+
+/// Local time at `seconds` from 1970, negative before it, as JavaScript's `Date` getters read it, with
+/// the daylight saving rules the system's clock shows. Times `std.sys.Clock` cannot hold (before 1677
+/// or after 2262) take the zone's offset at the end of its range.
+pub fn local_time(seconds: i64) -> LocalTime needs { std.sys.Clock } {
+    if seconds > LOCAL_TIME_SECONDS || seconds < -LOCAL_TIME_SECONDS { return LocalTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 } }
+    let known = std.num.clamp(seconds, -TIMESTAMP_SECONDS, TIMESTAMP_SECONDS)
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: known * 1_000_000_000 }) ?? 0
+    let local = seconds + offset
+    let days = std.i64.div_floor(local, 86_400)
+    let of_day = (local - days * 86_400).to_u64()
+    let (year, month, day) = civil_from_days(days)
+    LocalTime { year, month, day, hour: of_day / 3600, minute: of_day % 3600 / 60, second: of_day % 60 }
+}
+
+priv fn of_ms(ms: f64) -> LocalTime needs { std.sys.Clock } { local_time(std.f64.floor(ms / 1000.0).to_i64()) }
+
+priv fn same_day(a: LocalTime, b: LocalTime) -> bool { a.year == b.year && a.month == b.month && a.day == b.day }
+
+/// "2:31 AM", with the seconds when asked for.
+priv fn time_text(at: LocalTime, seconds: bool) -> str {
+    let hour = if at.hour % 12 == 0 { 12 } else { at.hour % 12 }
+    let half = if at.hour < 12 { "AM" } else { "PM" }
+    if seconds { "$hour:${two(at.minute)}:${two(at.second)} $half" } else { "$hour:${two(at.minute)} $half" }
+}
+
+/// "Oct 29, 2026".
+priv fn date_text(at: LocalTime) -> str { "${MONTHS[at.month - 1]} ${at.day}, ${at.year}" }
+
+/// The local date of `ms` from 1970: "Oct 29, 2026".
+pub fn date<N: Number>(ms: N) -> str needs { std.sys.Clock } { date_text(of_ms(ms.value())) }
+
+/// The local time of day: "2:31 AM".
+pub fn time<N: Number>(ms: N) -> str needs { std.sys.Clock } { time_text(of_ms(ms.value()), false) }
+
+/// "Oct 29, 2026, 2:31 AM".
+pub fn date_time<N: Number>(ms: N) -> str needs { std.sys.Clock } {
+    let at = of_ms(ms.value())
+    "${date_text(at)}, ${time_text(at, false)}"
+}
+
+/// "Oct 29, 2026, 2:31:05 AM", for telling apart times that share a minute.
+pub fn date_time_seconds<N: Number>(ms: N) -> str needs { std.sys.Clock } {
+    let at = of_ms(ms.value())
+    "${date_text(at)}, ${time_text(at, true)}"
+}
+
+/// "Today", "Yesterday", or the date, for grouping by day.
+pub fn day<N: Number>(ms: N, now: f64) -> str needs { std.sys.Clock } {
+    let at = of_ms(ms.value())
+    if same_day(at, of_ms(now)) {
+        "Today"
+    } else if same_day(at, of_ms(now - 86_400_000.0)) {
+        "Yesterday"
+    } else {
+        date_text(at)
+    }
+}
+
+/// How long ago `ms` was: "just now", "5 min ago", "3 h ago", or the date from a day back; "never"
+/// without a time.
+pub fn relative(ms: Option<f64>, now: f64) -> str needs { std.sys.Clock } {
+    let .Some(at) = ms else { return "never" }
+    let minutes = std.f64.round((now - at) / 60_000.0).to_i64()
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return "$minutes min ago" }
+    let hours = std.f64.round(minutes.to_f64() / 60.0).to_i64()
+    if hours < 24 { "$hours h ago" } else { date(at) }
+}

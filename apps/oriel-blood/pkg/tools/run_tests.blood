@@ -1,0 +1,149 @@
+/// The runner on the system's own programs, and on the pinned ffmpeg and the smoke fixture's
+/// clips where both are there.
+namespace oriel.tools
+
+priv const LONG: u64 = 30 * SECOND_NS
+
+priv fn shell(script: str) -> ToolRun { ToolRun.new("/bin/sh", ["-c", script.clone()], LONG) }
+
+test "a run gives its output, its stderr and its exit" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let output = shell("echo out; echo err >&2; exit 3").run()?
+        assert output.code() == Option.Some(3u8)
+        assert !output.success()
+        assert !output.timed_out
+        assert output.stdout.to_str()? == "out\n"
+        assert output.stderr == "err\n"
+        assert shell("exit 0").run()?.success()
+    }
+}
+
+test "a missing program fails to start" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let error = (try ToolRun.new("/nonexistent/ffmpeg", [], LONG).run()).err()
+        assert error is .Some(.Start { .. })
+    }
+}
+
+test "a run past its timeout is killed and keeps what it said" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let started = oriel.runtime.uptime_ns()
+        let run = shell("echo hello; echo waiting >&2; sleep 20")
+        run.timeout_ns = SECOND_NS / 2
+        let output = run.run()?
+        assert output.timed_out
+        assert output.code().is_none()
+        assert output.stdout.to_str()? == "hello\n"
+        assert output.stderr == "waiting\n"
+        assert oriel.runtime.uptime_ns() - started < 5 * SECOND_NS
+    }
+}
+
+test "cancelling kills the run" {
+    provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
+        let token = oriel.runtime.CancelToken.new()
+        let started = oriel.runtime.uptime_ns()
+        let run = shell("sleep 20")
+        run.cancel = .Some(token)
+        scope {
+            let running = fork { (try run.run()).err() }
+            let _ = token.sleep(SECOND_NS / 5)
+            token.cancel()
+            assert std.tasks.Task.join_ok(move running) == Option.Some(ToolError.Cancelled)
+        }
+        assert oriel.runtime.uptime_ns() - started < 2 * SECOND_NS
+        assert (try run.run()).err() == Option.Some(ToolError.Cancelled)
+    }
+}
+
+test "a held tool stops where it is and finishes when let go" {
+    provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
+        let token = oriel.runtime.CancelToken.new()
+        let run = shell("i=0; while [ $$i -lt 20 ]; do echo $$i; i=$$((i+1)); sleep 0.05; done")
+        run.cancel = .Some(token)
+        // Far less than the hold: held time is not the run's.
+        run.timeout_ns = 3 * SECOND_NS
+        let said = std.sync.Atomic.new<u64>(0)
+        scope {
+            let running = fork {
+                (try run.run_lines() { _ => { let _ = said.fetch_add(1, .SeqCst) } }).is_ok()
+            }
+            loop {
+                if said.load(.SeqCst) >= 3 { break }
+                let _ = token.sleep(10_000_000)
+            }
+            token.hold(true)
+            let _ = token.sleep(SECOND_NS / 5)
+            let before = said.load(.SeqCst)
+            let _ = token.sleep(4 * SECOND_NS)
+            assert said.load(.SeqCst) == before
+            assert before < 20
+            token.hold(false)
+            assert std.tasks.Task.join_ok(move running)
+        }
+        assert said.load(.SeqCst) == 20
+    }
+}
+
+test "a held tool stops for good when cancelled" {
+    provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
+        let token = oriel.runtime.CancelToken.new()
+        let run = shell("sleep 20")
+        run.cancel = .Some(token)
+        let started = oriel.runtime.uptime_ns()
+        scope {
+            let running = fork { (try run.run()).err() }
+            token.hold(true)
+            let _ = token.sleep(SECOND_NS / 5)
+            token.cancel()
+            assert std.tasks.Task.join_ok(move running) == Option.Some(ToolError.Cancelled)
+        }
+        assert oriel.runtime.uptime_ns() - started < 2 * SECOND_NS
+    }
+}
+
+test "a kill from outside is not a failure of the file, and a crash may be" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        assert (try shell("kill -KILL $$$$").run()).err() == Option.Some(ToolError.Killed)
+        assert (try shell("kill -TERM $$$$").run()).err() == Option.Some(ToolError.Killed)
+        let crashed = shell("kill -SEGV $$$$").run()?
+        assert crashed.code().is_none()
+        assert !crashed.success()
+    }
+}
+
+test "stdout past its bound is cut and the run killed" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let output = ToolRun.new("/bin/cat", ["/dev/zero"], LONG).run()?
+        assert output.stdout.len() == MAX_STDOUT_BYTES
+        assert output.code().is_none()
+        assert !output.timed_out
+    }
+}
+
+test "stderr keeps its last 64 KiB" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let output = shell("i=0; while [ $$i -lt 2500 ]; do echo \"line $$i of the tool's chatter\" >&2; i=$$((i+1)); done").run()?
+        assert output.success()
+        assert output.stderr.len() <= MAX_STDERR_BYTES
+        assert output.stderr.len() > MAX_STDERR_BYTES - 64
+        assert output.stderr.ends_with("line 2499 of the tool's chatter\n")
+        assert !output.stderr.contains("line 0 of")
+    }
+}
+
+test "lines arrive whole, whichever way they end" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let lines: Vec<str> = []
+        let output = shell("printf 'a\\nfra'; sleep 0.1; printf 'me=1\\rb\\n\\nlast'").run_lines() { line => lines.push(line.clone()) }?
+        assert output.success()
+        assert output.stdout.is_empty()
+        assert lines == ["a", "frame=1", "b", "last"]
+    }
+}
+
+test "a cut tail drops the rest of a split character" {
+    let bytes = std.bytes.of_str("é stays, ü too")
+    assert decode_tail(bytes[1..bytes.len()], true) == " stays, ü too"
+    assert decode_tail(bytes, false) == "é stays, ü too"
+}

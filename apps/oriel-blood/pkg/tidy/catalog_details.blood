@@ -1,0 +1,140 @@
+/// The tables beside `files` that the Spot-variants analysis keeps: each still's detail print
+/// (`file_details`) and each closer look's answer (`file_comparisons`), counted only while their
+/// files have the size and mtime they were made from.
+namespace oriel.tidy
+
+/// A print row that still describes its file: this version, made from the bytes there now. Binds
+/// `:version`.
+pub const CURRENT_DETAIL_JOIN: str = "file_details d ON d.file_id = f.id AND d.version = :version AND d.size = f.size AND d.mtime_ms = f.mtime_ms"
+
+/// What a still's print row says when libvips would not load, which is a final answer for now, so
+/// that its set is not held forever, and is taken back once libvips loads.
+pub const NO_DECODER: str = "libvips did not load"
+
+/// A closer look's answer, stored in `file_comparisons.variant` as 0, 1 and 2.
+@derive(Copy, Eq, Show)
+pub enum CloserLook {
+    Copies
+    Different
+    /// A file gone or damaged: both files stay, as for different pictures, but the next analysis
+    /// asks again.
+    Unreadable
+}
+
+priv const UNREADABLE: i64 = 2
+
+pub fn CloserLook.stored(look: CloserLook) -> i64 {
+    match look { .Copies => 0, .Different => 1, .Unreadable => UNREADABLE }
+}
+
+/// One side of a pair: the file's id, and the size and mtime the answer was made from.
+@derive(Copy, Eq, Show)
+pub struct ComparedFile { id: i64, size: i64, mtime_ms: f64 }
+
+/// A pair's answer.
+@derive(Copy, Eq, Show)
+pub struct Compared { left: ComparedFile, right: ComparedFile, answer: CloserLook }
+
+/// Forgets the answers given only because something could not be read, and with libvips back the
+/// prints it could not make, so the analysis works out what to do with them as new.
+pub fn forget_unread(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM file_details WHERE error = ?1", [bsqlite.OwnedVal.text(NO_DECODER)])?
+    let _ = db.exec_params("DELETE FROM file_comparisons WHERE variant = ?1
+          AND left_id IN (SELECT id FROM files WHERE root_id = ?2)", [.Int(UNREADABLE), .Int(root_id)])?
+}
+
+/// Whether any pair under a root has an answer only because it could not be read.
+pub fn answers_wait_to_be_read(mut db: bsqlite.Database, root_id: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM file_comparisons WHERE variant = ?1
+          AND left_id IN (SELECT id FROM files WHERE root_id = ?2) LIMIT 1", [.Int(UNREADABLE), .Int(root_id)])?.is_empty()
+}
+
+/// Whether prints wait to be made again because libvips would not load when they were asked for.
+pub fn prints_wait_for_libvips(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM file_details WHERE error = ?1 LIMIT 1", [bsqlite.OwnedVal.text(NO_DECODER)])?.is_empty()
+}
+
+/// Stores a still's print, or why there is none, for the row the pass selected while it is
+/// unchanged and still has a fingerprint.
+pub fn record_detail(mut db: bsqlite.Database, file: SelectedFile, print: Option<Vec<u8>>, error: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = same_row_params(file)
+    params.int("version", DETAIL_VERSION)
+    params.set("print", match print { .Some(bytes) => bsqlite.OwnedVal.blob(bytes), .None => .Null })
+    params.opt_text("error", match error { .Some(message) => .Some(error_text(message)), .None => .None })
+    let _ = execute_named(mut db, "INSERT INTO file_details (file_id, version, size, mtime_ms, print, error)
+      SELECT :id, :version, :size, :mtime_ms, :print, :error
+        WHERE EXISTS (SELECT 1 FROM files WHERE $SAME_ROW_SQL AND fingerprint IS NOT NULL)
+      ON CONFLICT (file_id) DO UPDATE SET version = excluded.version, size = excluded.size,
+        mtime_ms = excluded.mtime_ms, print = excluded.print, error = excluded.error", params)?
+}
+
+/// Stores closer looks, each only while both files are as they were read and still printed.
+pub fn record_comparisons(mut db: bsqlite.Database, answers: [Compared]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_each(mut db, "INSERT OR REPLACE INTO file_comparisons (left_id, right_id, version, left_size,
+           left_mtime_ms, right_size, right_mtime_ms, variant)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM files l, files r
+           WHERE l.id = ?1 AND l.size = ?4 AND l.mtime_ms = ?5
+             AND l.fingerprint IS NOT NULL
+             AND r.id = ?2 AND r.size = ?6 AND r.mtime_ms = ?7
+             AND r.fingerprint IS NOT NULL", answers.len()) { index =>
+        [
+            .Int(answers[index].left.id), .Int(answers[index].right.id), .Int(DETAIL_VERSION),
+            .Int(answers[index].left.size), .Real(answers[index].left.mtime_ms),
+            .Int(answers[index].right.size), .Real(answers[index].right.mtime_ms),
+            .Int(answers[index].answer.stored()),
+        ]
+    }?
+}
+
+/// Forgets a file's prints and closer looks, whose bytes are no longer the ones they describe.
+pub fn forget_details_of(mut db: bsqlite.Database, file_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM file_details WHERE file_id = ?1", [.Int(file_id)])?
+    let _ = db.exec_params("DELETE FROM file_comparisons WHERE left_id = ?1 OR right_id = ?1", [.Int(file_id)])?
+}
+
+/// Forgets a root's prints and comparisons from before the current version, which cannot be
+/// compared with new ones.
+pub fn forget_outdated_details(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM file_details WHERE version != ?1
+          AND file_id IN (SELECT id FROM files WHERE root_id = ?2)", [.Int(DETAIL_VERSION), .Int(root_id)])?
+    let _ = db.exec_params("DELETE FROM file_comparisons WHERE version != ?1
+          AND left_id IN (SELECT id FROM files WHERE root_id = ?2)", [.Int(DETAIL_VERSION), .Int(root_id)])?
+}
+
+/// The current prints of these files. A file whose print failed maps to `.None`; one not printed
+/// yet is missing.
+pub fn load_details(mut db: bsqlite.Database, file_ids: [i64]) -> Map<i64, Option<Vec<u8>>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.text("ids", ids_param(file_ids))
+    params.int("version", DETAIL_VERSION)
+    let rows = query_named(mut db, "SELECT d.file_id, d.print FROM files f JOIN $CURRENT_DETAIL_JOIN
+      WHERE f.id IN (SELECT value FROM json_each(:ids))", params)?
+    let prints: Map<i64, Option<Vec<u8>>> = Map.new()
+    for row in rows.rows { prints.insert(cell_int(row, 0)?, cell_opt_blob(row, 1)?) }
+    prints
+}
+
+/// The current comparisons among these files, by the pair's ids, smaller first: whether each pair
+/// is of different pictures. A pair is missing until it has one, and when either file has changed.
+pub fn load_comparisons(mut db: bsqlite.Database, file_ids: [i64]) -> Map<(i64, i64), bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    load_answers(mut db, file_ids, 0)?
+}
+
+/// The pairs among these files a closer look has been at: whether it could read them.
+pub fn load_readings(mut db: bsqlite.Database, file_ids: [i64]) -> Map<(i64, i64), bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    load_answers(mut db, file_ids, UNREADABLE)?
+}
+
+/// Whether each pair's stored answer is other than `than`.
+priv fn load_answers(mut db: bsqlite.Database, file_ids: [i64], than: i64) -> Map<(i64, i64), bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.text("ids", ids_param(file_ids))
+    params.int("version", DETAIL_VERSION)
+    let rows = query_named(mut db, "SELECT c.left_id, c.right_id, c.variant FROM file_comparisons c
+      JOIN files l ON l.id = c.left_id AND l.size = c.left_size AND l.mtime_ms = c.left_mtime_ms
+      JOIN files r ON r.id = c.right_id AND r.size = c.right_size AND r.mtime_ms = c.right_mtime_ms
+      WHERE c.version = :version AND c.left_id IN (SELECT value FROM json_each(:ids))", params)?
+    let answers: Map<(i64, i64), bool> = Map.new()
+    for row in rows.rows { answers.insert((cell_int(row, 0)?, cell_int(row, 1)?), cell_int(row, 2)? != than) }
+    answers
+}

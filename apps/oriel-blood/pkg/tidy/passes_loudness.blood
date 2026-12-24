@@ -1,0 +1,65 @@
+/// The loudness pass: measures every video with an audio track whose loudness is unknown. A track
+/// ffmpeg cannot measure is recorded as tried, without a level, so it stays unmeasured instead of
+/// being decoded again after every scan.
+namespace oriel.tidy
+
+/// Videos with an audio track the pass has not measured, as a condition on `files f`.
+priv const UNMEASURED_SQL: str = "f.kind = 'video' AND f.probe_version > 0 AND COALESCE(f.audio_streams, 0) > 0 AND f.loudness_version < :version"
+
+/// How many videos of a root the pass would measure now.
+pub fn pending_loudness(mut db: bsqlite.Database, root_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", LOUDNESS_VERSION)
+    params.int("root", root_id)
+    cell_int(query_named(mut db, "SELECT COUNT(*) FROM files f WHERE $UNMEASURED_SQL AND f.root_id = :root", params)?.rows[0], 0)?
+}
+
+/// A file a pass selected, and where it is.
+priv struct LocatedFile { file: SelectedFile, path: str }
+
+/// The files a pass's condition selects. The query's columns must be these: id, root, root path,
+/// path, size, mtime.
+priv fn located_files(mut db: bsqlite.Database, sql: str, params: SqlParams) -> Vec<LocatedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = query_named(mut db, sql, params)?
+    let files: Vec<LocatedFile> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        let rel_path = cell_text(row, 3)?
+        files.push(LocatedFile {
+            path: to_absolute_path(cell_text(row, 2)?, rel_path)
+            file: SelectedFile { id: cell_int(row, 0)?, root_id: cell_int(row, 1)?, rel_path, size: cell_int(row, 4)?, mtime_ms: cell_real(row, 5)? }
+        })
+    }
+    files
+}
+
+/// Whether the catalog still has the file as the pass selected it, with `column` (a pass's
+/// version) still below `version`.
+priv fn still_wants(mut db: bsqlite.Database, file: SelectedFile, column: str, version: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = same_row_params(file)
+    params.int("version", version)
+    !query_named(mut db, "SELECT 1 FROM files WHERE $SAME_ROW_SQL AND $column < :version", params)?.is_empty()
+}
+
+pub fn run_loudness_pass(catalog: Catalog, media: Media, root_id: Option<i64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let .Some(ffmpeg) = media.ffmpeg else { return }
+    let params = SqlParams.new()
+    params.int("version", LOUDNESS_VERSION)
+    let within = root_clause(mut params, root_id)
+    let pending = catalog.ask { mut db => try located_files(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms
+      FROM files f JOIN roots r ON r.id = f.root_id WHERE $UNMEASURED_SQL $within", params) }?
+    let cancel = progress_cancel_token()
+    // ffmpeg decodes a soundtrack on one thread.
+    for_each_concurrent(pending.len(), per_core(), 1, "Listening for sound") { index, _ => try {
+        let entry = pending[index]
+        let wanted = catalog.ask { mut db => try still_wants(mut db, entry.file, "loudness_version", LOUDNESS_VERSION) }?
+        if wanted {
+            let measured = try measure_peak_volume(ffmpeg, entry.path, .Some(cancel))
+            if measured is .Err(.Cancelled) { fail TidyError.Cancelled }
+            // Stopped from outside: left for a later analysis, since it says nothing about the sound.
+            if !(measured is .Err(.Killed)) {
+                let peak = measured.ok()
+                catalog.ask { mut db => try record_loudness(mut db, entry.file, LOUDNESS_VERSION, peak) }?
+            }
+        }
+    } }?
+}

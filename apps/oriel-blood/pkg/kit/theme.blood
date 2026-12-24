@@ -1,0 +1,230 @@
+/// Oriel Light and Oriel Dark, from the Rust app's `crates/ui/themes/oriel.json`.
+///
+/// `ui` blends in linear light where GPUI blended encoded colours, so a translucent colour laid
+/// over a surface would come out lighter here. The palette therefore holds each one already
+/// blended over the surface it is used on; `Palette.tint` does the same for any other surface.
+namespace oriel.kit
+
+/// The preference that stores the owner's choice.
+pub const THEME_KEY: str = "oriel.theme"
+
+/// Corner radius of controls, in points.
+pub const RADIUS: f32 = 8.0
+/// Corner radius of cards, dialogs and panels.
+pub const RADIUS_LG: f32 = 12.0
+
+@derive(Copy, Eq, Show)
+pub enum ThemeChoice { System, Light, Dark }
+
+pub fn ThemeChoice.label(c: ThemeChoice) -> str {
+    match c { .System => "System", .Light => "Light", .Dark => "Dark" }
+}
+
+/// The stored value: `system`, `light`, `dark`.
+pub fn ThemeChoice.key(c: ThemeChoice) -> str {
+    match c { .System => "system", .Light => "light", .Dark => "dark" }
+}
+
+pub fn ThemeChoice.from_key(key: str) -> Option<ThemeChoice> {
+    match key { "system" => .Some(.System), "light" => .Some(.Light), "dark" => .Some(.Dark), _ => .None }
+}
+
+/// What this choice shows, given whether the system is dark.
+pub fn ThemeChoice.is_dark(c: ThemeChoice, system_dark: bool) -> bool {
+    match c { .System => system_dark, .Light => false, .Dark => true }
+}
+
+/// Every colour the app draws with.
+@derive(Copy)
+pub struct Palette {
+    dark: bool
+    background: ui.Color
+    foreground: ui.Color
+    muted: ui.Color
+    /// The quiet fill behind a tile or a placeholder.
+    well: ui.Color
+    border: ui.Color
+    sidebar: ui.Color
+    sidebar_ink: ui.Color
+    sidebar_hover: ui.Color
+    sidebar_active: ui.Color
+    sidebar_border: ui.Color
+    hover: ui.Color
+    active: ui.Color
+    card: ui.Color
+    card_border: ui.Color
+    popover: ui.Color
+    popover_border: ui.Color
+    popover_hover: ui.Color
+    primary: ui.Color
+    primary_hover: ui.Color
+    primary_active: ui.Color
+    /// Fills behind white button text.
+    button: ui.Color
+    button_hover: ui.Color
+    button_active: ui.Color
+    danger_button: ui.Color
+    danger_button_hover: ui.Color
+    danger_button_active: ui.Color
+    danger: ui.Color
+    success: ui.Color
+    warning: ui.Color
+    info: ui.Color
+    secondary: ui.Color
+    secondary_hover: ui.Color
+    secondary_active: ui.Color
+    outline: ui.Color
+    input_border: ui.Color
+    ring: ui.Color
+    track: ui.Color
+    tab_ink: ui.Color
+    tab: ui.Color
+    tab_active_ink: ui.Color
+    switch_off: ui.Color
+    row_border: ui.Color
+    head_ink: ui.Color
+    scrim: ui.Color
+    selection: ui.Color
+    drop_target: ui.Color
+    drag_border: ui.Color
+    progress: ui.Color
+}
+
+priv fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+/// White on dark stages: the viewer's controls, whatever the theme.
+pub fn white() -> ui.Color { rgb(0xffffffu32) }
+/// The focus ring on a dark stage.
+pub fn stage_ring() -> ui.Color { rgb(0xc4b5fdu32) }
+
+/// The ink a translucent fill is made of: white on dark, near-black on light.
+priv fn tint_ink(dark: bool) -> ui.Color { if dark { rgb(0xffffffu32) } else { rgb(0x18181bu32) } }
+
+/// The theme's translucent ink over `ground` at `alpha`, as GPUI showed it.
+pub fn Palette.tint(p: Palette, ground: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color.over_srgb(ground, tint_ink(p.dark), alpha)
+}
+
+pub fn Palette.dark() -> Palette {
+    let ink = tint_ink(true)
+    let background = rgb(0x09090bu32)
+    let sidebar = rgb(0x121214u32)
+    let raised = rgb(0x18181bu32)
+    let violet400 = rgb(0xa78bfau32)
+    let violet500 = rgb(0x8b5cf6u32)
+    let violet600 = rgb(0x7c3aedu32)
+    Palette {
+        dark: true
+        background
+        foreground: rgb(0xf4f4f5u32)
+        muted: rgb(0xa1a1aau32)
+        well: rgb(0x27272au32)
+        border: ui.Color.over_srgb(background, ink, 0.06)
+        sidebar
+        sidebar_ink: rgb(0xd4d4d8u32)
+        sidebar_hover: ui.Color.over_srgb(sidebar, ink, 0.04)
+        sidebar_active: ui.Color.over_srgb(sidebar, ink, 0.07)
+        sidebar_border: ui.Color.over_srgb(sidebar, ink, 0.06)
+        hover: ui.Color.over_srgb(background, ink, 0.04)
+        active: ui.Color.over_srgb(background, ink, 0.07)
+        card: raised
+        card_border: ui.Color.over_srgb(raised, ink, 0.06)
+        popover: raised
+        popover_border: ui.Color.over_srgb(raised, ink, 0.06)
+        popover_hover: ui.Color.over_srgb(raised, ink, 0.04)
+        primary: violet500
+        primary_hover: violet400
+        primary_active: violet600
+        button: violet600
+        button_hover: rgb(0x8350f0u32)
+        button_active: rgb(0x6d28d9u32)
+        danger_button: rgb(0xdc2626u32)
+        danger_button_hover: rgb(0xb91c1cu32)
+        danger_button_active: rgb(0x991b1bu32)
+        danger: rgb(0xef4444u32)
+        success: rgb(0x4ade80u32)
+        warning: rgb(0xfacc15u32)
+        info: rgb(0x22d3eeu32)
+        secondary: ui.Color.over_srgb(background, ink, 0.06)
+        secondary_hover: ui.Color.over_srgb(background, ink, 0.09)
+        secondary_active: ui.Color.over_srgb(background, ink, 0.12)
+        outline: ui.Color.over_srgb(background, ink, 0.24)
+        input_border: ui.Color.over_srgb(background, ink, 0.36)
+        ring: rgb(0xc4b5fdu32)
+        track: ui.Color.over_srgb(sidebar, ink, 0.06)
+        tab_ink: rgb(0xa1a1aau32)
+        tab: rgb(0x3f3f46u32)
+        tab_active_ink: ink
+        switch_off: rgb(0x71717au32)
+        row_border: ui.Color.over_srgb(background, ink, 0.05)
+        head_ink: rgb(0xa1a1aau32)
+        scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.80)
+        selection: violet400.with_alpha(0.12)
+        drop_target: ui.Color.over_srgb(background, violet400, 0.15)
+        drag_border: violet400
+        progress: violet500
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    let ink = tint_ink(false)
+    let background = rgb(0xffffffu32)
+    let sidebar = rgb(0xfafafau32)
+    let line = rgb(0xe4e4e7u32)
+    let violet500 = rgb(0x8b5cf6u32)
+    let violet600 = rgb(0x7c3aedu32)
+    let violet700 = rgb(0x6d28d9u32)
+    Palette {
+        dark: false
+        background
+        foreground: ink
+        muted: rgb(0x66666eu32)
+        well: rgb(0xf4f4f5u32)
+        border: ui.Color.over_srgb(background, line, 0.8)
+        sidebar
+        sidebar_ink: rgb(0x3f3f46u32)
+        sidebar_hover: ui.Color.over_srgb(sidebar, ink, 0.04)
+        sidebar_active: ui.Color.over_srgb(sidebar, ink, 0.06)
+        sidebar_border: ui.Color.over_srgb(sidebar, line, 0.8)
+        hover: ui.Color.over_srgb(background, ink, 0.04)
+        active: ui.Color.over_srgb(background, ink, 0.06)
+        card: sidebar
+        card_border: ui.Color.over_srgb(sidebar, line, 0.8)
+        popover: background
+        popover_border: ui.Color.over_srgb(background, line, 0.8)
+        popover_hover: ui.Color.over_srgb(background, ink, 0.04)
+        primary: violet600
+        primary_hover: violet500
+        primary_active: violet700
+        button: violet600
+        button_hover: rgb(0x8350f0u32)
+        button_active: violet700
+        danger_button: rgb(0xdc2626u32)
+        danger_button_hover: rgb(0xb91c1cu32)
+        danger_button_active: rgb(0x991b1bu32)
+        danger: rgb(0xb91c1cu32)
+        success: rgb(0x15803du32)
+        warning: rgb(0xa16207u32)
+        info: rgb(0x0e7490u32)
+        secondary: ui.Color.over_srgb(background, ink, 0.05)
+        secondary_hover: ui.Color.over_srgb(background, ink, 0.08)
+        secondary_active: ui.Color.over_srgb(background, ink, 0.10)
+        outline: rgb(0xc4c4ccu32)
+        input_border: rgb(0x84848du32)
+        ring: rgb(0x2e1065u32)
+        track: ui.Color.over_srgb(sidebar, ink, 0.05)
+        tab_ink: rgb(0x52525bu32)
+        tab: background
+        tab_active_ink: ink
+        switch_off: rgb(0x84848du32)
+        row_border: ui.Color.over_srgb(background, line, 0.6)
+        head_ink: rgb(0x71717au32)
+        scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.55)
+        selection: violet500.with_alpha(0.25)
+        drop_target: ui.Color.over_srgb(background, violet500, 0.15)
+        drag_border: violet500
+        progress: violet600
+    }
+}
+
+pub fn Palette.of(dark: bool) -> Palette { if dark { Palette.dark() } else { Palette.light() } }

@@ -1,0 +1,16 @@
+namespace oriel.msg
+
+/// What View's controls send. A placeholder: View's own messages replace these.
+pub enum ViewMsg {
+    /// The demo job: 0 start, 1 pause or go on, 2 stop.
+    Demo { step: u8 }
+    Pick { place: u32 }
+    Menu { open: bool }
+    ToTop
+    /// The sample controls in its settings.
+    Sample { size: f32 }
+    SampleOn { on: bool }
+    SampleText { text: str }
+    Locations { open: bool }
+    ChooseFolder
+}

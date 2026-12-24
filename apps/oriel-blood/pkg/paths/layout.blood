@@ -1,0 +1,63 @@
+/// What the app is called, where a Mac bundle keeps what it carries, and where the Rust app's
+/// workspace keeps the libraries its xtask fetched, which this port loads rather than fetching its own.
+namespace oriel.paths
+
+/// The app's name, in the menu bar and the bundle: not the Rust app's, so the two can't be confused.
+pub const APP_NAME: str = "Oriel Blood"
+pub const BUNDLE_ID: str = "dev.traydr.latchworks.oriel-blood"
+/// The executable's name in the bundle's `Contents/MacOS`.
+pub const MAC_EXECUTABLE: str = "oriel"
+/// The link to a set's newest build.
+priv const CURRENT: str = "current"
+
+/// A Mac bundle, by its `Contents` folder.
+@derive(std.Eq, std.Show)
+pub struct Bundle { pub contents: str }
+
+/// The bundle this process runs from, or `None` for a development build.
+pub fn Bundle.of_running_app() -> Option<Bundle> needs { std.sys.Process } {
+    let path = std.sys.Process.self_path() ?? ""
+    Bundle.of_executable(path)
+}
+
+/// The bundle whose `Contents/MacOS` holds `executable`.
+pub fn Bundle.of_executable(executable: str) -> Option<Bundle> {
+    let folder = std.path.parent(executable) ?? ""
+    if !folder.ends_with("/Contents/MacOS") { return .None }
+    .Some(Bundle { contents: std.path.parent(folder) ?? "" })
+}
+
+/// Where libmpv, libvips and libavif are, with the libraries they need.
+pub fn Bundle.libraries(b: Bundle) -> str { std.path.join(b.contents, "Frameworks") }
+
+pub fn Bundle.resources(b: Bundle) -> str { std.path.join(b.contents, "Resources") }
+
+/// The pinned ffmpeg and ffprobe.
+pub fn Bundle.media_tools(b: Bundle) -> str { std.path.join(b.contents, "Resources/media-tools") }
+
+/// `apps/oriel`, the Rust workspace, found by looking up from the working folder and then from
+/// this program: Blood has no constant for the folder a file was compiled in.
+pub fn rust_workspace() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let program = std.sys.Process.self_path() ?? ""
+    let found = workspace_above(here)
+    if found.is_some() { found } else { workspace_above(program) }
+}
+
+priv fn workspace_above(start: str) -> Option<str> needs { std.sys.Fs } {
+    if !start.starts_with("/") { return .None }
+    loop (folder: str = start.clone()) {
+        let candidate = std.path.join(folder, "apps/oriel")
+        if is_file(std.path.join(candidate, "Cargo.toml")) { break .Some(candidate) }
+        if folder == "/" { break .None }
+        continue(std.path.parent(folder) ?? "/")
+    }
+}
+
+/// The Rust workspace, or where it would be from here, so a message can name a folder.
+priv fn workspace_or_guess() -> str needs { std.sys.Fs, std.sys.Process } { rust_workspace() ?? "apps/oriel" }
+
+/// Whether `path` is a file, through symlinks.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
+}

@@ -1,0 +1,65 @@
+/// Type sizes and weights, and text that has to fit.
+namespace oriel.kit
+
+pub const TITLE: f32 = 20.0
+pub const HEADING: f32 = 18.0
+/// A button's label in a bar or on a page.
+pub const LABEL: f32 = 16.0
+pub const BODY: f32 = 15.0
+pub const SMALL: f32 = 14.0
+/// The smallest text the app shows.
+pub const CAPTION: f32 = 13.0
+
+pub fn regular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+
+/// One line as wide as its words.
+pub fn text<Msg>(mut v: ui.View<Msg>, key: str, words: str, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text(key, words, st)
+}
+
+/// Words that wrap at `width` points.
+pub fn paragraph<Msg>(mut v: ui.View<Msg>, key: str, words: str, font: ui.Font, ink: ui.Color, width: f32) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, words, .Fixed { pt: width }, .Hug, st)
+}
+
+/// Where words that don't fit lose some: a title at its end, a path at its start, a file name in
+/// its middle, so the part that tells it apart is kept.
+@derive(Copy, Eq, Show)
+pub enum Cut { Start, Middle, End }
+
+/// The words, cut with an ellipsis to fit in `width` points.
+pub fn fit<Msg>(mut v: ui.View<Msg>, words: str, font: ui.Font, width: f32, cut: Cut) -> str {
+    if words == "" || v.measure_text(words, font) <= width { return words.clone() }
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < words.len() {
+        at.push(i)
+        i += std.text.decode_char(words, i).len
+    }
+    at.push(i)
+    // The most characters that can stay, by halving.
+    let lo: u64 = 0
+    let hi: u64 = at.len() - 2
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text(cut_to(words, at, mid, cut), font) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    cut_to(words, at, lo, cut)
+}
+
+/// The words with `keep` characters left; `at` holds where each starts, and the end.
+priv fn cut_to(words: str, at: [u64], keep: u64, cut: Cut) -> str {
+    let n = at.len - 1
+    match cut {
+        .End => std.text.join([words[0..at[keep]].trim(), "…"], "")
+        .Start => std.text.join(["…", words[at[n - keep]..at[n]].trim()], "")
+        .Middle => {
+            let head = (keep + 1) / 2
+            std.text.join([words[0..at[head]].clone(), "…", words[at[n - (keep - head)]..at[n]].clone()], "")
+        }
+    }
+}

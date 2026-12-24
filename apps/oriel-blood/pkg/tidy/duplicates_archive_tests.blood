@@ -1,0 +1,148 @@
+/// A made-up archive for the duplicate set tests: rows as the catalog would hold them.
+namespace oriel.tidy
+
+struct TestArchive {
+    files: Vec<FileRecord>
+    /// The detail prints, `.None` for one that failed.
+    prints: Map<i64, Option<Vec<u8>>>
+    /// What a closer look at each pair found.
+    looks: Map<(i64, i64), CloserLook>
+    dismissals: Dismissals
+}
+
+/// A still as a catalog row: a 1000×750 PNG of a kilobyte, alone on its inode. `hash` is the
+/// fingerprint's 64 bits.
+fn test_still(id: i64, rel_path: str, sha256: str, hash: u64) -> FileRecord {
+    FileRecord {
+        id, root_id: 1, root_path: "/archive", rel_path: rel_path.clone(), dir: dir_of(rel_path), name: name_of(rel_path)
+        ext: "png", size: 1000, mtime_ms: 1_700_000_000_000.0, ctime_ms: 1_700_000_000_000.0, dev: "1", ino: "$id"
+        kind: .Image, format: .Some(.Png), probe_version: 1, width: .Some(1000), height: .Some(750), frames: .Some(1)
+        has_alpha: .Some(0), sha256: .Some(sha256.clone()), fingerprint_version: 1
+        fingerprint: .Some(Fingerprint.Still { hash: Hash64 { bits: hash } }.to_text())
+    }
+}
+
+/// The same, of `size` bytes.
+fn sized_still(id: i64, rel_path: str, sha256: str, hash: u64, size: i64) -> FileRecord {
+    FileRecord { size, ..test_still(id, rel_path, sha256, hash) }
+}
+
+fn test_archive(files: Vec<FileRecord>) -> TestArchive {
+    TestArchive { files: files.clone(), prints: Map.new(), looks: Map.new(), dismissals: Dismissals.new() }
+}
+
+/// An archive whose stills all have a detail print, the same one.
+fn printed_archive(files: Vec<FileRecord>) -> TestArchive {
+    let archive = test_archive(files)
+    for file in files { archive.prints.insert(file.id, .Some(detail_ramp())) }
+    archive
+}
+
+fn TestArchive.at(archive: TestArchive, id: i64) -> u64 {
+    archive.files.find_index({ file => file.id == id }) ?? 0
+}
+
+/// Records what a closer look at two stills found.
+fn TestArchive.look(mut archive: TestArchive, left: i64, right: i64, found: CloserLook) {
+    archive.looks.insert((left, right), found)
+}
+
+/// Says what files are by their bytes, as a scan does.
+fn TestArchive.is_format(mut archive: TestArchive, ids: [i64], format: FileFormat) {
+    for id in ids { archive.files[archive.at(id)].format = .Some(format) }
+}
+
+/// Makes files videos of a length, with these five frames.
+fn TestArchive.moves(mut archive: TestArchive, ids: [i64], frames: Vec<u64>, duration_ms: f64) {
+    let print = Fingerprint.Motion { duration_ms, frames: frames.map { bits => Hash64 { bits } } }.to_text()
+    for id in ids {
+        let at = archive.at(id)
+        archive.files[at].kind = .Video
+        archive.files[at].duration_ms = .Some(duration_ms)
+        archive.files[at].fingerprint = .Some(print.clone())
+    }
+}
+
+/// Takes a file's print away as a failed read or a stopped pass leaves it.
+fn TestArchive.print_failed(mut archive: TestArchive, id: i64) {
+    archive.files[archive.at(id)].fingerprint = .None
+}
+
+/// Records the owner's "Keep these".
+fn TestArchive.keep_these(mut archive: TestArchive, ids: [i64]) {
+    for id in ids { archive.dismissals.add(1, id) }
+}
+
+/// The byte-identical files, as `identical_files` selects them.
+fn TestArchive.identical(archive: TestArchive) -> Vec<IdenticalFile> {
+    let inodes: Map<str, Vec<str>> = Map.new()
+    for file in archive.files {
+        if file.size == 0 { continue }
+        let sha256 = file.sha256.clone() ?? ""
+        let known = inodes.get_cloned(sha256) ?? []
+        if !known.contains(file.inode()) { known.push(file.inode()) }
+        inodes.insert(sha256, known)
+    }
+    let found: Vec<IdenticalFile> = []
+    for file in archive.files {
+        let sha256 = file.sha256.clone() ?? ""
+        if file.size > 0 && (inodes.get_cloned(sha256) ?? []).len() > 1 { found.push(IdenticalFile { id: file.id, sha256 }) }
+    }
+    found
+}
+
+fn TestArchive.clusters(archive: TestArchive, level: SimilarityLevel) -> Vec<SimilarCluster> {
+    let files: Vec<FingerprintedFile> = []
+    for file in archive.files {
+        let .Some(stored) = file.fingerprint else { continue }
+        let .Some(print) = Fingerprint.parse(stored) else { continue }
+        files.push(FingerprintedFile { id: file.id, aspect: (file.width ?? 0).to_f64() / (file.height ?? 1).to_f64(), fingerprint: print })
+    }
+    group_similar_files(files, level)
+}
+
+fn TestArchive.built(archive: TestArchive, clusters: [SimilarCluster], spot_variants: bool) -> Vec<ComputedSet> needs { oriel.domain.Unicode } {
+    let comparisons: Map<(i64, i64), bool> = Map.new()
+    let readings: Map<(i64, i64), bool> = Map.new()
+    for pair in archive.looks.keys_view() {
+        let look = archive.looks.get_cloned(pair) ?? .Copies
+        comparisons.insert(pair, look != .Copies)
+        readings.insert(pair, look != .Unreadable)
+    }
+    let dismissals = Dismissals.new()
+    for file in archive.files {
+        if archive.dismissals.covering([file.id]) is .Some(id) { dismissals.add(id, file.id) }
+    }
+    let facts = SetFacts {
+        records: archive.files.clone()
+        dismissals: dismissals
+        history: FolderHistory.new([])
+        prints: archive.prints.clone()
+        comparisons: comparisons
+        readings: readings
+    }
+    duplicate_sets(link_duplicates(archive.identical(), clusters), facts, Settings { spot_variants: spot_variants })
+}
+
+fn TestArchive.sets(archive: TestArchive, level: SimilarityLevel, spot_variants: bool) -> Vec<ComputedSet> needs { oriel.domain.Unicode } {
+    archive.built(archive.clusters(level), spot_variants)
+}
+
+fn sorted_ids(ids: Vec<i64>) -> Vec<i64> {
+    let sorted = ids.clone()
+    sorted.sort()
+    sorted
+}
+
+/// Each version's file ids, best first: `1 3 | 2`.
+fn version_ids(set: DuplicateSet) -> str {
+    let out: str = ""
+    for at in 0..set.versions.len() {
+        if at > 0 { out.push(" | ") }
+        for index in 0..set.versions[at].files.len() {
+            if index > 0 { out.push(" ") }
+            out.push("${set.versions[at].files[index].id}")
+        }
+    }
+    out
+}

@@ -1,0 +1,109 @@
+/// The sidebar's items, the top bar, and what a page says when it has nothing to show.
+namespace oriel.kit
+
+pub const TOP_BAR: f32 = 60.0
+
+pub struct NavItem {
+    label: str
+    icon: Icon
+    /// Muted, at the end: a count.
+    note: str = ""
+    current: bool = false
+    /// Muted text: a place that is not one of the mode's pages.
+    quiet: bool = false
+    busy: Option<Activity> = .None
+    tip: str = ""
+    disabled: bool = false
+}
+
+/// An item of the sidebar: its icon and name, or only its icon in the rail.
+pub fn nav_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: NavItem, move msg: Msg) {
+    let p = cx.p
+    let st = v.style(ui.Style {
+        radius: RADIUS
+        bg: .Some(if item.current { p.sidebar_active } else { ui.Color.clear() })
+        hover_bg: .Some(if item.current || item.disabled { if item.current { p.sidebar_active } else { ui.Color.clear() } } else { p.sidebar_hover })
+        pressed_bg: .Some(p.sidebar_active)
+        opacity: if item.disabled { 0.5 } else { 1.0 }
+    })
+    let mark = if item.current { p.foreground } else { p.muted }
+    if cx.rail {
+        v.row(key, ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: if cx.short_rail() { 36.0 } else { 48.0 } }, align: .Center, justify: .Center }) { mut v =>
+            if !item.disabled { v.on_click(move msg) }
+            v.describe(if item.current { ui.SELECTED } else { 0u8 }, item.label)
+            icon(mut v, "icon", item.icon, 20.0, mark)
+        }
+        cx.tip(v.scope_id().child(key), if item.tip == "" { item.label } else { item.tip })
+        return
+    }
+    let ink = if item.current { p.foreground } else if item.quiet { p.muted } else { p.sidebar_ink }
+    let font = if item.current { medium(BODY) } else { regular(BODY) }
+    let note_w: f32 = if item.note == "" { 0.0 } else { v.measure_text(item.note, regular(CAPTION)) + 10.0 }
+    let name = fit(mut v, item.label, font, SIDEBAR_WIDTH - 16.0 - 24.0 - 30.0 - note_w - 2.0, .End)
+    v.row(key, ui.Box {
+        style: st, h: .Fixed { pt: if cx.short() { 36.0 } else { 44.0 } }, gap: 10.0, align: .Center
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    }) { mut v =>
+        if !item.disabled { v.on_click(move msg) }
+        v.describe(if item.current { ui.SELECTED } else { 0u8 }, item.label)
+        icon(mut v, "icon", item.icon, 20.0, mark)
+        text(mut v, "name", name, font, ink)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if item.note != "" { text(mut v, "note", item.note, regular(CAPTION), p.muted) }
+        if item.busy is .Some(a) { activity_mark(mut v, cx, "busy", a) }
+    }
+    if item.tip != "" { cx.tip(v.scope_id().child(key), item.tip) }
+}
+
+/// A small heading between groups of items; nothing in the rail but a line.
+pub fn nav_heading<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, words: str) {
+    if cx.rail { line(mut v, key, 32.0, cx.p.sidebar_border, 12.0); return }
+    v.row(key, ui.Box { h: .Fixed { pt: 41.0 }, align: .Center, pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        text(mut v, "words", words, medium(CAPTION), cx.p.head_ink)
+    }
+}
+
+/// A line `width` wide with `margin` above and below; 0 for as wide as its place.
+pub fn line<Msg>(mut v: ui.View<Msg>, key: str, width: f32, ink: ui.Color, margin: f32) {
+    v.col(key, ui.Box { w: if width > 0.0 { .Fixed { pt: width } } else { .Fill }, pad: ui.Insets { left: 0.0, top: margin, right: 0.0, bottom: margin } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink) })
+        v.rect("ink", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+/// A page's bar: the sidebar's toggle, the title with a quiet note, then `body` from the right.
+/// `toggle` is `oriel.msg.Msg.Shell(.ToggleRail)`; the kit does not know the shell's messages.
+@inline
+pub fn top_bar<Msg>(mut v: ui.View<Msg>, cx: Look, title: str, note: str, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let p = cx.p
+    v.col("top-bar", ui.Box { h: .Fixed { pt: TOP_BAR } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: TOP_BAR - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            button(mut v, cx, "toggle-sidebar", Button {
+                icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
+                tip: labelled(if cx.rail { "Expand sidebar" } else { "Compact sidebar" }, SIDEBAR_KEYS)
+            }, move toggle)
+            text(mut v, "title", title, semibold(TITLE), p.foreground)
+            if note != "" && !cx.narrow_bar() { text(mut v, "note", note, regular(SMALL), p.muted) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            body(mut v)
+        }
+        let st = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+/// What a page shows when there is nothing in it: an icon, what it is, what to do. Buttons go in
+/// `body`.
+@inline
+pub fn notice<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, which: Icon, title: str, words: str, body: |mut ui.View<Msg>| -> ()) {
+    let p = cx.p
+    v.col(key, ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        let tile = v.style(ui.Style { radius: 16.0, bg: .Some(p.well) })
+        v.row("tile", ui.Box { style: tile, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 }, align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "icon", which, 28.0, p.muted)
+        }
+        text(mut v, "title", title, semibold(HEADING), p.foreground)
+        if words != "" { paragraph(mut v, "words", words, ui.Font.aligned(BODY, ui.FACE_REGULAR, .Center), p.muted, std.num.min<f32>(460.0, cx.page_w() - 48.0)) }
+        v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+    }
+}

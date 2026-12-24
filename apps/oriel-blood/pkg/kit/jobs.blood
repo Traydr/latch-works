@@ -1,0 +1,189 @@
+/// The board of jobs every mode reports, and what the activity indicator and panel say of it.
+namespace oriel.kit
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Running, Background, Paused, Queued }
+
+pub fn JobState.caption(s: JobState) -> str {
+    match s { .Running => "Working…", .Background => "In the background", .Paused => "Paused", .Queued => "Queued" }
+}
+
+priv fn JobState.rank(s: JobState) -> u8 { match s { .Running => 0, .Paused => 1, .Background => 2, .Queued => 3 } }
+
+/// What the owner asks of a job on the panel.
+@derive(Copy, Eq, Show)
+pub enum JobAsk { Pause, Resume, Stop }
+
+/// One job as the panel shows it.
+@derive(Eq, Show)
+pub struct JobRow {
+    /// Names the job in `Notice.Job`; unique within its mode.
+    id: str
+    label: str
+    state: JobState = .Running
+    done: u64 = 0
+    /// 0 when the job has no count.
+    total: u64 = 0
+    /// The bar's fill when the counts don't give it, 0 to 1; negative for none.
+    ratio: f32 = -1.0
+    /// The file being worked on.
+    item: str = ""
+    /// Said in place of the state's own words: "2.4 MB/s".
+    detail: str = ""
+    pausable: bool = false
+    stoppable: bool = false
+}
+
+pub fn JobRow.filled(j: JobRow) -> Option<f32> {
+    if j.ratio >= 0.0 { return .Some(ui.clamp01(j.ratio)) }
+    if j.total == 0 { return .None }
+    .Some((std.num.min(j.done, j.total).to_f64() / j.total.to_f64()).to_f32())
+}
+
+/// "Copy pictures 10 of 1,000".
+pub fn JobRow.summary(j: JobRow) -> str {
+    let label = j.label
+    let counts = j.counts()
+    if counts == "" { label.clone() } else { "$label $counts" }
+}
+
+/// "10 of 1,000"; empty when the job has no count.
+pub fn JobRow.counts(j: JobRow) -> str {
+    if j.total == 0 { return "" }
+    let done = grouped(std.num.min(j.done, j.total))
+    let total = grouped(j.total)
+    "$done of $total"
+}
+
+pub fn JobRow.caption(j: JobRow) -> str {
+    let detail = j.detail
+    if detail != "" {
+        if j.state is .Running || j.state is .Background { return detail.clone() }
+        if j.state is .Paused { return "Paused · $detail" }
+    }
+    j.state.caption()
+}
+
+/// 1234567 as "1,234,567".
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A row and the mode it came from.
+pub struct Listed { mode: ModeId, row: JobRow }
+
+/// How long work runs before the indicator shows, so quick work never flashes it.
+pub const SHOWS_AFTER_MS: u64 = 300
+
+pub struct Jobs {
+    rows: Vec<Listed> = []
+    open: bool = false
+    /// When the first of the present jobs began, on the window's clock.
+    began_ms: u64 = 0
+    /// When the panel last closed because the work ended.
+    closed_ms: Option<u64> = .None
+}
+
+/// Takes a mode's rows in place of its last ones; whether anything changed. A job that has just
+/// paused keeps the counts it had, which its mode may no longer know.
+pub fn Jobs.set(mut b: Jobs, mode: ModeId, move rows: Vec<JobRow>, now_ms: u64) -> bool {
+    let was: Vec<Listed> = []
+    let others: Vec<Listed> = []
+    for each in move std.mem.take(mut b.rows) { if each.mode == mode { was.push(each) } else { others.push(each) } }
+    let changed = was.len() != rows.len()
+    let at: u64 = 0
+    for row in move rows {
+        if row.state is .Paused {
+            for before in was {
+                if before.row.id == row.id {
+                    row.label = before.row.label.clone()
+                    row.done = before.row.done
+                    row.total = before.row.total
+                    row.ratio = before.row.ratio
+                }
+            }
+        }
+        if at < was.len() && was[at].row != row { changed = true }
+        at += 1
+        others.push(Listed { mode, row })
+    }
+    let idle_before = was.len() + others.len() - at == 0
+    b.rows = move others
+    // Queued work goes last, and otherwise the modes keep their order.
+    b.rows.sort_by { x, y => order(x).cmp(order(y)) }
+    if b.rows.is_empty() {
+        if b.open { b.closed_ms = .Some(now_ms) }
+        b.open = false
+    } else if idle_before {
+        b.began_ms = now_ms
+    }
+    changed
+}
+
+priv fn order(l: Listed) -> u64 {
+    (if l.row.state is .Queued { 10u64 } else { 0u64 }) + l.mode.index().to_u64()
+}
+
+pub fn Jobs.is_idle(b: Jobs) -> bool { b.rows.is_empty() }
+
+/// Whether the indicator or the panel is on screen.
+pub fn Jobs.shows(b: Jobs, now_ms: u64) -> bool { !b.is_idle() && (b.open || now_ms >= b.began_ms + SHOWS_AFTER_MS) }
+
+/// When it will be, for the loop's timer, while it is not yet.
+pub fn Jobs.shows_at(b: Jobs, now_ms: u64) -> Option<u64> {
+    if b.is_idle() || b.shows(now_ms) { .None } else { .Some(b.began_ms + SHOWS_AFTER_MS) }
+}
+
+pub fn Jobs.count(b: Jobs, state: JobState) -> u64 {
+    let n: u64 = 0
+    for each in b.rows { if each.row.state == state { n += 1 } }
+    n
+}
+
+/// The place of the job the indicator names: the one most worth knowing about.
+pub fn Jobs.lead(b: Jobs) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..b.rows.len() {
+        if best is .Some(j) && b.rows[j].row.state.rank() <= b.rows[i].row.state.rank() { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// How many are neither queued nor the lead.
+pub fn Jobs.more(b: Jobs) -> u64 {
+    let .Some(i) = b.lead() else { return 0 }
+    b.rows.len() - b.count(.Queued) - (if b.rows[i].row.state is .Queued { 0u64 } else { 1u64 })
+}
+
+/// The whole board in a line: "Sync · Push 10 of 100 · 2 more running · 1 queued".
+pub fn Jobs.describe(b: Jobs) -> str {
+    let .Some(i) = b.lead() else { return "" }
+    let out = b.rows[i].mode.label()
+    out.push(" · ")
+    out.push(b.rows[i].row.summary())
+    if b.rows[i].row.state is .Paused { out.push(" · Paused") }
+    let more = b.more()
+    if more > 0 { out.push(" · $more more running") }
+    let queued = b.count(.Queued)
+    if queued > 0 { out.push(" · $queued queued") }
+    out
+}
+
+/// The panel's heading: "2 running · 1 paused · 1 queued". Background work counts as running.
+pub fn Jobs.heading(b: Jobs) -> str {
+    let parts: Vec<str> = []
+    let running = b.count(.Running) + b.count(.Background)
+    let paused = b.count(.Paused)
+    let queued = b.count(.Queued)
+    if running > 0 { parts.push("$running running") }
+    if paused > 0 { parts.push("$paused paused") }
+    if queued > 0 { parts.push("$queued queued") }
+    std.text.join(parts, " · ")
+}

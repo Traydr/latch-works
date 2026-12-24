@@ -1,0 +1,7 @@
+namespace oriel.msg
+
+/// What Tidy's controls send. A placeholder: Tidy's own messages replace these.
+pub enum TidyMsg {
+    /// A folder the other modes use was picked, by its place in the list.
+    Offered { at: u64 }
+}

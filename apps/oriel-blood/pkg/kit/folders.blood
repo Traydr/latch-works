@@ -1,0 +1,74 @@
+namespace oriel.kit
+
+/// How many of the other modes' folders an empty page offers.
+pub const OFFERED_LIMIT: u64 = 4
+
+/// A folder at least one mode uses, and the modes that do.
+@derive(Eq, Show)
+pub struct KnownFolder { path: str, modes: Vec<ModeId> }
+
+pub fn KnownFolder.is_used_by(f: KnownFolder, m: ModeId) -> bool { f.modes.contains(m) }
+
+/// The folder's own name.
+pub fn KnownFolder.name(f: KnownFolder) -> str { file_name(f.path) }
+
+pub fn KnownFolder.describe_use(f: KnownFolder) -> str { describe_use(f.modes) }
+
+/// Every folder once, in the order first named, with the modes that name it.
+pub fn KnownFolder.collect(sources: [(ModeId, Vec<str>)]) -> Vec<KnownFolder> {
+    let known: Vec<KnownFolder> = []
+    for source in sources {
+        for folder in source.1 {
+            let path = std.path.normalize(folder)
+            let at: Option<u64> = .None
+            for i in 0..known.len() { if known[i].path == path { at = .Some(i) } }
+            if at is .Some(i) {
+                if !known[i].modes.contains(source.0) { known[i].modes.push(source.0) }
+            } else {
+                known.push(KnownFolder { path, modes: [source.0] })
+            }
+        }
+    }
+    known
+}
+
+/// "In View", "In View and Sync".
+pub fn describe_use(modes: [ModeId]) -> str {
+    if modes.len == 0 { return "" }
+    let out = "In "
+    for i in 0..modes.len {
+        if i > 0 { out.push(if i + 1 == modes.len { " and " } else { ", " }) }
+        out.push(modes[i].label())
+    }
+    out
+}
+
+/// The last name in a path, or the path when it has none.
+pub fn file_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 { start -= 1 }
+    if start == end { path.clone() } else { path[start..end].clone() }
+}
+
+/// `target` as a `/`-joined path inside `folder`; empty for the folder itself, none when outside.
+pub fn relative_inside(folder: str, target: str) -> Option<str> {
+    let root = std.path.normalize(folder)
+    let path = std.path.normalize(target)
+    if path == root { return .Some("") }
+    if root == "/" { return .Some(path[1..path.len()].clone()) }
+    if !path.starts_with("$root/") { return .None }
+    .Some(path[root.len() + 1..path.len()].clone())
+}
+
+/// The place in `folders` of the deepest one holding `target`.
+pub fn closest_folder(folders: [str], target: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..folders.len {
+        if relative_inside(folders[i], target) is .None { continue }
+        if best is .Some(b) && folders[b].len() >= folders[i].len() { continue }
+        best = .Some(i)
+    }
+    best
+}

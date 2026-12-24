@@ -1,0 +1,92 @@
+/// The location switcher: the folder a mode works in, at the top of its sidebar, the rows of its
+/// menu, and the folders a mode offers when it has none yet.
+namespace oriel.kit
+
+pub const LOCATION_MENU_WIDTH: f32 = 232.0
+
+/// The button that says where the mode is and opens its menu. It marks itself under `key`, for
+/// `hanging(…, key, …)`.
+pub fn location_switcher<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, path: str, open: bool, move msg: Msg) {
+    let p = cx.p
+    let name = file_name(path)
+    let st = v.style(ui.Style {
+        radius: RADIUS, bg: .Some(if open { p.sidebar_active } else { ui.Color.clear() }), hover_bg: .Some(if open { p.sidebar_active } else { p.sidebar_hover })
+    })
+    if cx.rail {
+        let tight = cx.short_rail()
+        v.row(key, ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: if tight { 40.0 } else { 56.0 } }, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0u8, name)
+            folder_tile(mut v, cx, if tight { 32.0 } else { 40.0 }, if tight { 18.0 } else { 20.0 })
+        }
+        cx.tip(v.scope_id().child(key), path)
+    } else {
+        v.row(key, ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0u8, name)
+            folder_tile(mut v, cx, 40.0, 20.0)
+            let room = SIDEBAR_WIDTH - 16.0 - 18.0 - 40.0 - 20.0 - 18.0
+            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                let shown = fit(mut v, name, semibold(BODY), room, .End)
+                text(mut v, "name", shown, semibold(BODY), p.foreground)
+                let holder = std.path.parent(path) catch { _ => "" }
+                let at = fit(mut v, holder, regular(CAPTION), room, .Start)
+                if at != "" { text(mut v, "path", at, regular(CAPTION), p.muted) }
+            }
+            icon(mut v, "open", .ChevronsUpDown, 16.0, p.muted)
+        }
+    }
+    cx.mark(key, v.scope_id().child(key))
+}
+
+priv fn folder_tile<Msg>(mut v: ui.View<Msg>, cx: Look, size: f32, mark: f32) {
+    let st = v.style(ui.Style { radius: RADIUS, bg: .Some(cx.p.background), border_w: 1.0, border: .Some(cx.p.border) })
+    v.row("tile", ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", .FolderOpen, mark, cx.p.foreground) }
+}
+
+/// A row of its menu: a folder, ticked when it is the one open, with the modes that use it.
+pub fn location_row<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, f: KnownFolder, current: bool, move msg: Msg) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.popover_hover), pressed_bg: .Some(p.active) })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: MENU_ROW }, gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if current { ui.CHECKED } else { 0u8 }, f.path)
+        let room = LOCATION_MENU_WIDTH - 30.0 - 22.0 * f.modes.len().to_f32() - 24.0
+        let name = fit(mut v, f.name(), if current { medium(BODY) } else { regular(BODY) }, room, .End)
+        text(mut v, "name", name, if current { medium(BODY) } else { regular(BODY) }, p.foreground)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        for m in f.modes { icon(mut v, m.key(), m.icon(), 14.0, p.muted) }
+        if current { icon(mut v, "tick", .Check, 16.0, p.primary) }
+    }
+    cx.tip(v.scope_id().child(key), f.path)
+}
+
+/// Folders the other modes use, for a mode with none open: at most four, as a card of rows.
+@inline
+pub fn offered_folders<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, folders: [KnownFolder], msg: |u64| -> Msg) {
+    let n = std.num.min<u64>(folders.len, OFFERED_LIMIT)
+    if n == 0 { return }
+    let p = cx.p
+    let width = std.num.min<f32>(480.0, cx.page_w() - 48.0)
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        text(mut v, "title", "Or one you already use", medium(SMALL), p.muted)
+        let st = v.style(ui.Style { radius: RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
+        v.col("card", ui.Box { style: st }) { mut v =>
+            for i in 0..n {
+                let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover) })
+                v.row_ix(i, ui.Box { style: row, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                    v.on_click(msg(i))
+                    v.describe(0u8, folders[i].path)
+                    icon(mut v, "icon", .Folder, 20.0, p.muted)
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        let name = fit(mut v, folders[i].name(), medium(BODY), width - 60.0, .End)
+                        text(mut v, "name", name, medium(BODY), p.foreground)
+                        text(mut v, "use", folders[i].describe_use(), regular(CAPTION), p.muted)
+                    }
+                }
+                cx.tip(v.scope_id().index(i), folders[i].path)
+                if i + 1 < n { line(mut v, "line-$i", 0.0, p.card_border, 0.0) }
+            }
+        }
+    }
+}

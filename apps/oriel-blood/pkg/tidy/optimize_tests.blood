@@ -1,0 +1,172 @@
+/// Convert's and Shrink's candidates and estimates.
+namespace oriel.tidy
+
+priv fn policy_row(id: i64, rel_path: str, kind: FileKind, format: FileFormat) -> PolicyRow {
+    PolicyRow { id, kind, format: .Some(format), name: name_of(rel_path), dir: dir_of(rel_path), rel_path: rel_path.clone() }
+}
+
+priv fn paths_taken(rows: [PolicyRow]) -> Map<str, bool> {
+    let taken: Map<str, bool> = Map.new()
+    for row in rows { taken.insert(oriel.domain.lowercase(row.rel_path), true) }
+    taken
+}
+
+test "each file goes where the archive policy sends it" {
+    let rows: Vec<PolicyRow> = [
+        policy_row(1, "a/photo.png", .Image, .Png)
+        PolicyRow { frames: .Some(12), ..policy_row(2, "a/loop.webp", .Image, .Webp) }
+        policy_row(3, "a/kept.avif", .Image, .Avif)
+        policy_row(4, "a/named.jpg", .Image, .Avif)
+        PolicyRow { video_codec: .Some("h264"), audio_streams: .Some(1), audio_codec: .Some("aac"), ..policy_row(5, "a/clip.mkv", .Video, .Matroska) }
+        PolicyRow { video_codec: .Some("vp9"), audio_streams: .Some(1), audio_codec: .Some("opus"), ..policy_row(6, "a/clip2.webm", .Video, .Webm) }
+        PolicyRow { video_codec: .Some("h264"), ..policy_row(7, "a/phone.m4v", .Video, .Mp4) }
+        PolicyRow { video_codec: .Some("h264"), ..policy_row(8, "a/kept.mp4", .Video, .Mp4) }
+        policy_row(9, "a/scan.tiff", .Image, .Tiff)
+        policy_row(10, "a/scan2.tiff", .Image, .Tiff)
+        PolicyRow { unread: true, ..policy_row(11, "a/broken.png", .Image, .Png) }
+        PolicyRow { not_smaller: true, ..policy_row(12, "a/dense.png", .Image, .Png) }
+        PolicyRow { video_codec: .Some("h264"), ..policy_row(13, "a/old.avi", .Video, .Avi) }
+        policy_row(14, "a/page.psd", .Image, .Psd)
+    ]
+    let (changes, skipped) = plan_changes(rows, paths_taken(rows))
+    let found: Vec<str> = ["${change.id} ${change.category.as_str()} ${change.target_name}" for change in changes]
+    assert found == [
+        "1 still-to-avif photo.avif", "2 animation-to-mp4 loop.mp4", "4 rename-avif named.avif"
+        "5 video-remux clip.mp4", "6 video-convert clip2.mp4", "7 rename-mp4 phone.mp4"
+    ]
+    assert changes[1].mime_type == .Some("image/webp")
+    assert changes[4].tracks == .Some(TrackPlans { video: .Encode { codec: .Avc }, audio: .EncodeAac })
+    assert skipped == [
+        SkipCount { reason: .StillKept { format: .Tiff }, files: 2 }
+        SkipCount { reason: .WontDecode, files: 1 }
+        SkipCount { reason: .NotSmaller, files: 1 }
+        SkipCount { reason: .Unsupported { reason: "The AVI container cannot be read for conversion." }, files: 1 }
+    ]
+}
+
+test "a taken name is never overwritten" {
+    let rows: Vec<PolicyRow> = [
+        // By a file, in any case; by an earlier candidate; and a file's own name is its own.
+        policy_row(1, "a/one.png", .Image, .Png), policy_row(2, "a/One.AVIF", .Image, .Avif)
+        policy_row(3, "a/two.png", .Image, .Png), policy_row(4, "a/two.jpg", .Image, .Jpeg)
+        policy_row(5, "a/three.avif", .Image, .Png)
+        policy_row(6, "two.png", .Image, .Png)
+    ]
+    let (changes, skipped) = plan_changes(rows, paths_taken(rows))
+    assert [change.id for change in changes] == [3, 5, 6]
+    assert skipped == [SkipCount { reason: .NameTaken, files: 2 }]
+}
+
+priv fn still_candidate(record: FileRecord) -> OptimizeCandidate {
+    OptimizeCandidate { change: PlannedChange { id: record.id, category: .StillToAvif, target_name: "x.avif" }, record: record.clone() }
+}
+
+test "a hard link's bytes count once and copies a suggestion removes are named" {
+    let link = FileRecord { ino: "1", ..test_still(2, "b/1.png", "aa", 0) }
+    let scan = CandidateScan {
+        candidates: [still_candidate(test_still(1, "a/1.png", "aa", 0)), still_candidate(link), still_candidate(sized_still(3, "c/1.png", "aa", 0, 700))]
+        skipped: [SkipCount { reason: .WontDecode, files: 2 }]
+    }
+    let summary = summarize_candidates(scan, [2, 3])
+    assert summary.categories.len() == 6
+    assert summary.categories[0] == CategoryCount { category: .StillToAvif, files: 3, bytes: 1700, duplicate_bytes: 700, estimate: .None }
+    assert summary.categories[5].files == 0
+    assert summary.skipped == scan.skipped
+}
+
+test "extensions are fixed once, to the name the bytes ask for" {
+    let renamed = test_still(4, "a/named.jpg", "aa", 0)
+    let candidate = OptimizeCandidate { change: PlannedChange { id: 4, category: .RenameAvif, target_name: "named.avif" }, record: renamed.clone() }
+    let webp = FileRecord { format: .Some(.Webp), ..test_still(2, "a/photo.png", "bb", 0) }
+    let unknown = FileRecord { format: .None, ..test_still(3, "a/what.png", "cc", 0) }
+    let fixes = plan_extension_fixes([candidate], [webp, unknown, renamed])
+    assert ["${fix.record.id} ${fix.name}" for fix in fixes] == ["4 named.avif", "2 photo.webp"]
+}
+
+test "the expected share falls with the bitrate between a fifth and all" {
+    assert expected_share(1.1) == 0.5
+    assert expected_share(0.1) == 1.0
+    assert expected_share(100.0) == 0.2
+}
+
+priv fn timed(count: u64, pixels: f64, speed: f64) -> Vec<EncodeTiming> {
+    Vec.filled(count, EncodeTiming { pixels, media_ms: 20_000.0, wall_ms: 20_000.0 / speed })
+}
+
+test "encode speed is this machine's once it has timed three encodes" {
+    let guess = EncodeSpeed.from_timings(timed(2, 900_000.0, 8.0))
+    assert !guess.is_measured()
+    assert guess.at(900_000.0) == 3.5 && guess.at(1_000_001.0) == 2.4 && guess.at(9_000_000.0) == 1.7
+    // What one class beats the M5 Pro by scales the guess for the others.
+    let measured = EncodeSpeed.from_timings(timed(3, 900_000.0, 8.0))
+    assert measured.is_measured()
+    assert measured.at(900_000.0) == 8.0 && measured.at(2_000_000.0) == 2.4 * (8.0 / 3.5)
+    // Clips that mostly time ffmpeg starting up say nothing.
+    let short: Vec<EncodeTiming> = Vec.filled(5, EncodeTiming { pixels: 900_000.0, media_ms: 9_999.0, wall_ms: 1000.0 })
+    assert !EncodeSpeed.from_timings(short).is_measured()
+}
+
+// A minute of 1000×1000 H.264 at `bitrate` bits a second.
+priv fn shrink_video(id: i64, rel_path: str, sha256: str, size: i64, bitrate: f64) -> FileRecord {
+    FileRecord {
+        kind: .Video, format: .Some(.Mp4), height: .Some(1000), video_codec: .Some("h264"), duration_ms: .Some(60_000.0), bitrate: .Some(bitrate)
+        ..sized_still(id, rel_path, sha256, 0, size)
+    }
+}
+
+test "shrink lists the most bytes saved first, with copies beside their encode" {
+    provide { PlainUnicode } {
+        let records: Vec<FileRecord> = [
+            shrink_video(1, "b/small.mp4", "s", 1000, 1_100_000.0)
+            shrink_video(2, "b/large.mp4", "l", 10_000, 1_100_000.0)
+            shrink_video(3, "a/large.mp4", "l", 10_000, 1_100_000.0)
+            FileRecord { ino: "2", ..shrink_video(4, "c/large.mp4", "l", 10_000, 1_100_000.0) }
+            FileRecord { video_codec: .Some("av1"), ..shrink_video(5, "d/av1.mp4", "x", 1000, 1_100_000.0) }
+            shrink_video(6, "d/compact.mp4", "y", 1000, 700_000.0)
+            FileRecord { shrink_not_smaller: true, ..shrink_video(7, "d/tried.mp4", "z", 1000, 1_100_000.0) }
+            FileRecord { bitrate: .None, ..shrink_video(8, "d/unknown.mp4", "w", 1000, 0.0) }
+            FileRecord { format: .Some(.Avi), ..shrink_video(9, "d/old.avi", "v", 1000, 1_100_000.0) }
+            FileRecord { format: .Some(.Mov), ..shrink_video(10, "d/tried.mov", "u", 1000, 1_100_000.0) }
+        ]
+        let taken: Map<str, bool> = Map.new()
+        for record in records { taken.insert(record.rel_path.clone(), true) }
+        let scan = plan_shrink(records, taken, EncodeSpeed.from_timings([]))
+        let found: Vec<str> = ["${entry.item.file_id} ${entry.item.bytes} ${entry.item.estimated_bytes} ${entry.item.encode_ms} ${entry.item.copy_of ?? 0}" for entry in scan.candidates]
+        // A minute at 3.5 times real time. A hard link of one listed adds no bytes.
+        assert found == ["3 10000 5000 17143.0 0", "2 10000 5000 0.0 3", "4 0 0 0.0 3", "1 1000 500 17143.0 0"]
+        assert scan.skipped == [
+            SkipCount { reason: .AlreadyAv1, files: 1 }, SkipCount { reason: .AlreadyCompact, files: 1 }
+            SkipCount { reason: .NotSmallerAsAv1, files: 1 }, SkipCount { reason: .SizeUnknown, files: 1 }
+            SkipCount { reason: .CannotReencode, files: 1 }, SkipCount { reason: .NameTaken, files: 1 }
+        ]
+        let converted: Map<i64, OptimizeCategory> = Map.new()
+        converted.insert(1, .VideoRemux)
+        converted.insert(2, .VideoConvert)
+        assert scan.totals([2], converted) == ShrinkTotals {
+            files: 4, bytes: 21_000, estimated_bytes: 10_500, duplicate_saving: 5000, encode_ms: 34_286
+            from_remux: 1, from_reencode: 1, convert_bytes: 11_000
+        }
+    }
+}
+
+test "candidates are read from the catalog" {
+    provide { std.sys.Host, PlainUnicode } {
+        let archive = test_archive([test_still(1, "a/photo.png", "aa", 0), test_still(2, "a/photo.jpg", "bb", 0), test_still(3, "clips/a.mp4", "cc", 0)])
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        store_archive(mut db, archive)?
+        let _ = db.exec("UPDATE files SET kind = 'video', format = 'mp4', video_codec = 'h264', duration_ms = 60000, bitrate = 2000000 WHERE id = 3")?
+        let _ = db.exec("UPDATE files SET ext_mismatch = 1, format = 'jpeg' WHERE id = 1")?
+        let scan = find_optimize_candidates(mut db, 1)?
+        // Both stills would become photo.avif: one is left.
+        assert scan.candidates.len() == 1
+        assert scan.skipped == [SkipCount { reason: .NameTaken, files: 1 }]
+        assert extension_fixes(mut db, 1, scan.candidates)?[0].name == "photo.jpg"
+        let shrink = find_shrink_candidates(mut db, 1)?
+        assert [entry.record.id for entry in shrink.candidates] == [3]
+        assert !shrink.speed_measured
+        for _ in 0..3 { record_encode_timing(mut db, EncodeTiming { pixels: 750_000.0, media_ms: 20_000.0, wall_ms: 10_000.0 })? }
+        assert encode_speed(mut db)?.at(750_000.0) == 2.0
+        assert find_shrink_candidates(mut db, 1)?.speed_measured
+    }
+}

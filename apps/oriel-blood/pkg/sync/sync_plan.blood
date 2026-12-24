@@ -1,0 +1,124 @@
+/// The sync plan, from lockstep-core's `sync-plan.ts`: each local item paired with Pane View's
+/// entry for it, by `media-domain`'s path identities, and what a push does with each.
+namespace oriel.sync
+
+/// What Pane View holds at a path.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RemoteEntrySnapshot {
+    /// Whether the video has audio, when Pane View knows; absent for other media.
+    @std.Json(omit_empty) pub has_audio: Option<bool> = .None
+    pub path: str
+    @std.Json(omit_empty) pub sha256: Option<str> = .None
+    pub size: u64
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SyncPlanAction { Upload, Update, Keep, Delete }
+
+/// The action as the plan's JSON and the events name it.
+pub fn SyncPlanAction.as_str(a: SyncPlanAction) -> str {
+    match a {
+        .Upload => "upload",
+        .Update => "update",
+        .Keep => "keep",
+        .Delete => "delete",
+    }
+}
+
+/// How many of a plan's items take each action, `SyncPlanCounts`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct PlanCounts {
+    pub delete: u64 = 0
+    pub keep: u64 = 0
+    pub update: u64 = 0
+    pub upload: u64 = 0
+}
+
+pub fn PlanCounts.of(items: Vec<SyncPlanItem>) -> PlanCounts {
+    let counts = PlanCounts {}
+    for item in items {
+        match item.action {
+            .Upload => { counts.upload += 1 },
+            .Update => { counts.update += 1 },
+            .Keep => { counts.keep += 1 },
+            .Delete => { counts.delete += 1 },
+        }
+    }
+    counts
+}
+
+pub fn PlanCounts.get(c: PlanCounts, action: SyncPlanAction) -> u64 {
+    match action {
+        .Upload => c.upload,
+        .Update => c.update,
+        .Keep => c.keep,
+        .Delete => c.delete,
+    }
+}
+
+/// What a push sends: the uploads and the updates.
+pub fn PlanCounts.to_push(c: PlanCounts) -> u64 { c.upload + c.update }
+
+/// Everything that is not a keep.
+pub fn PlanCounts.changes(c: PlanCounts) -> u64 { c.upload + c.update + c.delete }
+
+/// One step of a plan. An upload has only `local`, a delete only `remote`.
+@derive(std.Eq, std.Show)
+pub struct SyncPlanItem {
+    pub action: SyncPlanAction
+    pub local: Option<oriel.domain.MediaItem> = .None
+    pub remote: Option<RemoteEntrySnapshot> = .None
+    pub path: str
+}
+
+/// `createSyncPlan`: the local items in order, each an upload (no remote entry pairs with it), an
+/// update (the size differs, or both hashes are known and differ) or a keep; then a delete for
+/// every remote entry no local item paired with, in the remote order.
+priv fn create_sync_plan(local_items: Vec<oriel.domain.MediaItem>, remote_entries: Vec<RemoteEntrySnapshot>) -> Vec<SyncPlanItem> needs { oriel.domain.Unicode } {
+    let local_paths = [item.path.clone() for item in local_items]
+    let remote_paths = [entry.path.clone() for entry in remote_entries]
+    // A `Map` from local to remote path: a local path listed twice keeps its last pairing.
+    let pairs: Map<str, str> = Map.new()
+    for (local, remote) in move oriel.domain.pair_sync_paths(local_paths, remote_paths) { pairs.insert(move local, move remote) }
+    // A `Map` by path keeps the last entry of a path listed twice.
+    let remote_by_path: Map<str, u64> = Map.new()
+    for i in 0..remote_entries.len() { remote_by_path.insert(remote_entries[i].path.clone(), i) }
+
+    let items: Vec<SyncPlanItem> = Vec.with_capacity(local_items.len() + remote_entries.len())
+    let matched_remote_paths: Set<str> = Set.new()
+    for local in local_items {
+        let at: Option<u64> = match pairs.get_view(local.path) {
+            .Some(paired) => remote_by_path.lookup(paired),
+            .None => .None,
+        }
+        let .Some(at) = at else {
+            items.push(SyncPlanItem { action: .Upload, local: .Some(local.clone()), path: local.path.clone() })
+            continue
+        }
+        let remote = remote_entries[at]
+        matched_remote_paths.insert(remote.path.clone())
+        items.push(SyncPlanItem {
+            action: if is_changed(local, remote) { .Update } else { .Keep },
+            local: .Some(local.clone()),
+            remote: .Some(remote.clone()),
+            path: local.path.clone(),
+        })
+    }
+    for remote in remote_entries {
+        // A remote entry no local path paired with is gone locally, including an alias or case
+        // twin left over after its sibling paired.
+        if matched_remote_paths.contains(remote.path) { continue }
+        items.push(SyncPlanItem { action: .Delete, remote: .Some(remote.clone()), path: remote.path.clone() })
+    }
+    items
+}
+
+priv fn is_changed(local: oriel.domain.MediaItem, remote: RemoteEntrySnapshot) -> bool {
+    if remote.size != local.size { return true }
+    if remote.sha256 is .Some(theirs) {
+        if local.sha256 is .Some(ours) { return theirs != ours }
+    }
+    false
+}

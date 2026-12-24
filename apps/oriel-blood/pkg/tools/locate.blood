@@ -1,0 +1,50 @@
+/// Finding ffmpeg and ffprobe. Never on `PATH`: a Homebrew ffmpeg is another build, with another
+/// SVT-AV1 and other codecs.
+namespace oriel.tools
+
+/// The ffmpeg and ffprobe this process runs. The app finds them once at start and hands copies to
+/// its workers.
+@derive(std.Eq, std.Show)
+pub struct MediaTools { pub ffmpeg: str, pub ffprobe: str, pub source: oriel.paths.NativeSource }
+
+/// Why no tools were found.
+@derive(std.Eq)
+pub enum FindError {
+    /// The development cache has not been filled.
+    NotFetched { folder: str },
+    /// The development cache holds another pin's build.
+    Stale { folder: str, found: str },
+    /// The bundle lacks them, or the variable names a folder without them.
+    Elsewhere { error: oriel.paths.LocateError },
+}
+
+impl std.Show for FindError {
+    fn show(x: Self, mut s: str) {
+        let fetch = oriel.paths.NativeSet.MediaTools.fetch()
+        match x {
+            .NotFetched { folder } => s.push("the pinned ffmpeg is not in $folder; run `$fetch` in apps/oriel"),
+            .Stale { folder, found } => s.push("$folder holds ffmpeg $found, not the pinned ${oriel.paths.MEDIA_TOOLS_VERSION}; run `$fetch` in apps/oriel"),
+            .Elsewhere { error } => error.show(mut s),
+        }
+    }
+}
+
+/// Finds the tools: the bundle's, the folder `ORIEL_MEDIA_TOOLS` names, or the development cache
+/// when it holds the pinned version.
+pub fn MediaTools.locate() -> MediaTools needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { FindError } {
+    MediaTools.locate_in(oriel.paths.Places.of_this_process(.MediaTools))?
+}
+
+pub fn MediaTools.locate_in(places: oriel.paths.Places) -> MediaTools needs { std.sys.Fs } fails { FindError } {
+    let found = try { oriel.paths.NativeSet.MediaTools.locate_in(places)? } catch {
+        oriel.paths.LocateError.NotInDevelopment { folder, .. } => fail FindError.NotFetched { folder },
+        error => fail FindError.Elsewhere { error },
+    }
+    if found.source is .Development {
+        let .Some(version) = oriel.paths.media_tools_pin(found.path) else { fail FindError.NotFetched { folder: found.path.clone() } }
+        if version != oriel.paths.MEDIA_TOOLS_VERSION { fail FindError.Stale { folder: found.path.clone(), found: version } }
+    }
+    MediaTools {
+        ffmpeg: std.path.join(found.path, "ffmpeg"), ffprobe: std.path.join(found.path, "ffprobe"), source: found.source,
+    }
+}

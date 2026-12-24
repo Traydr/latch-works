@@ -1,0 +1,234 @@
+/// Changing the archive: plans, their steps, holding and the history.
+namespace oriel.tidy
+
+/// One file to rename, and its new name.
+@derive(Eq, Show)
+pub struct Rename {
+    file_id: i64
+    name: str
+}
+
+/// One duplicate decision: the files kept and the files moved to holding.
+@derive(Eq, Show)
+pub struct ResolveGroup {
+    keep: Vec<i64>
+    remove: Vec<i64>
+    /// Those files as the owner saw them when they decided. One that differs now was not what they
+    /// decided about, so the decision is not carried out.
+    seen: Vec<SeenFile>
+    /// What the set suggested keeping, so a change from it can be counted later.
+    suggested: Vec<i64>
+    /// Each removed file with the kept file that shows its picture, which its hold reason names:
+    /// folder priority learns from that pair. A removed file not listed names the first kept.
+    kept_for: Vec<(i64, i64)>
+}
+
+/// What a page showed of a file: enough to tell it has changed since.
+@derive(Eq, Show)
+pub struct SeenFile {
+    id: i64
+    size: i64
+    mtime_ms: f64
+    ctime_ms: f64
+    /// Its hash then, for a file that had one: most stills are hashed only once something else is
+    /// the same size.
+    sha256: Option<str>
+}
+
+/// What the owner asked to change, before the planner turns it into steps.
+@derive(Eq, Show)
+pub enum PlanRequest {
+    /// Move files to their root's holding folder.
+    Hold {
+        file_ids: Vec<i64>,
+    },
+    /// Move files to an absolute folder; they keep their names.
+    Move {
+        file_ids: Vec<i64>,
+        target_dir: str,
+    },
+    Rename {
+        renames: Vec<Rename>,
+    },
+    FixExtension {
+        file_ids: Vec<i64>,
+    },
+    /// Convert a root's candidates in these categories, or only these files of them.
+    Optimize {
+        root_id: i64,
+        categories: Vec<OptimizeCategory>,
+        file_ids: Option<Vec<i64>>,
+    },
+    Reencode {
+        file_ids: Vec<i64>,
+        codec: VideoCodecChoice,
+        quality: VideoQuality,
+    },
+    StripAudio {
+        file_ids: Vec<i64>,
+    },
+    /// Explicit decisions: each group keeps some files and moves others to holding. A group that
+    /// keeps several files remembers them as not duplicates of each other until the plan is
+    /// undone, so the set does not come back. A file hard-linked to a kept file is never removed.
+    ResolveDuplicates {
+        groups: Vec<ResolveGroup>,
+    },
+    CleanJunk {
+        root_id: i64,
+    },
+    RemoveEmptyFolders {
+        root_id: i64,
+    },
+    /// Junk to holding, empty folders removed, and every extension that does not match its
+    /// bytes fixed (AVIF and MP4 under other extensions included), as one plan with one undo.
+    Cleanup {
+        root_id: i64,
+    },
+    /// Re-encodes a root's videos to AV1, the most bytes saved first, until the originals add up
+    /// to `limit_bytes` (every candidate when `None`). A result not at least 5% smaller is thrown
+    /// away and the video is not offered again until its bytes change.
+    ShrinkVideos {
+        root_id: i64,
+        limit_bytes: Option<f64>,
+    },
+}
+
+/// How many steps of a plan take one action.
+@derive(Eq, Show)
+pub struct ActionCount {
+    action: PlanStepAction
+    steps: i64
+}
+
+/// What a plan changes for Sync: media paths that go and media paths that come.
+@derive(Copy, Eq, Show)
+pub struct LockstepCounts {
+    removed_paths: i64 = 0
+    added_paths: i64 = 0
+}
+
+/// A saved draft plan, as the owner reviews it before applying.
+@derive(Eq, Show)
+pub struct PlanPreview {
+    plan_id: i64
+    kind: PlanKind
+    steps: i64
+    by_action: Vec<ActionCount>
+    /// Bytes the plan moves into holding: removals and the originals conversions replace.
+    bytes_to_holding: i64
+    bytes_touched: i64
+    lockstep: LockstepCounts
+    warnings: Vec<str>
+}
+
+/// Finished steps that put a file in holding.
+@derive(Copy, Eq, Show)
+pub struct HeldCount {
+    files: i64 = 0
+    bytes: i64 = 0
+}
+
+/// One plan as History shows it.
+@derive(Eq, Show)
+pub struct PlanSummary {
+    id: i64
+    kind: PlanKind
+    created_at: i64
+    status: PlanStatus
+    /// What the plan did, in the past tense: "Converted 206 files", "Resolved 3 duplicate sets".
+    title: str
+    /// What the plan is about, counted: duplicate sets for resolve plans, otherwise its steps.
+    count: i64
+    steps: i64
+    done: i64
+    skipped: i64
+    /// Of those, the ones left because the file kept instead has changed or gone.
+    skipped_for_kept_file: i64
+    failed: i64
+    undone: i64
+    bytes_before: i64
+    bytes_after: i64
+    /// Finished steps that put a file in holding: removals and replaced originals.
+    held: HeldCount
+}
+
+/// One step of a plan, as History lists it.
+@derive(Eq, Show)
+pub struct PlanStep {
+    id: i64
+    action: PlanStepAction
+    from_path: str
+    to_path: Option<str>
+    status: StepStatus
+    message: Option<str>
+    bytes_before: i64
+    bytes_after: Option<i64>
+}
+
+@derive(Eq, Show)
+pub struct PlanStepPage {
+    total: i64
+    steps: Vec<PlanStep>
+}
+
+/// One file in holding: where it came from, where it is, and why.
+@derive(Eq, Show)
+pub struct HoldingItem {
+    id: i64
+    root_id: i64
+    original_path: str
+    hold_path: str
+    size: i64
+    held_at: i64
+    plan_id: Option<i64>
+    reason: str
+}
+
+@derive(Eq, Show)
+pub struct HoldingList {
+    total_bytes: i64
+    total: i64
+    items: Vec<HoldingItem>
+}
+
+/// A page of a root's plans or holding: the root (or every root) and where the page starts.
+@derive(Copy, Eq, Show)
+pub struct PlanListRequest {
+    root_id: Option<i64>
+    offset: i64
+    /// At most `MAX_HISTORY_ROWS`.
+    limit: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanStepsRequest {
+    plan_id: i64
+    offset: i64
+    limit: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct HoldingRequest {
+    root_id: i64
+    offset: i64
+    limit: i64
+}
+
+/// What emptying a root's holding into the Trash did.
+@derive(Eq, Show)
+pub struct EmptyHoldingResult {
+    emptied: i64 = 0
+    /// Batch folders the Trash refused, with why; their files stay held.
+    failed: Vec<str> = []
+}
+
+/// What converting a category would save, from a sample converted into a temp folder.
+@derive(Eq, Show)
+pub struct OptimizeEstimate {
+    category: OptimizeCategory
+    sampled: i64
+    /// Output size as a share of input size across the sample: the median, then the quartiles.
+    ratio: f64
+    ratio_low: f64
+    ratio_high: f64
+}

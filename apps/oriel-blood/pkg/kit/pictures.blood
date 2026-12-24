@@ -1,0 +1,23 @@
+/// Small pictures without the media library: PNG and the like through Blood's own `image`.
+namespace oriel.kit
+
+/// Pixels on their way from a worker to `Textures.put`.
+pub struct Pixels { w: u32, h: u32, rgba: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct BadPicture {}
+
+/// Decodes a picture and fits it in `most` pixels a side.
+pub fn decode_picture(bytes: [u8], most: u32) -> Pixels fails { BadPicture } {
+    let whole = image.decode(bytes, image.Caps {}) catch { _ => fail BadPicture {} }
+    let long = std.num.max<u32>(whole.w, whole.h)
+    if long <= most { return Pixels { w: whole.w, h: whole.h, rgba: whole.pixels.clone() } }
+    let w = std.num.max<u32>(1, whole.w * most / long)
+    let h = std.num.max<u32>(1, whole.h * most / long)
+    let small = image.resize(whole, w, h) catch { _ => fail BadPicture {} }
+    Pixels { w, h, rgba: small.pixels.clone() }
+}
+
+pub fn encode_picture(move p: Pixels) -> Vec<u8> fails { BadPicture } {
+    image.png_encode(image.Image { w: p.w, h: p.h, pixels: p.rgba }) catch { _ => fail BadPicture {} }
+}

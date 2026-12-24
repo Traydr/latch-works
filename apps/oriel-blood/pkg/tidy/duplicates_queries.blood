@@ -1,0 +1,175 @@
+/// What duplicates read from the catalog and write to it: all their SQL. The rules over the rows
+/// are in the other `duplicates_*` files, which need no catalog.
+namespace oriel.tidy
+
+/// `:root` in `params` and the condition on `files f` for one root, or nothing for every root.
+priv fn root_condition(mut params: SqlParams, root_id: Option<i64>) -> str {
+    let .Some(id) = root_id else { return "" }
+    params.int("root", id)
+    "AND f.root_id = :root"
+}
+
+/// The files whose bytes more than one file on disk holds, under a root or in all of them.
+pub fn identical_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<IdenticalFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let in_root = root_condition(mut params, root_id)
+    let groups = exact_copies_sql(if root_id.is_some() { .Some(":root") } else { .None })
+    let rows = query_named(mut db, "SELECT f.id, f.sha256 FROM files f
+      WHERE f.sha256 IN ($groups) AND f.is_junk = 0 AND f.size > 0 $in_root", params)?
+    let files: Vec<IdenticalFile> = Vec.with_capacity(rows.len())
+    for row in rows.rows { files.push(IdenticalFile { id: cell_int(row, 0)?, sha256: cell_text(row, 1)? }) }
+    files
+}
+
+/// How many files can be fingerprinted, and how many have been (or failed).
+@derive(Copy, Eq, Show)
+pub struct FingerprintCoverage { fingerprinted: i64 = 0, fingerprintable: i64 = 0 }
+
+pub fn fingerprint_coverage(mut db: bsqlite.Database, root_id: Option<i64>) -> FingerprintCoverage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let in_root = root_condition(mut params, root_id)
+    let rows = query_named(mut db, "SELECT COUNT(*), SUM(f.fingerprint IS NOT NULL OR f.fingerprint_error IS NOT NULL)
+      FROM files f WHERE $FINGERPRINTABLE_SQL $in_root", params)?
+    FingerprintCoverage { fingerprintable: cell_int(rows.rows[0], 0)?, fingerprinted: cell_sum(rows.rows[0], 1)? }
+}
+
+/// Every fingerprinted file under a root (or all roots), as the similar-set search reads them. A
+/// malformed stored print is skipped; the next fingerprint version rewrites it.
+pub fn fingerprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<FingerprintedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let in_root = root_condition(mut params, root_id)
+    let rows = query_named(mut db, "SELECT f.id, f.width, f.height, f.fingerprint FROM files f
+      WHERE f.fingerprint IS NOT NULL AND $FINGERPRINTABLE_SQL $in_root", params)?
+    let files: Vec<FingerprintedFile> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        let height = cell_real(row, 2)?
+        if height == 0.0 { continue }
+        let .Some(fingerprint) = Fingerprint.parse(cell_text(row, 3)?) else { continue }
+        files.push(FingerprintedFile { id: cell_int(row, 0)?, aspect: cell_real(row, 1)? / height, fingerprint })
+    }
+    files
+}
+
+/// Groups every fingerprinted file under a root (or all roots) at a similarity level.
+pub fn compute_similar_clusters(mut db: bsqlite.Database, root_id: Option<i64>, level: SimilarityLevel) -> Vec<SimilarCluster> needs { std.sys.Fs } fails { bsqlite.Error } {
+    group_similar_files(fingerprinted_files(mut db, root_id)?, level)
+}
+
+/// Every duplicate set under a root (or all roots), most bytes to reclaim first; see
+/// `link_duplicates` and `duplicate_sets`.
+pub fn build_duplicate_sets(mut db: bsqlite.Database, root_id: Option<i64>, settings: Settings, clusters: [SimilarCluster]) -> Vec<ComputedSet> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let linked = link_duplicates(identical_files(mut db, root_id)?, clusters)
+    let ids: Vec<i64> = []
+    for link in linked { ids.append_copy(link.ids) }
+    let facts = load_set_facts(mut db, ids, settings)?
+    duplicate_sets(linked, facts, settings)
+}
+
+/// Everything the sets of these files are worked out from.
+pub fn load_set_facts(mut db: bsqlite.Database, file_ids: [i64], settings: Settings) -> SetFacts needs { std.sys.Fs } fails { bsqlite.Error } {
+    let records = get_file_records(mut db, file_ids)?
+    let stills: Vec<i64> = []
+    for record in records { if is_still_record(record) { stills.push(record.id) } }
+    let facts = SetFacts {
+        records: records
+        held_sources: held_sources(mut db)?
+        dismissals: load_dismissals(mut db)?
+        history: load_folder_history(mut db, settings.folder_orders)?
+    }
+    if settings.spot_variants {
+        facts.prints = load_details(mut db, stills)?
+        facts.comparisons = load_comparisons(mut db, stills)?
+    } else {
+        facts.readings = load_readings(mut db, stills)?
+    }
+    facts
+}
+
+/// Each Shrink result whose original is still in holding, by path: its size and its original's
+/// hash.
+priv fn held_sources(mut db: bsqlite.Database) -> Map<str, HeldSource> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT s.to_abs, s.bytes_after, s.source_sha256 FROM plan_steps s
+          JOIN holding h ON h.id = s.holding_id
+          WHERE s.status = 'done' AND s.action = 'convert-video' AND h.state = 'held'
+            AND s.source_sha256 IS NOT NULL AND s.to_abs IS NOT NULL AND s.bytes_after IS NOT NULL
+          ORDER BY s.id")?
+    let held: Map<str, HeldSource> = Map.new()
+    for row in rows.rows { held.insert(cell_text(row, 0)?, HeldSource { size: cell_int(row, 1)?, sha256: cell_text(row, 2)? }) }
+    held
+}
+
+/// The decisions of every resolution still in effect, and the owner's `orders`.
+pub fn load_folder_history(mut db: bsqlite.Database, orders: Vec<FolderOrder>) -> FolderHistory needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT s.root_id, s.from_rel, s.spec FROM plan_steps s
+              JOIN plans p ON p.id = s.plan_id
+              WHERE p.kind = 'resolve-duplicates' AND s.action = 'hold' AND s.status = 'done'
+                AND s.undone_at IS NULL")?
+    let history = FolderHistory.new(orders)
+    for row in rows.rows {
+        let .Some(reason) = json_text(std.json.Cursor.new(cell_text(row, 2)?), "reason") else { continue }
+        let .Some(kept) = kept_rel_path_of(reason) else { continue }
+        history.record(cell_int(row, 0)?, dir_of(kept), dir_of(cell_text(row, 1)?))
+    }
+    history
+}
+
+/// The dismissals in effect. Those a draft plan records count only once the plan is applied.
+pub fn load_dismissals(mut db: bsqlite.Database) -> Dismissals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT d.id, df.file_id FROM duplicate_dismissals d
+        JOIN duplicate_dismissal_files df ON df.dismissal_id = d.id
+        LEFT JOIN plans p ON p.id = d.plan_id
+        WHERE d.plan_id IS NULL OR p.status != 'draft'
+        ORDER BY d.id")?
+    let dismissals = Dismissals.new()
+    for row in rows.rows { dismissals.add(cell_int(row, 0)?, cell_int(row, 1)?) }
+    dismissals
+}
+
+/// Records that these files are not duplicates of each other, optionally as part of a plan. A
+/// caller outside a transaction starts one, so a dismissal never lacks some of its files.
+pub fn add_dismissal(mut db: bsqlite.Database, file_ids: [i64], plan_id: Option<i64>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let unique: Vec<i64> = []
+    for id in file_ids { if !unique.contains(id) { unique.push(id) } }
+    let roots = roots_of_files(mut db, unique)?
+    let root: Option<i64> = if roots.len() == 1 { .Some(roots[0]) } else { .None }
+    let _ = db.exec_params("INSERT INTO duplicate_dismissals (root_id, plan_id, created_at) VALUES (?1, ?2, ?3)", [
+        sql_opt_int(root), sql_opt_int(plan_id), .Int(catalog_now_ms())
+    ])?
+    let dismissal = db.last_insert_rowid()
+    for id in unique {
+        let _ = db.exec_params("INSERT INTO duplicate_dismissal_files (dismissal_id, file_id)
+        SELECT ?1, id FROM files WHERE id = ?2", [.Int(dismissal), .Int(id)])?
+    }
+    dismissal
+}
+
+pub fn remove_dismissal(mut db: bsqlite.Database, dismissal_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM duplicate_dismissals WHERE id = ?1", [.Int(dismissal_id)])?
+}
+
+/// The dismissals the owner made by hand under a root, newest first, at most `limit`, each with
+/// its files still in the catalog: History lists them with the duplicate decisions, and their Undo
+/// is `remove_dismissal`. Those a plan recorded are the plan's, and go with its Undo; a dismissal
+/// whose files are all gone is left out. A dismissal of files under several roots (none recorded)
+/// is listed under each. The Rust asks with correlated `EXISTS`, which `bsqlite` does not run.
+pub fn list_dismissals(mut db: bsqlite.Database, root_id: i64, limit: u64) -> Vec<DuplicateDismissal> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let heads = db.query_params("SELECT d.id, d.created_at FROM duplicate_dismissals d
+        WHERE d.plan_id IS NULL
+          AND (d.root_id = ?1 OR (d.root_id IS NULL AND d.id IN (
+            SELECT df.dismissal_id FROM duplicate_dismissal_files df JOIN files f ON f.id = df.file_id
+            WHERE f.root_id = ?1)))
+          AND d.id IN (SELECT dismissal_id FROM duplicate_dismissal_files)
+        ORDER BY d.created_at DESC, d.id DESC
+        LIMIT ?2", [.Int(root_id), .Int(limit.to_i64())])?
+    let dismissals: Vec<DuplicateDismissal> = Vec.with_capacity(heads.len())
+    for head in heads.rows {
+        let id = cell_int(head, 0)?
+        let ids = ids_of(db.query_params("SELECT file_id FROM duplicate_dismissal_files WHERE dismissal_id = ?1", [.Int(id)])?)?
+        let files: Vec<FileRow> = [record.to_file_row() for record in get_file_records(mut db, ids)?]
+        files.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+        let exact = !files.is_empty() && files[0].sha256.is_some()
+        for file in files { if file.sha256 != files[0].sha256 { exact = false } }
+        dismissals.push(DuplicateDismissal { id, created_at: cell_int(head, 1)?, exact, files })
+    }
+    dismissals
+}

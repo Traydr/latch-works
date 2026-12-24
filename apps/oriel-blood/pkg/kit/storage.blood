@@ -1,0 +1,64 @@
+/// Preferences, in the Rust app's `shell/local-storage.json`: one flat JSON object of strings.
+namespace oriel.kit
+
+pub struct Prefs { priv entries: Map<str, str> = Map.new<str, str>() }
+
+pub fn Prefs.get(p: Prefs, key: str) -> Option<str> { p.entries.lookup(key) }
+
+/// Whether the value changed, and so the file should be written.
+pub fn Prefs.set(mut p: Prefs, key: str, value: str) -> bool {
+    if p.entries.lookup(key) is .Some(was) && was == value { return false }
+    p.entries.insert(key.clone(), value.clone())
+    true
+}
+
+/// Reads the file's text. Entries that are not strings are dropped; text that is not an object
+/// gives none.
+pub fn Prefs.parse(text: str) -> Option<Prefs> {
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
+    let p = Prefs {}
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i] is .Str { value: text } { p.entries.insert(keys[i].clone(), text.clone()) }
+            }
+        }
+        _ => { return .None }
+    }
+    .Some(move p)
+}
+
+/// The file's text: compact, with the keys in order.
+pub fn Prefs.text(p: Prefs) -> str {
+    let keys: Vec<str> = []
+    for k in p.entries.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out = "{"
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(keys[i]))
+        out.push(":")
+        out.push(std.json.encode(p.entries.lookup(keys[i]) ?? ""))
+    }
+    out.push("}")
+    out
+}
+
+/// Opens the file; a missing or unreadable one starts empty.
+pub fn Prefs.open(file: str) -> Prefs needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    Prefs.parse(text) ?? Prefs {}
+}
+
+pub fn Prefs.save(p: Prefs, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomically(file, p.text())?
+}
+
+/// Writes beside the file and renames over it, so a crash leaves the old one whole.
+pub fn write_atomically(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(file) catch { NotFound { .. } => "" }
+    if folder != "" { std.sys.Fs.make_dir_all(folder)? }
+    let temporary = "$file.tmp"
+    std.sys.write_text(temporary, text)?
+    std.sys.Fs.rename(temporary, file)?
+}

@@ -1,0 +1,109 @@
+/// A video player over libmpv, owned by one worker thread.
+///
+/// The worker opens the [[Player]], then loops: [[Player.wait]] sleeps until mpv or another
+/// thread wants it, [[Player.update]] catches up with mpv, and [[Player.render]] draws a frame
+/// that is due. Any other thread steers it by queueing a [[VideoCommand]] on a channel of its own
+/// and then calling [[Wake.signal]]. [[play_video]] is that loop, ready made.
+namespace oriel.media
+
+/// How closely a seek lands on its target.
+@derive(Eq, Show, Copy)
+pub enum SeekMode {
+    /// On the frame at the target, decoding from the keyframe before it.
+    Exact,
+    /// On a keyframe near the target, which shows sooner: for scrubbing.
+    Fast,
+}
+
+/// What the window asks of a player. `Close` ends [[play_video]].
+@derive(Eq, Show, Copy)
+pub enum VideoCommand {
+    /// Plays from where it is, or from the start once it has played to the end.
+    Play,
+    Pause,
+    TogglePlayback,
+    /// Moves to `seconds`, clamped to the video.
+    Seek { seconds: f64, mode: SeekMode },
+    /// One frame on, or back; pauses.
+    Step { forward: bool },
+    /// 0 to 1, a gain on the sound's amplitude.
+    Volume(f64),
+    Mute(bool),
+    Rate(f64),
+    Loop(bool),
+    /// A track's `id` from [[VideoState]]'s tracks, or 0 for none.
+    AudioTrack(i64),
+    SubtitleTrack(i64),
+    /// Draw frames no larger than this on their longer side; 0 for the picture's own size.
+    MaxSide(u32),
+    Close,
+}
+
+@derive(Eq, Show)
+pub enum VideoStatus { Loading, Ready, Failed { message: str } }
+
+@derive(Eq, Show, Copy)
+pub enum TrackKind { Video, Audio, Subtitle }
+
+@derive(Eq, Show)
+pub struct VideoTrack {
+    id: i64,
+    kind: TrackKind,
+    title: str,
+    language: str,
+    codec: str,
+    selected: bool,
+}
+
+/// What a view shows of a player, as of the last [[Player.update]].
+@derive(Eq, Show)
+pub struct VideoState {
+    status: VideoStatus,
+    /// Whether the player means to play, even while mpv waits for data.
+    playing: bool,
+    /// Whether it has played to its end and stopped there.
+    ended: bool,
+    /// Whether a seek has not landed yet.
+    seeking: bool,
+    /// In seconds; where the newest seek is going while it is under way.
+    position: f64,
+    duration: Option<f64>,
+    /// The picture's size as shown (aspect applied), 0 until it is known.
+    width: u32,
+    height: u32,
+    volume: f64,
+    muted: bool,
+    rate: f64,
+    looping: bool,
+    /// Whether hardware decodes it, once mpv has a decoder.
+    hardware: Option<bool>,
+    tracks: Vec<VideoTrack>,
+}
+
+/// One drawn frame: opaque BGRA, rows packed, for `ui.Window.upload_external(.., .Bgra8)`.
+pub struct VideoFrame {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct VideoOptions {
+    /// Without it the soundtrack is never decoded and no audio device opens.
+    sound: bool = true,
+    /// Start playing at once, rather than paused at the start.
+    autoplay: bool = false,
+    looping: bool = false,
+    muted: bool = false,
+    volume: f64 = 1.0,
+    rate: f64 = 1.0,
+    max_side: u32 = 0,
+}
+
+/// What [[play_video]] tells its caller, on the worker's thread.
+pub enum VideoUpdate {
+    /// Something [[VideoState]] holds changed.
+    State(VideoState),
+    /// A new picture to show. Send the buffer back on `spare` once uploaded and it is reused.
+    Frame(VideoFrame),
+}

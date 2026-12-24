@@ -1,0 +1,167 @@
+/// Duplicates against a real catalog, in memory: what the SQL counts, and what goes stale.
+namespace oriel.tidy
+
+// Puts the archive's rows, prints and looks in the catalog, as the scan and the passes would.
+priv fn store_archive(mut db: bsqlite.Database, archive: TestArchive) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/archive', 0)")?
+    for file in archive.files {
+        let params = SqlParams.new()
+        params.int("id", file.id)
+        params.text("rel_path", file.rel_path)
+        params.text("dir", file.dir)
+        params.text("name", file.name)
+        params.int("size", file.size)
+        params.real("mtime_ms", file.mtime_ms)
+        params.text("ino", file.ino)
+        params.text("kind", file.kind.as_str())
+        params.int("width", file.width ?? 0)
+        params.int("height", file.height ?? 0)
+        params.opt_real("duration_ms", file.duration_ms)
+        params.opt_text("sha256", file.sha256)
+        params.opt_text("fingerprint", file.fingerprint)
+        let _ = execute_named(mut db, "INSERT INTO files (id, root_id, rel_path, dir, name, ext, size, mtime_ms, ctime_ms,
+              dev, ino, is_junk, last_seen_scan, kind, format, probe_version, width, height, frames, has_alpha,
+              duration_ms, sha256, fingerprint_version, fingerprint)
+            VALUES (:id, 1, :rel_path, :dir, :name, 'png', :size, :mtime_ms, :mtime_ms, '1', :ino, 0, 1, :kind, 'png',
+              1, :width, :height, 1, 0, :duration_ms, :sha256, 1, :fingerprint)", params)?
+        if archive.prints.get_cloned(file.id) is .Some(print) {
+            record_detail(mut db, SelectedFile.of(file), print, if print.is_none() { .Some("bad") } else { .None })?
+        }
+    }
+    let answers: Vec<Compared> = []
+    for pair in archive.looks.keys_view() {
+        let left = archive.files[archive.at(pair.0)]
+        let right = archive.files[archive.at(pair.1)]
+        answers.push(Compared {
+            left: ComparedFile { id: left.id, size: left.size, mtime_ms: left.mtime_ms }
+            right: ComparedFile { id: right.id, size: right.size, mtime_ms: right.mtime_ms }
+            answer: archive.looks.get_cloned(pair) ?? .Copies
+        })
+    }
+    record_comparisons(mut db, answers)?
+}
+
+priv fn stored_sets(mut db: bsqlite.Database, spot_variants: bool) -> Vec<ComputedSet> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let clusters = compute_similar_clusters(mut db, .Some(1), .Balanced)?
+    build_duplicate_sets(mut db, .Some(1), Settings { spot_variants: spot_variants }, clusters)?
+}
+
+test "sets read from the catalog are the sets of its rows" {
+    provide { std.sys.Host, PlainUnicode } {
+        let archive = printed_archive([
+            test_still(1, "a/1.png", "aa", 0), test_still(2, "b/1.png", "aa", 0), sized_still(3, "c/1.png", "bb", 0b1, 3000)
+            test_still(4, "a/2.png", "cc", std.u64.MAX), test_still(5, "b/2.png", "cc", std.u64.MAX)
+            sized_still(6, "blank.png", "dd", 0xffff_0000, 0), sized_still(7, "blank-2.png", "dd", 0xffff_0000_ffff, 0)
+            test_still(8, "a/alone.png", "ee", 0xf0f0_f0f0_f0f0_f0f0)
+        ])
+        archive.prints.insert(3, .None)
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        store_archive(mut db, archive)?
+        for spot_variants in [true, false] {
+            assert stored_sets(mut db, spot_variants)? == archive.sets(.Balanced, spot_variants)
+            let clusters = compute_similar_clusters(mut db, .None, .Balanced)?
+            let everywhere = build_duplicate_sets(mut db, .None, Settings { spot_variants: spot_variants }, clusters)?
+            assert everywhere == archive.sets(.Balanced, spot_variants)
+        }
+        assert fingerprint_coverage(mut db, .Some(1))? == FingerprintCoverage { fingerprinted: 8, fingerprintable: 8 }
+        assert fingerprint_coverage(mut db, .Some(2))? == FingerprintCoverage {}
+    }
+}
+
+test "a file that changed has no answer any more so its pair waits for another look" {
+    provide { std.sys.Host, PlainUnicode } {
+        let archive = printed_archive([test_still(1, "alt/eyes-open.png", "aa", 0), test_still(2, "alt/eyes-closed.png", "bb", 0b1)])
+        archive.look(1, 2, .Different)
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        store_archive(mut db, archive)?
+        assert stored_sets(mut db, true)?[0].variants
+        let _ = db.exec("UPDATE files SET size = 2000 WHERE id = 2")?
+        let _ = db.exec("UPDATE file_details SET size = 2000 WHERE file_id = 2")?
+        let changed = stored_sets(mut db, true)?
+        assert changed[0].awaiting == [(1, 2)]
+        assert changed[0].checking
+    }
+}
+
+test "only resolutions still in effect teach the folder priority" {
+    provide { std.sys.Host } {
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+        let _ = db.exec("INSERT INTO plans (id, kind, created_at, status) VALUES (1, 'resolve-duplicates', 0, 'applied'),
+            (2, 'resolve-duplicates', 0, 'undone'), (3, 'hold', 0, 'applied')")?
+        let steps: Vec<(i64, str, str, str)> = [
+            (1, "nsfw/twitter/a/1.jpg", "nsfw/patreon/a/1.avif", "done")
+            (2, "nsfw/patreon/a/2.avif", "nsfw/twitter/a/2.jpg", "undone")
+            (3, "nsfw/patreon/a/3.avif", "nsfw/twitter/a/3.jpg", "done")
+        ]
+        for step in steps {
+            let reason = duplicate_hold_reason(step.2)
+            let _ = db.exec_params("INSERT INTO plan_steps (plan_id, action, root_id, from_rel, spec,
+                  expected_size, expected_mtime_ms, expected_ctime_ms, status, bytes_before)
+                VALUES (?1, 'hold', 1, ?2, ?3, 1, 0, 0, ?4, 1)", [
+                .Int(step.0), bsqlite.OwnedVal.text(step.1), bsqlite.OwnedVal.text("{\"kind\":\"hold\",\"reason\":\"$reason\"}"), bsqlite.OwnedVal.text(step.3)
+            ])?
+        }
+        let history = load_folder_history(mut db, [])?
+        let patreon = RootFolder { root_id: 1, dir: "nsfw/patreon/a" }
+        assert history.standing_between(patreon, RootFolder { root_id: 1, dir: "nsfw/twitter/a" }) == .Some(.Record { won: 1, lost: 0 })
+    }
+}
+
+test "a dismissal hides its files, is listed, and is taken back" {
+    provide { std.sys.Host } {
+        let archive = test_archive([test_still(1, "b.png", "aa", 0), test_still(2, "a.png", "aa", 0), test_still(3, "c.png", "bb", 0)])
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        store_archive(mut db, archive)?
+        let exact = add_dismissal(mut db, [1, 2, 1], .None)?
+        let similar = add_dismissal(mut db, [1, 3], .None)?
+        let found = load_dismissals(mut db)?
+        assert found.covering([2, 1]) == .Some(exact) && found.covering([1, 2, 3]) == .None
+        assert found.apart(3, 1) && !found.apart(3, 2) && !found.apart(1, 1)
+
+        // A plan's own dismissal counts once the plan is applied, and is never listed.
+        let _ = db.exec("INSERT INTO plans (id, kind, created_at, status) VALUES (7, 'resolve-duplicates', 0, 'draft')")?
+        let _ = add_dismissal(mut db, [2, 3], .Some(7))?
+        assert !load_dismissals(mut db)?.apart(2, 3)
+        let _ = db.exec("UPDATE plans SET status = 'applied' WHERE id = 7")?
+        assert load_dismissals(mut db)?.apart(2, 3)
+
+        let listed = list_dismissals(mut db, 1, 10)?
+        assert [entry.id for entry in listed] == [similar, exact]
+        assert listed[1].exact && !listed[0].exact
+        assert [file.name.clone() for file in listed[1].files] == ["a.png", "b.png"]
+        assert list_dismissals(mut db, 1, 1)?.len() == 1
+        assert list_dismissals(mut db, 2, 10)?.is_empty()
+
+        remove_dismissal(mut db, similar)?
+        assert !load_dismissals(mut db)?.apart(1, 3)
+        assert list_dismissals(mut db, 1, 10)?.len() == 1
+    }
+}
+
+test "prints and answers go when tidy takes a file as changed even at one size and date" {
+    provide { std.sys.Host } {
+        let archive = printed_archive([test_still(1, "alt/a.png", "aa", 0), test_still(2, "alt/b.png", "bb", 0b1)])
+        archive.look(1, 2, .Copies)
+        // A conversion or a scan clears the fingerprint, whatever the size and date came to be; an
+        // undo points the row back at the original. A new fingerprint alone says nothing about the
+        // bytes; nor does a move.
+        for change in ["converted", "undone", "moved"] {
+            let db = open_memory_catalog()?
+            defer bsqlite.Database.close(move db)
+            store_archive(mut db, archive)?
+            match change {
+                "converted" => { let _ = db.exec("UPDATE files SET fingerprint = NULL WHERE id = 2")? }
+                "undone" => point_back_at_original(mut db, 1, "alt/a.png", "alt/a.jpg")?
+                _ => { let _ = db.exec("UPDATE files SET rel_path = 'alt/c.png', name = 'c.png', ctime_ms = 5, fingerprint = 's:0000000000000003' WHERE id = 2")? }
+            }
+            let prints = cell_int(db.query("SELECT COUNT(*) FROM file_details")?.rows[0], 0)?
+            let looks = cell_int(db.query("SELECT COUNT(*) FROM file_comparisons")?.rows[0], 0)?
+            assert (prints, looks) == if change == "moved" { (2, 1) } else { (1, 0) }
+        }
+    }
+}

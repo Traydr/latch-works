@@ -1,0 +1,238 @@
+/// Oriel's data root and every folder and file it keeps there. The names are the Rust app's, but
+/// the root is this experiment's own: `~/.latch-works/oriel` is the owner's real data, and no
+/// root here can be that folder, lie inside it or hold it.
+namespace oriel.paths
+
+pub const LATCH_WORKS_DIRECTORY_NAME: str = ".latch-works"
+/// This app's folder under it.
+pub const APP_DIRECTORY_NAME: str = "oriel-blood"
+/// The Rust app's, which this one never touches.
+priv const OWNER_DIRECTORY_NAME: str = "oriel"
+/// The folder holding takes, in Tidy's folder and at the top of another volume.
+priv const HOLDING: str = "holding"
+
+/// Why there is no data root to use.
+@derive(std.Eq)
+pub enum RootError {
+    NoHome,
+    NotAbsolute { path: str },
+    /// The root is, holds or lies in the Rust app's own data.
+    OwnersData { path: str },
+}
+
+impl std.Show for RootError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoHome => s.push("No home folder."),
+            .NotAbsolute { path } => s.push("The data folder $path is not absolute."),
+            .OwnersData { path } => s.push("The data folder $path is the Rust Oriel's own data, which this app never touches."),
+        }
+    }
+}
+
+/// The data root and the folders and files under it.
+@derive(std.Eq)
+pub struct DataRoot {
+    priv root: str,
+    /// Whether Tidy keeps to `sandbox` and the temp folder.
+    priv sandboxed: bool,
+}
+
+/// The root of this run: the folder `ORIEL_DATA_DIR` names, or `~/.latch-works/oriel-blood`.
+/// Sandboxed unless `ORIEL_BLOOD_ANY_ROOT` is 1, which nothing in the repository sets.
+pub fn DataRoot.of_run() -> DataRoot needs { std.sys.Env, std.sys.Fs } fails { RootError } {
+    let chosen = std.sys.Env.var("ORIEL_DATA_DIR") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = if !chosen.is_empty() { DataRoot.at(chosen)? } else {
+        if home.is_empty() { fail RootError.NoHome }
+        DataRoot.under_home(home)?
+    }
+    // A symlink could still lead into the owner's data.
+    let real = std.sys.Fs.resolve(data.root) ?? data.root.clone()
+    if overlaps_owner(real) { fail RootError.OwnersData { path: real } }
+    if !home.is_empty() {
+        let owners = join3(home, LATCH_WORKS_DIRECTORY_NAME, OWNER_DIRECTORY_NAME)
+        let owners_real = std.sys.Fs.resolve(owners) ?? owners.clone()
+        if within(real, owners_real) || within(owners_real, real) { fail RootError.OwnersData { path: real } }
+    }
+    data.sandboxed = (std.sys.Env.var("ORIEL_BLOOD_ANY_ROOT") ?? "") != "1"
+    data
+}
+
+/// The root under `home`, `home/.latch-works/oriel-blood`.
+pub fn DataRoot.under_home(home: str) -> DataRoot fails { RootError } {
+    DataRoot.at(join3(home, LATCH_WORKS_DIRECTORY_NAME, APP_DIRECTORY_NAME))?
+}
+
+/// A sandboxed root at `root`, which must be absolute.
+pub fn DataRoot.at(root: str) -> DataRoot fails { RootError } {
+    if !root.starts_with("/") { fail RootError.NotAbsolute { path: root.clone() } }
+    let root = std.path.normalize(root)
+    if overlaps_owner(root) { fail RootError.OwnersData { path: root } }
+    DataRoot { root, sandboxed: true }
+}
+
+/// Whether `path` is in a `.latch-works/oriel`, or is a `.latch-works` that could hold one. The
+/// Mac's volumes take any case for a name, so any case counts.
+priv fn overlaps_owner(path: str) -> bool {
+    let names = path.split("/")
+    for i in 0..names.len() {
+        if !same_name(names[i], LATCH_WORKS_DIRECTORY_NAME) { continue }
+        if i + 1 == names.len() || same_name(names[i + 1], OWNER_DIRECTORY_NAME) { return true }
+    }
+    false
+}
+
+priv fn same_name(a: str, b: str) -> bool {
+    a.len() == b.len() && (for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { break false }
+    } else { true })
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether `path` is `folder` or inside it. Both are normal.
+priv fn within(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || path.starts_with("$folder/")
+}
+
+priv fn join3(a: str, b: str, c: str) -> str { std.path.join(std.path.join(a, b), c) }
+
+priv fn DataRoot.under(d: DataRoot, name: str) -> str { std.path.join(d.root, name) }
+
+pub fn DataRoot.root(d: DataRoot) -> view str { d.root }
+
+/// The lock one running Oriel holds on this root.
+pub fn DataRoot.instance_lock(d: DataRoot) -> str { d.under("instance.lock") }
+
+/// The socket a later start hands its paths into.
+pub fn DataRoot.instance_socket(d: DataRoot) -> str { d.under("instance.sock") }
+
+/// The shell's folder: the window, the stored preferences, the first-start marks.
+pub fn DataRoot.shell(d: DataRoot) -> str { d.under("shell") }
+
+/// Where the window was and whether it was maximized.
+pub fn DataRoot.window_state(d: DataRoot) -> str { d.under("shell/window-state.json") }
+
+/// The window's preferences.
+pub fn DataRoot.local_storage(d: DataRoot) -> str { d.under("shell/local-storage.json") }
+
+/// There once the first-start welcome is done.
+pub fn DataRoot.welcomed(d: DataRoot) -> str { d.under("shell/welcomed") }
+
+/// There once the owner declined to move the app into Applications.
+pub fn DataRoot.move_to_applications_declined(d: DataRoot) -> str { d.under("shell/move-to-applications-declined") }
+
+/// View's folder.
+pub fn DataRoot.view_folder(d: DataRoot) -> str { d.under("view") }
+
+/// View's settings and remembered folders.
+pub fn DataRoot.view_settings(d: DataRoot) -> str { d.under("view/frame-view-settings.json") }
+
+/// The scan index earlier builds of View wrote and nothing read: View deletes them.
+pub fn DataRoot.retired_view_media_index(d: DataRoot) -> Vec<str> {
+    [d.under("view/media-index.sqlite"), d.under("view/media-index.sqlite-wal"), d.under("view/media-index.sqlite-shm")]
+}
+
+/// View's thumbnails, one WebP file each.
+pub fn DataRoot.view_thumbnails(d: DataRoot) -> str { d.under("view/frame-view/thumbnails") }
+
+/// What View makes once and keeps, such as the clip that primes the video engine.
+pub fn DataRoot.view_cache(d: DataRoot) -> str { d.under("view/cache") }
+
+/// Tidy's folder: its catalog, journals and holding.
+pub fn DataRoot.tidy(d: DataRoot) -> str { d.under("tidy") }
+
+/// Tidy's catalog.
+pub fn DataRoot.tidy_catalog(d: DataRoot) -> str { d.under("tidy/catalog.sqlite") }
+
+/// Where Tidy holds what a change takes out of a root on the data folder's volume.
+pub fn DataRoot.tidy_holding(d: DataRoot) -> str { d.under("tidy/holding") }
+
+/// Where Tidy holds what a change takes out of a root on the volume mounted at `mount`, at its
+/// top, so holding there is a rename.
+pub fn volume_holding(mount: str) -> str {
+    std.path.join(join3(mount, LATCH_WORKS_DIRECTORY_NAME, APP_DIRECTORY_NAME), HOLDING)
+}
+
+/// The mount whose `volume_holding` `path` is or lies in, the highest one when there are several.
+pub fn volume_holding_mount(path: str) -> Option<str> {
+    let names = std.path.normalize(path).split("/")
+    let mount = ""
+    for i in 0..names.len() {
+        if i + 2 < names.len() && names[i] == LATCH_WORKS_DIRECTORY_NAME && names[i + 1] == APP_DIRECTORY_NAME && names[i + 2] == HOLDING {
+            return .Some(if mount.is_empty() { "/" } else { mount })
+        }
+        if !names[i].is_empty() { mount.push("/${names[i]}") }
+    }
+    .None
+}
+
+/// Sync's folder: its profiles and secrets.
+pub fn DataRoot.sync(d: DataRoot) -> str { d.under("sync") }
+
+/// Sync's profiles, Lockstep's settings file.
+pub fn DataRoot.sync_settings(d: DataRoot) -> str { d.under("sync/lockstep-settings.json") }
+
+/// The key Sync's stored tokens are sealed with.
+pub fn DataRoot.sync_secret_key(d: DataRoot) -> str { d.under("sync/secret-storage.key") }
+
+/// Sync's hash cache.
+pub fn DataRoot.hash_cache(d: DataRoot) -> str { d.under("hash-cache") }
+
+/// The only place, with the temp folder, a Tidy root may be in a sandboxed run.
+pub fn DataRoot.sandbox(d: DataRoot) -> str { d.under("sandbox") }
+
+/// Where a sandboxed run sends what another would send to the system Trash.
+pub fn DataRoot.sandbox_trash(d: DataRoot) -> str { d.under("sandbox-trash") }
+
+/// Moves a file or folder into `sandbox_trash`, under a name of its own if that one is taken, as
+/// the Trash does, and says where it went.
+pub fn DataRoot.move_to_sandbox_trash(d: DataRoot, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trash = d.sandbox_trash()
+    std.sys.Fs.make_dir_all(trash)?
+    let name = std.path.file_name(path) catch { NotFound { .. } => fail std.sys.io(.Invalid, path) }
+    let target = std.path.join(trash, name)
+    loop (copy: u64 = 2) {
+        if !std.sys.Fs.exists(target)? { break }
+        target = std.path.join(trash, "$name $copy")
+        continue(copy + 1)
+    }
+    std.sys.Fs.rename(path, target)?
+    target
+}
+
+/// Every folder created at start.
+pub fn DataRoot.folders(d: DataRoot) -> Vec<str> {
+    [d.shell(), d.view_folder(), d.tidy(), d.sync(), d.hash_cache(), d.sandbox()]
+}
+
+pub fn DataRoot.create_folders(d: DataRoot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in d.folders() { std.sys.Fs.make_dir_all(folder)? }
+}
+
+/// Whether Tidy keeps to `sandbox` and the temp folder in this run.
+pub fn DataRoot.is_sandboxed(d: DataRoot) -> bool { d.sandboxed }
+
+/// Whether Tidy may change files in `root`: only a folder inside `sandbox` or the temp folder,
+/// and neither of those itself, unless the run is not sandboxed. Never one that reaches the Rust
+/// app's data. Whether it exists or overlaps another root is the catalog's to say.
+pub fn DataRoot.admits_tidy_root(d: DataRoot, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !root.starts_with("/") { return false }
+    let root = std.path.normalize(root)
+    let real = std.sys.Fs.resolve(root) ?? root.clone()
+    if overlaps_owner(root) || overlaps_owner(real) { return false }
+    if !d.sandboxed { return true }
+    let sandbox = d.sandbox()
+    let temp = std.path.normalize(std.sys.temp_dir_for(std.path.host_flavor()))
+    // The temp folder sits behind a symlink on macOS (`/var` is `/private/var`), and the data root
+    // can too, so both spellings of each count. The root itself is judged by where it really is, so
+    // that a symlink in the sandbox can't lead out of it.
+    let allowed: Vec<str> = [
+        std.sys.Fs.resolve(sandbox) ?? sandbox.clone(),
+        std.sys.Fs.resolve(temp) ?? temp.clone(),
+        sandbox, temp,
+    ]
+    for folder in allowed { if real != folder && within(real, folder) { return true } }
+    false
+}

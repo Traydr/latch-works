@@ -1,0 +1,215 @@
+/// The analysis passes: each selects the files it has not done yet, works on several at once on
+/// worker threads, and writes its result back only to a row that still describes the bytes it
+/// read. This file is what they share: how work reports and waits, and how it runs concurrently.
+namespace oriel.tidy
+
+/// Why the engine's work ended early.
+@derive(Eq)
+pub enum TidyError {
+    /// The owner stopped it.
+    Cancelled
+    /// It may not be done, in words for the owner.
+    Refused { reason: str }
+    Catalog { error: bsqlite.Error }
+}
+
+impl std.Show for TidyError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Cancelled => out.push("Cancelled.")
+            .Refused { reason } => out.push(reason)
+            .Catalog { error } => out.push("Tidy's catalog failed: $error")
+        }
+    }
+}
+
+/// `Catalog.with` for the engine's work, whose one error type also covers the catalog's:
+/// `catalog.ask { mut db => try list_roots(mut db) }?`.
+pub fn Catalog.ask<R>(catalog: Catalog, body: (mut bsqlite.Database) -> Result<R, bsqlite.Error> from {}) -> R from {} fails { TidyError } {
+    // Through a local, as `Shared.with_mutex`'s own result counts as borrowed from its closure.
+    let answer: Option<Result<R, bsqlite.Error>> = .None
+    catalog.with { mut db => answer = .Some(body(mut db)) }
+    match move answer {
+        .Some(.Ok(value)) => value
+        .Some(.Err(error)) => fail TidyError.Catalog { error }
+        .None => fail TidyError.Catalog { error: .Usage }
+    }
+}
+
+/// What a long step works on, or the part of it under way, and how far that has got from 0 to 1
+/// when it can say.
+@derive(Eq, Show)
+pub struct ProgressPart { name: str, share: Option<f64> = .None }
+
+/// Where work reports how far it has got, and learns that it should wait or stop. Worker threads
+/// call it too, so a layer over it must be shareable.
+pub shareable service Progress {
+    /// Starts a phase: names it and sets its total (0 when unknown), with nothing done yet.
+    fn phase(label: str, total: u64);
+    fn done(count: u64);
+    /// Names what a long step works on, or says that it has ended.
+    fn item(part: Option<ProgressPart>);
+    /// Names the part of that step under way ("Reading the original", "Encoding", "Checking the
+    /// result"), or says that it has no named part now. A new item starts with none.
+    fn stage(part: Option<ProgressPart>);
+    /// Says the work has come to rest for a pause (true), or goes on (false), so the owner sees
+    /// "Paused" only once nothing runs, and "Pausing" while what was in hand finishes.
+    fn paused_here(here: bool);
+    /// Says the part under way is in-process work a pause does not stop (a decode, a copy), so it
+    /// reads "Pausing" until that part ends.
+    fn runs_through_pause(on: bool);
+    /// Says the work waits for its turn, or works again.
+    fn waiting(on: bool);
+    /// Says the work runs behind work the owner asked for, or not.
+    fn background(on: bool);
+    /// The token the owner pauses the work with. Its cancel token stops the work and kills its
+    /// tools.
+    fn pause_token() -> oriel.runtime.PauseToken;
+}
+
+/// Progress nobody watches, for tests and one-off runs: it only pauses and stops.
+pub layer Progress.Quiet(pause: oriel.runtime.PauseToken): Progress {
+    fn phase(_label: str, _total: u64) {}
+    fn done(_count: u64) {}
+    fn item(_part: Option<ProgressPart>) {}
+    fn stage(_part: Option<ProgressPart>) {}
+    fn paused_here(_here: bool) {}
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(_on: bool) {}
+    fn background(_on: bool) {}
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+/// The token the work's tools are killed by.
+pub fn progress_cancel_token() -> oriel.runtime.CancelToken needs { Progress } { Progress.pause_token().cancel_token() }
+
+/// Fails once the work should stop. It never waits, so it is safe anywhere, even in the middle
+/// of an item.
+pub fn progress_check() needs { Progress, oriel.runtime.Sys } fails { TidyError } {
+    if progress_cancel_token().is_cancelled() { fail TidyError.Cancelled }
+}
+
+/// Whether the work should come to `progress_checkpoint` before its next item: it was stopped or
+/// paused.
+pub fn progress_wants_checkpoint() -> bool needs { Progress, oriel.runtime.Sys } {
+    let pause = Progress.pause_token()
+    pause.is_paused() || pause.cancel_token().is_cancelled()
+}
+
+/// Between items, with nothing in flight: waits while the work is paused, and fails once it is
+/// cancelled, paused or not.
+pub fn progress_checkpoint() needs { Progress, oriel.runtime.Sys } fails { TidyError } {
+    let pause = Progress.pause_token()
+    if pause.is_paused() {
+        Progress.paused_here(true)
+        let waited = try pause.wait()
+        Progress.paused_here(false)
+        if waited.is_err() { fail TidyError.Cancelled }
+    }
+    progress_check()?
+}
+
+/// The native tools the passes run: libvips in process, ffmpeg and ffprobe as child processes.
+/// Each is optional: a pass that needs one that is missing leaves its files for later rather than
+/// recording them as broken.
+pub struct Media {
+    vips: Option<oriel.media.Vips> = .None
+    ffmpeg: Option<str> = .None
+    ffprobe: Option<str> = .None
+}
+
+/// The app's own tools: libvips (8.18.x only), and the pinned ffmpeg and ffprobe. One that cannot
+/// be found is left out and the passes that need it wait. Call it once, before any worker starts.
+pub fn Media.locate() -> Media needs { oriel.media.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let media = Media {}
+    let vips = try oriel.media.open_libvips()
+    if vips is .Ok(found) { media.vips = .Some(found) }
+    let tools = try oriel.tools.MediaTools.locate()
+    if tools is .Ok(tools) {
+        media.ffmpeg = .Some(tools.ffmpeg.clone())
+        media.ffprobe = .Some(tools.ffprobe.clone())
+    }
+    media
+}
+
+/// `AND f.root_id = :root` when a pass has a root, setting `:root`.
+priv fn root_clause(mut params: SqlParams, root_id: Option<i64>) -> str {
+    let .Some(id) = root_id else { return "" }
+    params.int("root", id)
+    "AND f.root_id = :root"
+}
+
+/// How many files a pass that keeps one core busy per file (a libvips decode, an ffmpeg run with
+/// one thread) works on at once: one per core.
+pub fn per_core() -> u64 needs { std.tasks.Tasks } { std.num.max(std.tasks.Tasks.width(), 1) }
+
+/// Runs `work` over the indices below `count`, reporting them done in `phase`; see
+/// `run_concurrently`.
+pub fn for_each_concurrent(
+    count: u64, concurrency: u64, chunk: u64, phase: str,
+    work: |u64, u64| -> Result<(), TidyError> from {},
+) needs { std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    Progress.phase(phase, count)
+    let finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    run_lanes(count, concurrency, chunk, finished, true, work)?
+}
+
+/// Runs `work(from, to)` over the indices below `count`, `chunk` at a time so quick work can write
+/// its results together, with at most `concurrency` calls at once on worker threads. The first
+/// error stops every lane and is returned. When the work is paused the lanes stop taking items,
+/// those in flight finish, and the checkpoint runs with none in flight; then the lanes go on from
+/// where they were.
+pub fn run_concurrently(
+    count: u64, concurrency: u64, chunk: u64,
+    work: |u64, u64| -> Result<(), TidyError> from {},
+) needs { std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    run_lanes(count, concurrency, chunk, finished, false, work)?
+}
+
+/// Runs the lanes in rounds, one between each two checkpoints. With `reports`, each piece of work
+/// done is added to `finished` and reported.
+priv fn run_lanes(
+    count: u64, concurrency: u64, chunk: u64, finished: std.sync.Atomic<u64>, reports: bool,
+    work: |u64, u64| -> Result<(), TidyError> from {},
+) needs { std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let step = std.num.max(chunk, 1)
+    let lanes = std.num.clamp(concurrency, 1, std.num.max((count + step - 1) / step, 1))
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    loop {
+        let first: Option<TidyError> = .None
+        scope {
+            // A closure cannot be captured by another worker closure, but a fork may pass it on.
+            let tasks: Vec<std.tasks.Task<Option<TidyError>, std.tasks.NoError>> = []
+            for _ in 0..lanes { tasks.push(fork { run_lane(next, failed, finished, reports, count, step, work) }) }
+            std.Vec.drain_with(move tasks) { move task =>
+                let error = std.tasks.Task.join_ok(move task)
+                if first.is_none() { first = move error }
+            }
+        }
+        if first is .Some(error) { fail error.clone() }
+        if next.load(.Acquire) >= count { return }
+        progress_checkpoint()?
+    }
+}
+
+/// One lane, until the items run out, another lane fails or the work wants a checkpoint.
+priv fn run_lane(
+    next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, reports: bool,
+    count: u64, step: u64,
+    work: |u64, u64| -> Result<(), TidyError> from {},
+) -> Option<TidyError> needs { Progress, oriel.runtime.Sys } {
+    loop {
+        if failed.load(.Acquire) || progress_wants_checkpoint() { break .None }
+        let from = next.fetch_add(step, .AcqRel)
+        if from >= count { break .None }
+        let to = std.num.min(from + step, count)
+        let end = work(from, to)
+        if end is .Err(error) {
+            failed.store(true, .Release)
+            break .Some(error.clone())
+        }
+        if reports { Progress.done(finished.fetch_add(to - from, .AcqRel) + to - from) }
+    }
+}

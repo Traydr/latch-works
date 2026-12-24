@@ -1,1 +1,75 @@
+/// Pictures and video for Oriel: stills through ImageIO, Tidy's reads and WebP through libvips,
+/// AVIF through libavif, and video through libmpv.
+///
+/// Every function that reaches C needs [[Native]]. The program's `main` (or a test) provides it
+/// inside `std.Unsafe`, since it calls libraries loaded at run time through their addresses:
+///
+/// ```blood
+/// provide { std.Unsafe } { provide { oriel.media.Native } { .. } }
+/// ```
+///
+/// Both need `ffi: Ffi {}` in the manifest of the package whose `main` or test it is, and
+/// `allow_ffi: true` on every `Dep` that leads here.
 namespace oriel.media
+
+/// Why a picture or a video could not be read or written, in words for the owner or a log.
+@derive(Eq, Show)
+pub struct Error { message: str }
+
+/// A decoded picture: straight-alpha sRGB RGBA, 8 bits, rows packed top to bottom.
+pub struct Still {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    /// Whether every alpha is 255, so an encoder can drop the channel.
+    opaque: bool,
+}
+
+/// The image formats Oriel tells apart, by a file's bytes.
+@derive(Eq, Show, Copy)
+pub enum StillFormat { Avif, Bmp, Gif, Heic, Jpeg, Png, Tiff, Webp, Other }
+
+/// A picture's header, read without decoding its pixels.
+@derive(Eq, Show, Copy)
+pub struct StillInfo {
+    format: StillFormat,
+    /// Display dimensions: after EXIF orientation.
+    width: u32,
+    height: u32,
+    /// The EXIF orientation, 1 through 8; 1 is upright.
+    orientation: u32,
+    /// 1 for a still; the frame count of an animation.
+    frames: u32,
+    has_alpha: bool,
+}
+
+/// What libwebp is asked for: sharp's `quality`, `effort` (0 fastest to 6 smallest) and
+/// `lossless`.
+@derive(Eq, Show, Copy)
+pub struct WebpSettings {
+    quality: i32,
+    effort: i32,
+    lossless: bool,
+}
+
+pub fn WebpSettings.lossy(quality: i32, effort: i32) -> WebpSettings {
+    WebpSettings { quality, effort, lossless: false }
+}
+
+/// The quality is sharp's default, 80, which libwebp reads as how hard to compress.
+pub fn WebpSettings.lossless(effort: i32) -> WebpSettings {
+    WebpSettings { quality: 80, effort, lossless: true }
+}
+
+/// What the probe pass reads of a picture through libvips, as sharp's `metadata()` does.
+@derive(Eq, Show)
+pub struct ImageProbe {
+    /// Display dimensions: after EXIF orientation, and one page's for an animation.
+    width: u32,
+    height: u32,
+    /// 1 for a still; the frame count of an animated GIF, WebP or PNG.
+    frames: u32,
+    has_alpha: bool,
+    /// Per-frame display times in milliseconds for an animation, as the file states them.
+    frame_delays_ms: Vec<i32>,
+}

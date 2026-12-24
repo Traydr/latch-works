@@ -1,0 +1,46 @@
+/// Which still or animated image becomes what, from `media-format`'s `still-policy.ts`. The archive
+/// keeps stills as AVIF and animations as MP4.
+namespace oriel.format
+
+/// What happens to a file on its way into the archive.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ArchiveMediaAction { ConvertAvif, ConvertMp4, RenameAvif, RenameMp4 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ArchiveMediaPlan {
+    pub action: ArchiveMediaAction
+    pub file_name: str
+}
+
+/// The image format a file's bytes are, which can differ from its extension.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ArchiveImageFormat { Avif, Bmp, Gif, Jpeg, Png, Webp }
+
+/// A still or animated image on disk, decoded at its boundary.
+@derive(Eq, Show)
+pub struct ArchiveImageSource {
+    pub file_name: str
+    pub format: ArchiveImageFormat
+    /// 1 for a still; more for an animated GIF, WebP or PNG.
+    pub frame_count: u32
+}
+
+/// Plans an image already on disk from its format and frame count: an animated GIF, WebP or PNG
+/// becomes an MP4 and a single-frame one an AVIF, so animation is never flattened into a still. An
+/// AVIF is only renamed, when its extension says otherwise; every other image converts, even one
+/// already named `.avif`.
+pub fn plan_archive_image(source: ArchiveImageSource) -> Option<ArchiveMediaPlan> {
+    let still = "avif"
+    if source.format == .Avif {
+        if get_file_extension(source.file_name) == still { return .None }
+        return .Some(ArchiveMediaPlan { action: .RenameAvif, file_name: replace_file_extension(source.file_name, still) })
+    }
+    if source.frame_count > 1 && !(source.format is .Bmp | .Jpeg) {
+        .Some(ArchiveMediaPlan { action: .ConvertMp4, file_name: replace_file_extension(source.file_name, "mp4") })
+    } else {
+        .Some(ArchiveMediaPlan { action: .ConvertAvif, file_name: replace_file_extension(source.file_name, still) })
+    }
+}

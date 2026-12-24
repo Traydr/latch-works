@@ -1,0 +1,540 @@
+/// libvips through its C API, for Tidy's probes, prints and conversions, and for WebP. The reads
+/// ask libvips for exactly what sharp 0.35 asks it for when Glazier called
+///
+/// ```text
+/// sharp(path, { failOn: "none", limitInputPixels: false, page })
+///   .rotate().flatten({ background: "#ffffff" })
+///   .resize(n, n, { fit: "fill", kernel: "lanczos3" }).greyscale().raw()
+/// ```
+///
+/// sharp does not run those steps in the order they are written; each step below names the sharp
+/// code it mirrors, as `apps/oriel/crates/vips` does. Fingerprints equal the stored ones bit for
+/// bit only with the libvips line sharp ships, 8.18.
+namespace oriel.media
+
+/// The libvips enum values this uses, read from libvips by name when it loads.
+priv struct VipsEnums {
+    access_sequential: u64,
+    fail_on_none: u64,
+    kernel_lanczos3: u64,
+    intent_perceptual: u64,
+    direction_horizontal: u64,
+    angle_d0: u64,
+    angle_d90: u64,
+    angle_d180: u64,
+    angle_d270: u64,
+    format_uchar: u64,
+    format_ushort: u64,
+    b_w: u64,
+    srgb: u64,
+    rgb16: u64,
+    grey16: u64,
+    labs: u64,
+    cmyk: u64,
+}
+
+/// A loaded and started libvips. Every thread may use its own `.clone()` at once.
+pub struct Vips {
+    priv library: u64,
+    priv enums: VipsEnums,
+    /// `VIPS_TYPE_BLOB`, the type of an embedded ICC profile.
+    priv blob_type: u64,
+    /// `VIPS_TYPE_ARRAY_INT`, the type of an animation's delays.
+    priv array_int_type: u64,
+    priv major: i32,
+    priv minor: i32,
+    priv micro: i32,
+}
+
+/// `G_TYPE_INT`: fundamental type 6, shifted by `G_TYPE_FUNDAMENTAL_SHIFT`.
+priv const G_TYPE_INT: u64 = 24
+
+/// What sharp calls the format behind a loader: it decides which load options apply.
+@derive(Eq, Copy)
+priv enum Loader { Jpeg, Png, Webp, Tiff, Gif, Heif, Jp2, Other }
+
+/// sharp's `loaderToType`, for file loaders. Ultra HDR JPEGs count as JPEG, as sharp has it.
+priv fn loader_of(name: str) -> Option<Loader> {
+    match name {
+        "VipsForeignLoadJpegFile" | "VipsForeignLoadUhdr" | "VipsForeignLoadUhdrFile" => .Some(Loader.Jpeg),
+        "VipsForeignLoadPngFile" => .Some(Loader.Png),
+        "VipsForeignLoadWebpFile" => .Some(Loader.Webp),
+        "VipsForeignLoadTiffFile" => .Some(Loader.Tiff),
+        "VipsForeignLoadGifFile" | "VipsForeignLoadNsgifFile" => .Some(Loader.Gif),
+        "VipsForeignLoadHeifFile" => .Some(Loader.Heif),
+        "VipsForeignLoadJp2kFile" => .Some(Loader.Jp2),
+        "VipsForeignLoadSvgFile" | "VipsForeignLoadPdfFile" | "VipsForeignLoadMagickFile"
+            | "VipsForeignLoadMagick7File" | "VipsForeignLoadOpenslideFile" | "VipsForeignLoadPpmFile"
+            | "VipsForeignLoadFitsFile" | "VipsForeignLoadOpenexr" | "VipsForeignLoadJxlFile"
+            | "VipsForeignLoadRadFile" | "VipsForeignLoadDcRawFile" | "VipsForeignLoadVips"
+            | "VipsForeignLoadVipsFile" | "VipsForeignLoadRaw" => .Some(Loader.Other),
+        _ => .None,
+    }
+}
+
+/// sharp's `ImageTypeSupportsPage`, for the types this can meet.
+priv fn Loader.supports_page(l: Loader) -> bool {
+    l is .Webp | .Gif | .Jp2 | .Tiff | .Heif
+}
+
+/// Loads libvips from `path` and starts it. `vips_init` must not race, so open it once, before
+/// any worker starts, and hand each a clone.
+pub fn Vips.open(path: str) -> Vips needs { Native } fails { Error } {
+    let library = open_library(path)?
+    if Native.i_text(symbol(library, "vips_init")?, b"oriel\0") != 0 {
+        fail Error { message: "libvips would not start." }
+    }
+    // Tidy rewrites files in place, so a cached load could describe bytes that are gone.
+    Native.v_int(symbol(library, "vips_cache_set_max")?, 0)
+    let nick = symbol(library, "vips_enum_from_nick")?
+    let access = type_id(library, "vips_access_get_type")?
+    let fail_on = type_id(library, "vips_fail_on_get_type")?
+    let kernel = type_id(library, "vips_kernel_get_type")?
+    let intent = type_id(library, "vips_intent_get_type")?
+    let direction = type_id(library, "vips_direction_get_type")?
+    let angle = type_id(library, "vips_angle_get_type")?
+    let format = type_id(library, "vips_band_format_get_type")?
+    let space = type_id(library, "vips_interpretation_get_type")?
+    let enums = VipsEnums {
+        access_sequential: enum_value(nick, access, "sequential")?,
+        fail_on_none: enum_value(nick, fail_on, "none")?,
+        kernel_lanczos3: enum_value(nick, kernel, "lanczos3")?,
+        intent_perceptual: enum_value(nick, intent, "perceptual")?,
+        direction_horizontal: enum_value(nick, direction, "horizontal")?,
+        angle_d0: enum_value(nick, angle, "d0")?,
+        angle_d90: enum_value(nick, angle, "d90")?,
+        angle_d180: enum_value(nick, angle, "d180")?,
+        angle_d270: enum_value(nick, angle, "d270")?,
+        format_uchar: enum_value(nick, format, "uchar")?,
+        format_ushort: enum_value(nick, format, "ushort")?,
+        b_w: enum_value(nick, space, "b-w")?,
+        srgb: enum_value(nick, space, "srgb")?,
+        rgb16: enum_value(nick, space, "rgb16")?,
+        grey16: enum_value(nick, space, "grey16")?,
+        labs: enum_value(nick, space, "labs")?,
+        cmyk: enum_value(nick, space, "cmyk")?,
+    }
+    let version = symbol(library, "vips_version")?
+    Vips {
+        library,
+        enums,
+        blob_type: type_id(library, "vips_blob_get_type")?,
+        array_int_type: type_id(library, "vips_array_int_get_type")?,
+        major: Native.i_int(version, 0),
+        minor: Native.i_int(version, 1),
+        micro: Native.i_int(version, 2),
+    }
+}
+
+/// Its version, as `major.minor.micro`.
+pub fn Vips.version(v: Vips) -> str { "${v.major}.${v.minor}.${v.micro}" }
+
+priv fn type_id(library: u64, getter: str) -> u64 needs { Native } fails { Error } {
+    Native.u_0(symbol(library, getter)?)
+}
+
+priv fn enum_value(from_nick: u64, type_id: u64, nick: str) -> u64 needs { Native } fails { Error } {
+    let value = Native.i_text_p_text(from_nick, b"oriel\0", type_id, c_bytes(nick)?)
+    if value < 0 { fail Error { message: "libvips has no enum value $nick" } }
+    value.to_u64()
+}
+
+/// The images one call makes, unreferenced together when it ends. libvips images are lazy, so
+/// holding an early one costs little.
+priv struct Refs { images: Vec<u64> }
+
+/// libvips' last error, or `context` when it left none, and clears it.
+priv fn Vips.error(v: Vips, context: str) -> Error needs { Native } fails { Error } {
+    let message = read_text(Native.u_0(symbol(v.library, "vips_error_buffer")?)).trim()
+    Native.v_0(symbol(v.library, "vips_error_clear")?)
+    if message.is_empty() { Error { message: context.clone() } } else { Error { message: "$context: $message" } }
+}
+
+priv fn Vips.own(v: Vips, mut refs: Refs, image: u64, context: str) -> u64 needs { Native } fails { Error } {
+    if image == 0 { fail v.error(context)? }
+    refs.images.push(image)
+    image
+}
+
+priv fn Vips.release(v: Vips, refs: Refs) needs { Native } fails { Error } {
+    let unref = symbol(v.library, "g_object_unref")?
+    for i in 0..refs.images.len() { Native.v_1(unref, refs.images[i]) }
+}
+
+/// Runs operation `name` on `input`. `r2` and `d0` are its third named argument, an integer or
+/// pointer and a double, for the operations that have one; `options` are its variadic
+/// name and value pairs.
+priv fn Vips.op(v: Vips, mut refs: Refs, name: str, input: u64, r2: u64, d0: f64, options: [u64]) -> u64 needs { Native } fails { Error } {
+    let s: [u64; 7] = [0; 7]
+    for i in 0..options.len() { s[i] = options[i] }
+    let out: u64 = 0
+    let status = Native.va_op(symbol(v.library, name)?, input, mut out, r2, 0, 0, 0, 0, 0, d0, s[0], s[1], s[2], s[3], s[4], s[5], s[6])
+    if status != 0 { fail v.error("A libvips operation failed")? }
+    v.own(mut refs, out, "A libvips operation returned no image")?
+}
+
+/// One with an int and no options: `vips_rot`, `vips_cast`, `vips_colourspace` and the like.
+priv fn Vips.int_op(v: Vips, mut refs: Refs, name: str, input: u64, argument: u64) -> u64 needs { Native } fails { Error } {
+    v.op(mut refs, name, input, argument, 0.0, [0])?
+}
+
+/// One of the image's own ints: `width`, `bands`, `format` and the like.
+priv fn Vips.get(v: Vips, name: str, image: u64) -> i32 needs { Native } fails { Error } {
+    Native.i_1(symbol(v.library, name)?, image)
+}
+
+priv fn Vips.interpretation(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
+    v.get("vips_image_get_interpretation", image)?.to_u64()
+}
+
+priv fn Vips.has_alpha(v: Vips, image: u64) -> bool needs { Native } fails { Error } {
+    v.get("vips_image_hasalpha", image)? != 0
+}
+
+priv fn Vips.type_of(v: Vips, image: u64, field: str) -> u64 needs { Native } fails { Error } {
+    Native.u_p_text(symbol(v.library, "vips_image_get_typeof")?, image, c_bytes(field)?)
+}
+
+/// An int field, when the image has one of that type.
+priv fn Vips.int_field(v: Vips, image: u64, field: str) -> Option<i32> needs { Native } fails { Error } {
+    if v.type_of(image, field)? != G_TYPE_INT { return .None }
+    let value: i32 = 0
+    if Native.i_p_text_int(symbol(v.library, "vips_image_get_int")?, image, c_bytes(field)?, mut value) != 0 {
+        Native.v_0(symbol(v.library, "vips_error_clear")?)
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn Vips.is_16_bit(v: Vips, interpretation: u64) -> bool {
+    interpretation == v.enums.rgb16 || interpretation == v.enums.grey16
+}
+
+/// sharp's `OpenInput` for a file: the loader libvips picks, with sharp's options, reopened at
+/// the primary image of a multi-image HEIF. `page` is -1 when none was asked for.
+priv fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
+    let loader = Native.u_text(symbol(v.library, "vips_foreign_find_load")?, file)
+    if loader == 0 { fail v.error("Input file contains unsupported image format")? }
+    let name = read_text(loader)
+    let .Some(kind) = loader_of(name) else {
+        fail Error { message: "Input file contains unsupported image format ($name)" }
+    }
+    let image = v.open_page(mut refs, file, kind, page)?
+    if kind == Loader.Heif && page == -1 {
+        // HeifPrimaryPageReopen.
+        let pages = v.int_field(image, "n-pages")? ?? 1
+        let primary = v.int_field(image, "heif-primary")? ?? 0
+        if pages > 1 && primary != 0 { image = v.open_page(mut refs, file, kind, primary)? }
+    }
+    // sharp's default limitInputChannels.
+    if v.get("vips_image_get_bands", image)? > 5 {
+        fail Error { message: "Input image exceeds channel limit" }
+    }
+    (image, kind)
+}
+
+priv fn Vips.open_page(v: Vips, mut refs: Refs, file: [u8], kind: Loader, page: i32) -> u64 needs { Native } fails { Error } {
+    let open = symbol(v.library, "vips_image_new_from_file")?
+    let e = v.enums
+    let image = if kind.supports_page() {
+        Native.va_open(open, file, 0, 0, 0, 0, 0, 0, 0, addr(c"access"), e.access_sequential,
+            addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1, addr(c"page"), std.num.max(page, 0).to_u64(), 0)
+    } else {
+        Native.va_open(open, file, 0, 0, 0, 0, 0, 0, 0, addr(c"access"), e.access_sequential,
+            addr(c"fail_on"), e.fail_on_none, 0, 0, 0, 0, 0)
+    }
+    v.own(mut refs, image, "Input file has corrupt header")?
+}
+
+/// sharp's `CalculateExifRotationAndFlop`: the clockwise turn, then whether to mirror.
+priv fn Vips.exif_rotation(v: Vips, image: u64) -> (u64, bool) needs { Native } fails { Error } {
+    let e = v.enums
+    match v.int_field(image, "orientation")? ?? 1 {
+        6 => (e.angle_d90, false),
+        3 => (e.angle_d180, false),
+        8 => (e.angle_d270, false),
+        2 => (e.angle_d0, true),
+        7 => (e.angle_d270, true),
+        4 => (e.angle_d180, true),
+        5 => (e.angle_d90, true),
+        _ => (e.angle_d0, false),
+    }
+}
+
+/// To a device-independent space: the embedded profile, else CMYK's default one.
+priv fn Vips.to_srgb_profile(v: Vips, mut refs: Refs, image: u64) -> u64 needs { Native } fails { Error } {
+    let e = v.enums
+    let interpretation = v.interpretation(image)?
+    let profile = if interpretation == e.rgb16 { addr(c"p3") } else { addr(c"srgb") }
+    let has_profile = v.type_of(image, "icc-profile-data")? == v.blob_type
+    if has_profile && interpretation != e.labs && interpretation != e.grey16 {
+        let depth: u64 = if v.is_16_bit(interpretation) { 16 } else { 8 }
+        // sharp warns "Invalid embedded profile" and carries on with the pixels as they are.
+        return try {
+            v.op(mut refs, "vips_icc_transform", image, profile, 0.0,
+                [addr(c"embedded"), 1, addr(c"depth"), depth, addr(c"intent"), e.intent_perceptual, 0])?
+        } catch { Error { .. } => image }
+    }
+    if interpretation == e.cmyk {
+        return v.op(mut refs, "vips_icc_transform", image, profile, 0.0,
+            [addr(c"input_profile"), addr(c"cmyk"), addr(c"intent"), e.intent_perceptual, 0])?
+    }
+    image
+}
+
+/// The EXIF turn and mirror. A turn reads out of order, so a sequential image's pixels are made
+/// in memory first (sharp's `StaySequential`).
+priv fn Vips.turn(v: Vips, mut refs: Refs, from: u64, rotation: u64, flop: bool) -> u64 needs { Native } fails { Error } {
+    let image = from
+    if rotation != v.enums.angle_d0 {
+        if v.get("vips_image_is_sequential", image)? != 0 {
+            let memory = Native.u_1(symbol(v.library, "vips_image_copy_memory")?, image)
+            image = v.own(mut refs, memory, "Could not hold the image in memory")?
+            image = v.op(mut refs, "vips_copy", image, 0, 0.0, [0])?
+            let _ = Native.i_p_text(symbol(v.library, "vips_image_remove")?, image, b"vips-sequential\0")
+        }
+        image = v.int_op(mut refs, "vips_rot", image, rotation)?
+    }
+    if flop { image = v.int_op(mut refs, "vips_flip", image, v.enums.direction_horizontal)? }
+    image
+}
+
+/// The output colour space, sRGB by default, with 16-bit pixels cast first as sharp does.
+priv fn Vips.output_srgb(v: Vips, mut refs: Refs, from: u64) -> u64 needs { Native } fails { Error } {
+    let image = from
+    if v.is_16_bit(v.interpretation(image)?) {
+        image = v.int_op(mut refs, "vips_cast", image, v.enums.format_ushort)?
+    }
+    let interpretation = v.interpretation(image)?
+    if interpretation != v.enums.srgb {
+        image = v.op(mut refs, "vips_colourspace", image, v.enums.srgb, 0.0, [addr(c"source_space"), interpretation, 0])?
+    }
+    image
+}
+
+priv fn Vips.format(v: Vips, image: u64) -> u64 needs { Native } fails { Error } {
+    v.get("vips_image_get_format", image)?.to_u64()
+}
+
+priv fn Vips.write_pixels(v: Vips, image: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let length: u64 = 0
+    let data = Native.u_p_out(symbol(v.library, "vips_image_write_to_memory")?, image, mut length)
+    if data == 0 { fail v.error("Could not decode the image")? }
+    let pixels = read_bytes(data, length)
+    Native.v_1(symbol(v.library, "g_free")?, data)
+    pixels
+}
+
+/// A picture as `size` by `size` grey, one byte a pixel, read through the sharp pipeline above:
+/// EXIF orientation applied and transparency laid on white. `page` picks an animation's frame.
+pub fn Vips.grey_pixels(v: Vips, path: str, size: u32, page: Option<u32> = .None) -> Vec<u8> needs { Native } fails { Error } {
+    let refs = Refs { images: [] }
+    let pixels = try v.grey_with(mut refs, path, size, page)
+    v.release(refs)?
+    match move pixels { .Ok(p) => p, .Err(e) => fail e }
+}
+
+priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Option<u32>) -> Vec<u8> needs { Native } fails { Error } {
+    let e = v.enums
+    let file = c_bytes(path)?
+    let wanted: i32 = match page { .Some(p) => p.to_i32(), .None => -1 }
+    let (image, kind) = v.open_input(mut refs, file, wanted)?
+
+    // pipeline.cc: EXIF orientation, worked out now and applied after the resize.
+    let (rotation, flop) = v.exif_rotation(image)?
+
+    // Shrink on load: JPEG by 2, 4 or 8, WebP by any scale, when the resize allows it.
+    let (h0, v0) = resolve_shrink(v.get("vips_image_get_width", image)?, v.get("vips_image_get_height", image)?, size)
+    let shrink = if h0 < v0 { h0 } else { v0 }
+    if kind == Loader.Jpeg {
+        // fastShrinkOnLoad is on, so a factor of 1, not 2, is left for the resize.
+        let factor: u64 = if shrink >= 8.0 { 8 } else if shrink >= 4.0 { 4 } else if shrink >= 2.0 { 2 } else { 1 }
+        // Known libjpeg rounding errors at exact factors.
+        if factor > 1 && shrink.to_u64() == factor { factor /= 2 }
+        if factor > 1 {
+            let out: u64 = 0
+            let status = Native.va_load(symbol(v.library, "vips_jpegload")?, file, mut out, 0, 0, 0, 0, 0, 0,
+                addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"shrink"), factor, 0, 0, 0, 0, 0)
+            if status != 0 { fail v.error("Could not reload the image shrunk")? }
+            image = v.own(mut refs, out, "Could not reload the image shrunk")?
+        }
+    } else if kind == Loader.Webp && shrink > 1.0 {
+        let out: u64 = 0
+        let status = Native.va_load(symbol(v.library, "vips_webpload")?, file, mut out, 0, 0, 0, 0, 0, 0,
+            addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1,
+            addr(c"page"), std.num.max(wanted, 0).to_u64(), addr(c"scale"), (1.0 / shrink).to_bits(), 0)
+        if status != 0 { fail v.error("Could not reload the image shrunk")? }
+        image = v.own(mut refs, out, "Could not reload the image shrunk")?
+    }
+    let (hshrink, vshrink) = resolve_shrink(v.get("vips_image_get_width", image)?, v.get("vips_image_get_page_height", image)?, size)
+
+    image = v.to_srgb_profile(mut refs, image)?
+
+    // Flatten onto white. sharp scales 8-bit white by 256 for 16-bit images, so it is 65280.
+    if v.has_alpha(image)? {
+        let white: f64 = if v.is_16_bit(v.interpretation(image)?) { 65280.0 } else { 255.0 }
+        let background: [f64; 3] = [white, white, white]
+        let array = Native.u_doubles(symbol(v.library, "vips_array_double_new")?, background, 3)
+        let flattened = try v.op(mut refs, "vips_flatten", image, 0, 0.0, [addr(c"background"), array, 0])
+        Native.v_1(symbol(v.library, "vips_area_unref")?, array)
+        image = match flattened { .Ok(f) => f, .Err(why) => fail why }
+    }
+
+    // Greyscale, before the resize, as sharp does it.
+    image = v.int_op(mut refs, "vips_colourspace", image, e.b_w)?
+
+    let should_resize = hshrink != 1.0 || vshrink != 1.0
+    let premultiply = should_resize && v.has_alpha(image)?
+    let premultiply_format = v.format(image)?
+    if premultiply {
+        image = v.op(mut refs, "vips_premultiply", image, 0, 0.0, [0])?
+        image = v.int_op(mut refs, "vips_cast", image, premultiply_format)?
+    }
+    if should_resize {
+        image = v.op(mut refs, "vips_resize", image, 0, 1.0 / hshrink,
+            [addr(c"vscale"), (1.0 / vshrink).to_bits(), addr(c"kernel"), e.kernel_lanczos3, 0])?
+    }
+    image = v.turn(mut refs, image, rotation, flop)?
+    if premultiply {
+        image = v.op(mut refs, "vips_unpremultiply", image, 0, 0.0, [0])?
+        image = v.int_op(mut refs, "vips_cast", image, premultiply_format)?
+    }
+
+    // sRGB, then the first band of a grey image.
+    image = v.output_srgb(mut refs, image)?
+    image = v.int_op(mut refs, "vips_extract_band", image, 0)?
+    if v.format(image)? != e.format_uchar { image = v.int_op(mut refs, "vips_cast", image, e.format_uchar)? }
+
+    let pixels = v.write_pixels(image)?
+    let expected = size.to_u64() * size.to_u64()
+    if pixels.len() != expected {
+        fail Error { message: "Expected $expected grey bytes, got ${pixels.len()}." }
+    }
+    pixels
+}
+
+/// A still as 8-bit sRGB RGBA for the archive's AVIF encoder, as Glazier's sharp call decoded it:
+///
+/// ```text
+/// sharp(path, { failOn: "none", limitInputPixels: false })
+///   .rotate().toColourspace("srgb").ensureAlpha().raw({ depth: "uchar" })
+/// ```
+///
+/// The still's `opaque` is not worked out: it reads false.
+pub fn Vips.rgba_pixels(v: Vips, path: str) -> Still needs { Native } fails { Error } {
+    let refs = Refs { images: [] }
+    let still = try v.rgba_with(mut refs, path)
+    v.release(refs)?
+    match move still { .Ok(s) => s, .Err(e) => fail e }
+}
+
+priv fn Vips.rgba_with(v: Vips, mut refs: Refs, path: str) -> Still needs { Native } fails { Error } {
+    let e = v.enums
+    let (image, _) = v.open_input(mut refs, c_bytes(path)?, -1)?
+    let (rotation, flop) = v.exif_rotation(image)?
+    image = v.to_srgb_profile(mut refs, image)?
+    image = v.turn(mut refs, image, rotation, flop)?
+
+    // EnsureAlpha(image, 1): an opaque band at the interpretation's full alpha.
+    if !v.has_alpha(image)? {
+        let full = Native.d_int(symbol(v.library, "vips_interpretation_max_alpha")?, v.interpretation(image)?.to_i32())
+        image = v.op(mut refs, "vips_bandjoin_const1", image, 0, full, [0])?
+    }
+    image = v.output_srgb(mut refs, image)?
+    if v.format(image)? != e.format_uchar { image = v.int_op(mut refs, "vips_cast", image, e.format_uchar)? }
+
+    let width = v.get("vips_image_get_width", image)?.to_u32()
+    let height = v.get("vips_image_get_height", image)?.to_u32()
+    let bands = v.get("vips_image_get_bands", image)?
+    if bands != 4 { fail Error { message: "Expected RGBA, got $bands bands after the conversion." } }
+    let rgba = v.write_pixels(image)?
+    let expected = width.to_u64() * height.to_u64() * 4
+    if rgba.len() != expected {
+        fail Error { message: "Expected $expected RGBA bytes, got ${rgba.len()}." }
+    }
+    Still { width, height, rgba, opaque: false }
+}
+
+/// Reads an image's header without decoding its pixels, as sharp's `metadata()` does.
+pub fn Vips.probe(v: Vips, path: str) -> ImageProbe needs { Native } fails { Error } {
+    let refs = Refs { images: [] }
+    let probe = try v.probe_with(mut refs, path)
+    v.release(refs)?
+    match move probe { .Ok(p) => p, .Err(e) => fail e }
+}
+
+priv fn Vips.probe_with(v: Vips, mut refs: Refs, path: str) -> ImageProbe needs { Native } fails { Error } {
+    let (image, _) = v.open_input(mut refs, c_bytes(path)?, -1)?
+    let width = v.get("vips_image_get_width", image)?
+    let height = v.get("vips_image_get_height", image)?
+    if width <= 0 || height <= 0 { fail Error { message: "The image has no dimensions." } }
+    // EXIF orientations 5 to 8 turn a quarter, so the stored width is the displayed height.
+    let orientation = v.int_field(image, "orientation")? ?? 1
+    let page_height = v.int_field(image, "page-height")? ?? height
+    let (shown_width, shown_height) = if orientation >= 5 && orientation <= 8 { (page_height, width) } else { (width, page_height) }
+    let frames = std.num.max(v.int_field(image, "n-pages")? ?? 1, 1).to_u32()
+    let delays: Vec<i32> = []
+    if frames > 1 && v.type_of(image, "delay")? == v.array_int_type {
+        let values: u64 = 0
+        let count: i32 = 0
+        if Native.i_p_text_out_int(symbol(v.library, "vips_image_get_array_int")?, image, b"delay\0", mut values, mut count) != 0 {
+            fail v.error("Could not read the frame delays")?
+        }
+        if values != 0 && count > 0 {
+            for i in 0..count.to_u64() { delays.push(read_i32(values + i * 4)) }
+        }
+    }
+    ImageProbe {
+        width: shown_width.to_u32(),
+        height: shown_height.to_u32(),
+        frames,
+        has_alpha: v.has_alpha(image)?,
+        frame_delays_ms: delays,
+    }
+}
+
+/// The still as a WebP file's bytes, through the libwebp inside libvips, as sharp's `.webp()`
+/// writes it. An opaque still is written without an alpha channel.
+pub fn Vips.encode_webp(v: Vips, still: Still, settings: WebpSettings) -> Vec<u8> needs { Native } fails { Error } {
+    check_still(still)?
+    let refs = Refs { images: [] }
+    let bytes = try v.webp_with(mut refs, still, settings)
+    v.release(refs)?
+    match move bytes { .Ok(b) => b, .Err(e) => fail e }
+}
+
+priv fn Vips.webp_with(v: Vips, mut refs: Refs, still: Still, settings: WebpSettings) -> Vec<u8> needs { Native } fails { Error } {
+    // libvips reads the pixels where they are, until the save below has finished.
+    let raw = Native.u_pixels(symbol(v.library, "vips_image_new_from_memory")?, still.rgba, still.rgba.len(),
+        still.width.to_i32(), still.height.to_i32(), 4, v.enums.format_uchar.to_i32())
+    let image = v.own(mut refs, raw, "libvips could not take the pixels")?
+    image = v.op(mut refs, "vips_copy", image, 0, 0.0, [addr(c"interpretation"), v.enums.srgb, 0])?
+    if still.opaque { image = v.op(mut refs, "vips_extract_band", image, 0, 0.0, [addr(c"n"), 3, 0])? }
+    let data: u64 = 0
+    let size: u64 = 0
+    // `keep` 0 leaves out the EXIF chunk libvips would add, so the file is libwebp's alone.
+    let status = Native.va_save(symbol(v.library, "vips_webpsave_buffer")?, image, mut data, mut size, 0, 0, 0, 0, 0,
+        addr(c"Q"), settings.quality.to_u64(), addr(c"effort"), settings.effort.to_u64(),
+        addr(c"lossless"), (if settings.lossless { 1u64 } else { 0u64 }), addr(c"keep"), 0, 0)
+    if status != 0 || data == 0 { fail v.error("libwebp could not encode the picture")? }
+    let bytes = read_bytes(data, size)
+    Native.v_1(symbol(v.library, "g_free")?, data)
+    bytes
+}
+
+/// sharp's `ResolveShrink` for `fit: "fill"` to `size` by `size`, never shrinking an axis below
+/// one pixel.
+priv fn resolve_shrink(width: i32, height: i32, size: u32) -> (f64, f64) {
+    let (w, h, n) = (width.to_f64(), height.to_f64(), size.to_f64())
+    let (hshrink, vshrink) = (w / n, h / n)
+    (if hshrink < w { hshrink } else { w }, if vshrink < h { vshrink } else { h })
+}
+
+/// Refuses a still whose buffer is not its size, since C reads the pixels by the size alone.
+priv fn check_still(still: Still) fails { Error } {
+    let expected = still.width.to_u64() * still.height.to_u64() * 4
+    if expected == 0 { fail Error { message: "An empty still." } }
+    if still.rgba.len() != expected {
+        fail Error { message: "A ${still.width} by ${still.height} still needs $expected bytes, not ${still.rgba.len()}." }
+    }
+}

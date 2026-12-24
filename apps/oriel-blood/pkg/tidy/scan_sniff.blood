@@ -1,0 +1,180 @@
+/// Naming a file's format from its first bytes, and whether its extension agrees.
+namespace oriel.tidy
+
+/// Enough bytes for every signature below, including MPEG-TS's second sync byte at 188.
+pub const SNIFF_BYTES: u64 = 512
+
+/// Reads a file's first bytes and names its format. An empty file is `empty`; one that cannot
+/// be read is an error, which the sniff pass records as `unknown`.
+pub fn sniff_file(path: str, size: i64) -> FileFormat needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size == 0 { return .Empty }
+    let wanted = std.num.min(std.num.max(size, 0).to_u64(), SNIFF_BYTES)
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(wanted)
+    while bytes.len() < wanted {
+        if std.sys.Fs.read_at(fd, bytes.len(), wanted - bytes.len(), mut bytes)? == 0 { break }
+    }
+    sniff_bytes(bytes)
+}
+
+/// Whether `text` is at `from`, as far as there are bytes for it.
+priv fn bytes_at(bytes: [u8], from: u64, text: [u8]) -> bool {
+    if from + text.len() > bytes.len() { return false }
+    for index in 0..text.len() {
+        if bytes[from + index] != text[index] { return false }
+    }
+    true
+}
+
+priv fn bytes_contain(bytes: [u8], text: [u8]) -> bool {
+    if text.len() > bytes.len() { return false }
+    for from in 0..=bytes.len() - text.len() {
+        if bytes_at(bytes, from, text) { return true }
+    }
+    false
+}
+
+/// Names the format a file's leading bytes identify.
+pub fn sniff_bytes(bytes: [u8]) -> FileFormat {
+    if bytes.is_empty() { return .Empty }
+    let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    if bytes_at(bytes, 0, png) { return .Png }
+    let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
+    if bytes_at(bytes, 0, jpeg) { return .Jpeg }
+    if bytes_at(bytes, 0, "GIF87a") || bytes_at(bytes, 0, "GIF89a") { return .Gif }
+    if bytes_at(bytes, 0, "RIFF") {
+        if bytes_at(bytes, 8, "WEBP") { return .Webp }
+        if bytes_at(bytes, 8, "AVI ") { return .Avi }
+        if bytes_at(bytes, 8, "WAVE") { return .Wav }
+        return .Unknown
+    }
+    if bytes_at(bytes, 4, "ftyp") { return sniff_iso_brand(bytes) }
+    let ebml: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3]
+    if bytes_at(bytes, 0, ebml) { return if bytes_contain(bytes, "webm") { .Webm } else { .Matroska } }
+    if bytes[0] == 0x47 && bytes.len() > 188 && bytes[188] == 0x47 { return .Mpegts }
+    if bytes_at(bytes, 0, "BM") { return .Bmp }
+    let little_tiff: [u8; 4] = [0x49, 0x49, 0x2a, 0x00]
+    let big_tiff: [u8; 4] = [0x4d, 0x4d, 0x00, 0x2a]
+    if bytes_at(bytes, 0, little_tiff) || bytes_at(bytes, 0, big_tiff) { return .Tiff }
+    if bytes_at(bytes, 0, "8BPS") { return .Psd }
+    if bytes_at(bytes, 0, "%PDF") { return .Pdf }
+    if bytes_at(bytes, 0, "FLV") { return .Flv }
+    let asf: [u8; 8] = [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11]
+    if bytes_at(bytes, 0, asf) { return .Asf }
+    let zip: [u8; 4] = [0x50, 0x4b, 0x03, 0x04]
+    if bytes_at(bytes, 0, zip) { return .Zip }
+    if bytes_at(bytes, 0, "Rar!") { return .Rar }
+    let seven: [u8; 6] = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]
+    if bytes_at(bytes, 0, seven) { return .SevenZ }
+    if bytes_at(bytes, 0, "fLaC") { return .Flac }
+    if bytes_at(bytes, 0, "OggS") { return .Ogg }
+    if bytes_at(bytes, 0, "ID3") || (bytes[0] == 0xff && bytes.len() > 1 && (bytes[1] & 0xe0) == 0xe0) { return .Mp3 }
+    if is_svg(bytes) { return .Svg }
+    .Unknown
+}
+
+/// Text that opens with an `<svg` element, after Latin-1 white space (the no-break space among
+/// it), or with an XML declaration and one in the first 256 bytes.
+priv fn is_svg(bytes: [u8]) -> bool {
+    let end = std.num.min(bytes.len(), 256)
+    let start: u64 = 0
+    while start < end && ((bytes[start] >= 9 && bytes[start] <= 13) || bytes[start] == ' ' || bytes[start] == 0xa0) { start += 1 }
+    let text: Vec<u8> = Vec.with_capacity(end)
+    for index in start..std.num.max(end, start) { text.push(std.text.ascii_lower(bytes[index])) }
+    bytes_at(text, 0, "<svg") || (bytes_at(text, 0, "<?xml") && bytes_contain(text, "<svg"))
+}
+
+/// ISO base media files name their flavour in the `ftyp` box: major brand, then compatibles.
+priv fn sniff_iso_brand(bytes: [u8]) -> FileFormat {
+    let box_size = std.bytes.load_u32_be(bytes, 0).to_u64()
+    let end = std.num.min(bytes.len(), std.num.max(box_size, 16))
+    if end < 12 { return .Mp4 }
+    if bytes_at(bytes, 8, "avif") || bytes_at(bytes, 8, "avis") { return .Avif }
+    for brand in std.text.split_views("heic heix hevc hevx heim heis", " ") {
+        if bytes_at(bytes, 8, brand) { return .Heic }
+    }
+    if bytes_at(bytes, 8, "mif1") || bytes_at(bytes, 8, "msf1") {
+        // Bytes 12 to 16 are the minor version, not a brand.
+        let offset: u64 = 16
+        while offset + 4 <= end {
+            if bytes_at(bytes, offset, "avif") || bytes_at(bytes, offset, "avis") { return .Avif }
+            offset += 4
+        }
+        return .Heic
+    }
+    if bytes_at(bytes, 8, "qt  ") { return .Mov }
+    if bytes_at(bytes, 8, "M4A ") || bytes_at(bytes, 8, "M4B ") { return .M4a }
+    .Mp4
+}
+
+/// What a file of this format is.
+pub fn kind_for_format(format: FileFormat) -> FileKind {
+    match format {
+        .Png | .Jpeg | .Gif | .Webp | .Bmp | .Tiff | .Avif | .Heic => .Image
+        .Mp4 | .Mov | .Matroska | .Webm | .Mpegts | .Avi | .Flv | .Asf => .Video
+        .Mp3 | .M4a | .Wav | .Flac | .Ogg => .Audio
+        .Pdf => .Pdf
+        .Psd | .Svg | .Zip | .Rar | .SevenZ | .Empty | .Unknown => .Other
+    }
+}
+
+/// The extensions each format is correctly named with, the preferred one first; an empty list
+/// accepts any extension.
+pub fn format_extensions(format: FileFormat) -> Vec<str> {
+    match format {
+        .Png => ["png", "apng"]
+        .Jpeg => ["jpg", "jpeg", "jpe", "jfif"]
+        .Gif => ["gif"]
+        .Webp => ["webp"]
+        .Bmp => ["bmp", "dib"]
+        .Tiff => ["tif", "tiff", "dng", "nef", "cr2", "arw"]
+        .Avif => ["avif"]
+        .Heic => ["heic", "heif", "hif"]
+        .Psd => ["psd", "psb"]
+        .Svg => ["svg"]
+        .Mp4 => ["mp4", "m4v", "3gp", "3g2", "f4v"]
+        .Mov => ["mov", "qt"]
+        .Matroska => ["mkv", "mka", "mk3d"]
+        .Webm => ["webm"]
+        .Mpegts => ["ts", "mts", "m2ts", "tsv"]
+        .Avi => ["avi"]
+        .Flv => ["flv"]
+        .Asf => ["wmv", "wma", "asf"]
+        .Mp3 => ["mp3"]
+        .M4a => ["m4a", "m4b", "aac"]
+        .Wav => ["wav"]
+        .Flac => ["flac"]
+        .Ogg => ["ogg", "oga", "ogv", "opus"]
+        .Pdf => ["pdf"]
+        .Zip => ["zip", "cbz", "epub", "docx", "xlsx", "pptx", "jar", "apk", "ipa", "pages", "key", "numbers"]
+        .Rar => ["rar", "cbr"]
+        .SevenZ => ["7z", "cb7"]
+        .Empty | .Unknown => []
+    }
+}
+
+priv fn is_known_extension(ext: str) -> bool {
+    for format in FileFormat.all() {
+        if format_extensions(format).contains(ext) { return true }
+    }
+    false
+}
+
+/// True when the bytes are a known format the file's extension does not name.
+///
+/// Zip, RAR and 7z are formats other file types are built on: zip bytes say little about what a
+/// file is for (a game's `.zipmod`, an add-on, a document), and a `.r00` or `.7z.001` is one part
+/// of a split archive. Such a file's extension is wrong only when it names another format here.
+pub fn is_extension_mismatch(format: FileFormat, ext: str) -> bool {
+    let accepted = format_extensions(format)
+    let lowered = oriel.domain.lowercase(ext)
+    if accepted.is_empty() || accepted.contains(lowered) { return false }
+    !(format is .Zip | .Rar | .SevenZ) || is_known_extension(lowered)
+}
+
+/// The extension a file of this format is renamed to when its own is wrong.
+pub fn preferred_extension(format: FileFormat) -> Option<str> {
+    let accepted = format_extensions(format)
+    if accepted.is_empty() { .None } else { .Some(accepted[0].clone()) }
+}

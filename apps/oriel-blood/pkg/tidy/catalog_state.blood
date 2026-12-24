@@ -1,0 +1,47 @@
+/// Where the catalog stands, so a result worked out from it is kept until the catalog changes.
+///
+/// Every write goes through the catalog's one connection, which counts the rows it changes. (The
+/// Rust also asks SQLite whether another connection wrote; `bsqlite` has no `data_version`, and
+/// this catalog has no other writer.) `convertible_files` is no change to the catalog, so its
+/// writes are counted apart and left out. Fingerprints have a generation of their own, moved only
+/// by the writes that make or drop prints for good: a scan, the fingerprint pass once it ends, and
+/// a root leaving. A change rewriting a set's files leaves it, so the similar clusters made from
+/// the prints stay through the change and the analysis after it.
+namespace oriel.tidy
+
+/// Two equal states have no change to the catalog between them.
+@derive(Copy, Eq, Show)
+pub struct CatalogState { changes: i64 }
+
+/// Counts the rows written to `convertible_files`, which change nothing in the catalog. Kept
+/// beside the database, by whoever keeps results against its state.
+@derive(Copy, Eq, Show)
+pub struct ScratchWrites { rows: i64 = 0 }
+
+/// Where the catalog stands now.
+pub fn catalog_state(db: bsqlite.Database, scratch: ScratchWrites) -> CatalogState {
+    CatalogState { changes: db.total_changes() - scratch.rows }
+}
+
+/// Records a root's convertible files, with what Convert would do to each, for Library queries to
+/// filter by. The rows it changes are counted as no change to the catalog.
+pub fn record_convertible(mut db: bsqlite.Database, mut scratch: ScratchWrites, root_id: i64, files: [(i64, OptimizeCategory)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = db.total_changes()
+    db.transaction_immediate { mut db =>
+        let _ = db.exec_params("DELETE FROM convertible_files WHERE root_id = ?1", [.Int(root_id)])?
+        run_each(mut db, "INSERT OR IGNORE INTO convertible_files (id, root_id, category) VALUES (?1, ?2, ?3)", files.len()) { index =>
+            [.Int(files[index].0), .Int(root_id), bsqlite.OwnedVal.text(files[index].1.as_str())]
+        }?
+    }?
+    scratch.rows += db.total_changes() - before
+}
+
+/// The fingerprints' generation; see the file's documentation.
+pub fn print_generation(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_int(db.query("SELECT generation FROM print_generation WHERE id = 1")?.rows[0], 0)?
+}
+
+/// Moves the fingerprints' generation on.
+pub fn prints_changed(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("UPDATE print_generation SET generation = generation + 1 WHERE id = 1")?
+}

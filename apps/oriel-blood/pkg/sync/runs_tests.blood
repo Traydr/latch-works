@@ -1,0 +1,392 @@
+/// Plan, push, prune and the doctor against the fake Pane View on a loopback port, which checks the
+/// signed upload as S3 does. These pin what `push-changes.test.ts` and `prune-deleted.test.ts` pin
+/// for lockstep-core: the bounded queue, the signed headers, a reviewed plan's deletes applied once,
+/// and runs always finalized.
+namespace oriel.sync
+
+priv const TOKEN: str = "test-sync-token"
+
+/// Keeps every event.
+priv shareable service Recorder {
+    fn events() -> Vec<RunEvent>
+}
+
+/// A layer here can't need `oriel.runtime.Sys`: providing it would take the `.Ffi` capability.
+priv layer Recording: Observer, Recorder {
+    let heard: std.sync.Mutex<Vec<RunEvent>> = std.sync.Mutex.new<Vec<RunEvent>>([])
+    defer forget(move heard)
+    fn emit(move event: RunEvent) {
+        heard.with { mut events => events.push(event.clone()) }
+    }
+    fn events() -> Vec<RunEvent> { heard.with { mut events => events.clone() } }
+}
+
+priv fn forget(move heard: std.sync.Mutex<Vec<RunEvent>>) { let _ = std.sync.Mutex.into_inner(move heard) }
+
+/// Cancels a run as soon as its first item has started.
+priv fn cancel_once_started(cancel: oriel.runtime.CancelToken) needs { Recorder, std.sys.Clock, oriel.runtime.Sys } {
+    loop {
+        for event in Recorder.events() {
+            if event is .ItemStart { .. } {
+                cancel.cancel()
+                return
+            }
+        }
+        pause(1_000_000)
+    }
+}
+
+/// The folders and the server of one test.
+priv struct Place { source: str, cache: str }
+
+priv fn place(temp: std.r#test.TempDir, files: [(str, str)]) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = temp.join("source")?
+    std.sys.Fs.make_dir_all(source)?
+    for (path, text) in files { put_file(source, path, text)? }
+    Place { source, cache: temp.join("hash-cache")? }
+}
+
+priv fn put_file(source: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${source}/${path}"
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+    std.sys.Fs.write(file, std.bytes.of_str(text))?
+}
+
+priv fn fake() -> FakePaneView needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    FakePaneView.listen(TOKEN, vector_file("wire.json")?)?
+}
+
+priv fn client(fake: FakePaneView) -> PaneViewClient fails { SyncError } { PaneViewClient.new(ApiTarget { url: fake.url(), token: TOKEN })? }
+
+priv fn plan_of(place: Place, fake: FakePaneView, hash_mode: HashMode) -> LockstepPlan needs { Io, oriel.domain.Unicode } fails { SyncError } {
+    provide { Observer.Quiet } {
+        plan_sync(PlanOptions { source_root: place.source.clone(), hash_cache: place.cache.clone(), hash_mode }, .Some(client(fake)?), oriel.runtime.CancelToken.new())?.plan
+    }
+}
+
+priv fn failures(events: Vec<RunEvent>) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for event in events { if event is .ItemFailure { item, error } { found.push((item.path.clone(), error.clone())) } }
+    found
+}
+
+priv fn statuses(events: Vec<RunEvent>) -> Vec<str> {
+    let found: Vec<str> = []
+    for event in events { if event is .Status { message } { found.push(message.clone()) } }
+    found
+}
+
+/// How a run ended: the status and error it was finalized with, and how many it pushed.
+priv fn outcome_of(run: FakeRun) -> (str, str, u64) {
+    let .Some(outcome) = run.outcome else { return ("running", "", 0) }
+    let pushed = if outcome.get_view("counts") is .Some(counts) { if counts.get_view("pushed") is .Some(n) { n.as_u64() ?? 0 } else { 0 } } else { 0 }
+    (text_of(outcome, "status"), text_of(outcome, "error"), pushed)
+}
+
+test "a push uploads with the signed headers and a second plan keeps everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-push")?
+        defer temp.close()?
+        let at = place(temp, [("a.jpg", "first"), ("folder/b.png", "second file"), ("folder/nested/c.mp4", "a third, longer file")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let plan = plan_of(at, fake, .None)?
+            assert plan.counts.upload == 3 && plan.total_files == 3
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            let events = Recorder.events()
+            std.r#test.assert_eq("failures", failures(events), [])
+            assert result.summary.applied == 3 && result.summary.status is .Completed
+            std.r#test.assert_eq("the library", fake.paths(), ["a.jpg", "folder/b.png", "folder/nested/c.mp4"])
+            // Each PUT carried the length and checksum Pane View signed (plan 026).
+            assert fake.uploads().len() == 3
+            for upload in fake.uploads() {
+                assert upload.contains("x-amz-checksum-sha256: ") && upload.contains("x-amz-meta-sha256: ") && upload.contains("content-length: ")
+                assert !upload.contains("transfer-encoding")
+            }
+            assert fake.runs().len() == 1
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("completed", "", 3))
+            let queued = false
+            let succeeded: u64 = 0
+            for event in events {
+                if event is .ItemsQueued { total: 3, total_bytes: 36, .. } { queued = true }
+                if event is .ItemSuccess { .. } { succeeded += 1 }
+            }
+            assert queued && succeeded == 3
+            assert events[events.len() - 1] is .Complete { .. }
+
+            // The push hashed every file, so the cache knows them and a second plan keeps them all.
+            let again = plan_of(at, fake, .RemoteAware)?
+            assert again.counts.keep == 3 && again.counts.upload == 0
+        }
+    }
+}
+
+test "the upload queue starts three wide and is bounded as asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let cases: [(Option<u64>, u64); 3] = [(.None, 3), (.Some(1), 1), (.Some(8), 8)]
+        for (width, expected) in cases {
+            let temp = std.r#test.TempDir.with_prefix("oriel-sync-width")?
+            defer temp.close()?
+            let at = place(temp, [("file-${i}.jpg", "contents ${i}") for i in 0..8])?
+            let fake = fake()?
+            defer FakePaneView.close(move fake)
+            scope {
+                let server = fork { fake.serve() }
+                defer std.tasks.Task.join_ok(move server)
+                defer fake.stop()
+                fake.hold_uploads(expected)
+                let plan = plan_of(at, fake, .RemoteAware)?
+                let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone(), upload_concurrency: width }, client(fake)?, oriel.runtime.CancelToken.new())?
+                assert result.summary.applied == 8
+                std.r#test.assert_eq("the most at once", fake.peak_uploads(), expected)
+                let refused = try push_changes(plan, PushOptions { hash_cache: at.cache.clone(), upload_concurrency: .Some(9) }, client(fake)?, oriel.runtime.CancelToken.new())
+                let .Err(e) = refused else { assert false; return }
+                assert e.message().contains("between 1 and 8")
+            }
+        }
+    }
+}
+
+test "an update registers under the remote spelling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-update")?
+        defer temp.close()?
+        let at = place(temp, [("Photos/IMG_1.JPEG", "new bytes, longer than before")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            fake.seed("photos/img_1.jpg", b"old bytes")
+            let plan = plan_of(at, fake, .None)?
+            assert plan.counts.update == 1
+            let _ = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            std.r#test.assert_eq("the library", fake.paths(), ["photos/img_1.jpg"])
+            assert (fake.library().lookup("photos/img_1.jpg") ?? fail std.NotFound {}).size == 29
+        }
+    }
+}
+
+test "a file changed since the plan fails its item and the run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-changed")?
+        defer temp.close()?
+        let at = place(temp, [("a.jpg", "one"), ("b.jpg", "two")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let plan = plan_of(at, fake, .None)?
+            put_file(at.source, "b.jpg", "two, and then some")?
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 1 && result.summary.failed == 1
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [("b.jpg", "Local file changed after planning; rerun sync: b.jpg")])
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("failed", "1 item(s) failed during push", 1))
+        }
+    }
+}
+
+test "a file that changes while it uploads is not registered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-during")?
+        defer temp.close()?
+        let at = place(temp, [("a.jpg", "one")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let plan = plan_of(at, fake, .None)?
+            fake.rewrite_during_upload("${at.source}/a.jpg", b"TWO")
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 0 && result.summary.failed == 1
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [("a.jpg", "File changed during sync; retry this item.")])
+            assert fake.uploads().len() == 1 && fake.paths().is_empty()
+        }
+    }
+}
+
+test "a cancelled push is finalized as cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-cancel")?
+        defer temp.close()?
+        let at = place(temp, [("${i}.jpg", "contents ${i}") for i in 0..6])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        let cancel = oriel.runtime.CancelToken.new()
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            // No upload is answered: the run is cancelled with all of them in flight.
+            fake.hold_uploads(6)
+            let plan = plan_of(at, fake, .RemoteAware)?
+            let canceller = fork { cancel_once_started(cancel) }
+            defer std.tasks.Task.join_ok(move canceller)
+            let started = std.sys.Clock.now()
+            let result = try push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, cancel)
+            assert result is .Err(.Cancelled)
+            assert std.sys.Clock.now() - started < 2 * SEC
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("cancelled", "Run cancelled by user", 0))
+            assert fake.paths().is_empty()
+            assert failures(Recorder.events()).is_empty()
+        }
+    }
+}
+
+test "a finalize that fails is tried again, and a run left open is named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-finalize")?
+        defer temp.close()?
+        let at = place(temp, [("a.jpg", "one")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let plan = plan_of(at, fake, .None)?
+            fake.fail_finalizes(2)
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 1 && fake.finalize_attempts() == 3
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("completed", "", 1))
+
+            fake.fail_finalizes(3)
+            let left = try push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())
+            let .Err(.Unfinalized { run }) = left else { assert false; return }
+            let id = "00000000-0000-4000-8000-000000000002"
+            assert run.sync_run_id == id && run.intended_status is .Completed && run.summary.status is .Failed
+            std.r#test.assert_eq("its message", run.message, "1 item(s) pushed, but sync run ${id} could not be finalized: /api/sync/runs/${id}/complete failed with 503: {\"error\":\"restarting\"}. Pane View shows it as running until it is cancelled on the management page.")
+        }
+    }
+}
+
+test "an overloaded store takes upload slots away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-overload")?
+        defer temp.close()?
+        let at = place(temp, [("file-${i}.jpg", "contents ${i}") for i in 0..6])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            fake.hold_uploads(3)
+            fake.fail_uploads(503)
+            let plan = plan_of(at, fake, .RemoteAware)?
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 0 && result.summary.failed == 6
+            // The 503s within one hold are one overload: they give one slot back, not one each.
+            assert [step.width for step in result.upload_widths] == [3, 2]
+            assert fake.peak_uploads() == 3
+            assert failures(Recorder.events())[0].1 == "Upload failed with 503: {\"error\":\"SlowDown\"}"
+        }
+    }
+}
+
+test "prune applies the reviewed deletes once and skips a file that came back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-prune")?
+        defer temp.close()?
+        let at = place(temp, [("keep.jpg", "kept")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            for (path, bytes) in [("keep.jpg", "kept"), ("gone/a.jpg", "a"), ("gone/b.jpg", "b"), ("Returns.JPEG", "r")] { fake.seed(path, std.bytes.of_str(bytes)) }
+            let plan = plan_of(at, fake, .None)?
+            assert plan.counts.keep == 1 && plan.counts.delete == 3
+            // After the review, one planned delete's file comes back under another spelling.
+            put_file(at.source, "returns.jpg", "r")?
+            let summary = prune_deleted(plan, .None, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert summary.applied == 2 && summary.skipped == .Some(1) && summary.failed == 0
+            std.r#test.assert_eq("the library", fake.paths(), ["Returns.JPEG", "keep.jpg"])
+            let skipped: Vec<(str, str)> = []
+            for event in Recorder.events() { if event is .ItemSkipped { item, reason } { skipped.push((item.path.clone(), reason.clone())) } }
+            assert skipped == [("Returns.JPEG", "the file is back in the source folder")]
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("completed", "", 2))
+        }
+    }
+}
+
+test "prune sends six deletes at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-six")?
+        defer temp.close()?
+        let at = place(temp, [("keep.jpg", "kept")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            for i in 0..14 { fake.seed("gone/${i}.jpg", std.bytes.of_str("${i}")) }
+            fake.hold_deletes(6)
+            let plan = plan_of(at, fake, .None)?
+            let summary = prune_deleted(plan, .None, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert summary.applied == 14 && summary.skipped == .Some(0) && summary.failed == 0
+            assert fake.peak_deletes() == 6 && fake.paths().is_empty()
+            // Every delete still reports its end, numbered in plan order.
+            let ended: Vec<u64> = []
+            for event in Recorder.events() { if event is .ItemSuccess { item } { ended.push(item.current) } }
+            ended.sort()
+            assert ended == [i for i in 1u64..15]
+        }
+    }
+}
+
+test "prune refuses a source folder that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-gone")?
+        defer temp.close()?
+        let at = place(temp, [("keep.jpg", "kept")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            fake.seed("old.jpg", b"o")
+            let plan = plan_of(at, fake, .None)?
+            std.sys.Fs.rename(at.source, "${at.source}-unplugged")?
+            let .Err(e) = try prune_deleted(plan, .None, client(fake)?, oriel.runtime.CancelToken.new()) else { assert false; return }
+            assert e.message().starts_with("Source folder is not available")
+            assert fake.paths() == ["old.jpg"]
+            // No run starts without the folder.
+            assert fake.runs().is_empty()
+        }
+    }
+}
+
+test "a plan fails when Pane View cannot be reached, and when the token is wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-sync-reach")?
+        defer temp.close()?
+        let at = place(temp, [("a.jpg", "a")])?
+        let options = PlanOptions { source_root: at.source.clone(), hash_cache: at.cache.clone() }
+        let nowhere = PaneViewClient.new(ApiTarget { url: "http://127.0.0.1:9", token: TOKEN })?
+        let .Err(e) = try plan_sync(options, .Some(nowhere), oriel.runtime.CancelToken.new()) else { assert false; return }
+        std.r#test.assert_eq("nothing listens", e.message(), "Could not reach Pane View at http://127.0.0.1:9: connect ECONNREFUSED 127.0.0.1:9")
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let stranger = PaneViewClient.new(ApiTarget { url: fake.url(), token: "wrong" })?
+            let .Err(e) = try plan_sync(options, .Some(stranger), oriel.runtime.CancelToken.new()) else { assert false; return }
+            std.r#test.assert_eq("a wrong token", e.message(), "/api/sync/snapshot failed with 401: {\"error\":\"Unauthorized\"}")
+        }
+    }
+}

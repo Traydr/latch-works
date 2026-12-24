@@ -1,0 +1,283 @@
+/// Buttons, switches, checkboxes, choices and fields, at the Rust app's sizes.
+///
+/// Each takes its message ready made. A control's `tip` shows after half a second over it.
+namespace oriel.kit
+
+pub const ROW_BUTTON: f32 = 32.0
+pub const BAR_BUTTON: f32 = 40.0
+pub const PAGE_BUTTON: f32 = 44.0
+
+@derive(Copy, Eq, Show)
+pub enum ButtonKind {
+    Outline
+    /// The one thing a page is for.
+    Primary
+    /// Takes something away for good.
+    Danger
+    /// No edge until the pointer is over it: icons in bars.
+    Ghost
+    /// White on a photo, whatever the theme.
+    Stage
+}
+
+@derive(Copy, Eq, Show)
+pub enum ButtonSize {
+    /// 32 high: in a row, a toast, a dialog's corner.
+    Row
+    /// 40 high: in a bar.
+    Bar
+    /// 44 high: what a page is for.
+    Page
+    /// 48 high: the end of a decision.
+    Decision
+}
+
+pub struct Button {
+    /// Empty makes a square with only the icon; give it a `tip` then.
+    label: str = ""
+    icon: Option<Icon> = .None
+    /// After the label: a chevron on what opens a menu.
+    trailing: Option<Icon> = .None
+    kind: ButtonKind = .Outline
+    size: ButtonSize = .Bar
+    disabled: bool = false
+    /// On, or its menu is open.
+    selected: bool = false
+    /// As wide as its place.
+    fill: bool = false
+    min_w: f32 = 0.0
+    tip: str = ""
+    /// Its icon's colour, where it says something.
+    tone: Option<ui.Color> = .None
+}
+
+pub fn ButtonSize.height(s: ButtonSize) -> f32 {
+    match s { .Row => 32.0, .Bar => 40.0, .Page => 44.0, .Decision => 48.0 }
+}
+
+priv fn ButtonSize.pad_x(s: ButtonSize) -> f32 {
+    match s { .Row => 10.0, .Bar => 12.0, .Page => 20.0, .Decision => 24.0 }
+}
+
+@derive(Copy)
+priv struct Coat { bg: ui.Color, over: ui.Color, down: ui.Color, ink: ui.Color, edge: ui.Color }
+
+priv fn coat(p: Palette, kind: ButtonKind, selected: bool) -> Coat {
+    let none = ui.Color.clear()
+    let c = match kind {
+        .Primary => Coat { bg: p.button, over: p.button_hover, down: p.button_active, ink: white(), edge: none }
+        .Danger => Coat { bg: p.danger_button, over: p.danger_button_hover, down: p.danger_button_active, ink: white(), edge: none }
+        .Outline => Coat {
+            bg: if p.dark { p.background } else { p.popover }, over: p.secondary_hover, down: p.secondary_active
+            ink: p.foreground, edge: p.outline
+        }
+        .Ghost => Coat { bg: none, over: p.hover, down: p.active, ink: p.foreground, edge: none }
+        .Stage => Coat { bg: none, over: white().with_alpha(0.14), down: white().with_alpha(0.22), ink: white(), edge: none }
+    }
+    if selected { c.bg = if kind is .Stage { c.down } else { p.secondary_active }; c.over = c.bg }
+    c
+}
+
+pub fn button<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, b: Button, move msg: Msg) {
+    let c = coat(cx.p, b.kind, b.selected)
+    let edged = b.kind is .Outline
+    let small = b.size is .Row
+    let bare = b.label == ""
+    let square = bare && b.trailing is .None
+    let st = v.style(ui.Style {
+        radius: RADIUS
+        border_w: if edged { 1.0 } else { 0.0 }
+        bg: .Some(c.bg)
+        hover_bg: .Some(if b.disabled { c.bg } else { c.over })
+        pressed_bg: .Some(if b.disabled { c.bg } else { c.down })
+        border: if edged { .Some(c.edge) } else { .None }
+        opacity: if b.disabled { 0.5 } else { 1.0 }
+        shadow_blur: if edged && !cx.p.dark { 2.0 } else { 0.0 }
+        shadow_dy: if edged && !cx.p.dark { 1.0 } else { 0.0 }
+        shadow_alpha: if edged && !cx.p.dark { 0.06 } else { 0.0 }
+    })
+    let h = b.size.height()
+    let pad = b.size.pad_x()
+    let ink = b.tone ?? c.ink
+    v.row(key, ui.Box {
+        style: st, w: if square { .Fixed { pt: h } } else if b.fill { .Fill } else { .Hug }, h: .Fixed { pt: h }
+        min_w: b.min_w, gap: if small { 6.0 } else { 8.0 }, align: .Center, justify: .Center
+        pad: if square { ui.Insets.zero() } else { ui.Insets { left: pad, top: 0.0, right: pad, bottom: 0.0 } }
+    }) { mut v =>
+        if !b.disabled { v.on_click(move msg) }
+        v.describe(if b.disabled { ui.DISABLED } else { 0u8 }, if bare { b.tip } else { b.label })
+        if b.icon is .Some(i) { icon(mut v, "icon", i, if small { 16.0 } else { 24.0 }, ink) }
+        if !bare { text(mut v, "label", b.label, if small { medium(SMALL) } else { regular(LABEL) }, c.ink) }
+        if b.trailing is .Some(i) { icon(mut v, "more", i, 16.0, cx.p.muted) }
+    }
+    cx.tip(v.scope_id().child(key), b.tip)
+}
+
+/// On or off, 44 by 24 in a target 32 high.
+pub fn switch<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let p = cx.p
+    v.row(key, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0u8 }, label)
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.primary } else { p.switch_off }) })
+        v.row("track", ui.Box { style: track, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.all(2.0) }) { mut v =>
+            let knob = v.style(ui.Style {
+                corners: .Circle, bg: .Some(p.background), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2
+                transition: .Curve(ui.motion.SNAP.enter), animate: true
+            })
+            if on { v.spacer("push", .Fill, .Fixed { pt: 1.0 }) }
+            v.rect("thumb", ui.Box { style: knob, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } })
+        }
+        v.decorative()
+    }
+}
+
+/// A tick box, 18 in a target 32 high, with its label. `some` draws a dash: part of a group is on.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, on: bool, some: bool, move msg: Msg) {
+    let p = cx.p
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0u8 }, label)
+        let full = on || some
+        let st = v.style(ui.Style {
+            radius: 4.0, border_w: 1.0, border: .Some(if full { p.primary } else { p.input_border })
+            bg: .Some(if full { p.primary } else { ui.Color.clear() })
+        })
+        v.row("box", ui.Box { style: st, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+            if full { icon(mut v, "mark", if on { .Check } else { .Minus }, 14.0, p.background) }
+        }
+        if label != "" { text(mut v, "label", label, regular(SMALL), p.foreground) }
+    }
+}
+
+/// One choice of a segmented control.
+pub struct Segment {
+    label: str
+    icon: Option<Icon> = .None
+    tip: str = ""
+    /// Work under way behind it: a mark at its end.
+    busy: Option<Activity> = .None
+}
+
+/// One of a few, side by side. `fill` shares the width between them, as the mode switcher does.
+pub fn segmented<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, items: [Segment], picked: u64, fill: bool, msg: |u64| -> Msg) {
+    let p = cx.p
+    let st = v.style(ui.Style { radius: RADIUS, bg: .Some(p.track) })
+    let item_h: f32 = if fill { 40.0 } else { 36.0 }
+    v.row(key, ui.Box {
+        style: st, w: if fill { .Fill } else { .Hug }, h: .Fixed { pt: item_h + 4.0 }, gap: 2.0, align: .Center
+        pad: ui.Insets.all(2.0)
+    }) { mut v =>
+        for i in 0..items.len {
+            let on = i == picked
+            let item = v.style(ui.Style {
+                radius: 6.0, bg: .Some(if on { p.tab } else { ui.Color.clear() })
+                shadow_blur: if on { 2.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }
+                shadow_alpha: if on { 0.12 } else { 0.0 }
+            })
+            // A mark needs more than an even share of the width, so the others give way.
+            let busy = items[i].busy is .Some(_)
+            v.row_ix(i, ui.Box {
+                style: item, w: if fill && !busy { .Fill } else { .Hug }, h: .Fixed { pt: item_h }, gap: if busy { 4.0 } else { 6.0 }, align: .Center, justify: .Center
+                pad: if fill { let side: f32 = if busy { 3.0 } else { 0.0 }; ui.Insets { left: side, top: 0.0, right: side, bottom: 0.0 } } else { ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }
+            }) { mut v =>
+                v.on_click(msg(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, items[i].label)
+                let ink = if on { p.tab_active_ink } else { p.tab_ink }
+                if items[i].icon is .Some(which) { icon(mut v, "icon", which, 18.0, ink) }
+                let words = v.style(ui.Style {
+                    font: medium(BODY), color: .Some(ink), hover_color: .Some(p.tab_active_ink), inherit_hover: true
+                })
+                v.text("label", items[i].label, words)
+                if items[i].busy is .Some(a) { activity_mark(mut v, cx, "busy", a) }
+            }
+            cx.tip(v.scope_id().index(i), items[i].tip)
+        }
+    }
+}
+
+/// The mark of a mode's work: a ring that fills, or a dot that breathes.
+pub fn activity_mark<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, a: Activity) {
+    let p = cx.p
+    match a {
+        .Progress { ratio } => ring(mut v, key, ratio, 14.0, p.primary, p.outline)
+        .Working => {
+            let phase = (cx.now_ms % 2000).to_f32() / 2000.0
+            let wave = 0.5 + 0.5 * std.f32.cos(phase * 6.2831855)
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(p.primary), opacity: if cx.still { 1.0 } else { 0.4 + 0.6 * wave } })
+            v.rect(key, ui.Box { style: st, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+        }
+    }
+    v.decorative()
+}
+
+/// How far something has come, as a ring that fills from the top.
+pub fn ring<Msg>(mut v: ui.View<Msg>, key: str, ratio: f32, size: f32, ink: ui.Color, back: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink: back, caps: ui.CAP_ROUND }
+    let r = size / 2.0 - 1.0
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let mid = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+        c.arc(mid, r, 0.0, 6.2831855, st)
+        if ratio > 0.0 {
+            c.arc(mid, r, -1.5707964, 6.2831855 * ui.clamp01(ratio) - 1.5707964, ui.canvas.StrokeStyle { ink, ..st })
+        }
+    }
+}
+
+/// A ring that turns while something of unknown length runs. The card turns it; no redraws.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.2831855 } }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 1.0, 0.0, 4.4, st)
+    }
+    v.decorative()
+}
+
+/// A bar 6 high that fills from the left.
+pub fn progress<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, ratio: f32, width: f32) {
+    let back = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.secondary_active) })
+    v.row(key, ui.Box { style: back, w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 } }) { mut v =>
+        let front = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.progress) })
+        let filled = width * ui.clamp01(ratio)
+        if filled > 0.0 {
+            v.rect("fill", ui.Box { style: front, w: .Fixed { pt: std.num.max<f32>(filled, 6.0) }, h: .Fixed { pt: 6.0 } })
+        }
+    }
+}
+
+/// A text field 40 high. `send` gets the whole new text after each change.
+///
+/// `ui` paints an empty field's label as its text, so a placeholder goes in as the label.
+pub fn field<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, value: str, placeholder: str, send: |move str| -> Msg) {
+    let p = cx.p
+    let ink = if value != "" { p.foreground } else if placeholder != "" { p.muted } else { p.background }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        radius: RADIUS, border_w: 1.0, border: .Some(p.input_border), bg: .Some(p.background), color: .Some(ink)
+        focus_for: id, font: regular(BODY), pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 }
+    })
+    let shown = if value == "" && placeholder != "" { placeholder } else { label }
+    v.field(key, shown, value, ui.FieldSpec { h: .Fixed { pt: 40.0 }, font: .Some(regular(BODY)), style: st }, send)
+}
+
+/// A slider `width` wide for `value` from 0 to 1. `send` gets each new value as it is dragged or
+/// pressed; the arrow keys step it by `step` when it has the keyboard.
+pub fn slider<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, value: f32, width: f32, step: f32, send: |f32| -> Msg) {
+    let p = cx.p
+    let at = ui.clamp01(value)
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.on_click(send(at))
+        v.on_drag { e => if e.kind is .Start | .Move { Option.Some(send(e.ratio_x())) } else { Option.None } }
+        v.on_key(.Left, ui.Mods {}, send(ui.clamp01(at - step)))
+        v.on_key(.Right, ui.Mods {}, send(ui.clamp01(at + step)))
+        v.describe(0u8, label)
+        let back = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.over_srgb(p.card, p.primary, 0.35)) })
+        let front = v.style(ui.Style { corners: .Capsule, bg: .Some(p.primary) })
+        v.row("back", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => v.rect("track", ui.Box { style: back, w: .Fill, h: .Fixed { pt: 5.0 } }) }
+        v.row("front", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => v.rect("track", ui.Box { style: front, w: .Fixed { pt: std.num.max<f32>(5.0, width * at) }, h: .Fixed { pt: 5.0 } }) }
+        v.row("knob", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets { left: (width - 15.0) * at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(white()), border_w: 1.0, border: .Some(p.primary), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2 })
+            v.rect("thumb", ui.Box { style: st, w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 } })
+        }
+    }
+}

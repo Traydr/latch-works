@@ -1,0 +1,228 @@
+/// The Library's queries: filters, sorts, pages, facets and selections.
+namespace oriel.tidy
+
+priv fn sort_sql(column: FileSortColumn, direction: str) -> str {
+    match column {
+        .Name => "f.name COLLATE NOCASE $direction"
+        .Path => "f.rel_path COLLATE NOCASE $direction"
+        .Size => "f.size $direction"
+        .Mtime => "f.mtime_ms $direction"
+        // As in the Rust, whose direction applies to the last column only.
+        .Kind => "f.kind, f.format $direction"
+        .Duration => "f.duration_ms $direction"
+    }
+}
+
+/// Hashes held by more than one file on disk (hard links to one file count once), leaving out
+/// junk and empty files: the identical copies Duplicates offers. A subquery over `files`
+/// yielding `sha256`, within the root the parameter `root_sql` names, or across every root.
+pub fn exact_copies_sql(root_sql: Option<str>) -> str {
+    let root = match root_sql { .Some(name) => "AND root_id = $name", .None => "" }
+    "SELECT sha256 FROM files
+    WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0 $root
+    GROUP BY sha256
+    HAVING COUNT(DISTINCT dev || ':' || ino) > 1"
+}
+
+/// What each Library flag matches, as a condition on `files f`. Overview's findings of the same
+/// names count by the same conditions.
+pub fn flag_sql(flag: FileFlag) -> str {
+    match flag {
+        .ExtensionMismatch => "f.ext_mismatch = 1"
+        .Undecodable => "f.probe_error IS NOT NULL"
+        .ZeroByte => "f.size = 0 AND f.is_junk = 0"
+        .Junk => "f.is_junk = 1"
+        .Animated => "COALESCE(f.frames, 1) > 1"
+        // The files Duplicates' identical copies are made of, each within its own root. The Rust
+        // asks per root with a correlated subquery, which `bsqlite` does not run.
+        .Duplicate => "f.is_junk = 0 AND f.size > 0 AND (f.root_id, f.sha256) IN (SELECT root_id, sha256 FROM files
+    WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0
+    GROUP BY root_id, sha256
+    HAVING COUNT(DISTINCT dev || ':' || ino) > 1)"
+        .Unsupported => "f.is_junk = 0 AND f.ext NOT IN (${supported_extensions_sql()})"
+        // Filled per root from the engine's Convert candidates; see `record_convertible`.
+        .Convertible => "f.id IN (SELECT id FROM convertible_files)"
+    }
+}
+
+/// Escapes a term for `LIKE ... ESCAPE '\'`.
+priv fn escape_like(term: str) -> str {
+    term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+priv fn in_list(mut params: SqlParams, prefix: str, values: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for index in 0..values.len() {
+        params.text("$prefix$index", values[index])
+        names.push(":$prefix$index")
+    }
+    std.text.join(names, ", ")
+}
+
+/// A filter as a WHERE clause over `files f`, binding what it needs in `params`.
+priv fn build_file_filter(filter: FileFilter, mut params: SqlParams) -> str {
+    let clauses: Vec<str> = []
+    if filter.root_id is .Some(root_id) {
+        clauses.push("f.root_id = :root")
+        params.int("root", root_id)
+    }
+    let search = filter.search.trim()
+    if !search.is_empty() {
+        clauses.push("f.rel_path LIKE :search ESCAPE '\\'")
+        params.text("search", "%${escape_like(search)}%")
+    }
+    if !filter.kinds.is_empty() {
+        let list = in_list(mut params, "kind", [kind.as_str() for kind in filter.kinds])
+        clauses.push("f.kind IN ($list)")
+    }
+    if !filter.formats.is_empty() {
+        let list = in_list(mut params, "format", [format.as_str() for format in filter.formats])
+        clauses.push("f.format IN ($list)")
+    }
+    if !filter.audio_states.is_empty() {
+        let list = in_list(mut params, "audio", [state.as_str() for state in filter.audio_states])
+        clauses.push("($AUDIO_STATE_SQL) IN ($list)")
+    }
+    if !filter.flags.is_empty() {
+        let flags: Vec<str> = []
+        for flag in filter.flags { flags.push("(${flag_sql(flag)})") }
+        clauses.push("(${std.text.join(flags, " OR ")})")
+    }
+    if filter.dir is .Some(dir) && !dir.is_empty() {
+        clauses.push("(f.dir = :dir OR f.dir LIKE :dir_prefix ESCAPE '\\')")
+        params.text("dir", dir)
+        params.text("dir_prefix", "${escape_like(dir)}/%")
+    }
+    if clauses.is_empty() { "" } else { "WHERE ${std.text.join(clauses, " AND ")}" }
+}
+
+/// One page of the Library, and how many files and bytes match in all.
+pub fn list_files(mut db: bsqlite.Database, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let clause = build_file_filter(query.filter, mut params)
+    let totals = query_named(mut db, "SELECT COUNT(*) AS total, SUM(f.size) AS bytes FROM $FILES_FROM $clause", params)?
+    let direction = if query.descending { "DESC" } else { "ASC" }
+    params.int("limit", std.num.clamp(query.limit, 1, MAX_PAGE_ROWS).to_i64())
+    params.int("offset", query.offset.to_i64())
+    let records = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM $clause
+      ORDER BY ${sort_sql(query.sort, direction)}, f.id $direction
+      LIMIT :limit OFFSET :offset", params)?
+    FilePage {
+        total: cell_int(totals.rows[0], 0)?
+        total_bytes: cell_sum(totals.rows[0], 1)?
+        rows: [record.to_file_row() for record in records]
+    }
+}
+
+/// Every matching file's id in path order, up to `MAX_BULK_FILES`.
+pub fn list_file_ids(mut db: bsqlite.Database, filter: FileFilter) -> FileIdList needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let clause = build_file_filter(filter, mut params)
+    params.int("limit", MAX_BULK_FILES.to_i64() + 1)
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM $FILES_FROM $clause ORDER BY ${sort_sql(.Path, "ASC")}, f.id LIMIT :limit", params)?)?
+    let truncated = ids.len() > MAX_BULK_FILES
+    if truncated { ids.truncate(MAX_BULK_FILES) }
+    FileIdList { ids: move ids, truncated: truncated }
+}
+
+priv struct GroupedRow { value: Option<str>, files: i64, bytes: i64 }
+
+priv fn grouped(mut db: bsqlite.Database, others: FileFilter, value_sql: str) -> Vec<GroupedRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let clause = build_file_filter(others, mut params)
+    let rows = query_named(mut db, "SELECT * FROM (SELECT $value_sql AS value, COUNT(*) AS files, COALESCE(SUM(f.size), 0) AS bytes
+        FROM $FILES_FROM $clause GROUP BY value) ORDER BY files DESC, value", params)?
+    let groups: Vec<GroupedRow> = []
+    for row in rows.rows { groups.push(GroupedRow { value: cell_opt_text(row, 0)?, files: cell_int(row, 1)?, bytes: cell_int(row, 2)? }) }
+    groups
+}
+
+/// Counts and bytes per kind, format, audio state and flag. Each list is counted under every
+/// filter but its own, so choosing a value shows what it would add.
+pub fn file_facets(mut db: bsqlite.Database, filter: FileFilter) -> FileFacets needs { std.sys.Fs } fails { bsqlite.Error } {
+    let kinds: Vec<FacetCount<FileKind>> = []
+    for row in grouped(mut db, FileFilter { kinds: [], ..filter.clone() }, "f.kind")? {
+        if row.value is .Some(text) && FileKind.parse(text) is .Some(kind) {
+            kinds.push(FacetCount { value: kind, files: row.files, bytes: row.bytes })
+        }
+    }
+    let formats: Vec<FacetCount<Option<FileFormat>>> = []
+    for row in grouped(mut db, FileFilter { formats: [], ..filter.clone() }, "f.format")? {
+        let none: Option<FileFormat> = .None
+        if row.value is .Some(text) {
+            if FileFormat.parse(text) is .Some(format) {
+                formats.push(FacetCount { value: Option.Some(format), files: row.files, bytes: row.bytes })
+            }
+        } else {
+            formats.push(FacetCount { value: none, files: row.files, bytes: row.bytes })
+        }
+    }
+    let audio_states: Vec<FacetCount<AudioState>> = []
+    for row in grouped(mut db, FileFilter { audio_states: [], ..filter.clone() }, "($AUDIO_STATE_SQL)")? {
+        if row.value is .Some(text) && AudioState.parse(text) is .Some(state) {
+            audio_states.push(FacetCount { value: state, files: row.files, bytes: row.bytes })
+        }
+    }
+
+    let params = SqlParams.new()
+    let clause = build_file_filter(FileFilter { flags: [], ..filter.clone() }, mut params)
+    let sums: Vec<str> = []
+    for flag in FileFlag.all() {
+        let condition = flag_sql(flag)
+        sums.push("SUM(CASE WHEN $condition THEN 1 ELSE 0 END), SUM(CASE WHEN $condition THEN f.size ELSE 0 END)")
+    }
+    let totals = query_named(mut db, "SELECT ${std.text.join(sums, ", ")} FROM $FILES_FROM $clause", params)?
+    let flags: Vec<FacetCount<FileFlag>> = []
+    let all = FileFlag.all()
+    for index in 0..all.len() {
+        let files = cell_sum(totals.rows[0], index * 2)?
+        if files > 0 { flags.push(FacetCount { value: all[index], files: files, bytes: cell_sum(totals.rows[0], index * 2 + 1)? }) }
+    }
+    FileFacets { kinds: move kinds, formats: move formats, audio_states: move audio_states, flags: move flags }
+}
+
+/// What a selection holds. Convertible counts need the selection's roots recorded first.
+pub fn selection_summary(mut db: bsqlite.Database, file_ids: [i64]) -> SelectionSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT COUNT(*) AS files, SUM(f.size) AS bytes,
+      SUM(c.id IS NOT NULL) AS convertible,
+      SUM(CASE WHEN c.id IS NOT NULL THEN f.size ELSE 0 END) AS convertible_bytes,
+      SUM(f.kind = 'video') AS videos,
+      SUM(f.kind = 'video' AND COALESCE(f.audio_streams, 0) > 0) AS with_audio,
+      SUM(f.ext_mismatch = 1) AS mismatches,
+      CASE WHEN COUNT(DISTINCT c.category) = 1 THEN MIN(c.category) END AS convert_as
+      FROM files f LEFT JOIN convertible_files c ON c.id = f.id
+      WHERE f.id IN (SELECT value FROM json_each(?1))", [bsqlite.OwnedVal.text(ids_param(file_ids))])?
+    let row = rows.rows[0]
+    SelectionSummary {
+        files: cell_sum(row, 0)?
+        bytes: cell_sum(row, 1)?
+        convertible: Count { files: cell_sum(row, 2)?, bytes: cell_sum(row, 3)? }
+        videos: cell_sum(row, 4)?
+        with_audio: cell_sum(row, 5)?
+        extension_mismatches: cell_sum(row, 6)?
+        convert_as: match cell_opt_text(row, 7)? { .Some(name) => OptimizeCategory.parse(name), .None => .None }
+    }
+}
+
+/// The folders the last scan found empty, relative to the root, in path order.
+pub fn list_empty_folders(mut db: bsqlite.Database, root_id: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    texts_of(db.query_params("SELECT rel_path FROM empty_folders WHERE root_id = ?1 ORDER BY rel_path COLLATE NOCASE", [.Int(root_id)])?)?
+}
+
+/// Every folder that holds a file, and each folder above one, relative to the root, in natural
+/// order.
+pub fn list_folders(mut db: bsqlite.Database, root_id: i64) -> Vec<str> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let dirs = texts_of(db.query_params("SELECT DISTINCT dir FROM files WHERE root_id = ?1 ORDER BY dir COLLATE NOCASE", [.Int(root_id)])?)?
+    let seen: Set<str> = Set.new()
+    for dir in dirs {
+        let folder = dir.clone()
+        while !folder.is_empty() {
+            if !seen.insert(folder.clone()) { break }
+            folder = dir_of(folder)
+        }
+    }
+    let folders: Vec<str> = seen.items_view().to_vec()
+    // Texts the collation calls equal come in byte order, as from the Rust's ordered set.
+    folders.sort()
+    [folders[index].clone() for index in oriel.domain.Collation.Numeric.order(folders)]
+}

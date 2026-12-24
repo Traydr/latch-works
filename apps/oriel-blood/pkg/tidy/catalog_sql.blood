@@ -1,0 +1,211 @@
+/// Running SQL with named parameters, and reading a row's cells. `bsqlite` binds only `?N`, so a
+/// query written with `:name` is numbered here before it runs.
+namespace oriel.tidy
+
+/// Named statement parameters, bound as `:name`, built up as a query is.
+pub struct SqlParams {
+    names: Vec<str> = []
+    values: Vec<bsqlite.OwnedVal> = []
+}
+
+pub fn SqlParams.new() -> SqlParams { SqlParams {} }
+
+pub fn SqlParams.set(mut params: SqlParams, name: str, move value: bsqlite.OwnedVal) {
+    for index in 0..params.names.len() {
+        if params.names[index] == name {
+            params.values[index] = move value
+            return
+        }
+    }
+    params.names.push(name.clone())
+    params.values.push(move value)
+}
+
+pub fn SqlParams.int(mut params: SqlParams, name: str, value: i64) { params.set(name, .Int(value)) }
+pub fn SqlParams.real(mut params: SqlParams, name: str, value: f64) { params.set(name, .Real(value)) }
+pub fn SqlParams.text(mut params: SqlParams, name: str, value: str) { params.set(name, bsqlite.OwnedVal.text(value)) }
+pub fn SqlParams.flag(mut params: SqlParams, name: str, value: bool) { params.set(name, .Int(if value { 1 } else { 0 })) }
+pub fn SqlParams.opt_int(mut params: SqlParams, name: str, value: Option<i64>) { params.set(name, sql_opt_int(value)) }
+pub fn SqlParams.opt_real(mut params: SqlParams, name: str, value: Option<f64>) { params.set(name, sql_opt_real(value)) }
+pub fn SqlParams.opt_text(mut params: SqlParams, name: str, value: Option<str>) { params.set(name, sql_opt_text(value)) }
+
+pub fn sql_opt_int(value: Option<i64>) -> bsqlite.OwnedVal {
+    match value { .Some(v) => .Int(v), .None => .Null }
+}
+
+/// NaN is stored as NULL, as SQLite does.
+pub fn sql_opt_real(value: Option<f64>) -> bsqlite.OwnedVal {
+    match value { .Some(v) if v == v => .Real(v), _ => .Null }
+}
+
+pub fn sql_opt_text(value: Option<str>) -> bsqlite.OwnedVal {
+    match value { .Some(v) => bsqlite.OwnedVal.text(v), .None => .Null }
+}
+
+priv fn is_name_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_'
+}
+
+/// `sql` with each `:name` outside a quoted string as its number, and only the values it uses.
+priv fn number_names(sql: str, params: SqlParams) -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    let out = std.bytes.Bytes.with_capacity(sql.len() + 16)
+    let used: Vec<u64> = []
+    let bytes: [u8] = sql
+    let at: u64 = 0
+    let quoted = false
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '\'' { quoted = !quoted }
+        if byte != ':' || quoted || at + 1 >= bytes.len() || !is_name_byte(bytes[at + 1]) {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < bytes.len() && is_name_byte(bytes[end]) { end += 1 }
+        let name = sql[at + 1..end]
+        let .Some(slot) = params.names.find_index({ have => have == name }) else { fail bsqlite.Error.Usage }
+        let number = used.len()
+        for index in 0..used.len() {
+            if used[index] == slot { number = index; break }
+        }
+        if number == used.len() { used.push(slot) }
+        out.push_byte('?')
+        out.push_u64(number + 1)
+        at = end
+    }
+    let values: Vec<bsqlite.OwnedVal> = Vec.with_capacity(used.len())
+    for slot in used { values.push(params.values[slot].clone()) }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => fail bsqlite.Error.Usage }
+    (move text, move values)
+}
+
+/// Runs a SELECT with `:name` parameters.
+pub fn query_named(mut db: bsqlite.Database, sql: str, params: SqlParams) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (text, values) = number_names(sql, params)?
+    db.query_params(text, values)?
+}
+
+/// Runs a write with `:name` parameters and says how many rows it changed.
+pub fn execute_named(mut db: bsqlite.Database, sql: str, params: SqlParams) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (text, values) = number_names(sql, params)?
+    db.exec_params(text, values)?
+}
+
+/// A list of ids as one JSON parameter, for `IN (SELECT value FROM json_each(:ids))`.
+pub fn ids_param(ids: [i64]) -> str {
+    let out: str = "["
+    for index in 0..ids.len() {
+        if index > 0 { out.push(",") }
+        out.push_i64(ids[index])
+    }
+    out.push("]")
+    out
+}
+
+// Reading a row. A cell of another type than asked is `Mismatch`, as a damaged catalog.
+
+pub fn cell_opt_int(row: bsqlite.OutRow, column: u64) -> Option<i64> fails { bsqlite.Error } {
+    match row.vals[column] {
+        .Int(v) => .Some(v)
+        .Null => .None
+        _ => fail bsqlite.Error.Mismatch
+    }
+}
+
+pub fn cell_int(row: bsqlite.OutRow, column: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(value) = cell_opt_int(row, column)? else { fail bsqlite.Error.Mismatch }
+    value
+}
+
+/// A sum or a count, which is NULL over no rows.
+pub fn cell_sum(row: bsqlite.OutRow, column: u64) -> i64 fails { bsqlite.Error } {
+    cell_opt_int(row, column)? ?? 0
+}
+
+pub fn cell_flag(row: bsqlite.OutRow, column: u64) -> bool fails { bsqlite.Error } {
+    cell_int(row, column)? == 1
+}
+
+pub fn cell_opt_real(row: bsqlite.OutRow, column: u64) -> Option<f64> fails { bsqlite.Error } {
+    match row.vals[column] {
+        .Real(v) => .Some(v)
+        .Int(v) => .Some(v.to_f64())
+        .Null => .None
+        _ => fail bsqlite.Error.Mismatch
+    }
+}
+
+pub fn cell_real(row: bsqlite.OutRow, column: u64) -> f64 fails { bsqlite.Error } {
+    let .Some(value) = cell_opt_real(row, column)? else { fail bsqlite.Error.Mismatch }
+    value
+}
+
+pub fn cell_opt_text(row: bsqlite.OutRow, column: u64) -> Option<str> fails { bsqlite.Error } {
+    match row.vals[column] {
+        .Text(_) => {
+            let .Some(text) = row.vals[column].as_str() else { fail bsqlite.Error.Mismatch }
+            .Some(text)
+        }
+        .Null => .None
+        _ => fail bsqlite.Error.Mismatch
+    }
+}
+
+pub fn cell_text(row: bsqlite.OutRow, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(value) = cell_opt_text(row, column)? else { fail bsqlite.Error.Mismatch }
+    value
+}
+
+pub fn cell_opt_blob(row: bsqlite.OutRow, column: u64) -> Option<Vec<u8>> fails { bsqlite.Error } {
+    match row.vals[column] {
+        .Blob(bytes) => .Some(bytes.clone())
+        .Null => .None
+        _ => fail bsqlite.Error.Mismatch
+    }
+}
+
+/// The first column of every row, as ids.
+pub fn ids_of(rows: bsqlite.RowSet) -> Vec<i64> fails { bsqlite.Error } {
+    let ids: Vec<i64> = Vec.with_capacity(rows.len())
+    for row in rows.rows { ids.push(cell_int(row, 0)?) }
+    ids
+}
+
+/// The first column of every row, as text.
+pub fn texts_of(rows: bsqlite.RowSet) -> Vec<str> fails { bsqlite.Error } {
+    let texts: Vec<str> = Vec.with_capacity(rows.len())
+    for row in rows.rows { texts.push(cell_text(row, 0)?) }
+    texts
+}
+
+/// Runs one write `count` times as a prepared statement, with the values `row` gives for each
+/// index in `?1`, `?2`, ... order.
+pub fn run_each(mut db: bsqlite.Database, sql: str, count: u64, row: (u64) -> Vec<bsqlite.OwnedVal> from { row }) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if count == 0 { return }
+    let statement = db.prepare(sql)?
+    let result = try {
+        for index in 0..count {
+            let values = row(index)
+            for column in 0..values.len() { statement.bind((column + 1).to_u32(), values[column])? }
+            while statement.step(mut db)? is .Row {}
+            statement.reset(mut db)?
+        }
+    }
+    let end = finish_statement(move statement, mut db)
+    result?
+    end?
+}
+
+/// Ends a statement, whatever became of it.
+pub fn finish_statement(move statement: bsqlite.Statement, mut db: bsqlite.Database) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+    let end = bsqlite.Statement.finish(move statement, mut db)
+    match move end {
+        // Never: a statement here is always given its own database.
+        .WrongOwner(other) => {
+            finish_statement(move other, mut db)
+        }
+        .Failed(error) => .Err(error)
+        .Closed => .Ok(())
+    }
+}

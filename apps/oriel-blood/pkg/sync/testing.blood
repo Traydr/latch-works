@@ -1,0 +1,244 @@
+/// Test support: a small Pane View on a loopback port.
+///
+/// `FakePaneView` serves the six sync routes with its library in memory. Each request body must have
+/// the shape of the bodies `conformance/lockstep-core/wire.json` lists for its route, which Pane
+/// View's routes are tested to accept, and may write only into a running sync run. Upload URLs are
+/// signed with the length and SHA-256 headers (plan 026), the PUT is checked as S3 checks it, and a
+/// registration must name stored bytes of its hash. Requests without the token get a 401.
+///
+///     let fake = oriel.sync.FakePaneView.listen(TOKEN, wire_json)?
+///     defer oriel.sync.FakePaneView.close(move fake)
+///     scope {
+///         let server = fork { fake.serve() }
+///         defer std.tasks.Task.join_ok(move server)
+///         defer fake.stop()
+///         ...
+///     }
+namespace oriel.sync
+
+/// One library entry: what the snapshot lists.
+@derive(std.Eq, std.Show)
+pub struct FakeEntry {
+    pub sha256: str
+    pub size: u64
+    /// Whether the video has audio, once a registration or a media fact said.
+    pub has_audio: Option<bool>
+}
+
+/// A sync run as the fake recorded it.
+@derive(std.Eq)
+pub struct FakeRun {
+    pub id: str
+    pub source_root: str
+    /// The finalize body; once there, the run takes no more writes.
+    pub outcome: Option<std.json.Value>
+}
+
+/// A file the fake rewrites as an upload arrives: the file that changes during a push.
+priv struct Rewrite { path: str, bytes: Vec<u8> }
+
+struct FakeState {
+    library: Map<str, FakeEntry>
+    objects: Map<str, std.bytes.Bytes>
+    runs: Vec<FakeRun>
+    /// The header lines of each accepted upload.
+    puts: Vec<str>
+    /// The facts of each media-facts request.
+    media_facts: Vec<Vec<MediaFact>>
+    put_failure: Option<u16> = .None
+    /// Finalize requests still to be refused with a 503.
+    finalize_failures: u64 = 0
+    finalize_attempts: u64 = 0
+    rewrite: Option<Rewrite> = .None
+}
+
+/// The body each route takes, from `wire.json`.
+struct WireShapes { upload_url: Shape, complete_object: Shape, delete: Shape, create_run: Shape, finalize: Shape, media_facts: Shape }
+
+/// The requests of one kind in flight, and the most there have been at once. A test can hold each
+/// until a number are in flight together, so a run's concurrency shows without timing it.
+struct Gate { state: std.sync.Mutex<GateState> }
+
+@derive(Copy)
+struct GateState { active: u64 = 0, peak: u64 = 0, together: u64 = 0, open: bool = false }
+
+/// The longest a request waits for the others, so a run that never sends enough at once fails its
+/// test rather than hanging it.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+pub struct FakePaneView {
+    /// Taken by the task that accepts: a struct holding a bare descriptor can't be seen from a fork.
+    priv listener: std.sync.Mutex<Option<std.os.Fd>>
+    priv port: u16
+    priv token: str
+    priv wire: WireShapes
+    priv state: std.sync.Mutex<FakeState>
+    priv puts: Gate
+    priv deletes: Gate
+    priv stopping: std.sync.Atomic<bool>
+}
+
+/// A fake that accepts `token`, listening but not yet answering; `wire_json` is `wire.json`'s text.
+pub fn FakePaneView.listen(token: str, wire_json: str) -> FakePaneView needs { std.sys.Net } fails { std.sys.IoError, std.json.Bad } {
+    let wire = std.json.Value.parse(wire_json)?
+    let shapes = WireShapes {
+        upload_url: listed(wire, "registrations", "uploadUrl"),
+        complete_object: listed(wire, "registrations", "completeObject"),
+        delete: shape_of(held(wire, "delete")),
+        create_run: shape_of(held(wire, "createRun")),
+        finalize: listed(wire, "finalize", "body"),
+        media_facts: shape_of(if wire.get_view("mediaFacts") is .Some(facts) { held(facts, "request") } else { [] }),
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) catch { _ => 0 }
+    FakePaneView {
+        listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move listener)),
+        port,
+        token: token.clone(),
+        wire: shapes,
+        state: std.sync.Mutex.new(FakeState { library: Map.new(), objects: Map.new(), runs: [], puts: [], media_facts: [] }),
+        puts: Gate { state: std.sync.Mutex.new(GateState {}) },
+        deletes: Gate { state: std.sync.Mutex.new(GateState {}) },
+        stopping: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+priv fn held(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if value.get_view(key) is .Some(found) { [found.to_owned()] } else { [] }
+}
+
+priv fn listed(wire: std.json.Value, list: str, field: str) -> Shape {
+    let examples: Vec<std.json.Value> = []
+    if wire.get_view(list) is .Some(cases) {
+        for i in 0..cases.len() {
+            if cases.at_view(i) is .Some(case) { examples.append_move(move held(case, field)) }
+        }
+    }
+    shape_of(examples)
+}
+
+pub fn FakePaneView.close(move f: FakePaneView) needs { std.sys.Net } {
+    let FakePaneView { listener, state, puts, deletes, .. } = move f
+    if std.sync.Mutex.into_inner(move listener) is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+    let _ = std.sync.Mutex.into_inner(move state)
+    Gate.finish(move puts)
+    Gate.finish(move deletes)
+}
+
+pub fn FakePaneView.url(f: FakePaneView) -> str { "http://127.0.0.1:${f.port}" }
+
+/// How many requests are answered at once: more than any run sends.
+priv const HANDLERS: u64 = 16
+
+/// Answers requests until `stop`. A descriptor can't move into a `fork`, so a channel hands each
+/// connection to a handler.
+pub fn FakePaneView.serve(f: FakePaneView) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys } {
+    let connections = std.sync.Channel.unbounded<std.os.Fd>()
+    let _ = std.tasks.run_workers(HANDLERS + 1) { worker =>
+        if worker == 0 {
+            accept_all(f, connections)
+        } else {
+            while (try connections.recv()) is .Ok(connection) { answer_connection(f, move connection) }
+        }
+    }
+    std.sync.Channel.close_drain(move connections) { move left => std.sys.Net.close_quiet(move left) }
+}
+
+priv fn accept_all(f: FakePaneView, connections: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    let .Some(listener) = f.listener.with({ mut held => std.mem.replace<Option<std.os.Fd>>(mut held, .None) }) else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    while !f.stopping.load(.Acquire) {
+        let connection = std.sys.Net.accept(listener) catch { _ => break }
+        match move connections.send(move connection) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+    }
+    connections.close()
+}
+
+/// Ends `serve`, answering what is held.
+pub fn FakePaneView.stop(f: FakePaneView) needs { std.sys.Net } {
+    f.stopping.store(true, .Release)
+    f.puts.open()
+    f.deletes.open()
+    // Wakes the accept loop so it sees the stop.
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(f.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Puts an entry in the library, as an earlier push would have.
+pub fn FakePaneView.seed(f: FakePaneView, path: str, bytes: [u8]) {
+    let entry = FakeEntry { sha256: std.enc.hex_str(std.crypto.sha256(bytes)), size: bytes.len(), has_audio: .None }
+    f.state.with { mut state => let _ = state.library.insert(path.clone(), entry.clone()) }
+}
+
+pub fn FakePaneView.library(f: FakePaneView) -> Map<str, FakeEntry> { f.state.with { mut state => state.library.clone() } }
+
+/// The library's paths, sorted.
+pub fn FakePaneView.paths(f: FakePaneView) -> Vec<str> {
+    let paths = f.state.with { mut state => state.library.keys() }
+    paths.sort()
+    paths
+}
+
+pub fn FakePaneView.runs(f: FakePaneView) -> Vec<FakeRun> { f.state.with { mut state => state.runs.clone() } }
+
+/// The facts of each media-facts request, in the order they came.
+pub fn FakePaneView.media_fact_reports(f: FakePaneView) -> Vec<Vec<MediaFact>> { f.state.with { mut state => state.media_facts.clone() } }
+
+/// The header lines of each accepted upload.
+pub fn FakePaneView.uploads(f: FakePaneView) -> Vec<str> { f.state.with { mut state => state.puts.clone() } }
+
+/// The most uploads there have been in flight at once.
+pub fn FakePaneView.peak_uploads(f: FakePaneView) -> u64 { f.puts.peak() }
+
+/// The most deletes there have been in flight at once.
+pub fn FakePaneView.peak_deletes(f: FakePaneView) -> u64 { f.deletes.peak() }
+
+/// Holds each upload until `together` are in flight at once, then answers them all.
+pub fn FakePaneView.hold_uploads(f: FakePaneView, together: u64) { f.puts.hold(together) }
+
+/// Holds each delete until `together` are in flight at once, then answers them all.
+pub fn FakePaneView.hold_deletes(f: FakePaneView, together: u64) { f.deletes.hold(together) }
+
+/// Answers every upload with this status, as an overloaded store would.
+pub fn FakePaneView.fail_uploads(f: FakePaneView, code: u16) { f.state.with { mut state => state.put_failure = .Some(code) } }
+
+/// Refuses the next `count` finalize requests with a 503.
+pub fn FakePaneView.fail_finalizes(f: FakePaneView, count: u64) { f.state.with { mut state => state.finalize_failures = count } }
+
+pub fn FakePaneView.finalize_attempts(f: FakePaneView) -> u64 { f.state.with { mut state => state.finalize_attempts } }
+
+/// Rewrites the file at `path` once the next upload has arrived, before it is answered.
+pub fn FakePaneView.rewrite_during_upload(f: FakePaneView, path: str, bytes: [u8]) {
+    let rewrite = Rewrite { path: path.clone(), bytes: bytes.to_vec() }
+    f.state.with { mut state => state.rewrite = .Some(rewrite.clone()) }
+}
+
+pub fn Gate.finish(move g: Gate) {
+    let Gate { state } = move g
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn Gate.hold(g: Gate, together: u64) {
+    g.state.with { mut state =>
+        state.together = together
+        state.open = false
+    }
+}
+
+pub fn Gate.open(g: Gate) { g.state.with { mut state => state.open = true } }
+
+pub fn Gate.peak(g: Gate) -> u64 { g.state.with { mut state => state.peak } }
+
+pub fn Gate.enter(g: Gate) needs { std.sys.Clock, oriel.runtime.Sys } {
+    g.state.with { mut state =>
+        state.active += 1
+        if state.active > state.peak { state.peak = state.active }
+        if state.active >= state.together { state.open = true }
+    }
+    let until = oriel.runtime.uptime_ns() + PATIENCE_NS
+    while !g.state.with({ mut state => state.open }) && oriel.runtime.uptime_ns() < until { pause(1_000_000) }
+}
+
+pub fn Gate.leave(g: Gate) { g.state.with { mut state => state.active -= 1 } }

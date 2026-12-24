@@ -1,0 +1,159 @@
+/// Which files make a set, which are kept, and which queue shows it, with the Rust's cases.
+namespace oriel.tidy
+
+test "identical bytes on two inodes are a set and hard links free nothing" {
+    provide { PlainUnicode } {
+        let original = FileRecord { mtime_ms: 1_600_000_000_000.0, ..test_still(1, "photos/sunset.png", "aa", 0) }
+        let copy = test_still(2, "photos/sunset (1).png", "aa", 0)
+        let link = FileRecord { ino: "1", ..test_still(3, "dup/sunset.png", "aa", 0) }
+        // Two names of one file, and two empty files, are no one's duplicates.
+        let lone_link = test_still(4, "other/a.png", "bb", std.u64.MAX)
+        let lone_link_too = FileRecord { ino: "4", ..test_still(5, "other/b.png", "bb", std.u64.MAX) }
+        // The empty files' prints are far apart, so only their bytes could join them.
+        let empty = sized_still(6, "blank-1.png", "e3b0", 0x5555_5555_5555_5555, 0)
+        let empty_too = sized_still(7, "blank-2.png", "e3b0", 0xaaaa_aaaa_aaaa_aaaa, 0)
+        let found = test_archive([original, copy, link, lone_link, lone_link_too, empty, empty_too]).sets(.Balanced, false)
+        assert found.len() == 1
+        let set = found[0].set
+        assert set.kind == .Exact
+        assert set.key == "set:1"
+        assert version_ids(set) == "1 3 2"
+        // The oldest is kept; its hard link stays with it, so only the copy goes.
+        assert set.keep == [1]
+        assert set.keep_reason == .Oldest
+        assert found[0].extra_copies == 1
+        assert set.reclaimable_bytes == 1000
+        assert set.hard_linked_ids == [1, 3]
+        assert set.distance == .None
+    }
+}
+
+test "similar versions join by fingerprint with their identical copies" {
+    provide { PlainUnicode } {
+        // Six bits apart: past Strict's 4, within Balanced's 8.
+        let small = FileRecord { width: .Some(500), height: .Some(375), ..test_still(2, "photos/sunset-small.jpg", "bb", 0b11_1111) }
+        let archive = test_archive([test_still(1, "photos/sunset.png", "aa", 0), small, test_still(3, "dup/sunset copy.png", "aa", 0)])
+
+        // At Strict only the identical copies are a set.
+        let strict = archive.sets(.Strict, false)
+        assert strict.len() == 1
+        assert strict[0].set.kind == .Exact
+
+        let balanced = archive.sets(.Balanced, false)
+        assert balanced.len() == 1
+        let set = balanced[0].set
+        assert set.kind == .Similar
+        assert set.distance == .Some(6)
+        assert version_ids(set) == "1 3 | 2"
+        assert set.keep == [1]
+        assert set.keep_reason == .MorePixels
+        assert !is_close_call(set)
+        assert balanced[0].extra_copies == 2
+    }
+}
+
+test "a tie broken by a few percent more bytes is a close call" {
+    provide { PlainUnicode } {
+        // 5% larger is a close call; twice the bytes is not.
+        for larger in [1050i64, 2000] {
+            let found = test_archive([test_still(1, "a/photo.png", "aa", 0), sized_still(2, "b/photo.png", "bb", 0b11, larger)]).sets(.Balanced, false)
+            assert found[0].set.keep == [2]
+            assert found[0].set.keep_reason == .LargerFile
+            assert is_close_call(found[0].set) == (larger == 1050)
+        }
+    }
+}
+
+test "the most bytes to reclaim come first, then the lowest key" {
+    provide { PlainUnicode } {
+        let found = test_archive([
+            test_still(1, "a/1.png", "aa", 0), test_still(2, "b/1.png", "aa", 0)
+            sized_still(3, "a/2.png", "bb", std.u64.MAX, 5000), sized_still(4, "b/2.png", "bb", std.u64.MAX, 5000)
+            test_still(5, "a/3.png", "cc", 0xffff_ffff), test_still(6, "b/3.png", "cc", 0xffff_ffff)
+        ]).sets(.Balanced, false)
+        assert [entry.set.key.clone() for entry in found] == ["set:3", "set:1", "set:5"]
+        let dismissals = Dismissals.new()
+        assert duplicate_totals(found, open_sets(found, dismissals, .Exact)) == DuplicateTotals { sets: 3, extra_copies: 3, reclaimable_bytes: 7000 }
+        let page = page_duplicate_sets(found, dismissals, PageRequest { scope: .All, dismissed: false, offset: 1, limit: 1 })
+        assert page.total == 3 && page.reclaimable_bytes == 7000 && page.open_reclaimable_bytes == 7000
+        assert page.sets.len() == 1 && page.sets[0].key == "set:1"
+        // A dismissed set leaves the open ones, and is listed with its dismissal.
+        dismissals.add(9, 3)
+        dismissals.add(9, 4)
+        assert duplicate_totals(found, open_sets(found, dismissals, .All)).sets == 2
+        let hidden = page_duplicate_sets(found, dismissals, PageRequest { scope: .All, dismissed: true, offset: 0, limit: 10 })
+        assert hidden.total == 1 && hidden.counts.dismissed == 1 && hidden.counts.exact == 2
+        assert hidden.sets[0].dismissal_id == .Some(9)
+    }
+}
+
+test "a set being checked offers nothing and waits outside every queue" {
+    provide { PlainUnicode } {
+        let archive = test_archive([
+            test_still(1, "alt/a.png", "aa", 0), test_still(2, "alt/b.png", "bb", 0b1111)
+            test_still(3, "other/c.png", "cc", std.u64.MAX), test_still(4, "other/c-again.png", "cc", std.u64.MAX)
+        ])
+        archive.prints.insert(1, .Some(detail_ramp()))
+        let computed = archive.sets(.Balanced, true)
+        let dismissals = Dismissals.new()
+        let held = computed.find_index { entry => entry.set.kind == .Similar } ?? 9
+        assert computed[held].checking
+        assert computed[held].set.pictures == .None
+        assert computed[held].set.keep.len() == 2
+        assert computed[held].extra_copies == 0 && computed[held].removable.is_empty()
+        assert computed[held].set.reclaimable_bytes == 0
+        // Identical bytes need no comparing, so they stay open.
+        let expected: Vec<(DuplicateScope, i64)> = [(.Similar, 0), (.Variants, 0), (.Exact, 1), (.All, 1)]
+        for at in expected {
+            let page = page_duplicate_sets(computed, dismissals, PageRequest { scope: at.0, dismissed: false, offset: 0, limit: 10 })
+            assert page.total == at.1
+            assert page.counts == DuplicateCounts { exact: 1, checking: 1 }
+        }
+        assert checking_sets(computed, dismissals)
+        // Its still still gets printed, or it would never come back.
+        assert stills_to_print(computed, dismissals) == [1, 2]
+        // A set the owner dismissed asks for nothing.
+        dismissals.add(1, 1)
+        dismissals.add(1, 2)
+        assert !checking_sets(computed, dismissals)
+        assert stills_to_print(computed, dismissals).is_empty()
+        assert pairs_to_compare(computed, dismissals).is_empty()
+    }
+}
+
+test "a re-encode is kept over its source only while that is held" {
+    provide { PlainUnicode } {
+        let source = FileRecord { size: 9000, ..test_still(1, "a/clip.mp4", "source", 0) }
+        let shrunk = FileRecord { size: 4000, reencoded: true, ..test_still(2, "b/clip.mp4", "result", 0) }
+        for held_size in [4000i64, 4001] {
+            let held: Map<str, HeldSource> = Map.new()
+            held.insert("/archive/b/clip.mp4", HeldSource { size: held_size, sha256: "source" })
+            let files: Vec<FileRecord> = [source.clone(), shrunk.clone()]
+            let facts = SetFacts { records: files, held_sources: held, dismissals: Dismissals.new(), history: FolderHistory.new([]) }
+            let links: Vec<LinkedSet> = [LinkedSet { distance: 0, ids: [1, 2] }]
+            let found = duplicate_sets(links, facts, Settings { spot_variants: false })
+            assert found[0].set.keep_reason == if held_size == 4000 { .AlreadyReencoded } else { .LargerFile }
+        }
+    }
+}
+
+test "the owner's usual folder wins and each tile's folder says how it stands" {
+    provide { PlainUnicode } {
+        let history = FolderHistory.new([])
+        for _ in 0..3 { history.record(1, "patreon", "twitter") }
+        let files: Vec<FileRecord> = [sized_still(1, "twitter/a.png", "aa", 0, 9000), test_still(2, "patreon/a.png", "bb", 0)]
+        let facts = SetFacts { records: files, dismissals: Dismissals.new(), history: history }
+        let links: Vec<LinkedSet> = [LinkedSet { distance: 0, ids: [1, 2] }]
+        let found = duplicate_sets(links, facts, Settings { spot_variants: false })
+        assert found[0].set.keep == [2]
+        assert found[0].set.keep_reason == .FolderPriority
+        assert found[0].set.folders == [
+            SetFolder { root_id: 1, dir: "patreon", standing: .None }
+            SetFolder { root_id: 1, dir: "twitter", standing: .Some(.Record { won: 0, lost: 3 }) }
+        ]
+        // A folder the owner prefers goes before what they usually do, and so do those inside it.
+        let preferred = duplicate_sets(links, facts, Settings { spot_variants: false, preferred_folders: [PreferredFolder { root_id: 1, dir: "twitter" }] })
+        assert preferred[0].set.keep == [1]
+        assert preferred[0].set.keep_reason == .PreferredFolder
+    }
+}

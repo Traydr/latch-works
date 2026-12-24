@@ -1,1 +1,17 @@
+/// `core-sync` in Blood: what Sync does between a local archive and Pane View.
+///
+/// - `plan_sync`: the archive against Pane View's snapshot, through the hash cache, as a plan of
+///   uploads, updates, keeps and deletes;
+/// - `push_changes`: a plan's uploads and updates through a bounded upload queue, each file hashed
+///   as it streams and sent with the checksum and length headers Pane View signs (plan 026), then
+///   the audio of the synced videos Pane View does not know yet;
+/// - `prune_deleted`: a reviewed plan's deletes, each re-checked against the source folder;
+/// - `doctor`: the source folder, the URL, the token and the snapshot endpoint, checked;
+/// - `load_profiles` and `TokenStore`: the profiles and tokens Sync keeps.
+///
+/// A run blocks the thread it is called on; its own work goes to tasks. It reports `RunEvent`s to
+/// the `Observer` service, stops soon after its cancel token is cancelled, and ends with a
+/// `RunSummary`. `Io` names every service a run needs.
+///
+/// `apps/oriel/conformance/lockstep-core/` pins what the TypeScript does, and the tests read it.
 namespace oriel.sync

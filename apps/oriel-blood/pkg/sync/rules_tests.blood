@@ -1,0 +1,58 @@
+/// `rules.json`: content types, registrations, the upload queue's width and where a plan's path is
+/// on disk.
+namespace oriel.sync
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct RulesVectors {
+    content_types: Vec<ContentTypeCase>
+    registrations: Vec<RegistrationCase>
+    upload_concurrency: Vec<ConcurrencyCase>
+    local_paths: Vec<LocalPathCase>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ContentTypeCase { extension: str, content_type: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct RegistrationCase { logical_path: str, filename: str, extension: str, content_type: str }
+
+@derive(std.Json)
+priv struct ConcurrencyCase { value: Option<f64> = .None, resolved: Option<u64> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct LocalPathCase { archive_path: str, resolved: Option<str> = .None }
+
+test "rules.json" {
+    provide { std.sys.Host } {
+        let vectors: RulesVectors = std.json.decode(vector_file("rules.json")?)?
+        for c in vectors.content_types {
+            std.r#test.assert_eq(c.extension, content_type_for_extension(c.extension), c.content_type)
+        }
+        for c in vectors.registrations {
+            let filename = oriel.domain.get_base_name(c.logical_path)
+            let extension = oriel.domain.get_extension(filename)
+            std.r#test.assert_eq(c.logical_path, filename, c.filename)
+            std.r#test.assert_eq(c.logical_path, extension, c.extension)
+            std.r#test.assert_eq(c.logical_path, content_type_for_extension(extension), c.content_type)
+        }
+        for c in vectors.upload_concurrency {
+            // A fraction or a negative never reaches a `u64`; it is refused as TypeScript does.
+            let resolved: Option<u64> = match c.value {
+                .None => .Some(resolve_upload_concurrency(.None)?),
+                .Some(value) => {
+                    if value >= 0.0 && value.to_u64().to_f64() == value {
+                        try { .Some(resolve_upload_concurrency(.Some(value.to_u64()))?) } catch { _ => .None }
+                    } else {
+                        .None
+                    }
+                },
+            }
+            std.r#test.assert_eq("upload concurrency", resolved, c.resolved)
+        }
+        for c in vectors.local_paths {
+            let resolved: Option<str> = try { .Some(resolve_local_file_path("/archive/root", c.archive_path)?) } catch { _ => .None }
+            std.r#test.assert_eq(c.archive_path, resolved, c.resolved)
+        }
+        assert vectors.content_types.len() > 5 && vectors.local_paths.len() > 3
+    }
+}

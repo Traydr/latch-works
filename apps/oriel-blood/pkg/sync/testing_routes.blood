@@ -1,0 +1,222 @@
+/// How the fake Pane View reads and answers its requests (`testing.blood`).
+namespace oriel.sync
+
+/// What serving one connection needs.
+priv bundle Serving = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, oriel.runtime.Sys }
+
+/// A request, its header lines as they came.
+priv struct FakeRequest { method: str, path: str, headers: Vec<(str, str)>, body: std.bytes.Bytes }
+
+/// A status, and the JSON text answered with it.
+struct FakeAnswer { code: u16, body: str }
+
+priv fn ok(body: str) -> FakeAnswer { FakeAnswer { code: 200, body: body.clone() } }
+
+priv fn refuse(code: u16, why: str) -> FakeAnswer { FakeAnswer { code, body: "{\"error\":${std.json.encode(why)}}" } }
+
+priv fn answer_connection(f: FakePaneView, move fd: std.os.Fd) needs { Serving } {
+    let socket = http.Socket.from_fd(move fd) catch { _ => return }
+    defer http.Socket.close(move socket)
+    let .Ok(request) = try read_request(mut socket) else { return }
+    let answer = answer(f, request)
+    let text = "HTTP/1.1 ${answer.code} Answer\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len()}\r\nConnection: close\r\n\r\n${answer.body}"
+    let _: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+}
+
+/// Why a request can't be read: the client went away.
+priv struct Gone {}
+
+priv fn read_request(mut socket: http.Socket) -> FakeRequest needs { Serving } fails { Gone } {
+    let first = line(mut socket)?.split(" ")
+    if first.len() < 2 { fail Gone {} }
+    let headers: Vec<(str, str)> = []
+    let length: u64 = 0
+    loop {
+        let text = line(mut socket)?
+        if text.is_empty() { break }
+        let colon = text.find(":") catch { _ => continue }
+        let name = std.text.lower(text[0..colon])
+        let value = text[colon + 1..text.len()].trim()
+        if name == "content-length" { length = std.text.parse_u64(value) catch { _ => fail Gone {} } }
+        headers.push((name, value.clone()))
+    }
+    let body = std.bytes.Bytes.new()
+    while body.len() < length {
+        let read = socket.read(mut body, length - body.len(), std.u64.MAX) catch { _ => 0 }
+        if read == 0 { fail Gone {} }
+    }
+    FakeRequest { method: first[0].clone(), path: first[1].clone(), headers, body }
+}
+
+priv fn line(mut socket: http.Socket) -> str needs { Serving } fails { Gone } {
+    (socket.read_line_str(65_536, std.u64.MAX) catch { _ => fail Gone {} }) ?? fail Gone {}
+}
+
+priv fn header(request: FakeRequest, name: str) -> Option<str> {
+    for (key, value) in request.headers { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn answer(f: FakePaneView, request: FakeRequest) -> FakeAnswer needs { Serving } {
+    let route = request.path.split("?")[0].clone()
+    if request.method == "PUT" && route.starts_with("/upload/") {
+        f.puts.enter()
+        let answered = put(f, route["/upload/".len()..].clone(), request)
+        f.puts.leave()
+        return answered
+    }
+    if header(request, "authorization") != .Some("Bearer ${f.token}") { return refuse(401, "Unauthorized") }
+    let body = std.json.Value.parse_bytes(request.body.view_of()) catch { _ => std.json.Value.Null }
+    let deletes = route == COMPLETE_OBJECT_ROUTE && text_of(body, "action") == "delete"
+    if deletes { f.deletes.enter() }
+    let answered = f.state.with { mut state => answer_route(f.wire, f.port, mut state, request.method, route, body) }
+    if deletes { f.deletes.leave() }
+    answered
+}
+
+priv fn text_of(body: std.json.Value, key: str) -> str {
+    if body.get_view(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+@derive(std.Json)
+priv struct SnapshotAnswer { entries: Vec<SnapshotEntry> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SnapshotEntry { path: str, sha256: str, size: u64, @std.Json(omit_empty) has_audio: Option<bool> }
+
+priv fn answer_route(wire: WireShapes, port: u16, mut state: FakeState, method: str, route: str, body: std.json.Value) -> FakeAnswer {
+    if method == "GET" && route == SNAPSHOT_ROUTE { return ok(snapshot(state)) }
+    if method != "POST" { return refuse(404, "not found") }
+    let shape = body_shape(wire, route, body) ?? return refuse(404, "not found")
+    if misfit(shape, body, "") is .Some(why) { return refuse(400, why) }
+    if route == RUNS_ROUTE { return create_run(mut state, body) }
+    if route == UPLOAD_URL_ROUTE { return sign_upload(port, body) }
+    if route == MEDIA_FACTS_ROUTE { return take_facts(mut state, body) }
+    if route == COMPLETE_OBJECT_ROUTE { return complete_object(mut state, body) }
+    finalize(mut state, route, body)
+}
+
+/// What the route's body must look like, or `None` when there is no such route.
+priv fn body_shape(wire: WireShapes, route: str, body: std.json.Value) -> Option<Shape> {
+    if route == RUNS_ROUTE { return .Some(wire.create_run.clone()) }
+    if route == UPLOAD_URL_ROUTE { return .Some(wire.upload_url.clone()) }
+    if route == MEDIA_FACTS_ROUTE { return .Some(wire.media_facts.clone()) }
+    if route == COMPLETE_OBJECT_ROUTE { return .Some(if text_of(body, "action") == "delete" { wire.delete.clone() } else { wire.complete_object.clone() }) }
+    if route.starts_with("${RUNS_ROUTE}/") && route.ends_with("/complete") { return .Some(wire.finalize.clone()) }
+    .None
+}
+
+priv fn snapshot(state: FakeState) -> str {
+    let paths = state.library.keys()
+    paths.sort()
+    let entries: Vec<SnapshotEntry> = []
+    for path in paths {
+        let .Some(entry) = state.library.lookup(path) else { continue }
+        entries.push(SnapshotEntry { path: path.clone(), sha256: entry.sha256, size: entry.size, has_audio: entry.has_audio })
+    }
+    std.json.encode(SnapshotAnswer { entries })
+}
+
+priv fn create_run(mut state: FakeState, body: std.json.Value) -> FakeAnswer {
+    // The run's number in the id's last twelve digits.
+    let id = "00000000-0000-4000-8000-${"${1_000_000_000_001 + state.runs.len()}"[1..]}"
+    state.runs.push(FakeRun { id: id.clone(), source_root: text_of(body, "sourceRoot"), outcome: .None })
+    ok("{\"syncRunId\":\"${id}\"}")
+}
+
+priv fn sign_upload(port: u16, body: std.json.Value) -> FakeAnswer {
+    let sha256 = std.text.lower(text_of(body, "sha256"))
+    let size = if body.get_view("size") is .Some(size) { size.as_u64() ?? 0 } else { 0 }
+    let key = "originals/${sha256}"
+    let headers: Map<str, str> = Map.new()
+    let _ = headers.insert("Content-Length", "${size}")
+    let _ = headers.insert("Content-Type", text_of(body, "contentType"))
+    let _ = headers.insert("x-amz-checksum-sha256", base64_of_hex(sha256))
+    let _ = headers.insert("x-amz-meta-sha256", sha256.clone())
+    let upload_url = "http://127.0.0.1:${port}/upload/${key}?X-Amz-SignedHeaders=content-length"
+    ok(std.json.encode(UploadTarget { headers: .Some(headers), object_key: key, upload_url }))
+}
+
+/// Pane View's answer to a write into a run that is not running, if it is not.
+priv fn refuse_write(state: FakeState, body: std.json.Value) -> Option<FakeAnswer> {
+    let id = text_of(body, "syncRunId")
+    for run in state.runs {
+        if run.id != id { continue }
+        return if run.outcome.is_some() { .Some(refuse(409, "Sync run is not accepting writes.")) } else { .None }
+    }
+    .Some(refuse(404, "Sync run not found."))
+}
+
+priv fn complete_object(mut state: FakeState, body: std.json.Value) -> FakeAnswer {
+    if refuse_write(state, body) is .Some(refused) { return refused }
+    let path = text_of(body, "logicalPath")
+    if text_of(body, "action") == "delete" {
+        let _ = state.library.remove(path)
+        return ok("{}")
+    }
+    let .Some(object) = state.objects.lookup(text_of(body, "objectKey")) else { return refuse(400, "object was not uploaded") }
+    let sha256 = std.enc.hex_str(std.crypto.sha256(object.view_of()))
+    if sha256 != text_of(body, "sha256") { return refuse(400, "sha256 does not match storage") }
+    let has_audio: Option<bool> = if body.get_view("hasAudio") is .Some(value) { value.as_bool() } else { .None }
+    let _ = state.library.insert(path, FakeEntry { sha256, size: object.len(), has_audio })
+    ok("{}")
+}
+
+priv fn take_facts(mut state: FakeState, body: std.json.Value) -> FakeAnswer {
+    let facts = (std.json.decode<ReportMediaFactsRequest>(std.json.encode(body)) catch { _ => return refuse(400, "bad facts") }).facts
+    if facts.len() > MAX_MEDIA_FACTS_PER_REQUEST { return refuse(400, "at most ${MAX_MEDIA_FACTS_PER_REQUEST} facts") }
+    let updated: u64 = 0
+    for fact in facts {
+        for path in state.library.keys() {
+            let .Some(entry) = state.library.lookup(path) else { continue }
+            if entry.sha256 != fact.sha256 || entry.size != fact.size { continue }
+            entry.has_audio = .Some(fact.has_audio)
+            let _ = state.library.insert(path.clone(), entry)
+            updated += 1
+        }
+    }
+    state.media_facts.push(facts)
+    ok("{\"updated\":${updated}}")
+}
+
+priv fn finalize(mut state: FakeState, route: str, body: std.json.Value) -> FakeAnswer {
+    state.finalize_attempts += 1
+    if state.finalize_failures > 0 {
+        state.finalize_failures -= 1
+        return refuse(503, "restarting")
+    }
+    for i in 0..state.runs.len() {
+        if complete_run_route(state.runs[i].id) != route { continue }
+        state.runs[i].outcome = .Some(body.clone())
+        return ok("{}")
+    }
+    refuse(404, "Sync run not found.")
+}
+
+/// The signed PUT, checked as S3 checks a presigned upload: the declared length, and the bytes
+/// against the declared SHA-256.
+priv fn put(f: FakePaneView, object_key: str, request: FakeRequest) -> FakeAnswer needs { Serving } {
+    let (failure, rewrite) = f.state.with { mut state =>
+        let rewrite = state.rewrite.clone()
+        state.rewrite = .None
+        (state.put_failure, rewrite)
+    }
+    if rewrite is .Some(change) { let _ = try std.sys.Fs.write(change.path, change.bytes) }
+    if failure is .Some(code) { return refuse(code, "SlowDown") }
+    let .Some(declared) = header(request, "x-amz-checksum-sha256") else { return refuse(400, "missing signed headers") }
+    if header(request, "content-length") != .Some("${request.body.len()}") { return refuse(400, "IncompleteBody") }
+    let digest = std.crypto.sha256(request.body.view_of())
+    if declared != std.enc.base64_str(digest, .Standard) { return refuse(400, "BadDigest") }
+    let lines = std.text.join(["${name}: ${value}" for (name, value) in request.headers], "\n")
+    f.state.with { mut state =>
+        state.puts.push(lines.clone())
+        let _ = state.objects.insert(object_key.clone(), request.body.clone())
+    }
+    ok("null")
+}
+
+/// S3's `x-amz-checksum-sha256`: the digest's bytes in base64.
+priv fn base64_of_hex(text: str) -> str {
+    let bytes = std.enc.hex_decode_vec(text) catch { _ => Vec.new<u8>() }
+    std.enc.base64_str(bytes, .Standard)
+}

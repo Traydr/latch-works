@@ -1,0 +1,50 @@
+/// The sniff pass: reads the first bytes of every file not yet identified and records its real
+/// format.
+namespace oriel.tidy
+
+/// Files identified, and written to the catalog, together.
+priv const SNIFF_CHUNK: u64 = 32
+
+priv struct Unidentified {
+    id: i64
+    path: str
+    name: str
+    ext: str
+    size: i64
+    junk: bool
+}
+
+pub fn run_sniff_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let pending = catalog.ask { mut db => try unidentified_files(mut db, root_id) }?
+    for_each_concurrent(pending.len(), 16, SNIFF_CHUNK, "Identifying formats") { from, to => try {
+        let found: Vec<SniffedFormat> = []
+        for index in from..to { found.push(identify(pending[index])) }
+        catalog.ask { mut db => try record_formats(mut db, found) }?
+    } }?
+}
+
+priv fn unidentified_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unidentified> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let within = root_clause(mut params, root_id)
+    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.name, f.ext, f.size, f.is_junk
+      FROM files f JOIN roots r ON r.id = f.root_id
+      WHERE f.format IS NULL $within", params)?
+    let pending: Vec<Unidentified> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        pending.push(Unidentified {
+            id: cell_int(row, 0)?
+            path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?)
+            name: cell_text(row, 3)?
+            ext: cell_text(row, 4)?
+            size: cell_int(row, 5)?
+            junk: cell_flag(row, 6)?
+        })
+    }
+    pending
+}
+
+priv fn identify(file: Unidentified) -> SniffedFormat needs { std.sys.Fs } {
+    let format = sniff_file(file.path, file.size) ?? .Unknown
+    let kind = if file.junk || format is .Unknown | .Empty { initial_kind(file.name, file.junk) } else { kind_for_format(format) }
+    SniffedFormat { id: file.id, format, kind, mismatch: !file.junk && is_extension_mismatch(format, file.ext) }
+}

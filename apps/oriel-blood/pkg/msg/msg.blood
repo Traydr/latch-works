@@ -1,1 +1,13 @@
+/// The one message type the window uses. `ui.View<Msg>` has a single type per window, so each mode
+/// keeps its messages in a file of its own here and wraps them: `.Tidy(.Open)`.
+///
+/// Messages are small and cloned freely: names, places and numbers. Pixels, file lists and
+/// anything a worker made travel in a mode's `Event` instead.
 namespace oriel.msg
+
+pub enum Msg {
+    Shell(ShellMsg)
+    View(ViewMsg)
+    Tidy(TidyMsg)
+    Sync(SyncMsg)
+}

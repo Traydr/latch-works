@@ -1,0 +1,173 @@
+/// What a mode and the shell say to each other. `kit` knows no mode: these are plain values that
+/// `app` carries between them.
+namespace oriel.kit
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ModeId { View, Tidy, Sync }
+
+pub fn ModeId.all() -> [ModeId; 3] { [ModeId.View, ModeId.Tidy, ModeId.Sync] }
+
+pub fn ModeId.label(m: ModeId) -> str { match m { .View => "View", .Tidy => "Tidy", .Sync => "Sync" } }
+
+/// The name in preferences and launch variables.
+pub fn ModeId.key(m: ModeId) -> str { match m { .View => "view", .Tidy => "tidy", .Sync => "sync" } }
+
+pub fn ModeId.from_key(key: str) -> Option<ModeId> {
+    match key { "view" => .Some(.View), "tidy" => .Some(.Tidy), "sync" => .Some(.Sync), _ => .None }
+}
+
+pub fn ModeId.icon(m: ModeId) -> Icon { match m { .View => .Images, .Tidy => .WandSparkles, .Sync => .RefreshCw } }
+
+pub fn ModeId.keys(m: ModeId) -> str { match m { .View => "cmd-1", .Tidy => "cmd-2", .Sync => "cmd-3" } }
+
+/// Its place in `all`, which is how `oriel.msg` names a mode.
+pub fn ModeId.index(m: ModeId) -> u8 { match m { .View => 0, .Tidy => 1, .Sync => 2 } }
+
+pub fn ModeId.at(index: u8) -> ModeId { match index { 1 => .Tidy, 2 => .Sync, _ => .View } }
+
+/// The mark a mode shows on the switcher while it works and is not on screen.
+@derive(Copy, Eq, Show)
+pub enum Activity { Working, Progress { ratio: f32 } }
+
+pub fn Activity.percent(a: Activity) -> u32 {
+    match a { .Working => 0, .Progress { ratio } => std.f32.round(ui.clamp01(ratio) * 100.0).to_u32() }
+}
+
+pub fn Activity.describe(a: Activity, m: ModeId) -> str {
+    let label = m.label()
+    let percent = a.percent()
+    match a { .Working => "$label · working", .Progress { ratio: _ } => "$label · $percent% done" }
+}
+
+/// What a mode is doing, asked for after every change: `work(s: State) -> Work`.
+pub struct Work {
+    /// The mark on the switcher.
+    shown: Option<Activity> = .None
+    /// Whether quitting now would cut off a change to the owner's files.
+    holds_quit: bool = false
+    /// Rows for the activity panel.
+    jobs: Vec<JobRow> = []
+}
+
+/// What stands at the foot of a mode's page, so toasts and the activity panel keep clear of it.
+@derive(Copy)
+pub struct Foot {
+    height: f32 = 0.0
+    /// A gap in the foot's own bar wide enough for a toast, in window points.
+    toast_slot: Option<ui.Rect> = .None
+}
+
+/// One thing a mode can be asked to do by key, by the shortcut sheet or by `ORIEL_SCRIPT`'s
+/// `action <name>`. It arrives as `Notice.Command`.
+pub struct Command {
+    /// As the Rust app names its action: `view::OpenFolder`.
+    name: str
+    /// `cmd-shift-z`, `space`, `?`; empty when no key runs it.
+    keys: str = ""
+    /// Its line on the shortcut sheet; empty to leave it out.
+    sheet: str = ""
+    /// The heading it goes under on the sheet; empty for the mode's own name.
+    group: str = ""
+}
+
+/// Work for another mode, or a folder it should show.
+@derive(Eq, Show)
+pub enum HandOff { File { path: str }, Folder { path: str } }
+
+pub fn HandOff.path(h: HandOff) -> str { match h { .File { path } => path.clone(), .Folder { path } => path.clone() } }
+
+/// The folder to open for it: itself, or the one a file is in.
+pub fn HandOff.folder(h: HandOff) -> str {
+    match h {
+        .Folder { path } => path.clone()
+        .File { path } => std.path.parent(path) catch { NotFound { .. } => path.clone() }
+    }
+}
+
+/// Where the pictures of a mode's work run.
+@derive(Copy, Eq, Show)
+pub enum Lane {
+    /// The pool: many short jobs at once, the newest asked for first. Decoding pictures.
+    Decode
+    /// One thread each, first come first served, so a mode's changes never overlap.
+    Tidy
+    Sync
+    /// One thread for whatever may block: listing a folder, reading a file.
+    General
+}
+
+/// How `app` should run a job: each mode has `spec(j: Job) -> JobSpec`.
+pub struct JobSpec {
+    lane: Lane = .General
+    /// Names the job for `Request.Cancel` and `Request.Pause`; empty when nothing will.
+    key: str = ""
+    /// The picture this job makes. A job still waiting when its picture is no longer on screen is
+    /// dropped, and the picture is asked for again when it comes back.
+    picture: str = ""
+}
+
+/// What `State.new` starts from.
+pub struct Boot {
+    data: oriel.paths.DataRoot
+    prefs: Prefs
+    /// The `ORIEL_*` variables of the launch, without the empty ones.
+    variables: Map<str, str>
+    now_ms: i64
+}
+
+pub fn Boot.variable(b: Boot, name: str) -> Option<str> { b.variables.lookup(name) }
+
+/// What a mode asks of the shell, from `on`, `on_event` or `on_shell`.
+pub enum Request {
+    Toast(Toast)
+    /// Stores a preference in `shell/local-storage.json`.
+    Prefer { key: str, value: str }
+    Go { mode: ModeId }
+    HandOff { to: ModeId, what: HandOff }
+    /// Opens Settings at this mode's section.
+    Settings
+    ShowInFinder { path: str }
+    OpenUrl { url: str }
+    Copy { text: str }
+    /// Shows the system's picker; `Notice.Picked` answers with the same `ask`.
+    PickFolder { ask: u32, prompt: str }
+    PickFile { ask: u32, prompt: str, extensions: Vec<str> }
+    /// Cancels every job of this mode under `key`, running or waiting.
+    Cancel { key: str }
+    Pause { key: str, paused: bool }
+    /// Forgets a picture, so the next draw that wants it asks again.
+    DropPicture { key: str }
+    /// Scrolls the `long_list` named `list` to `y` points from its top.
+    ScrollTo { list: str, y: f32 }
+    /// Scrolls it just far enough to show what stands from `y` for `h` points.
+    Reveal { list: str, y: f32, h: f32 }
+    /// Moves the keyboard to a control named with `Look.mark`; empty lets go of it.
+    Focus { name: str }
+    /// Sends `Notice.Woke` after `ms`. A mode has no clock of its own.
+    Wake { ask: u32, ms: u32 }
+    FullScreen
+}
+
+/// What the shell tells a mode: `on_shell(mut s: State, move n: Notice, mut out: Out)`.
+pub enum Notice {
+    Command { name: str }
+    Picked { ask: u32, paths: Vec<str> }
+    /// The owner pressed a toast's action, with the toast's `ask`.
+    ToastAction { ask: u32 }
+    Job { id: str, ask: JobAsk }
+    HandOff(HandOff)
+    /// Pictures the last draw wanted and does not have. Each is told once, until it is shown,
+    /// failed or dropped.
+    Wanted { keys: Vec<str> }
+    Woke { ask: u32, now_ms: i64 }
+    /// The first-run welcome set this folder up.
+    SetUp(FolderSetUp)
+    /// The folders every mode uses, after one changed.
+    Folders { folders: Vec<KnownFolder> }
+    /// The mode came on screen, or left it.
+    Shown { on: bool }
+}
+
+/// A folder chosen in the welcome, and what should be done with it.
+@derive(Eq, Show)
+pub struct FolderSetUp { folder: str, tidy: bool, sync: bool, api_url: str = "", token: str = "" }

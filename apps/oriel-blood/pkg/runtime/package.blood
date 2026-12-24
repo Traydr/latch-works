@@ -3,4 +3,14 @@ Package {
     name: "oriel.runtime"
     deps: [
     ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    // The words behind the tokens (`words.blood`) and macOS's file calls (`darwin.blood`).
+    ffi: Ffi {
+        symbols: [
+            "calloc", "OSAtomicOr32OrigBarrier", "OSAtomicAnd32OrigBarrier",
+            "os_sync_wait_on_address_with_timeout", "os_sync_wake_by_address_all",
+            "clock_gettime_nsec_np",
+            "getattrlist", "getattrlistbulk", "clonefile", "renamex_np",
+        ]
+    }
 }

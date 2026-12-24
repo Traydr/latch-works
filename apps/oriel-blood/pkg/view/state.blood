@@ -1,0 +1,119 @@
+/// View, as a placeholder: it proves the contract between a mode and the shell, and the View agent
+/// replaces its insides. Keep the `pub` names in this file and in `jobs.blood` and `draw.blood`;
+/// `app` calls them and nothing else.
+///
+/// It draws 20,000 tiles whose pictures are made on the decode workers, and runs one long job that
+/// can be paused, stopped and seen on the activity panel.
+namespace oriel.view
+
+pub const TILES: u64 = 20_000
+
+pub struct State {
+    folder: str = ""
+    picked: Option<u32> = .None
+    menu: bool = false
+    locations: bool = false
+    sample: f32 = 0.4
+    sample_on: bool = true
+    sample_text: str = ""
+    /// The demo job, while it runs.
+    demo: Option<Demo> = .None
+    known: Vec<oriel.kit.KnownFolder> = []
+}
+
+@derive(Copy)
+pub struct Demo { done: u64, total: u64, paused: bool }
+
+/// What a call asks for beside its change of state.
+@derive(std.Default)
+pub struct Out {
+    jobs: Vec<Job> = []
+    shell: Vec<oriel.kit.Request> = []
+}
+
+/// The state at launch. `out` can already ask for work.
+pub fn State.new(boot: oriel.kit.Boot, mut _out: Out) -> State {
+    State { folder: boot.variable("ORIEL_OPEN") ?? "" }
+}
+
+/// The mode's keys, its lines on the shortcut sheet, and the names `ORIEL_SCRIPT` can call.
+pub fn commands() -> Vec<oriel.kit.Command> {
+    [
+        oriel.kit.Command { name: "view::OpenFolder", keys: "cmd-o", sheet: "Open a folder" }
+        oriel.kit.Command { name: "gallery::ToTop", keys: "cmd-up", sheet: "First picture", group: "Gallery" }
+        oriel.kit.Command { name: "gallery::Close", keys: "escape" }
+    ]
+}
+
+/// Whether a command can run now. Its key is left alone otherwise, so Escape can mean something
+/// else to the shell.
+pub fn enabled(s: State, name: str) -> bool { if name == "gallery::Close" { s.picked is .Some(_) || s.menu || s.locations } else { true } }
+
+/// The folders this mode uses, for the welcome and the other modes.
+pub fn folders(s: State) -> Vec<str> { if s.folder == "" { [] } else { [s.folder.clone()] } }
+
+/// What stands at the foot of the page now.
+pub fn foot(_s: State, _cx: oriel.kit.Look) -> oriel.kit.Foot { oriel.kit.Foot {} }
+
+pub fn work(s: State) -> oriel.kit.Work {
+    let .Some(d) = s.demo else { return oriel.kit.Work {} }
+    oriel.kit.Work {
+        shown: .Some(.Progress { ratio: d.done.to_f32() / d.total.to_f32() })
+        holds_quit: s.demo is .Some(_)
+        jobs: [oriel.kit.JobRow {
+            id: DEMO, label: "Demo job", state: if d.paused { .Paused } else { .Running }
+            done: d.done, total: d.total, pausable: true, stoppable: true
+        }]
+    }
+}
+
+pub fn on(mut s: State, move m: oriel.msg.ViewMsg, mut out: Out) {
+    match move m {
+        .Demo { step: 0 } => {
+            if s.demo is .Some(_) { return }
+            s.demo = .Some(Demo { done: 0, total: 200, paused: false })
+            out.jobs.push(.Count { upto: 200 })
+        }
+        .Demo { step: 1 } => pause_demo(mut s, mut out)
+        .Demo { step: _ } => out.shell.push(.Cancel { key: DEMO })
+        .Pick { place } => { s.picked = if s.picked == .Some(place) { .None } else { .Some(place) } }
+        .Menu { open } => { s.menu = open }
+        .Sample { size } => { s.sample = size }
+        .SampleOn { on } => { s.sample_on = on }
+        .SampleText { text } => { s.sample_text = text.clone() }
+        .Locations { open } => { s.locations = open }
+        .ToTop => { s.menu = false; out.shell.push(.ScrollTo { list: "gallery", y: 0.0 }) }
+        .ChooseFolder => { s.menu = false; s.locations = false; out.shell.push(.PickFolder { ask: 1, prompt: "Open a folder" }) }
+    }
+}
+
+priv fn pause_demo(mut s: State, mut out: Out) {
+    let .Some(d) = s.demo else { return }
+    s.demo = .Some(Demo { paused: !d.paused, ..d })
+    out.shell.push(.Pause { key: DEMO, paused: !d.paused })
+}
+
+/// What the shell has to say: a command, a picked folder, pictures the draw is missing.
+pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
+    match move n {
+        .Command { name } => {
+            if name == "view::OpenFolder" { on(mut s, .ChooseFolder, mut out) }
+            if name == "gallery::ToTop" { on(mut s, .ToTop, mut out) }
+            if name == "gallery::Close" { if s.menu || s.locations { s.menu = false; s.locations = false } else { s.picked = .None } }
+        }
+        .Picked { paths, ask: _ } => {
+            if paths.is_empty() { return }
+            s.folder = paths[0].clone()
+            let name = oriel.kit.file_name(s.folder)
+            out.shell.push(.Toast(oriel.kit.Toast.info("Opened $name")))
+        }
+        .Job { ask, id: _ } => match ask {
+            .Pause | .Resume => pause_demo(mut s, mut out)
+            .Stop => out.shell.push(.Cancel { key: DEMO })
+        }
+        .Wanted { keys } => for key in keys { out.jobs.push(.Picture { key: key.clone() }) }
+        .HandOff(what) => { s.folder = what.folder() }
+        .Folders { folders } => { s.known = move folders }
+        .ToastAction { .. } | .Woke { .. } | .SetUp(_) | .Shown { .. } => {}
+    }
+}

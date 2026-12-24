@@ -1,0 +1,143 @@
+/// The shell's dialogs: About, the shortcut sheet and the welcome.
+namespace oriel.app
+
+/// What the app is made with, and under which licence.
+priv const PARTS: [(str, str); 8] = [
+    ("Blood and its ui package", "MIT"), ("Lucide icons", "ISC"), ("SQLite", "Public domain"), ("libvips", "LGPL-2.1-or-later")
+    ("libavif", "BSD-2-Clause"), ("libaom", "BSD-2-Clause"), ("mpv", "LGPL-2.1-or-later"), ("FFmpeg", "LGPL-2.1-or-later")
+]
+
+pub fn draw_about(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let width = oriel.kit.ASK_WIDTH - 48.0
+    oriel.kit.dialog(mut v, cx, "about", "Oriel", oriel.kit.ASK_WIDTH, .Some(.Shell(.DialogClose))) { mut v =>
+        let root = a.launch.data.root()
+        oriel.kit.text(mut v, "version", "Version $VERSION, in Blood", oriel.kit.medium(oriel.kit.BODY), p.foreground)
+        oriel.kit.paragraph(mut v, "words", "A desktop app for a local Latch Works archive: view it, tidy it and sync it. Its data stays in $root.", oriel.kit.regular(oriel.kit.BODY), p.muted, width)
+        oriel.kit.text(mut v, "licences", "Licences", oriel.kit.semibold(oriel.kit.SMALL), p.foreground)
+        let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.popover_border) })
+        v.col("parts", ui.Box { style: st, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 } }) { mut v =>
+            for i in 0..PARTS.len {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+                    oriel.kit.text(mut v, "name", PARTS[i].0, oriel.kit.regular(oriel.kit.SMALL), p.foreground)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    oriel.kit.text(mut v, "licence", PARTS[i].1, oriel.kit.regular(oriel.kit.CAPTION), p.muted)
+                }
+            }
+        }
+        oriel.kit.dialog_foot(mut v) { mut v =>
+            oriel.kit.button(mut v, cx, "ok", oriel.kit.Button { label: "OK", kind: .Primary, min_w: 120.0 }, .Shell(.DialogClose))
+        }
+    }
+}
+
+/// One line of the sheet: what it does, and each way to do it.
+priv struct SheetLine { words: str, keys: Vec<str> }
+priv struct SheetGroup { title: str, lines: Vec<SheetLine> }
+
+priv fn sheet(a: App) -> Vec<SheetGroup> {
+    let groups: Vec<SheetGroup> = [SheetGroup { title: "Everywhere", lines: [SheetLine { words: "View, Tidy, Sync", keys: ["cmd-1", "cmd-2", "cmd-3"] }] }]
+    for c in shell_commands() { add_line(mut groups, "Everywhere", c) }
+    for c in a.mode_commands() { add_line(mut groups, if c.group == "" { a.mode.label() } else { c.group }, c) }
+    groups
+}
+
+priv fn add_line(mut groups: Vec<SheetGroup>, title: str, c: oriel.kit.Command) {
+    if c.sheet == "" || c.keys == "" { return }
+    let keys: Vec<str> = []
+    for each in c.keys.split(" ") { keys.push(each.clone()) }
+    let line = SheetLine { words: c.sheet.clone(), keys }
+    for i in 0..groups.len() { if groups[i].title == title { groups[i].lines.push(line); return } }
+    groups.push(SheetGroup { title: title.clone(), lines: [line] })
+}
+
+priv const SHEET_COLUMN: f32 = 372.0
+
+pub fn draw_shortcuts(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let groups = sheet(a)
+    // Two columns when the window has room; each group goes under the shorter one.
+    let across: u64 = if cx.w >= SHEET_COLUMN * 2.0 + 32.0 + 96.0 && groups.len() > 1 { 2 } else { 1 }
+    let columns: Vec<Vec<u64>> = [[], []]
+    let heights: [u64; 2] = [0, 0]
+    for i in 0..groups.len() {
+        let to: u64 = if across == 2 && heights[1] < heights[0] { 1 } else { 0 }
+        columns[to].push(i)
+        heights[to] += groups[i].lines.len() + 2
+    }
+    let width = SHEET_COLUMN * across.to_f32() + 32.0 * (across - 1).to_f32() + 48.0
+    oriel.kit.dialog(mut v, cx, "shortcuts", "Shortcuts", width, .Some(.Shell(.DialogClose))) { mut v =>
+        v.scroll("sheet", ui.Box { max_h: cx.dialog_room() }) { mut v =>
+            v.row("columns", ui.Box { gap: 32.0 }) { mut v =>
+                for c in 0..across {
+                    v.col_ix(c, ui.Box { w: .Fixed { pt: SHEET_COLUMN }, gap: 20.0 }) { mut v =>
+                        for g in columns[c] { draw_sheet_group(mut v, cx, g, groups[g]) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sheet_group(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, g: SheetGroup) {
+    let p = cx.p
+    v.col_ix(at, ui.Box { gap: 6.0 }) { mut v =>
+        oriel.kit.text(mut v, "title", g.title, oriel.kit.semibold(oriel.kit.SMALL), p.foreground)
+        for i in 0..g.lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "words", g.lines[i].words, oriel.kit.regular(oriel.kit.SMALL), p.muted)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                for k in 0..g.lines[i].keys.len() { key_cap(mut v, cx, k, g.lines[i].keys[k]) }
+            }
+        }
+    }
+}
+
+priv fn key_cap(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, keys: str) {
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(cx.p.outline), bg: .Some(cx.p.well) })
+    v.row_ix(at, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, min_w: 22.0, align: .Center, justify: .Center, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "key", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground)
+    }
+}
+
+pub fn draw_welcome(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let w = a.welcome
+    let width = oriel.kit.READ_WIDTH - 48.0
+    oriel.kit.dialog(mut v, cx, "welcome", "", oriel.kit.READ_WIDTH, .None) { mut v =>
+        v.row("tiles", ui.Box { gap: 12.0 }) { mut v =>
+            for m in oriel.kit.ModeId.all() {
+                let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.well) })
+                v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", m.icon(), 24.0, p.primary) }
+            }
+        }
+        v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+            oriel.kit.text(mut v, "title", "Welcome to Oriel", oriel.kit.semibold(24.0), p.foreground)
+            oriel.kit.text(mut v, "words", "View, tidy and sync your archive, in one window.", oriel.kit.regular(oriel.kit.BODY), p.muted)
+        }
+        v.col("ask", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            oriel.kit.text(mut v, "title", "Choose your archive folder", oriel.kit.semibold(oriel.kit.HEADING), p.foreground)
+            oriel.kit.text(mut v, "words", "Nothing in it changes until you ask.", oriel.kit.regular(oriel.kit.BODY), p.muted)
+        }
+        let card = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
+        v.col("card", ui.Box { style: card }) { mut v =>
+            let path = if w.folder == "" { "No folder yet" } else { oriel.kit.fit(mut v, w.folder, oriel.kit.regular(oriel.kit.BODY), width - 230.0, .Start) }
+            oriel.kit.settings_row(mut v, cx, "folder", path, "", false) { mut v =>
+                oriel.kit.button(mut v, cx, "choose", oriel.kit.Button { label: if w.folder == "" { "Choose folder…" } else { "Change…" }, icon: .Some(.FolderOpen) }, .Shell(.WelcomeChoose))
+            }
+            let rule = if a.launch.data.is_sandboxed() { "Tidy only takes folders in this run's sandbox or the temp folder." } else { "Find duplicates, formats to convert and junk." }
+            oriel.kit.settings_row(mut v, cx, "tidy", "Tidy it", rule, false) { mut v => oriel.kit.switch(mut v, cx, "on", "Tidy it", w.tidy, .Shell(.WelcomeTidy { on: !w.tidy })) }
+            oriel.kit.settings_row(mut v, cx, "sync", "Sync it to Pane View", "Needs your Pane View's address and an API token.", true) { mut v => oriel.kit.switch(mut v, cx, "on", "Sync it to Pane View", w.sync, .Shell(.WelcomeSync { on: !w.sync })) }
+            if w.sync {
+                v.col("api", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+                    oriel.kit.field(mut v, cx, "url", "API URL", w.api_url, "https://pane.example.com") { move text => .Shell(.WelcomeUrl { text }) }
+                    oriel.kit.field(mut v, cx, "token", "API token", w.token, "API token") { move text => .Shell(.WelcomeToken { text }) }
+                }
+            }
+        }
+        if w.problem != "" { oriel.kit.paragraph(mut v, "problem", w.problem, oriel.kit.regular(oriel.kit.SMALL), p.danger, width) }
+        oriel.kit.dialog_foot(mut v) { mut v =>
+            oriel.kit.button(mut v, cx, "skip", oriel.kit.Button { label: "Skip", kind: .Ghost, size: .Page }, .Shell(.WelcomeSkip))
+            oriel.kit.button(mut v, cx, "start", oriel.kit.Button { label: "Start", kind: .Primary, size: .Page }, .Shell(.WelcomeStart))
+        }
+    }
+}

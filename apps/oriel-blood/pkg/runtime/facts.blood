@@ -1,0 +1,277 @@
+/// What a file is, how big it is, when it changed and which file it is, to the nanosecond; for one
+/// path, or for a whole folder in a few calls.
+///
+/// `read_folder` asks `getattrlistbulk` for many entries at once instead of a `stat` per file,
+/// which is most of a scan's time on a folder of thousands of stills. `facts` asks
+/// `getattrlist` for the same attributes, so both read one record layout with one decoder. Where
+/// a volume answers neither (some network mounts), both fall back to `stat`, whose facts lack
+/// `flags` and `birth_ns`.
+namespace oriel.runtime
+
+/// `UF_IMMUTABLE` and `SF_IMMUTABLE`: Finder's "Locked", and the system's. Such a file can't be
+/// renamed or removed.
+pub const FLAG_LOCKED: u32 = 0x0002_0002
+/// `SF_DATALESS`: a cloud placeholder, whose bytes a read would download.
+pub const FLAG_DATALESS: u32 = 0x4000_0000
+/// `UF_HIDDEN`.
+pub const FLAG_HIDDEN: u32 = 0x0000_8000
+
+/// A file's facts, as `stat` gives them, plus its flags.
+@derive(Copy, std.Eq, std.Show)
+pub struct Facts {
+    pub kind: std.sys.FileKind,
+    /// The length of a file's data; 0 for anything else.
+    pub size: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    /// The change time, which moves with the file's name, mode and flags as well as its data.
+    pub ctime_ns: i64 = 0,
+    pub birth_ns: i64 = 0,
+    pub dev: u64 = 0,
+    pub ino: u64 = 0,
+    /// Hard links to the file; 1 for a folder.
+    pub links: u64 = 1,
+    /// `st_flags`: test with the `FLAG_*` constants.
+    pub flags: u32 = 0,
+    /// The permission bits, without the file type.
+    pub mode: u16 = 0,
+}
+
+/// One entry of a folder. A symlink is itself, never what it points at.
+@derive(std.Eq, std.Show)
+pub struct Entry { pub name: str, pub facts: Facts }
+
+/// A folder's entries in the directory's own order.
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    /// Entries that could not be read: a name that is not UTF-8, or one whose facts failed.
+    pub skipped: u64 = 0,
+}
+
+pub fn Facts.is_file(f: Facts) -> bool { f.kind is .File }
+pub fn Facts.is_folder(f: Facts) -> bool { f.kind is .Dir }
+pub fn Facts.is_locked(f: Facts) -> bool { (f.flags & FLAG_LOCKED) != 0 }
+pub fn Facts.is_dataless(f: Facts) -> bool { (f.flags & FLAG_DATALESS) != 0 }
+
+/// Whether both are the same file on disk, as two hard links are.
+pub fn Facts.same_file(a: Facts, b: Facts) -> bool { a.ino != 0 && a.ino == b.ino && a.dev == b.dev }
+
+/// Node's `mtimeMs`; a time before 1970 reads 0, as in the Rust.
+pub fn Facts.modified_ms(f: Facts) -> f64 { if f.mtime_ns < 0 { 0.0 } else { node_ms(f.mtime_ns) } }
+
+/// Node's `ctimeMs`.
+pub fn Facts.changed_ms(f: Facts) -> f64 { node_ms(f.ctime_ns) }
+
+/// Whole seconds in milliseconds plus the rest as a fraction, summed in that order so the same
+/// file gives the same float as Node and the Rust.
+pub fn node_ms(ns: i64) -> f64 {
+    let billion: i64 = 1_000_000_000
+    let nanos = ((ns % billion) + billion) % billion
+    let seconds = (ns - nanos) / billion
+    seconds.to_f64() * 1000.0 + nanos.to_f64() / 1000000.0
+}
+
+priv const CMN_NAME: u32 = 0x0000_0001
+priv const CMN_DEVID: u32 = 0x0000_0002
+priv const CMN_OBJTYPE: u32 = 0x0000_0008
+priv const CMN_CRTIME: u32 = 0x0000_0200
+priv const CMN_MODTIME: u32 = 0x0000_0400
+priv const CMN_CHGTIME: u32 = 0x0000_0800
+priv const CMN_ACCESSMASK: u32 = 0x0002_0000
+priv const CMN_FLAGS: u32 = 0x0004_0000
+priv const CMN_FILEID: u32 = 0x0200_0000
+priv const CMN_ERROR: u32 = 0x2000_0000
+priv const CMN_RETURNED_ATTRS: u32 = 0x8000_0000
+priv const FILE_LINKCOUNT: u32 = 0x0000_0001
+priv const FILE_DATALENGTH: u32 = 0x0000_0200
+
+/// What a complete record says of any entry, and what more of a file.
+priv const CMN_FACTS: u32 = CMN_DEVID | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_CHGTIME | CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID
+priv const FILE_FACTS: u32 = FILE_LINKCOUNT | FILE_DATALENGTH
+
+/// `FSOPT_NOFOLLOW`, and `FSOPT_RETURN_REALDEV` so a device is the one `stat` gives.
+priv const NOFOLLOW: u32 = 0x0000_0001
+priv const REALDEV: u32 = 0x0000_0200
+
+/// Room for several hundred entries a call.
+priv const FOLDER_BUFFER: u64 = 131_072
+
+priv fn attr_list(extra: u32) -> AttrList {
+    AttrList {
+        bitmapcount: 5, reserved: 0, commonattr: CMN_RETURNED_ATTRS | CMN_FACTS | extra,
+        volattr: 0, dirattr: 0, fileattr: FILE_FACTS, forkattr: 0,
+    }
+}
+
+/// One record: where the next begins, and its name and facts where the volume gave them all.
+priv struct Record { next: u64, name: Option<str>, facts: Option<Facts> }
+
+/// Reads the record at `at`. The kernel packs the attributes it returned in the order of their
+/// bits after a 24-byte head (the record's length and the returned set), except that an error
+/// comes first. `None` when the record runs past the buffer.
+priv fn read_record(raw: [u8], at: u64) -> Option<Record> {
+    if at + 24 > raw.len() { return .None }
+    let length = std.bytes.load_u32_le(raw, at).to_u64()
+    if length < 24 || length > raw.len() - at { return .None }
+    let end = at + length
+    let common = std.bytes.load_u32_le(raw, at + 4)
+    let file = std.bytes.load_u32_le(raw, at + 16)
+    let q = at + 24
+    let error: u32 = 0
+    if (common & CMN_ERROR) != 0 {
+        if q + 4 > end { return .Some(Record { next: end, name: .None, facts: .None }) }
+        error = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let name: Option<str> = .None
+    if (common & CMN_NAME) != 0 {
+        name = record_name(raw, q, end)
+        q += 8
+    }
+    // Asked for all of them, so a record short of one is a volume that can't say: `stat` is asked.
+    if error != 0 || (common & CMN_FACTS) != CMN_FACTS || q + 72 > end {
+        return .Some(Record { next: end, name, facts: .None })
+    }
+    let kind = match std.bytes.load_u32_le(raw, q + 4) {
+        1 => std.sys.FileKind.File,
+        2 => std.sys.FileKind.Dir,
+        5 => std.sys.FileKind.Symlink,
+        _ => std.sys.FileKind.Other,
+    }
+    let facts = Facts {
+        kind,
+        dev: std.bytes.load_u32_le(raw, q).to_u64(),
+        birth_ns: load_time(raw, q + 8),
+        mtime_ns: load_time(raw, q + 24),
+        ctime_ns: load_time(raw, q + 40),
+        mode: (std.bytes.load_u32_le(raw, q + 56) & 0xFFF).to_u16(),
+        flags: std.bytes.load_u32_le(raw, q + 60),
+        ino: std.bytes.load_u64_le(raw, q + 64),
+    }
+    q += 72
+    if kind is .File {
+        if (file & FILE_FACTS) != FILE_FACTS || q + 12 > end {
+            return .Some(Record { next: end, name, facts: .None })
+        }
+        facts.links = std.bytes.load_u32_le(raw, q).to_u64()
+        facts.size = std.bytes.load_u64_le(raw, q + 4)
+    }
+    .Some(Record { next: end, name, facts: .Some(facts) })
+}
+
+/// A `struct timespec` as nanoseconds since 1970, held to what an `i64` can say (years 1678 to
+/// 2262) rather than trapping on a file with a nonsense date.
+priv fn load_time(raw: [u8], at: u64) -> i64 {
+    let limit: i64 = 9_223_372_035
+    let seconds = std.num.clamp(std.bytes.load_u64_le(raw, at).to_i64(), -limit, limit)
+    let nanos = std.num.clamp(std.bytes.load_u64_le(raw, at + 8).to_i64(), 0, 999_999_999)
+    seconds * 1_000_000_000 + nanos
+}
+
+/// The name an `attrreference_t` at `q` points at, without the NUL its length counts.
+priv fn record_name(raw: [u8], q: u64, end: u64) -> Option<str> {
+    if q + 8 > end { return .None }
+    let start = q + std.bytes.load_u32_le(raw, q).to_u64()
+    let length = std.bytes.load_u32_le(raw, q + 4).to_u64()
+    if length < 2 || start > end || length > end - start { return .None }
+    try { .Some(std.text.from_utf8_slice(raw[start..start + length - 1])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn facts_of_stat(st: std.sys.Stat) -> Facts {
+    Facts {
+        kind: st.kind,
+        size: if st.kind is .File { st.len } else { 0 },
+        mtime_ns: st.modified.ns, ctime_ns: st.changed.ns,
+        dev: st.dev, ino: st.inode,
+        links: if st.kind is .File { st.nlink } else { 1 },
+        mode: st.mode & 0xFFF,
+    }
+}
+
+/// Whether the call failed because the volume doesn't have it, so `stat` is worth asking.
+priv fn unsupported(code: i32) -> bool { code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.ENOSYS }
+
+/// The facts of `path` itself: a symlink's own, as `lstat`.
+pub fn facts(path: str) -> Facts needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    path_facts(path, NOFOLLOW) ?? facts_of_stat(std.sys.Fs.stat(path)?)
+}
+
+/// The facts of what `path` leads to, through symlinks, as `stat`.
+pub fn facts_followed(path: str) -> Facts needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    path_facts(path, 0) ?? facts_of_stat(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+}
+
+/// `None` for any failure: `stat` is then asked, and says why in `std`'s own words.
+priv fn path_facts(path: str, follow: u32) -> Option<Facts> needs { Sys } {
+    let buffer = std.bytes.Bytes.zeroed(256)
+    let attrs = attr_list(0)
+    let read = provide { std.mem.Arena } {
+        try {
+            let _ = Sys.getattrlist(std.ffi.CStr.from_str(path)?, mut attrs, mut buffer.slice_mut(0, 256), follow | REALDEV)?
+            true
+        } catch { std.os.Errno { .. } => false, std.Malformed { .. } => false }
+    }
+    if !read { return .None }
+    let .Some(record) = read_record(buffer.view_of(), 0) else { return .None }
+    record.facts
+}
+
+/// Every entry of `folder` with its facts, in the directory's own order.
+pub fn read_folder(folder: str) -> Listing needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw_fd = fd.borrow().raw_fd()
+    let buffer = std.bytes.Bytes.zeroed(FOLDER_BUFFER)
+    let listing = Listing { entries: [] }
+    loop {
+        let attrs = attr_list(CMN_NAME | CMN_ERROR)
+        let got: Result<i32, i32> = try {
+            .Ok(Sys.getattrlistbulk(raw_fd, mut attrs, mut buffer.slice_mut(0, FOLDER_BUFFER), (NOFOLLOW | REALDEV).to_u64())?)
+        } catch { std.os.Errno { code } => .Err(code) }
+        match got {
+            .Ok(count) => {
+                if count == 0 { return listing }
+                loop (left: i32 = count, at: u64 = 0) {
+                    if left == 0 { break }
+                    let .Some(record) = read_record(buffer.view_of(), at) else { fail std.sys.io_of(std.os.EIO, folder) }
+                    let next = record.next
+                    take_record(folder, move record, mut listing)
+                    continue(left - 1, next)
+                }
+            },
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if unsupported(code) && listing.entries.is_empty() { return stat_folder(folder)? }
+                fail std.sys.io_of(code, folder)
+            },
+        }
+    }
+}
+
+/// Adds a record to the listing, asking `stat` for facts the record lacked.
+priv fn take_record(folder: str, move record: Record, mut listing: Listing) needs { std.sys.Fs } {
+    let Record { name, facts, .. } = move record
+    let .Some(name) = move name else {
+        listing.skipped += 1
+        return
+    }
+    if name == "." || name == ".." { return }
+    if facts is .Some(known) {
+        listing.entries.push(Entry { name, facts: known })
+        return
+    }
+    add_by_stat(folder, move name, mut listing)
+}
+
+priv fn add_by_stat(folder: str, move name: str, mut listing: Listing) needs { std.sys.Fs } {
+    try {
+        let facts = facts_of_stat(std.sys.Fs.stat(std.path.join(folder, name))?)
+        listing.entries.push(Entry { name, facts })
+    } catch { std.sys.IoError { .. } => { listing.skipped += 1 } }
+}
+
+priv fn stat_folder(folder: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.list_lossless(folder)?
+    let listing = Listing { entries: [], skipped: found.invalid.len() }
+    for entry in found.entries { add_by_stat(folder, entry.name.clone(), mut listing) }
+    listing
+}

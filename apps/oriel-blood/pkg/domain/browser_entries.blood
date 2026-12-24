@@ -1,0 +1,63 @@
+/// The gallery's entries, from `media-domain`'s `browser-entries.ts`: a folder's subfolders, then its
+/// comics or its media.
+namespace oriel.domain
+
+/// One tile in the gallery. Each names what it shows by its index in the listing.
+@derive(Eq, Show)
+pub enum BrowserEntry {
+    Folder { key: str, folder: u64 }
+    Comic { key: str, comic: u64 }
+    /// `media_index` is where the item is among all the items, which the viewer steps through.
+    Media { key: str, media_index: u64 }
+}
+
+/// A key unique within one listing: `folder:`, `comic:` or `media:` and the path or id.
+pub fn BrowserEntry.key(entry: BrowserEntry) -> view str {
+    match entry {
+        .Folder { key, .. } => key
+        .Comic { key, .. } => key
+        .Media { key, .. } => key
+    }
+}
+
+/// A folder tile's key.
+pub fn folder_key(path: str) -> str { "folder:$path" }
+
+/// What every media tile's key starts with, before the item's id.
+pub const MEDIA_KEY_PREFIX: str = "media:"
+
+/// A media tile's key, from the item's id.
+pub fn media_key(id: str) -> str { "$MEDIA_KEY_PREFIX$id" }
+
+/// How the gallery is showing a listing.
+@derive(Copy)
+pub struct BrowserView {
+    /// Recursive listings flatten the tree, so they show no folders.
+    pub recursive: bool = false
+    /// Comic mode shows comics in place of media.
+    pub comic_mode: bool = false
+    pub sort_mode: GallerySortMode = .NameAsc
+}
+
+/// The gallery's entries: folders unless recursive, then comics in comic mode or media otherwise.
+///
+/// Folders sort by name alone in natural order, and only `NameDesc` reverses them, ties included,
+/// since the TypeScript reverses the sorted list. Comics and media keep the order they are given in.
+pub fn build_browser_entries<T: ComicMediaItem>(
+    folders: Vec<FolderNode>, comics: Vec<ComicEntry>, items: Vec<T>, shown: BrowserView,
+) -> Vec<BrowserEntry> needs { Unicode } {
+    let entries: Vec<BrowserEntry> = []
+    if !shown.recursive {
+        let names = SortKeys.new(folders.len())
+        for folder in folders { names.push(.Natural, folder.name) }
+        let order = names.sorted()
+        if shown.sort_mode == .NameDesc { order.reverse() }
+        for folder in order { entries.push(.Folder { key: folder_key(folders[folder].path), folder }) }
+    }
+    if shown.comic_mode {
+        for comic in 0..comics.len() { entries.push(.Comic { key: "comic:${comics[comic].id}", comic }) }
+    } else {
+        for media_index in 0..items.len() { entries.push(.Media { key: media_key(items[media_index].id()), media_index }) }
+    }
+    entries
+}

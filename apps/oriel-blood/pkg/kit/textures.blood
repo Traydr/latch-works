@@ -1,0 +1,120 @@
+/// Pictures on the graphics card, by name, within a budget. The window's thread owns them all.
+///
+/// A draw asks with `Look.picture(key)`. A picture that isn't there is asked of the mode once, as
+/// `Notice.Wanted`; its worker decodes it and the mode's `on_event` gives the pixels to `put`, or
+/// says `fail`. Past the budget the pictures that were drawn longest ago are let go, and asked for
+/// again if they come back on screen.
+namespace oriel.kit
+
+/// 384 MiB of RGBA: over a thousand thumbnails, or a few whole photos.
+pub const PICTURE_BUDGET: u64 = 402_653_184
+
+@derive(Copy, Eq, Show)
+pub enum SlotState { Waiting, Ready, Failed }
+
+@derive(Copy)
+priv struct Slot { state: SlotState, id: ui.ImageId, w: u32 = 0, h: u32 = 0, used: u64 = 0 }
+
+/// A picture ready to draw.
+@derive(Copy)
+pub struct Picture { id: ui.ImageId, w: u32, h: u32 }
+
+pub struct Textures {
+    priv slots: Map<str, Slot> = Map.new<str, Slot>()
+    priv bytes: u64 = 0
+    priv budget: u64 = PICTURE_BUDGET
+    /// Counts draws, so the oldest drawn picture can be told.
+    priv clock: u64 = 1
+}
+
+impl std.Default for Textures { fn default() -> Textures { Textures {} } }
+
+pub fn Textures.new(budget: u64) -> Textures { Textures { budget } }
+
+priv fn Slot.bytes(s: Slot) -> u64 { if s.state is .Ready { s.w.to_u64() * s.h.to_u64() * 4 } else { 0 } }
+
+pub fn Textures.state(t: Textures, key: str) -> Option<SlotState> {
+    if t.slots.get_view(key) is .Some(s) { .Some(s.state) } else { .None }
+}
+
+pub fn Textures.held_bytes(t: Textures) -> u64 { t.bytes }
+
+pub fn Textures.len(t: Textures) -> u64 { t.slots.len() }
+
+/// Starts a draw: pictures it shows are the newest.
+pub fn Textures.begin_draw(mut t: Textures) { t.clock += 1 }
+
+/// The picture, marked as drawn now.
+pub fn Textures.show(mut t: Textures, key: str) -> Option<Picture> {
+    let .Some(s) = t.slots.lookup(key) else { return .None }
+    if !(s.state is .Ready) { return .None }
+    t.slots.insert(key.clone(), Slot { used: t.clock, ..s })
+    .Some(Picture { id: s.id, w: s.w, h: s.h })
+}
+
+/// Marks a picture as asked for; false when it already is, or is here, or can't be made.
+pub fn Textures.wait(mut t: Textures, key: str) -> bool {
+    if t.slots.lookup(key) is .Some(s) {
+        if s.state is .Waiting { t.slots.insert(key.clone(), Slot { used: t.clock, ..s }) }
+        return false
+    }
+    t.slots.insert(key.clone(), Slot { state: .Waiting, id: ui.ImageId.none(), used: t.clock })
+    true
+}
+
+/// Whether the last draw still asked for a picture that is on its way.
+pub fn Textures.still_wanted(t: Textures, key: str) -> bool {
+    if t.slots.lookup(key) is .Some(s) { s.state is .Waiting && s.used >= t.clock } else { false }
+}
+
+/// Uploads RGBA pixels, `w * h * 4` bytes, under `key`, letting go of the oldest to make room.
+pub fn Textures.put(mut t: Textures, mut sh: ui.Window, key: str, rgba: [u8], w: u32, h: u32) needs { ui.WindowHost } {
+    if rgba.len != w.to_u64() * h.to_u64() * 4 || rgba.len == 0 { t.fail(key); return }
+    t.release(mut sh, key)
+    t.make_room(mut sh, rgba.len)
+    let id = sh.upload_image(rgba, w.to_u64(), h.to_u64())
+    if id.is_none() { t.fail(key); return }
+    t.bytes += rgba.len
+    t.slots.insert(key.clone(), Slot { state: .Ready, id, w, h, used: t.clock })
+}
+
+/// The picture can't be made: it is not asked for again until it is dropped.
+pub fn Textures.fail(mut t: Textures, key: str) {
+    t.slots.insert(key.clone(), Slot { state: .Failed, id: ui.ImageId.none(), used: t.clock })
+}
+
+/// Forgets a picture, so the next draw that wants it asks again.
+pub fn Textures.release(mut t: Textures, mut sh: ui.Window, key: str) needs { ui.WindowHost } {
+    if t.slots.remove(key) is .Some(s) && s.state is .Ready {
+        t.bytes -= s.bytes()
+        sh.release_image(s.id)
+    }
+}
+
+pub fn Textures.release_all(mut t: Textures, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keys: Vec<str> = []
+    for k in t.slots.keys_view() { keys.push(k.clone()) }
+    for k in keys { t.release(mut sh, k) }
+}
+
+/// Lets go of the pictures drawn longest ago until `incoming` fits. What the last draw showed
+/// stays, over budget or not, or the screen would ask for the same pictures for ever.
+priv fn Textures.make_room(mut t: Textures, mut sh: ui.Window, incoming: u64) needs { ui.WindowHost } {
+    if t.bytes + incoming <= t.budget { return }
+    for key in t.oldest(t.bytes + incoming - t.budget) { t.release(mut sh, key) }
+}
+
+/// The names of the pictures to let go to free `over` bytes, oldest first.
+priv fn Textures.oldest(t: Textures, over: u64) -> Vec<str> {
+    let aged: Vec<(u64, str, u64)> = []
+    t.slots.for_each { key, s => if s.state is .Ready && s.used < t.clock { aged.push((s.used, key.clone(), s.bytes())) } }
+    aged.sort_by { a, b => a.0.cmp(b.0) }
+    let freed: u64 = 0
+    let out: Vec<str> = []
+    for each in aged {
+        if freed >= over { break }
+        freed += each.2
+        out.push(each.1.clone())
+    }
+    out
+}

@@ -1,0 +1,166 @@
+/// Pruning, from `prune-deleted.ts`: the deletes of the plan the user reviewed, applied once inside
+/// one sync run, each skipped when its file is back in the source folder.
+///
+/// Prune never plans again. A delete is safe only while nothing is at its path and no new file sits
+/// under a spelling planning treats as the same (`alias_index.blood`), and only while the source
+/// folder is the one prune started with: an unplugged drive would make every file look gone, so a
+/// missing or replaced folder stops the whole prune.
+namespace oriel.sync
+
+/// How many deletes a prune sends at once, where lockstep-core sends one at a time. None depends on
+/// another: Pane View marks each file's entry deleted on its own row, and drops the folders left
+/// empty only when the run is finalized. Each delete still checks its file and the source folder
+/// just before it is sent.
+priv const PRUNE_CONCURRENCY: u64 = 6
+
+/// Which folder the source is, so a moved or remounted one is noticed.
+@derive(Copy, std.Eq)
+struct RootIdentity { dev: u64, ino: u64 }
+
+/// The error that stops the whole prune.
+priv fn source_root_unavailable(source_root: str) -> SyncError {
+    .Failed { failure: Failure {
+        message: "Source folder is not available: ${source_root}. Prune needs it to confirm each file is still gone.",
+        stops_run: true,
+    } }
+}
+
+priv fn root_identity(source_root: str) -> RootIdentity needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
+    let facts = oriel.runtime.facts_followed(source_root) catch { _ => fail source_root_unavailable(source_root) }
+    if !facts.is_folder() { fail source_root_unavailable(source_root) }
+    RootIdentity { dev: facts.dev, ino: facts.ino }
+}
+
+/// What a prune's items share.
+linear struct PruneContext {
+    aliases: std.sync.Mutex<DirectoryAliasIndex>
+    tally: std.sync.Mutex<RunOutcome>
+    identity: RootIdentity
+    planned_local_paths: Set<str>
+    sync_run_id: str
+    total: u64
+}
+
+pub fn PruneContext.finish(move c: PruneContext) {
+    let PruneContext { aliases, tally, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move aliases)
+    let _ = std.sync.Mutex.into_inner(move tally)
+}
+
+/// `pruneDeleted`: applies the deletes of `plan`, at most `max_changes` of them in plan order, and
+/// nothing else.
+pub fn prune_deleted(plan: LockstepPlan, max_changes: Option<u64>, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> RunSummary needs { Io, oriel.domain.Unicode, Observer } fails { SyncError } {
+    check(cancel)?
+    let (to_prune, omitted) = planned_deletes(plan.items, max_changes)
+    if to_prune.is_empty() {
+        let summary = RunSummary.nothing_to_do(.Prune, plan.counts)
+        Observer.emit(.Complete { summary: summary.clone() })
+        return summary
+    }
+    let identity = root_identity(plan.source_root)?
+    check(cancel)?
+
+    let total = to_prune.len()
+    if omitted > 0 {
+        status("Pruning ${total} of ${plan.counts.delete} delete(s) (capped by max-changes).")
+    } else {
+        status("Applying ${total} remote delete(s).")
+    }
+    Observer.emit(.ItemsQueued { action: .Prune, total, total_bytes: 0 })
+    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+        let run = open_run(.Prune, plan, client, cancel)?
+        let outcome = prune_items(plan, to_prune, identity, run.id, client, cancel)
+        let summary = finish_run(run, plan, client, outcome)?
+        Observer.emit(.Complete { summary: summary.clone() })
+        summary
+    }
+}
+
+/// Applies the deletes, six at once. A cancel or a lost source folder starts nothing more.
+priv fn prune_items(plan: LockstepPlan, to_prune: Vec<u64>, identity: RootIdentity, sync_run_id: str, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> RunOutcome needs { Io, Calls, oriel.domain.Unicode, Observer } {
+    let total = to_prune.len()
+    let context = PruneContext {
+        aliases: std.sync.Mutex.new(DirectoryAliasIndex.new(plan.source_root)),
+        tally: std.sync.Mutex.new(RunOutcome { applied: 0, capped: total, failed: 0 }),
+        identity,
+        planned_local_paths: planned_local_paths(plan.items),
+        sync_run_id: sync_run_id.clone(),
+        total,
+    }
+    defer PruneContext.finish(move context)
+    let queue = WorkQueue.new(total, PRUNE_CONCURRENCY)
+    defer WorkQueue.finish(move queue)
+    let _ = try guarded(cancel) { =>
+        queue.start(cancel)
+        let _ = std.tasks.run_workers(std.num.min(PRUNE_CONCURRENCY, total)) { _ =>
+            queue.work(cancel) { at => prune_item(context, queue, plan.source_root, plan.items[to_prune[at]].path, at + 1, client, cancel) }
+        }
+        .Ok(())
+    }
+    let outcome = context.tally.with { mut tally => tally.clone() }
+    if cancel.is_cancelled() { outcome.interruption = .Some(.Cancelled) }
+    outcome
+}
+
+/// One delete, from its start event to its outcome's.
+priv fn prune_item(context: PruneContext, queue: WorkQueue, source_root: str, path: str, current: u64, client: PaneViewClient, cancel: oriel.runtime.CancelToken) needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode, Calls, Observer } {
+    if cancel.is_cancelled() { return }
+    let item = ItemEvent { action: .Delete, current, path: path.clone(), total: context.total }
+    Observer.emit(.ItemStart { item: item.clone() })
+    match try delete_if_gone(context, source_root, path, current, client) {
+        .Ok(true) => {
+            Observer.emit(.ItemSuccess { item })
+            context.tally.with { mut tally => tally.applied += 1 }
+        },
+        .Ok(false) => {
+            Observer.emit(.ItemSkipped { item, reason: BACK_IN_SOURCE_REASON })
+            context.tally.with { mut tally => tally.skipped += 1 }
+        },
+        .Err(e) => {
+            if cancel.is_cancelled() || e is .Cancelled { return }
+            if e is .Failed { failure } && failure.stops_run {
+                context.tally.with { mut tally => if tally.interruption.is_none() { tally.interruption = .Some(e.clone()) } }
+                queue.stop()
+                return
+            }
+            Observer.emit(.ItemFailure { item, error: format_push_error(e) })
+            context.tally.with { mut tally => tally.failed += 1 }
+        },
+    }
+}
+
+/// Deletes `path` in Pane View if its file is still gone and the source folder is still the one
+/// prune started with, in that order; false when the file is back.
+priv fn delete_if_gone(context: PruneContext, source_root: str, path: str, current: u64, client: PaneViewClient) -> bool needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode, Calls, Observer } fails { SyncError } {
+    let absent = context.aliases.with { mut index => try is_absent_locally(source_root, path, context.planned_local_paths, mut index) }
+    if !absent? { return false }
+    if root_identity(source_root)? != context.identity { fail source_root_unavailable(source_root) }
+    status("[${current}/${context.total}] deleting ${path}")
+    client.delete_object(path, context.sync_run_id)?
+    true
+}
+
+/// The paths of the plan's items that are not deletes: a file at one of them is already accounted
+/// for, as the `.jpg` twin of a deleted `.jpeg` is.
+priv fn planned_local_paths(items: Vec<SyncPlanItem>) -> Set<str> {
+    let paths: Set<str> = Set.new()
+    for item in items { if !(item.action is .Delete) { let _ = paths.insert(item.path.clone()) } }
+    paths
+}
+
+/// `isAbsentLocally`: nothing at the path, and no file under a spelling planning treats as the same
+/// that the plan does not already account for. Errors other than "missing" fail the item.
+priv fn is_absent_locally(source_root: str, archive_path: str, planned_local_paths: Set<str>, mut index: DirectoryAliasIndex) -> bool needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode } fails { SyncError } {
+    let on_disk = resolve_local_file_path(source_root, archive_path)?
+    match try oriel.runtime.facts(on_disk) {
+        .Ok(_) => return false,
+        .Err(e) => if !is_missing(e.kind) { fail cannot("stat", on_disk, e.kind) },
+    }
+    for path in index.find_equivalent_paths(archive_path)? {
+        if !planned_local_paths.contains(path) { return false }
+    }
+    true
+}
+
+/// `MissingPathErrorSchema`: ENOENT or ENOTDIR.
+priv fn is_missing(kind: std.sys.IoKind) -> bool { kind is .NotFound | .NotDir }

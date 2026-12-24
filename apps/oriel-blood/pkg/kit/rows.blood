@@ -1,0 +1,132 @@
+/// Long lists and grids: where each row stands, and drawing only the rows on screen.
+///
+/// A mode works its `Rows` out when its list, its width or its tile size changes, keeps them in its
+/// state and draws them with `long_list`. Scrolling between redraws only moves what is already
+/// drawn; `Look.holds` tells the loop how far that goes. 20,000 pictures cost what 60 do.
+namespace oriel.kit
+
+/// One row: `count` items from `first`, `h` high, `y` from the top of the list. `kind` is the
+/// mode's own: 0 for items, anything else for headings and the like.
+@derive(Copy, Eq, Show)
+pub struct RowAt { y: f32, h: f32, first: u32, count: u32, kind: u32 = 0 }
+
+pub struct Rows {
+    rows: Vec<RowAt> = []
+    height: f32 = 0.0
+}
+
+/// Adds a row under the last one, then `gap` points of room.
+pub fn Rows.push(mut r: Rows, h: f32, gap: f32, first: u64, count: u64, kind: u32) {
+    r.rows.push(RowAt { y: r.height, h, first: first.to_u32(), count: count.to_u32(), kind })
+    r.height += h + gap
+}
+
+/// How many cells at least `least` wide fit in `width` with `gap` between, and how wide they get.
+pub fn columns(width: f32, least: f32, gap: f32) -> (u64, f32) {
+    let n = std.num.max<f32>(1.0, std.f32.floor((width + gap) / (least + gap)))
+    (n.to_u64(), std.f32.floor((width - gap * (n - 1.0)) / n))
+}
+
+/// `count` items, `across` to a row.
+pub fn Rows.grid(count: u64, across: u64, h: f32, gap: f32) -> Rows {
+    let r = Rows {}
+    let first: u64 = 0
+    let per = std.num.max<u64>(across, 1)
+    while first < count {
+        r.push(h, gap, first, std.num.min<u64>(per, count - first), 0)
+        first += per
+    }
+    r
+}
+
+/// Pictures side by side at their own shapes, each full row as wide as the list. `ratios` are
+/// width over height; a row is about `target` high, and the last one is never stretched past it.
+pub fn Rows.justified(ratios: [f32], width: f32, target: f32, gap: f32) -> Rows {
+    let r = Rows {}
+    let first: u64 = 0
+    let sum: f32 = 0.0
+    for i in 0..ratios.len {
+        sum += shape(ratios[i])
+        let n = i + 1 - first
+        let h = (width - gap * (n - 1).to_f32()) / sum
+        if h <= target {
+            r.push(h, gap, first, n, 0)
+            first = i + 1
+            sum = 0.0
+        }
+    }
+    if first < ratios.len { r.push(target, gap, first, ratios.len - first, 0) }
+    r
+}
+
+/// A picture's shape as a row takes it: a strip or a banner is held to what still reads.
+pub fn shape(ratio: f32) -> f32 {
+    if !std.f32.is_finite(ratio) || ratio <= 0.0 { return 1.0 }
+    std.num.max<f32>(0.4, std.num.min<f32>(ratio, 3.5))
+}
+
+/// The row that stands at `y`, or the last one above it.
+pub fn Rows.at(r: Rows, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = r.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.rows[mid].y <= y { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+/// The row an item is in.
+pub fn Rows.holding(r: Rows, item: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = r.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.rows[mid].first.to_u64() <= item { lo = mid + 1 } else { hi = mid }
+    }
+    // A heading may start at the same item as the row under it.
+    while lo > 0 {
+        let row = r.rows[lo - 1]
+        if row.count > 0 && item < row.first.to_u64() + row.count.to_u64() { return .Some(lo - 1) }
+        if row.count > 0 { return .None }
+        lo -= 1
+    }
+    .None
+}
+
+/// Draws the rows on screen and a screenful around them in a scroller `width` by `height`, called
+/// `name`: `Request.ScrollTo` and `Request.Reveal` know it by that. `row` draws one row in a box
+/// `width - 2 * pad_x` wide and as high as the row.
+@inline
+pub fn long_list<Msg>(
+    mut v: ui.View<Msg>, cx: Look, name: str, rows: Rows, width: f32, height: f32, pad_x: f32, pad_y: f32
+    row: |mut ui.View<Msg>, move RowAt| -> ()
+) {
+    let id = v.scope_id().child(name)
+    cx.mark(name, id)
+    let (from, to) = shown_rows(cx, id, rows, height, pad_y)
+    v.scroll(name, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        let top = if from < rows.rows.len() { rows.rows[from].y } else { 0.0 }
+        v.spacer("above", .Fill, .Fixed { pt: pad_y + top })
+        for i in from..to {
+            let at = rows.rows[i]
+            let next = if i + 1 < rows.rows.len() { rows.rows[i + 1].y } else { rows.height }
+            v.col_ix(i, ui.Box { h: .Fixed { pt: next - at.y }, pad: ui.Insets { left: pad_x, top: 0.0, right: pad_x, bottom: 0.0 } }) { mut v => row(mut v, at) }
+        }
+        let drawn = if to < rows.rows.len() { rows.rows[to].y } else { rows.height }
+        v.spacer("below", .Fill, .Fixed { pt: rows.height - drawn + pad_y })
+    }
+}
+
+/// Which rows to draw, and how far the list may scroll before others are needed.
+pub fn shown_rows(cx: Look, id: ui.Id, rows: Rows, height: f32, pad_y: f32) -> (u64, u64) {
+    let n = rows.rows.len()
+    if n == 0 { return (0, 0) }
+    let most = ui.nonneg_f32(rows.height + pad_y * 2.0 - height)
+    let at = std.num.min<f32>(cx.scrolled(id), most)
+    let around = height * 0.75
+    let from = rows.at(at - pad_y - around)
+    let to = rows.at(at - pad_y + height + around) + 1
+    cx.holds(id, if from == 0 { -1.0e9 } else { at - around }, if to >= n { 1.0e9 } else { at + around })
+    (from, to)
+}

@@ -1,0 +1,117 @@
+/// Keystrokes as text, the way the Rust app writes them: `cmd-shift-z`, `alt-cmd-5`, `?`, `space`.
+namespace oriel.kit
+
+pub const SETTINGS_KEYS: str = "cmd-,"
+pub const SIDEBAR_KEYS: str = "cmd-\\"
+
+/// A key and what is held with it.
+@derive(Copy, Eq, Show)
+pub struct Stroke { key: ui.KeyIn, mods: ui.Mods }
+
+/// Splits a keystroke into the modifiers' text and the key's name; `-` may be the key itself.
+priv fn split_stroke(text: str) -> (str, str) {
+    if text == "-" { return ("", "-") }
+    if text.ends_with("--") { return (text[0..text.len() - 2].clone(), "-") }
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != 45 { at -= 1 }
+    if at == 0 { return ("", text.clone()) }
+    (text[0..at - 1].clone(), text[at..text.len()].clone())
+}
+
+priv fn holds(modifiers: str, name: str) -> bool {
+    for part in modifiers.split("-") { if part == name { return true } }
+    false
+}
+
+pub fn Stroke.parse(text: str) -> Option<Stroke> {
+    let (held, name) = split_stroke(text)
+    let mods = ui.Mods {
+        cmd: holds(held, "cmd")
+        shift: holds(held, "shift")
+        opt: holds(held, "alt")
+        ctrl: holds(held, "ctrl")
+    }
+    let key: ui.KeyIn = match name {
+        "enter" => .Enter
+        "escape" => .Escape
+        "backspace" => .Backspace
+        "delete" => .Delete
+        "space" => .Space
+        "tab" => .Tab
+        "left" => .Left
+        "right" => .Right
+        "up" => .Up
+        "down" => .Down
+        "home" => .Home
+        "end" => .End
+        "pageup" => .PageUp
+        "pagedown" => .PageDown
+        _ => {
+            if name == "" { return .None }
+            let c = std.text.decode_char(name, 0)
+            if c.len != name.len() { return .None }
+            .Char { ch: c.c }
+        }
+    }
+    .Some(Stroke { key, mods })
+}
+
+/// The keys `ui` reports when this one is pressed. A character without ⌘, ⌥ or ⌃ arrives as what it
+/// types, with ⇧ still marked as held: `?` as ⇧ and `?`, `shift-g` as ⇧ and `G`. A sign needs ⇧ on
+/// some keyboards and not on others, so it is taken either way.
+pub fn Stroke.pressed(s: Stroke) -> Vec<Stroke> {
+    let .Char { ch } = s.key else { return [s] }
+    if s.mods.cmd || s.mods.opt || s.mods.ctrl { return [s] }
+    let letter = ch >= 97 && ch <= 122
+    if letter { return if s.mods.shift { [Stroke { key: .Char { ch: ch - 32 }, mods: s.mods }] } else { [s] } }
+    [Stroke { key: s.key, mods: ui.Mods {} }, Stroke { key: s.key, mods: ui.Mods { shift: true } }]
+}
+
+/// Whether a text field that has the keyboard needs this key: all it types, moves and edits by.
+/// Escape and the other chords stay the app's.
+pub fn Stroke.edits(s: Stroke) -> bool {
+    if s.mods.ctrl { return false }
+    match s.key {
+        .Escape | .Enter | .Tab | .PageUp | .PageDown | .F { n: _ } | .Hotkey { id: _ } => false
+        .Char { ch } => !s.mods.cmd || ch == 97 || ch == 99 || ch == 118 || ch == 120 || ch == 122
+        _ => true
+    }
+}
+
+/// As the owner reads it: `cmd-alt-1` is `⌥⌘1`.
+pub fn display(keystroke: str) -> str {
+    let (held, name) = split_stroke(keystroke)
+    let out = ""
+    if holds(held, "ctrl") { out.push("⌃") }
+    if holds(held, "alt") { out.push("⌥") }
+    if holds(held, "shift") { out.push("⇧") }
+    if holds(held, "cmd") { out.push("⌘") }
+    out.push(key_name(name))
+    out
+}
+
+/// "Settings  ⌘,", as a tooltip says it.
+pub fn labelled(label: str, keystroke: str) -> str {
+    let keys = display(keystroke)
+    "$label  $keys"
+}
+
+priv fn key_name(key: str) -> str {
+    match key {
+        "enter" => "↩"
+        "backspace" => "⌫"
+        "delete" => "⌦"
+        "escape" => "Esc"
+        "space" => "Space"
+        "tab" => "Tab"
+        "left" => "←"
+        "right" => "→"
+        "up" => "↑"
+        "down" => "↓"
+        "pageup" => "PgUp"
+        "pagedown" => "PgDn"
+        "home" => "Home"
+        "end" => "End"
+        _ => std.text.ascii_upper_str(key)
+    }
+}
