@@ -180,7 +180,7 @@ priv fn scan_and_check(core: EngineCore, root_id: i64) -> ScanReport needs {
     oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     let report = scan_root(core.catalog, core.media, core.data, root_id)?
-    report.analysis_due = core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+    report.analysis_due = core.read { mut db, mut caches => try analysis_due(mut db, mut caches, core.media, root_id) }?
     report
 }
 
@@ -189,10 +189,10 @@ priv fn analyze_if_due(core: EngineCore, root_id: i64, kind: AnalysisKind) -> An
     oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     if kind != .AskedFor {
-        let due = core.catalog.ask { mut db => try { if kind == .CatchingUp { analysis_due(mut db, core.media, root_id)? } else { analysis_left(mut db, core.media, root_id)? } } }?
+        let due = core.read { mut db, mut caches => try { if kind == .CatchingUp { analysis_due(mut db, mut caches, core.media, root_id)? } else { analysis_left(mut db, mut caches, core.media, root_id)? } } }?
         if !due { return AnalysisReport {} }
     }
-    analyze_root(core.catalog, core.media, core.data, root_id)?
+    analyze_root(core, root_id)?
 }
 
 /// Runs what a change left to do: the scans first, as asked-for work, then in the background the
@@ -219,7 +219,7 @@ fn TidyEngine.follow_up(engine: TidyEngine, core: EngineCore, follow_up: FollowU
     let analyses: Vec<(i64, AnalysisKind)> = [(root_id, AnalysisKind.CatchingUp) for root_id in catch_up]
     for root_id in follow_up.analyze {
         if !roots.contains(root_id) || report.scanned.contains(root_id) { continue }
-        let due = core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+        let due = core.read { mut db, mut caches => try analysis_due(mut db, mut caches, core.media, root_id) }?
         if due { analyses.push((root_id, .AfterChange)) }
     }
     for next in analyses {

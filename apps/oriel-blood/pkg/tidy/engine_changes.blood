@@ -40,6 +40,8 @@ priv fn apply_locked(core: EngineCore, plan_id: i64) -> Applied needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
 } fails { TidyError } {
     let root_ids = check_plan_roots(core, plan_id)?
+    // Convert's encodes hold 30 bytes a pixel each, freed but kept by the allocator.
+    defer oriel.media.release_free_memory()
     let outcome = try apply_plan(core, plan_id)
     // Files that changed or left since the scan were skipped; a scan catches the catalog up, so the
     // next try acts on what is there now. A stopped apply does not count what it skipped, so it

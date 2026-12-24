@@ -43,6 +43,21 @@ pub fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move tidy_play)
 }
 
+/// How long a worker waits after its last job before it hands freed memory back.
+priv const QUIET_NS: u64 = 250_000_000
+
+/// The next job down a lane; none once that is closed and empty. Pictures and catalog reads leave
+/// the allocator holding hundreds of megabytes it has no more use for, so a worker that has worked
+/// and then been quiet for a moment gives them back to the system.
+priv fn next_task(lane: std.sync.Channel<Task>, worked: bool) -> Option<Task> needs { oriel.media.Native } {
+    if worked {
+        let got = lane.recv_timeout(QUIET_NS)
+        match move got { .Ok(task) => return .Some(move task), .Err(why) => if why is .Closed { return .None } }
+        oriel.media.release_free_memory()
+    }
+    try { Option.Some(lane.recv()?) } catch { std.sync.ChannelClosed {} => Option.None }
+}
+
 /// One worker: runs what comes down its lane until that is closed and empty. `ended` gets the id
 /// of each job that is over. A mode whose `run` needs another service adds it here and in `main`.
 pub fn work(
@@ -55,9 +70,11 @@ pub fn work(
     let view = oriel.kit.Post.new<oriel.view.Event>(from_view, host)
     let tidy = oriel.kit.Post.new<oriel.tidyui.Event>(from_tidy, host)
     let sync = oriel.kit.Post.new<oriel.syncui.Event>(from_sync, host)
+    let worked = false
     loop {
-        let got: Option<Task> = try { Option.Some(lane.recv()?) } catch { std.sync.ChannelClosed {} => Option.None }
+        let got = next_task(lane, worked)
         let .Some(task) = move got else { break }
+        worked = true
         let Task { id, job, cancel, pause } = move task
         match move job {
             .View { job } => oriel.view.run(move job, view, cancel, pause)

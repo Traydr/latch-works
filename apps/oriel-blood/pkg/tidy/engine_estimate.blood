@@ -65,6 +65,8 @@ priv fn sample_estimate(core: EngineCore, category: OptimizeCategory, move pool:
     // A still's encode runs on one thread, so the eight run at once, within the memory Convert's
     // encodes may hold; ffmpeg's conversions use every core already, so they run one after another.
     let lanes: u64 = if category == .StillToAvif { STILL_SAMPLES } else { 1 }
+    // The encodes' buffers, 30 bytes a pixel each, would otherwise stay with the process.
+    defer oriel.media.release_free_memory()
     run_concurrently(sample.len(), lanes, 1) { index, _ => try {
         let ratio = sample_ratio(core, sample[index], quality, std.path.join(folder, "$index"))
         progress_check()?

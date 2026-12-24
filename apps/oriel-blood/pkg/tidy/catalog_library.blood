@@ -34,8 +34,10 @@ pub fn flag_sql(flag: FileFlag) -> str {
         .Junk => "f.is_junk = 1"
         .Animated => "COALESCE(f.frames, 1) > 1"
         // The files Duplicates' identical copies are made of, each within its own root. The Rust
-        // asks per root with a correlated subquery, which `bsqlite` does not run.
-        .Duplicate => "f.is_junk = 0 AND f.size > 0 AND (f.root_id, f.sha256) IN (SELECT root_id, sha256 FROM files
+        // asks per root with a correlated subquery, which `bsqlite` does not run. Root and hash are
+        // one text, since `bsqlite` looks a single value up in a subquery's but holds a pair against
+        // each of them.
+        .Duplicate => "f.is_junk = 0 AND f.size > 0 AND f.root_id || ':' || f.sha256 IN (SELECT root_id || ':' || sha256 FROM files
     WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0
     GROUP BY root_id, sha256
     HAVING COUNT(DISTINCT dev || ':' || ino) > 1)"

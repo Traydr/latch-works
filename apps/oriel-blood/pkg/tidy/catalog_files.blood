@@ -115,21 +115,53 @@ pub fn query_records(mut db: bsqlite.Database, sql: str, params: SqlParams) -> V
     records
 }
 
-/// The records of these files, by id; missing ids are left out.
+/// How many records come in id order at a time, as the Rust, which asks for them in slices, has them.
+priv const RECORD_SLICE: u64 = 500
+
+/// The most files looked up one by one: a lookup takes 20 µs, and a read of 21,000 rows 7 ms.
+priv const FEW_RECORDS: u64 = 32
+
+/// The records of these files; missing ids are left out. Each slice of the ids comes in id order.
+/// A few are looked up one by one. More are one query, whatever their number: `bsqlite` reads the
+/// whole table for a list of ids, and holds each row against every value of a written list, but
+/// looks it up in a subquery's.
 pub fn get_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let records: Vec<FileRecord> = Vec.with_capacity(file_ids.len())
-    let at: u64 = 0
-    while at < file_ids.len() {
-        let end = std.num.min(at + 500, file_ids.len())
-        let list: str = ""
-        for index in at..end {
-            if index > at { list.push(",") }
-            list.push_i64(file_ids[index])
-        }
-        records.append_move(query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id IN ($list) ORDER BY f.id", SqlParams.new())?)
-        at = end
+    if file_ids.len() <= FEW_RECORDS { return few_file_records(mut db, file_ids)? }
+    let params = SqlParams.new()
+    params.text("ids", ids_param(file_ids))
+    let found = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
+      WHERE f.id IN (SELECT value FROM json_each(:ids)) ORDER BY f.id", params)?
+    if file_ids.len() <= RECORD_SLICE || is_rising(file_ids) { return found }
+    let places: Map<i64, u64> = Map.with_capacity(found.len())
+    for at in 0..found.len() { places.insert(found[at].id, at) }
+    let records: Vec<FileRecord> = Vec.with_capacity(found.len())
+    let from: u64 = 0
+    while from < file_ids.len() {
+        let end = std.num.min(from + RECORD_SLICE, file_ids.len())
+        let slice = file_ids[from..end].to_vec()
+        slice.sort()
+        slice.dedup()
+        for id in slice { if places.get_cloned(id) is .Some(at) { records.push(found[at].clone()) } }
+        from = end
     }
     records
+}
+
+priv fn few_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = file_ids.to_vec()
+    ids.sort()
+    ids.dedup()
+    let records: Vec<FileRecord> = Vec.with_capacity(ids.len())
+    for id in ids {
+        for row in db.query_params("SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id = ?1", [.Int(id)])?.rows { records.push(FileRecord.from_row(row)?) }
+    }
+    records
+}
+
+/// Whether every id is larger than the one before.
+priv fn is_rising(ids: [i64]) -> bool {
+    for at in 1..ids.len() { if ids[at] <= ids[at - 1] { return false } }
+    true
 }
 
 /// The file at `rel_path` under a root, as the catalog has it.

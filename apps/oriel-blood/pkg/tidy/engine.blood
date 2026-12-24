@@ -216,7 +216,7 @@ fn EngineCore.capabilities(core: EngineCore) -> EncoderCapabilities needs { std.
 pub fn TidyEngine.analysis_due(engine: TidyEngine, root_id: i64) -> bool needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
     let core = engine.lend()?
     defer close_core(move core)
-    core.catalog.ask { mut db => try analysis_due(mut db, core.media, root_id) }?
+    core.read { mut db, mut caches => try analysis_due(mut db, mut caches, core.media, root_id) }?
 }
 
 /// Overview's numbers for a root: duplicates, conversions, Shrink, silent soundtracks, clean-up,

@@ -1,0 +1,26 @@
+/// Handing memory back to the system after heavy work, as `oriel_runtime`'s `memory.rs` does.
+///
+/// Decodes and encodes take buffers of 10 to 70 MB from `malloc` and free them again. macOS's
+/// allocator (measured on macOS 27) keeps the last 64 large blocks it freed, anything over 2 MiB
+/// whatever its size, dirty for reuse, so the process goes on holding up to a gigabyte it no longer
+/// uses, and `malloc_zone_pressure_relief` gives none of that back. A large allocation that no kept
+/// block serves pushes the oldest one out and unmaps it, so this allocates and frees enough fresh
+/// blocks, never touched and so never resident, to push every kept one out.
+namespace oriel.media
+
+/// Blocks pushed through: twice the 64 the allocator keeps.
+priv const FLUSH_BLOCKS: u64 = 128
+
+/// Just over 2 MiB, the smallest size the allocator keeps as a large block, so no kept block is
+/// small enough to be handed out for one of these instead of being pushed out.
+priv const FLUSH_BLOCK_BYTES: u64 = 2_113_536
+
+/// Gives memory the allocator keeps free back to the system. Call it once work that allocated large
+/// buffers is done with them; it takes about a fifth of a millisecond.
+pub fn release_free_memory() needs { Native } {
+    // No zone means every zone, and no goal as much as each can give.
+    let _ = Native.pressure_relief(0, 0)
+    let blocks: [u64; 128] = [0; 128]
+    for at in 0..FLUSH_BLOCKS { blocks[at] = Native.malloc(FLUSH_BLOCK_BYTES) }
+    for at in 0..FLUSH_BLOCKS { Native.free(blocks[at]) }
+}

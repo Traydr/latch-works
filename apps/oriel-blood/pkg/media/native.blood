@@ -22,6 +22,8 @@ pub shareable extern service Native {
     priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
     priv fn aligned_alloc(alignment: u64, size: u64) -> u64 = "aligned_alloc";
     priv fn free(memory: u64) = "free";
+    priv fn malloc(size: u64) -> u64 = "malloc";
+    priv fn pressure_relief(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief";
     priv fn strlen(text: u64) -> std.ffi.CSize = "strlen";
 
     // Grand Central Dispatch's semaphore, from libSystem.

@@ -19,6 +19,8 @@ Package {
             "free",
             "calloc",
             "aligned_alloc",
+            "malloc",
+            "malloc_zone_pressure_relief",
             "dispatch_semaphore_*",
             "dispatch_time",
             "dispatch_release",
