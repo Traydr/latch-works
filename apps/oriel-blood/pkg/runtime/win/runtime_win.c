@@ -138,6 +138,22 @@ uint32_t oriel_win_copy_new(const uint8_t *from, size_t from_length, const uint8
     return error;
 }
 
+// 1 when another program has the file open, or runs it, in a way that keeps it from being deleted. It
+// opens the file as a deletion and as a change would, and does neither.
+uint32_t oriel_win_in_use(const uint8_t *path, size_t length) {
+    wchar_t *whole = wide_path(path, length);
+    if (!whole) return 0;
+    uint32_t in_use = 0;
+    DWORD wanted[] = { DELETE, FILE_WRITE_DATA };
+    for (int i = 0; i < 2 && !in_use; i++) {
+        HANDLE file = CreateFileW(whole, wanted[i], FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        else in_use = GetLastError() == ERROR_SHARING_VIOLATION;
+    }
+    free(whole);
+    return in_use;
+}
+
 // The Recycle Bin, through the shell's IFileOperation, which has no answer for "this would be deleted
 // for good" but its progress sink. The sink lets one item through, the folder itself, and only while
 // the shell means to recycle it. A folder the bin cannot take comes back file by file, to be deleted;

@@ -16,7 +16,7 @@ priv fn delete_batch(catalog: Catalog, places: HoldingPlaces, root_id: i64, batc
         if !path.starts_with("$batch/") || !places.holds(path) { failed.push("${record.original_rel}: not in Tidy's holding, so it stays"); continue }
         if path_exists(path) {
             try { places.held_spot(path).check()?; std.sys.Fs.remove(path)? } catch {
-                std.sys.IoError { kind, path } => { failed.push(io_words(kind, path)); continue }
+                std.sys.IoError { kind, path } => { failed.push(if oriel.runtime.is_open_elsewhere(path) { "${name_of(path)} is open in another program." } else { io_words(kind, path) }); continue }
                 error => { failed.push("$error"); continue }
             }
         }

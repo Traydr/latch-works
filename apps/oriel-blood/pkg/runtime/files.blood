@@ -90,6 +90,12 @@ pub fn copy_new(from: str, to: str) needs { Sys, std.sys.Fs } fails { std.sys.Io
     set_modified(to, before.mtime_ns)?
 }
 
+/// Whether another program keeps the file from being deleted. Windows alone does that, and `std` calls
+/// it `Denied`, as if it were about permissions.
+pub fn is_open_elsewhere(path: str) -> bool needs { Sys } {
+    if std.os.target() is .Windows { Sys.win_in_use(path) != 0 } else { false }
+}
+
 /// Why the Recycle Bin did not take a folder, as a sentence.
 @derive(std.Eq)
 pub struct NotRecycled { pub words: str }
