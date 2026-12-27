@@ -92,11 +92,12 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
 /// Why something stayed, as a sentence, without a batch's long path, which says nothing to the owner.
 priv fn reason_alone(refusal: str) -> str {
     let parts = refusal.split(": ")
-    let words = if parts.len() < 2 || !oriel.domain.is_full_path(parts[0]) { refusal.clone() } else { refusal[parts[0].len() + 2..].clone() }
+    let bare = parts.len() < 2 || !oriel.domain.is_full_path(parts[0])
+    let words = if bare { refusal.clone() } else { refusal[parts[0].len() + 2..].clone() }
     if words == "" { return "" }
-    // Only a plain small letter is made a capital: a name may begin with any other.
+    // Without a path in front, the first word may be a file's name, which keeps its small letter.
     let sentence = std.text.with_capacity(words.len() + 1)
-    if words.byte(0) >= 'a' && words.byte(0) <= 'z' { sentence.push_byte(words.byte(0) - 32); sentence.push(words[1..]) } else { sentence.push(words) }
+    if !bare && words.byte(0) >= 'a' && words.byte(0) <= 'z' { sentence.push_byte(words.byte(0) - 32); sentence.push(words[1..]) } else { sentence.push(words) }
     if !sentence.ends_with(".") { sentence.push(".") }
     sentence
 }
