@@ -18,7 +18,8 @@ const CHIP: f32 = 76.0
 const NOTE: f32 = 260.0
 
 fn draw_workspace(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, profile: Profile) {
-    oriel.kit.top_bar(mut v, cx, profile.name, "", .Shell(.ToggleRail)) { mut v =>
+    let title = if cx.tight_bar() { oriel.kit.fit(mut v, profile.name, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.bar_w() - 365.0, 60.0), .End) } else { profile.name.clone() }
+    oriel.kit.top_bar(mut v, cx, title, "", .Shell(.ToggleRail)) { mut v =>
         if s.reviewed is .Some(r) && !cx.narrow_bar() {
             oriel.kit.text(mut v, "planned", "Planned ${s.ago(cx, r.planned_at, r.date)}", oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
         }
@@ -57,13 +58,13 @@ fn plan_buttons(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, pla
     let sends = c.to_push()
     let videos = if sends == 0 { videos_awaiting_audio(plan.items) } else { 0 }
     oriel.kit.button(mut v, cx, "replan", oriel.kit.Button {
-        label: "Re-plan", icon: .Some(.RotateCw), kind: if s.push_completed && !s.shows_run_state() { .Primary } else { .Outline }, disabled: busy
+        label: if cx.tight_bar() { "" } else { "Re-plan" }, tip: if cx.tight_bar() { "Re-plan" } else { "" }, icon: .Some(.RotateCw), kind: if s.push_completed && !s.shows_run_state() { .Primary } else { .Outline }, disabled: busy
     }, .Sync(.Plan))
     if c.delete > 0 {
         let n = oriel.domain.format.count(c.delete)
         // Locked until the plan's push has run.
         match s.prune_refusal() {
-            .Some(reason) => oriel.kit.button(mut v, cx, "prune", oriel.kit.Button { label: "Prune $n", icon: .Some(.Lock), disabled: true, tip: reason }, .Sync(.None))
+            .Some(reason) => oriel.kit.button(mut v, cx, "prune", oriel.kit.Button { label: if cx.tight_bar() { n.clone() } else { "Prune $n" }, icon: .Some(.Lock), disabled: true, tip: reason }, .Sync(.None))
             .None => danger_button(mut v, cx, "prune", "Prune $n…", "Delete the $n remote entries this plan lists", false, busy, cx.p.background, .AskPrune)
         }
     }
@@ -71,7 +72,7 @@ fn plan_buttons(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, pla
         let label = if sends == 0 { std.text.concat("Report audio for ", oriel.domain.format.plural_as(videos, "video", "videos")) } else {
             let n = oriel.domain.format.count(sends)
             let size = oriel.domain.format.bytes(s.facts.bytes_of(.Upload) + s.facts.bytes_of(.Update))
-            "Push $n · $size"
+            if cx.tight_bar() { "Push $n" } else { "Push $n · $size" }
         }
         oriel.kit.button(mut v, cx, "push", oriel.kit.Button { label, icon: .Some(.ArrowUp), kind: .Primary, disabled: busy }, .Sync(.Push))
     }

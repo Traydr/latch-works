@@ -99,6 +99,10 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   holds the scan code. Screen positions start at the top left.
 - `ui` does not pass on whether Windows is dark, though its C has `blood_win_system_appearance`: `app`
   binds it. Emoji are drawn in one colour. `ui.desktop` has no badge or notifications.
+- With `unified_toolbar` `ui` draws minimize, maximize and close itself, 46 points wide and 32 high whatever the
+  header's height, dark or light by the window's theme. It gives out no window handle: `appkit.blood` finds it.
+- `ui` tells of a new window size only if the last draw read the size through the view (`v.width()`).
+  Otherwise it lays the old page out again and drops the event.
 - `Process` can kill a tool but not suspend it. A kill reads as signal 9.
 - `bsqlite`'s writer takes the whole file for itself until it closes, with no `-shm` beside the log. One
   commit is one write there.

@@ -77,6 +77,9 @@ pub fn Look.short_rail(cx: Look) -> bool { cx.h < 860.0 }
 /// Too narrow a page for the top bar's quiet items.
 pub fn Look.narrow_bar(cx: Look) -> bool { cx.bar_w() < 780.0 }
 
+/// Windows' buttons leave the top bar too little for its buttons' words.
+pub fn Look.tight_bar(cx: Look) -> bool { cx.captions > 0.0 && cx.bar_w() < 680.0 }
+
 /// Opens a book, to be closed with `close_book` once the window is.
 pub fn open_book(budget: u64) -> u64 { std.hot.box_new<Book>(Book { textures: Textures.new(budget) }) }
 pub fn close_book(book: u64) { std.hot.box_drop<Book>(book) }

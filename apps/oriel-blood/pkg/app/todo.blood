@@ -17,7 +17,7 @@ fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg
             }
             .ApplyTheme => {
                 if a.theme is .System { a.system_dark = system_is_dark() }
-                let _ = sh.set_theme(if a.is_dark() { .Dark } else { .Light })
+                let _ = sh.set_theme(a.window_theme())
                 a.dirty = true
             }
             .PickFolder { mode, ask, prompt } => {

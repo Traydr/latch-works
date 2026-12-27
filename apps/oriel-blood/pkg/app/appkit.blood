@@ -18,21 +18,39 @@ pub extern service ObjC {
     priv fn release(object: u64) = "CFRelease";
     /// `ui`'s own reading of Windows' appearance, which its Blood side leaves out: flags first.
     priv fn windows_appearance(mut flags: u32, room: u32) -> u32 = "blood_win_system_appearance";
-    /// This thread's window in front, or 0 while another app's is.
-    priv fn active_window() -> u64 = "GetActiveWindow";
+    /// The next top window of that class, or 0. A `process` of 0 is not asked for.
+    priv fn next_window(parent: u64, after: u64, class: std.ffi.CStr, title: u64) -> u64 = "FindWindowExA";
+    priv fn thread_of(window: u64, process: u64) -> u32 = "GetWindowThreadProcessId";
+    priv fn this_thread() -> u32 = "GetCurrentThreadId";
+    priv fn window_long(window: u64, what: i32) -> i64 = "GetWindowLongPtrW";
     priv fn set_title_bar(window: u64, height: f32, flags: u32, @ptr taken: [f32], count: u32) -> u32 = "blood_win_set_titlebar";
 }
 
 /// `NSWindowStyleMaskFullScreen`.
 const FULL_SCREEN: u64 = 1 << 14
 
+/// `GWL_STYLE` and `WS_THICKFRAME`.
+const STYLE: i32 = -16
+const SIZING_FRAME: i64 = 0x40000
+
+/// The app's own window on Windows, or 0 before there is one. `ui` keeps it to itself, and
+/// `GetActiveWindow` knows it only while no other app is in front.
+fn windows_window() -> u64 needs { ObjC } {
+    let at = 0u64
+    loop {
+        at = ObjC.next_window(0, at, c"BloodUiWindowClass", 0)
+        if at == 0 || ObjC.thread_of(at, 0) == ObjC.this_thread() { return at }
+    }
+}
+
 /// Whether the app's window fills the screen. Asked, not remembered: the green button, the menu
-/// bar and Mission Control change it without telling the app.
-fn is_full_screen(a: App, sh: ui.Window) -> bool needs { ObjC, ui.WindowHost } {
+/// bar and Mission Control change it without telling the app, as F11 does on Windows.
+fn is_full_screen() -> bool needs { ObjC } {
     if std.os.target() is .Windows {
-        // A window with its title bar, even maximized, leaves less than all of the screen to the app.
-        let .Some(d) = sh.window_display() else { return false }
-        return a.w >= d.frame_rect().w - 0.5 && a.h >= d.frame_rect().h - 0.5
+        // `ui` takes the frame off then. A maximized window keeps it, and may be as large as the
+        // screen too, where the taskbar hides or there is none.
+        let window = windows_window()
+        return window != 0 && ObjC.window_long(window, STYLE) & SIZING_FRAME == 0
     }
     let app = ObjC.send(ObjC.class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
     // A message to nil answers nil, so an app with no window answers no.

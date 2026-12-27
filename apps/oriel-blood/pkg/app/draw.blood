@@ -2,6 +2,9 @@
 namespace oriel.app
 
 pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
+    // Without this `ui` lays the last page out again in a window of another size and says nothing, so a
+    // maximized one would keep the page it had.
+    if std.os.target() is .Windows { let _ = v.width() }
     let cx = a.look()
     let ground = v.style(ui.Style { bg: .Some(cx.p.background) })
     v.stack("window", ui.Box { style: ground, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>

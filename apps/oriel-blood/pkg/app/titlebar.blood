@@ -3,19 +3,32 @@
 /// A Mac needs none of this: its header's empty parts move the window by themselves.
 namespace oriel.app
 
-/// Tells Windows where the header's own controls are, when that changed. A window behind another
-/// app's cannot be found, so what could not be said is said on a later frame.
-fn note_title_bar(a: App, mut s: Loop) needs { ObjC } {
+/// The window's own look, which colours its buttons on Windows. They stand on black over a picture or a
+/// comic, whatever the theme.
+fn App.window_theme(a: App) -> ui.tokens.Theme {
+    let stage = std.os.target() is .Windows && a.mode is .View && a.settings is .None && (a.view.viewer.open || a.view.reader.open)
+    if a.is_dark() || stage { .Dark } else { .Light }
+}
+
+/// Tells Windows where the header's own controls are, when that changed. What could not be said is said
+/// on a later frame.
+fn note_title_bar(a: App, mut s: Loop, mut sh: ui.Window) needs { ObjC, ui.WindowHost } {
     if a.launch.headless || !(std.os.target() is .Windows) { return }
+    let dark = a.window_theme() is .Dark
+    if s.dark_window != .Some(dark) {
+        s.dark_window = .Some(dark)
+        let _ = sh.set_theme(a.window_theme())
+    }
     let taken = header_controls(a)
     if taken == s.title_bar { return }
-    let window = ObjC.active_window()
+    let window = windows_window()
     if window == 0 { return }
     if ObjC.set_title_bar(window, oriel.kit.TOP_BAR, 0, taken, (taken.len() / 4).to_u32()) == 1 { s.title_bar = taken }
 }
 
 /// Whether something with controls of its own lies over the header.
 priv fn App.is_covered(a: App) -> bool {
+    if a.settings is .Some(_) { return a.tidy.picker is .Some(_) }
     match a.mode {
         .View => a.view.viewer.open || a.view.reader.open || a.view.browser is .Some(_)
         .Tidy => a.tidy.picker is .Some(_) || a.tidy.question is .Some(_) || a.tidy.library.look || a.tidy.holding.look

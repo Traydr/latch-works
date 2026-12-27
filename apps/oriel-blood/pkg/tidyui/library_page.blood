@@ -60,16 +60,18 @@ priv fn library_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look)
     }
     // The field and the buttons leave room for the count alone beside the title.
     if l.total is .Some(total) && cx.bar_w() < 900.0 { note = oriel.domain.format.plural(total, "file") }
-    let tight = cx.narrow_bar()
+    // What the title and the buttons leave of a tight bar, without the filter's word.
+    let room = if cx.tight_bar() { std.num.min<f32>(cx.bar_w() - 335.0, 240.0) } else if cx.narrow_bar() { 240.0 } else { 320.0 }
     let active = l.filters.active()
     let p = cx.p
     oriel.kit.top_bar(mut v, cx, "Library", note, .Shell(.ToggleRail)) { mut v =>
-        v.col("search-place", ui.Box { w: .Fixed { pt: if tight { 240.0 } else { 320.0 } } }) { mut v =>
-            oriel.kit.field(mut v, cx, "search", "Search", l.search, "Search names and folders") { move text => library_msg(.Search { text }) }
+        v.col("search-place", ui.Box { w: .Fixed { pt: room } }) { mut v =>
+            oriel.kit.field(mut v, cx, "search", "Search", l.search, if room < 200.0 { "Search" } else { "Search names and folders" }) { move text => library_msg(.Search { text }) }
             cx.mark(SEARCH_FIELD, v.scope_id().child("search"))
         }
         oriel.kit.button(mut v, cx, "filter", oriel.kit.Button {
-            label: if active > 0 { "Filter $active" } else { "Filter" }, icon: .Some(.ListFilter), selected: l.filter_open
+            label: if cx.tight_bar() { if active > 0 { "$active" } else { "" } } else if active > 0 { "Filter $active" } else { "Filter" }
+            icon: .Some(.ListFilter), selected: l.filter_open, tip: if cx.tight_bar() { "Filter" } else { "" }
         }, library_msg(.Filter { open: !l.filter_open }))
         cx.mark(FILTER_BUTTON, v.scope_id().child("filter"))
         let track = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.track) })

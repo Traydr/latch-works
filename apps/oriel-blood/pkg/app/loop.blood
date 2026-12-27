@@ -25,6 +25,7 @@ struct Loop {
     done: bool = false
     /// The header's controls as Windows last heard of them: see `titlebar.blood`.
     title_bar: Vec<f32> = []
+    dark_window: Option<bool> = .None
 }
 
 pub fn now_ms() -> u64 needs { ui.WindowHost } { ui.WindowHost.now_ns() / 1_000_000 }
@@ -53,7 +54,7 @@ pub fn run_loop(
         if s.done { break }
         s.crew.feed(l, a.look(), mut sh)
         draw_frame(mut a, mut s, mut sh, mut w)
-        note_title_bar(a, mut s)
+        note_title_bar(a, mut s, mut sh)
         if s.player.drawn > shown { s.meter.frames.push((ui.WindowHost.now_ns() - began) / 1000) }
         ask_for_pictures(mut a)
         let typing = w.field_route(w.focused()) is .Some(_)
@@ -66,7 +67,7 @@ pub fn run_loop(
         if s.player.resized is .Some(e) { s.player.resized = .None; take_event(mut a, mut s, mut sh, mut w, e); continue }
         let n = sh.poll_window(wait, mut events[..], mut w, ui.OutlineText {}, false)
         for i in 0..n { take_event(mut a, mut s, mut sh, mut w, events[i]) }
-        if !a.launch.headless { note_full_screen(mut a, sh) }
+        if !a.launch.headless { note_full_screen(mut a) }
         // Offscreen there is no display to beat time for what moves.
         if a.launch.headless && w.wants_frame_now() { let _ = sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
     }
@@ -76,8 +77,8 @@ pub fn run_loop(
 }
 
 /// Keeps View's word on full screen, which its viewer draws, the window's own.
-priv fn note_full_screen(mut a: App, sh: ui.Window) needs { ObjC, ui.WindowHost } {
-    let full = is_full_screen(a, sh)
+priv fn note_full_screen(mut a: App) needs { ObjC } {
+    let full = is_full_screen()
     if full != a.view.full { a.view.full = full; a.dirty = true }
 }
 
