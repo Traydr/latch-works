@@ -133,7 +133,7 @@ priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
             }
         }
         v.row("buttons", ui.Box { w: .Hug, align: .Center }) { mut v =>
-            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { icon: .Some(.FolderOpen), kind: .Stage, tip: oriel.kit.labelled("Show in Finder", "cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { icon: .Some(.FolderOpen), kind: .Stage, tip: oriel.kit.labelled(oriel.kit.reveal_label(), "cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
             oriel.kit.button(mut v, cx, "view", oriel.kit.Button { icon: .Some(.Images), kind: .Stage, tip: "Open in View" }, duplicates_msg(.Act { at, act: VersionAct.index(.OpenInView) }))
             oriel.kit.button(mut v, cx, "close", oriel.kit.Button { icon: .Some(.Close), kind: .Stage, tip: "Back to the grid  Esc" }, duplicates_msg(.Close))
         }

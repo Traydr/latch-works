@@ -39,11 +39,16 @@ test "preferences that could not be read are not written over" {
 }
 
 test "keys read as the owner knows them" {
-    assert display("cmd-alt-1") == "⌥⌘1"
-    assert display("ctrl-cmd-f") == "⌃⌘F"
-    assert display("shift-escape") == "⇧Esc"
-    assert display("cmd--") == "⌘-" && display("-") == "-" && display("?") == "?"
-    assert labelled("Settings", SETTINGS_KEYS) == "Settings  ⌘,"
+    if std.os.target() is .Windows {
+        assert display("cmd-alt-1") == "Ctrl+Alt+1" && display("shift-escape") == "Shift+Esc" && display("shift-enter") == "Shift+Enter"
+        assert display("cmd--") == "Ctrl+-" && labelled("Settings", SETTINGS_KEYS) == "Settings  Ctrl+,"
+    } else {
+        assert display("cmd-alt-1") == "⌥⌘1"
+        assert display("ctrl-cmd-f") == "⌃⌘F"
+        assert display("shift-escape") == "⇧Esc"
+        assert display("cmd--") == "⌘-" && labelled("Settings", SETTINGS_KEYS) == "Settings  ⌘,"
+    }
+    assert display("-") == "-" && display("?") == "?"
     assert Stroke.parse("alt-cmd-5") == .Some(Stroke { key: .Char { ch: 53 }, mods: ui.Mods { cmd: true, opt: true } })
     assert Stroke.parse("pagedown") == .Some(Stroke { key: .PageDown, mods: ui.Mods {} })
     assert Stroke.parse("dance") is .None
@@ -162,5 +167,6 @@ test "the number row goes by place on every keyboard" {
     // With no layout to go by, a sign is an American or a British ⇧ and digit, and nothing alone.
     assert digit_typed(64, true, .None) == .Some(2) && digit_typed(163, true, .None) == .Some(3) && digit_typed(50, true, .None) == .Some(2)
     assert digit_typed(233, false, .None) is .None && digit_typed(39, false, .None) is .None
-    assert digit_at(23) == .Some(5) && digit_at(22) == .Some(6) && digit_at(29) is .None && digit_at(83) is .None
+    if std.os.target() is .Windows { assert digit_at(6) == .Some(5) && digit_at(7) == .Some(6) && digit_at(11) is .None && digit_at(1) is .None }
+    else { assert digit_at(23) == .Some(5) && digit_at(22) == .Some(6) && digit_at(29) is .None && digit_at(83) is .None }
 }

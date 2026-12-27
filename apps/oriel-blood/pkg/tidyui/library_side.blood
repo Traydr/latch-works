@@ -55,7 +55,7 @@ priv fn inspector_actions(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit
             oriel.kit.button(mut v, cx, "move", oriel.kit.Button { label: "Move to…", fill: true, tip: oriel.kit.labelled("Move to…", "cmd-shift-m") }, act_msg(.Move))
         }
         v.row("show", ui.Box { gap: 8.0 }) { mut v =>
-            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: "Show in Finder", fill: true, tip: oriel.kit.labelled(if several { "Show the first file in Finder" } else { "Show in Finder" }, "cmd-shift-r") }, act_msg(.Reveal))
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: oriel.kit.reveal_label(), fill: true, tip: oriel.kit.labelled(if several { if std.os.target() is .Windows { "Show the first file in Explorer" } else { "Show the first file in Finder" } } else { oriel.kit.reveal_label() }, "cmd-shift-r") }, act_msg(.Reveal))
             oriel.kit.button(mut v, cx, "view", oriel.kit.Button { label: "Open in View", fill: true, tip: if several { "Open the first file in View" } else { "Open in View" } }, act_msg(.OpenInView))
         }
         // Without a selection the menu still has the cursor's file to act on.
@@ -217,7 +217,7 @@ fn draw_menu(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
                 act_item(mut v, cx, .Look, "Quick Look", "Space")
                 act_item(mut v, cx, .Open, "Open", "")
                 act_item(mut v, cx, .OpenInView, "Open in View", "")
-                act_item(mut v, cx, .Reveal, "Show in Finder", oriel.kit.display("cmd-shift-r"))
+                act_item(mut v, cx, .Reveal, oriel.kit.reveal_label(), oriel.kit.display("cmd-shift-r"))
                 oriel.kit.line(mut v, "line-open", 0.0, line, 4.0)
             }
             if l.targets.data is .Some(t) {

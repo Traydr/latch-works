@@ -21,5 +21,5 @@ Package {
         Dep { name: "image", source: .Blood }
     ]
     // `main` provides the C services of `ui`, `oriel.runtime` and `oriel.kit`, and those of `appkit.blood`.
-    ffi: Ffi { symbols: ["blood_ui_post_event", "objc_getClass", "objc_msgSend", "sel_registerName", "TISCopyCurrentKeyboardLayoutInputSource", "TISGetInputSourceProperty", "UCKeyTranslate", "LMGetKbdType", "CFStringCreateWithCString", "CFDataGetBytePtr", "CFRelease"] }
+    ffi: Ffi { symbols: ["blood_ui_post_event", "objc_getClass", "objc_msgSend", "sel_registerName", "TISCopyCurrentKeyboardLayoutInputSource", "TISGetInputSourceProperty", "UCKeyTranslate", "LMGetKbdType", "CFStringCreateWithCString", "CFDataGetBytePtr", "CFRelease", "blood_win_system_appearance"] }
 }

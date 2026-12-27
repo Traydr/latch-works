@@ -121,12 +121,12 @@ priv fn find_kit() -> Kit needs { oriel.media.Native, std.sys.Env, std.sys.Fs, s
 /// The canonical folder a path stands for, and the file when it is one.
 priv fn resolve(ask: u32, move path: str, move top: Option<str>) -> Event needs { std.sys.Fs, oriel.runtime.Sys } {
     let nothing = Event.Resolved { ask, path: path.clone(), folder: "", file: "", top: .None }
-    let real = std.sys.Fs.resolve(path) catch { _ => return nothing }
+    let real = oriel.paths.real_path(path) catch { _ => return nothing }
     let facts = oriel.runtime.facts(real) catch { _ => return nothing }
-    let top: Option<str> = if top is .Some(t) { .Some(std.sys.Fs.resolve(t) catch { _ => t }) } else { .None }
+    let top: Option<str> = if top is .Some(t) { .Some(oriel.paths.real_path(t) catch { _ => t }) } else { .None }
     if facts.is_folder() { return .Resolved { ask, path, folder: real, file: "", top } }
     if !facts.is_file() { return nothing }
-    let folder = std.path.parent(real) catch { _ => return nothing }
+    let folder = oriel.domain.parent_folder(real) catch { _ => return nothing }
     .Resolved { ask, path, folder, file: real, top }
 }
 

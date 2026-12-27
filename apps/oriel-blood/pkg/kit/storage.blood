@@ -67,7 +67,7 @@ pub fn Prefs.save(p: Prefs, file: str) needs { std.sys.Fs } fails { std.sys.IoEr
 
 /// Writes beside the file and renames over it, so a crash leaves the old one whole.
 pub fn write_atomically(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let folder = std.path.parent(file) catch { NotFound { .. } => "" }
+    let folder = oriel.domain.parent_folder(file) catch { NotFound { .. } => "" }
     if folder != "" { std.sys.Fs.make_dir_all(folder)? }
     let temporary = "$file.tmp"
     std.sys.write_text(temporary, text)?

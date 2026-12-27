@@ -189,7 +189,7 @@ priv fn library_commands() -> Vec<oriel.kit.Command> {
         library_command("library::SelectAll", "cmd-a", "Select all")
         library_command("library::Hold", "cmd-backspace", "Move to holding")
         library_command("library::Move", "cmd-shift-m", "Move to…")
-        library_command("library::Reveal", "cmd-shift-r", "Show in Finder")
+        library_command("library::Reveal", "cmd-shift-r", oriel.kit.reveal_label())
         library_command("library::Inspector", "i", "Inspector")
         library_command("library::Clear", "escape", "Clear selection")
     ]

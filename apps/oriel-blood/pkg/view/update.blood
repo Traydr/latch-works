@@ -105,7 +105,7 @@ priv fn on_browser(mut s: State, move m: oriel.msg.BrowserMsg, mut out: Out) {
         }
         .Back => {
             let .Some(b) = s.browser else { return }
-            let up = std.path.parent(b.path) catch { _ => return }
+            let up = oriel.domain.parent_folder(b.path) catch { _ => return }
             if b.path != s.folder && is_inside(s.folder, up) { s.browse_folders(up, mut out) }
         }
         .Show { path } => { s.browser = .None; if path != s.folder { s.browse(path, "", mut out) } }

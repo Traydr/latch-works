@@ -140,7 +140,7 @@ pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
     out.jobs.push(.Equip { thumbnails: boot.data.view_thumbnails() })
     let volume = std.num.parse_f64(boot.prefs.get(VOLUME_KEY) ?? "1") catch { _ => 1.0 }
     State {
-        data: boot.data.clone(), settings: Settings.defaults(), asked: boot.variable("ORIEL_OPEN") ?? ""
+        data: boot.data.clone(), settings: Settings.defaults(), asked: oriel.domain.full_path(boot.variable("ORIEL_OPEN") ?? "")
         seen: std.hot.box_new<Seen>(Seen {}), volume: std.num.clamp(volume, 0.0, 1.0), muted: boot.prefs.get(MUTED_KEY) == .Some("1")
     }
 }
@@ -289,7 +289,7 @@ pub fn State.next_ask(mut s: State) -> u32 { s.ask += 1; s.ask }
 /// The folder above, while it is not above the one the owner opened.
 pub fn State.parent(s: State) -> Option<str> {
     if s.folder == "" { return .None }
-    let parent = std.path.parent(s.folder) catch { _ => return .None }
+    let parent = oriel.domain.parent_folder(s.folder) catch { _ => return .None }
     if parent != s.folder && is_inside(s.top, parent) { .Some(parent) } else { .None }
 }
 

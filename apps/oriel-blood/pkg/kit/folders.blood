@@ -19,7 +19,7 @@ pub fn KnownFolder.collect(sources: [(ModeId, Vec<str>)]) -> Vec<KnownFolder> {
     let known: Vec<KnownFolder> = []
     for source in sources {
         for folder in source.1 {
-            let path = std.path.normalize(folder)
+            let path = oriel.domain.normal_path(folder)
             let at: Option<u64> = .None
             for i in 0..known.len() { if known[i].path == path { at = .Some(i) } }
             if at is .Some(i) {
@@ -54,10 +54,10 @@ pub fn file_name(path: str) -> str {
 
 /// `target` as a `/`-joined path inside `folder`; empty for the folder itself, none when outside.
 pub fn relative_inside(folder: str, target: str) -> Option<str> {
-    let root = std.path.normalize(folder)
-    let path = std.path.normalize(target)
+    let root = oriel.domain.normal_path(folder)
+    let path = oriel.domain.normal_path(target)
     if path == root { return .Some("") }
-    if root == "/" { return .Some(path[1..path.len()].clone()) }
+    if root == oriel.domain.top_of(root) { return if path.starts_with(root) { .Some(path[root.len()..path.len()].clone()) } else { .None } }
     if !path.starts_with("$root/") { return .None }
     .Some(path[root.len() + 1..path.len()].clone())
 }

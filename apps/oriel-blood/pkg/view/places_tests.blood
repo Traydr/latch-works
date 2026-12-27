@@ -25,7 +25,7 @@ priv fn scrolls(mut out: Out) -> u64 {
 /// A state that lists `/a` with these files.
 priv fn state_of(letters: str, recursive: bool, mut out: Out) -> State fails { oriel.paths.RootError } {
     let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
-    let s = State.new(oriel.kit.Boot { data: oriel.paths.DataRoot.at("/tmp/oriel-view-places")?, prefs, variables: Map.new<str, str>(), now_ms: 0 }, mut out)
+    let s = State.new(oriel.kit.Boot { data: oriel.paths.DataRoot.at("${oriel.paths.drive()}/tmp/oriel-view-places")?, prefs, variables: Map.new<str, str>(), now_ms: 0 }, mut out)
     s.recursive = recursive
     s.resolved("/a", "", "/a", .None, mut out)
     let round = s.round

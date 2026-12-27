@@ -97,7 +97,7 @@ pub fn draw_holding_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.m
         let busy = s.is_moving_held()
         selection_bar(mut v, cx, "holding-selection", 0.0) { mut v =>
             oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore ${oriel.domain.format.count(n)}", kind: .Primary, disabled: busy, tip: oriel.kit.labelled("Restore", "cmd-backspace") }, holding_msg(.RestoreSelected))
-            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: "Show in Finder" }, holding_msg(.Reveal))
+            oriel.kit.button(mut v, cx, "reveal", oriel.kit.Button { label: oriel.kit.reveal_label() }, holding_msg(.Reveal))
             oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, tip: "Clear selection  Esc" }, holding_msg(.ClearSelection))
         }
     }

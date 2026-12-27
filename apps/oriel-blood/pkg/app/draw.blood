@@ -62,8 +62,9 @@ priv fn draw_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let st = v.style(ui.Style { bg: .Some(p.sidebar) })
     v.row("sidebar", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: cx.h } }) { mut v =>
         v.col("column", ui.Box { w: .Fixed { pt: w - 1.0 }, h: .Fixed { pt: cx.h } }) { mut v =>
-            // The traffic lights stand here, over the name's strip.
-            v.row("strip", ui.Box { h: .Fixed { pt: oriel.kit.TOP_BAR }, align: .Center, pad: ui.Insets { left: 90.0, top: 0.0, right: 0.0, bottom: 1.0 } }) { mut v =>
+            // The traffic lights stand here, over the name's strip. Windows keeps its buttons in a title bar of their own.
+            let left: f32 = if std.os.target() is .Windows { 16.0 } else { 90.0 }
+            v.row("strip", ui.Box { h: .Fixed { pt: oriel.kit.TOP_BAR }, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 1.0 } }) { mut v =>
                 if !cx.rail { oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), p.foreground) }
             }
             if a.settings is .Some(section) { draw_settings_side(mut v, a, cx, section) } else { draw_mode_side(mut v, a, cx) }

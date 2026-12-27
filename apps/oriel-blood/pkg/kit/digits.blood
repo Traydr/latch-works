@@ -29,6 +29,8 @@ pub fn digit_typed(ch: u32, shift: bool, row: Option<NumberRow>) -> Option<u32> 
 
 /// The digit of a key by its code.
 pub fn digit_at(code: u32) -> Option<u32> {
+    // Windows numbers a keyboard's keys itself: 2 for the row's first.
+    if std.os.target() is .Windows { return if code >= 2 && code <= 10 { .Some(code - 1) } else { .None } }
     for at in 0u64..9 { if NUMBER_ROW[at] == code { return .Some(at.to_u32() + 1) } }
     .None
 }

@@ -338,7 +338,7 @@ priv fn draw_version_menu(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit
     oriel.kit.hanging(mut v, cx, "version-menu", VERSION_MENU, 252.0, true, 6.0, duplicates_msg(.Menu { at, open: false })) { mut v =>
         if s.shows_similar() { oriel.kit.menu_item(mut v, cx, "look", oriel.kit.MenuItem { label: "Look closer", note: oriel.kit.display("space") }, duplicates_msg(.Act { at, act: VersionAct.index(.Look) })) }
         oriel.kit.menu_item(mut v, cx, "quick", oriel.kit.MenuItem { label: "Quick Look", note: oriel.kit.display("cmd-y") }, duplicates_msg(.Act { at, act: VersionAct.index(.QuickLook) }))
-        oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: "Show in Finder", note: oriel.kit.display("cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
+        oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: oriel.kit.reveal_label(), note: oriel.kit.display("cmd-shift-r") }, duplicates_msg(.Act { at, act: VersionAct.index(.Reveal) }))
         oriel.kit.menu_item(mut v, cx, "view", oriel.kit.MenuItem { label: "Open in View" }, duplicates_msg(.Act { at, act: VersionAct.index(.OpenInView) }))
         oriel.kit.line(mut v, "line", 0.0, cx.p.border, 5.0)
         oriel.kit.menu_item(mut v, cx, "prefer", oriel.kit.MenuItem { label: "Prefer this folder", note: oriel.kit.display("p") }, duplicates_msg(.Act { at, act: VersionAct.index(.Prefer) }))

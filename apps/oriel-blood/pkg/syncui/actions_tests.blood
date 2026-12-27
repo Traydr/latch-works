@@ -7,7 +7,7 @@ priv fn profile(id: str) -> Profile {
 
 /// A page with two profiles, the first active, and nothing under way.
 priv fn page() -> State fails { oriel.paths.RootError } {
-    let s = State { data: oriel.paths.DataRoot.at("/tmp/oriel-syncui-tests")?, tree: PlanTree.default(), loaded: true }
+    let s = State { data: oriel.paths.DataRoot.at("${oriel.paths.drive()}/tmp/oriel-syncui-tests")?, tree: PlanTree.default(), loaded: true }
     s.known = Known { profiles: [profile("one"), profile("two")], active: .Some("one") }
     s
 }

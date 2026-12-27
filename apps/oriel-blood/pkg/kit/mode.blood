@@ -98,7 +98,7 @@ pub fn HandOff.path(h: HandOff) -> str { match h { .File { path } => path.clone(
 pub fn HandOff.folder(h: HandOff) -> str {
     match h {
         .Folder { path } => path.clone()
-        .File { path } => std.path.parent(path) catch { NotFound { .. } => path.clone() }
+        .File { path } => oriel.domain.parent_folder(path) catch { NotFound { .. } => path.clone() }
     }
 }
 

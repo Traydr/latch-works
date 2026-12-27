@@ -151,7 +151,7 @@ pub fn duplicates_commands() -> Vec<oriel.kit.Command> {
         command("VideoSheet", "click", "Pause or play a video")
         command("ActualSize", "z", "Actual size")
         command("QuickLook", "cmd-y", "Quick Look")
-        command("Reveal", "cmd-shift-r", "Show in Finder")
+        command("Reveal", "cmd-shift-r", oriel.kit.reveal_label())
         command("Sound", "m", "Sound on or off")
         command("Prefer", "p", "Prefer this folder")
         command("Close", "escape", "")

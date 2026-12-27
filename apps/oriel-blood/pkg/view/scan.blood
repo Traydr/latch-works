@@ -122,7 +122,7 @@ pub fn look_around(path: str) -> Around needs { oriel.runtime.Sys, std.sys.Fs, o
     let problem = ""
     let children: Vec<oriel.domain.FolderNode> = list_children(path) catch { _ => { problem = "Unable to list subfolders: $path"; [] } }
     let siblings: Vec<oriel.domain.FolderNode> = []
-    let above = std.path.parent(path) catch { _ => "" }
+    let above = oriel.domain.parent_folder(path) catch { _ => "" }
     if above != "" { siblings = list_children(above) ?? [] }
     let names: Vec<str> = [each.name.clone() for each in children]
     Around { path: path.clone(), ordered: oriel.domain.Collation.Natural.order(names), children, siblings, problem }

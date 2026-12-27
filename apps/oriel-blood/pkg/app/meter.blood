@@ -20,7 +20,7 @@ priv fn at_share(sorted: Vec<u64>, share: f64) -> f64 {
 }
 
 /// Prints one line of JSON for the mark that is due and starts counting again.
-fn Meter.print(mut m: Meter) needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
+fn Meter.print(mut m: Meter) needs { ui.WindowHost, std.sys.Stdio, std.sys.Process, oriel.runtime.Sys } {
     let name = std.mem.take(mut m.due)
     let frames = std.mem.take(mut m.frames)
     let since = (ui.WindowHost.now_ns() - m.started_ns) / 1_000_000
@@ -31,8 +31,9 @@ fn Meter.print(mut m: Meter) needs { ui.WindowHost, std.sys.Stdio, std.sys.Proce
     warn("{\"mark\":\"$name\",\"since_start_ms\":$since,\"frames\":${frames.len()},\"p50_ms\":${at_share(frames, 0.5)},\"p95_ms\":${at_share(frames, 0.95)},\"p99_ms\":${at_share(frames, 0.99)},\"max_ms\":${at_share(frames, 1.0)},\"over_8_3_ms\":$late,\"footprint\":\"$memory\"}")
 }
 
-/// The memory macOS counts against this process, as its own tool words it.
-priv fn footprint() -> str needs { std.sys.Process } {
+/// The memory macOS counts against this process, as its own tool words it; on Windows its private bytes.
+priv fn footprint() -> str needs { std.sys.Process, oriel.runtime.Sys } {
+    if std.os.target() is .Windows { return "${oriel.runtime.Sys.win_private_bytes() / 1_048_576} MB" }
     let c = std.sys.command("/usr/bin/footprint")
     c.args = ["--pid", "${std.sys.Process.pid()}"]
     let got = std.sys.Process.run(c) catch { _ => return "" }

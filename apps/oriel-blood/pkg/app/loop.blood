@@ -63,7 +63,7 @@ pub fn run_loop(
         if s.player.resized is .Some(e) { s.player.resized = .None; take_event(mut a, mut s, mut sh, mut w, e); continue }
         let n = sh.poll_window(wait, mut events[..], mut w, ui.OutlineText {}, false)
         for i in 0..n { take_event(mut a, mut s, mut sh, mut w, events[i]) }
-        if !a.launch.headless { note_full_screen(mut a) }
+        if !a.launch.headless { note_full_screen(mut a, sh) }
         // Offscreen there is no display to beat time for what moves.
         if a.launch.headless && w.wants_frame_now() { let _ = sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
     }
@@ -73,8 +73,8 @@ pub fn run_loop(
 }
 
 /// Keeps View's word on full screen, which its viewer draws, the window's own.
-priv fn note_full_screen(mut a: App) needs { ObjC } {
-    let full = is_full_screen()
+priv fn note_full_screen(mut a: App, sh: ui.Window) needs { ObjC, ui.WindowHost } {
+    let full = is_full_screen(a, sh)
     if full != a.view.full { a.view.full = full; a.dirty = true }
 }
 
@@ -226,14 +226,15 @@ pub fn ask_quit(mut a: App, mut s: Loop, mut sh: ui.Window) needs { ui.WindowHos
     sh.set_visible(false)
 }
 
-priv fn note_system_theme(mut a: App) needs { std.sys.Process } {
+priv fn note_system_theme(mut a: App) needs { std.sys.Process, ObjC } {
     let dark = system_is_dark()
     if dark != a.system_dark { a.system_dark = dark; a.todo.push(.ApplyTheme) }
 }
 
 /// `ui` does not say which appearance macOS is in, so this asks the system's own preference. A
 /// light system has no value there, and the tool fails.
-pub fn system_is_dark() -> bool needs { std.sys.Process } {
+pub fn system_is_dark() -> bool needs { std.sys.Process, ObjC } {
+    if std.os.target() is .Windows { return windows_is_dark() }
     let c = std.sys.command("/usr/bin/defaults")
     c.args = ["read", "-g", "AppleInterfaceStyle"]
     let got = std.sys.Process.run(c) catch { _ => return false }

@@ -253,10 +253,11 @@ pub fn State.want_capabilities(mut s: State, mut out: Out) {
 /// A path as the system opens it.
 pub fn file_url(path: str) -> str {
     let out = "file://"
+    if std.os.target() is .Windows { out.push_byte('/') }
     for i in 0..path.len() {
         let b = path.byte(i)
         let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
-        if plain { out.push_byte(b); continue }
+        if plain || (std.os.target() is .Windows && i == 1 && b == ':') { out.push_byte(b); continue }
         out.push_byte('%')
         out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
         out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))

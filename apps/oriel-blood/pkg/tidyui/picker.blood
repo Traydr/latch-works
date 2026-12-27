@@ -100,7 +100,7 @@ priv fn Picker.name_of(p: Picker, path: str) -> str {
 }
 
 /// Whether the folder listed has no folder above it to go to.
-pub fn Picker.at_top(p: Picker) -> bool { p.path == "/" || p.path == "" || p.root() == .Some(p.path.clone()) }
+pub fn Picker.at_top(p: Picker) -> bool { p.path == "" || p.path == oriel.domain.top_of(p.path) || p.root() == .Some(p.path.clone()) }
 
 /// The field's text for a folder, under the root's name when files move inside one.
 priv fn Picker.shown(p: Picker, path: str) -> str {
@@ -172,7 +172,7 @@ pub fn State.take_places(mut s: State, move groups: Vec<PlaceGroup>, mut out: Ou
     for g in groups { for place in g.places { if place.admitted && first is .None { first = .Some(place.path.clone()) } } }
     p.places = move groups
     s.picker = .Some(move p)
-    s.list_in_picker(first ?? "/", true, "", mut out)
+    s.list_in_picker(first ?? oriel.domain.top_of(""), true, "", mut out)
 }
 
 pub fn State.take_listing(mut s: State, stamp: u64, path: str, move answer: Answer<Listing>) {
@@ -213,7 +213,7 @@ pub fn State.on_picker(mut s: State, move m: oriel.msg.TidyPickerMsg, mut out: O
             }
         }
         .Up => if !p.at_top() {
-            let above = std.path.parent(p.path) catch { _ => return }
+            let above = oriel.domain.parent_folder(p.path) catch { _ => return }
             s.list_in_picker(above, true, p.path, mut out)
         }
         .Step { step } => {
@@ -232,7 +232,8 @@ pub fn State.on_picker(mut s: State, move m: oriel.msg.TidyPickerMsg, mut out: O
 
 priv fn State.type_in_picker(mut s: State, move text: str, mut out: Out) {
     let .Some(p) = std.mem.take(mut s.picker) else { return }
-    p.text = move text
+    // A path typed or pasted the Windows way is kept, and shown, the way the list writes its own.
+    p.text = if std.os.target() is .Windows { oriel.domain.full_path(text) } else { move text }
     p.marked = .None
     let cut = p.text.len() - p.query().len()
     let wanted = p.path.clone()

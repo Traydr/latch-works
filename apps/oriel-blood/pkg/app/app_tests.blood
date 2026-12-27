@@ -25,7 +25,7 @@ test "the window's place reads back as the Rust app writes it" {
 }
 
 priv fn app_at(root: str) -> App fails { oriel.paths.RootError } {
-    let launch = Launch { data: oriel.paths.DataRoot.at(root)?, variables: Map.new<str, str>() }
+    let launch = Launch { data: oriel.paths.DataRoot.at("${oriel.paths.drive()}$root")?, variables: Map.new<str, str>() }
     let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
     let a = App.new(move launch, move prefs, oriel.kit.open_book(1_000_000), 0)
     a.todo.clear()

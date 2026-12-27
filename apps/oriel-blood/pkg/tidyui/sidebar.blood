@@ -112,7 +112,7 @@ priv fn draw_locations(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Ms
         if s.root is .Some(_) {
             let name = oriel.kit.fit(mut v, s.root_name(), oriel.kit.regular(oriel.kit.BODY), 170.0, .End)
             oriel.kit.menu_item(mut v, cx, "rescan", oriel.kit.MenuItem { label: "Rescan", note: oriel.kit.display("cmd-r") }, .Tidy(.Rescan))
-            oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: "Show in Finder" }, .Tidy(.RevealRoot))
+            oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: oriel.kit.reveal_label() }, .Tidy(.RevealRoot))
             oriel.kit.line(mut v, "line-forget", 0.0, cx.p.popover_border, 4.0)
             oriel.kit.menu_item(mut v, cx, "forget", oriel.kit.MenuItem { label: "Forget “$name”…" }, .Tidy(.AskForget))
         }

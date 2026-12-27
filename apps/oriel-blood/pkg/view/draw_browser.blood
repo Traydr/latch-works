@@ -44,7 +44,7 @@ pub fn crumbs(root: str, path: str) -> Vec<str> {
     let out: Vec<str> = [path.clone()]
     let at = path.clone()
     while at != root {
-        let up = std.path.parent(at) catch { _ => break }
+        let up = oriel.domain.parent_folder(at) catch { _ => break }
         if up == at { break }
         at = up
         out.push(at.clone())

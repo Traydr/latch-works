@@ -23,13 +23,14 @@ pub fn WindowState.write(s: WindowState, file: str) needs { std.sys.Fs } fails {
 }
 
 /// Where the window is now. AppKit counts up from the bottom left of the main display, which is
-/// `main_h` high, and the window's frame is its content: `ui` draws under the title bar.
+/// `main_h` high; Windows counts down from its top. The window's frame is its content: `ui` draws under the title bar.
 pub fn WindowState.of(sh: ui.Window, w: f32, h: f32, main_h: f32) -> Option<WindowState> needs { ui.WindowHost } {
     let .Some((x, y)) = sh.panel_origin() else { return .None }
     let .Some(d) = sh.window_display() else { return .None }
     let room = d.visible_rect()
+    let top = if d.top_left_origin() { y } else { main_h - y - h }
     let zoomed = w >= room.w - 1.0 && h >= room.h - 1.0
-    .Some(WindowState { bounds: SavedBounds { x: whole(x), y: whole(main_h - y - h), width: whole(w), height: whole(h) }, maximized: zoomed })
+    .Some(WindowState { bounds: SavedBounds { x: whole(x), y: whole(top), width: whole(w), height: whole(h) }, maximized: zoomed })
 }
 
 priv fn whole(v: f32) -> i64 { std.f32.round(v).to_i64() }

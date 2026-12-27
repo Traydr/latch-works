@@ -104,6 +104,6 @@ priv fn draw_locations(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Ms
             oriel.kit.location_row(mut v, cx, "known-$i", known[i], false, .View(.Open { path: known[i].path.clone() }))
         }
         if s.top != "" || !known.is_empty() { oriel.kit.line(mut v, "line", 0.0, cx.p.popover_border, 4.0) }
-        oriel.kit.menu_item(mut v, cx, "open", oriel.kit.MenuItem { label: "Open folder…", icon: .Some(.FolderOpen), note: "⌘O" }, .View(.ChooseFolder))
+        oriel.kit.menu_item(mut v, cx, "open", oriel.kit.MenuItem { label: "Open folder…", icon: .Some(.FolderOpen), note: oriel.kit.display("cmd-o") }, .View(.ChooseFolder))
     }
 }

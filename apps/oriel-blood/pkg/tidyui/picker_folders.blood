@@ -42,17 +42,18 @@ pub fn find_places(data: oriel.paths.DataRoot) -> Vec<PlaceGroup> needs { std.sy
     let held: Option<oriel.paths.DataRoot> = if data.is_sandboxed() { .Some(data.clone()) } else { .None }
     let out: Vec<PlaceGroup> = []
     if held is .Some(_) {
-        let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let real = std.sys.Fs.resolve(temp) catch { _ => temp.clone() }
+        let temp = oriel.paths.temp_folder()
+        let real = oriel.paths.real_path(temp) catch { _ => temp.clone() }
         out.push(PlaceGroup { label: "Where Tidy works", places: [
             Place { label: "Sandbox", path: data.sandbox(), icon: .Lock, admitted: true }
             Place { label: "Temp folder", path: real, icon: .FolderOpen, admitted: true }
         ] })
     }
     let own: Vec<Place> = []
-    if std.sys.Env.var("HOME") is .Some(home) {
+    let home = oriel.paths.home_folder()
+    if home != "" {
         own.push(Place { label: oriel.kit.file_name(home), path: home.clone(), icon: .House, admitted: admits(held, home) })
-        for (name, icon) in [("Desktop", oriel.kit.Icon.Monitor), ("Documents", oriel.kit.Icon.FileText), ("Downloads", oriel.kit.Icon.Download), ("Pictures", oriel.kit.Icon.Image), ("Movies", oriel.kit.Icon.Film)] {
+        for (name, icon) in [("Desktop", oriel.kit.Icon.Monitor), ("Documents", oriel.kit.Icon.FileText), ("Downloads", oriel.kit.Icon.Download), ("Pictures", oriel.kit.Icon.Image), (if std.os.target() is .Windows { "Videos" } else { "Movies" }, oriel.kit.Icon.Film)] {
             let path = std.path.join(home, name)
             if is_folder(path) { own.push(Place { label: name.clone(), icon, admitted: admits(held, path), path }) }
         }
@@ -64,6 +65,17 @@ pub fn find_places(data: oriel.paths.DataRoot) -> Vec<PlaceGroup> needs { std.sy
 }
 
 priv fn list_drives(held: Option<oriel.paths.DataRoot>) -> Vec<Place> needs { std.sys.Env, std.sys.Fs, oriel.domain.Unicode, oriel.runtime.Sys } {
+    if std.os.target() is .Windows {
+        let found: Vec<Place> = []
+        // A and B are floppy disks', which would spin up or complain.
+        for letter in 67u8..91 {
+            let path = str.with_capacity(3)
+            path.push_byte(letter)
+            path.push(":/")
+            if is_folder(path) { found.push(Place { label: path[0..2].clone(), icon: .HardDrive, admitted: admits(held, path), path }) }
+        }
+        return found
+    }
     let read = oriel.runtime.read_folder("/Volumes") catch { _ => return [] }
     let names: Vec<str> = []
     for each in read.entries { if !each.name.starts_with(".") && !each.name.starts_with("com.apple.") { names.push(each.name.clone()) } }

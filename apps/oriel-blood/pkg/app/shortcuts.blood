@@ -10,6 +10,8 @@ priv struct SheetGroup { title: str, lines: Vec<SheetLine> }
 priv const MENU_BAR: [(str, str); 6] = [
     ("Toggle Full Screen", "ctrl-cmd-f"), ("Minimize", "cmd-m"), ("Close Window", "cmd-w"), ("Quit Oriel", "cmd-q"), ("Hide Oriel", "cmd-h"), ("Hide Others", "alt-cmd-h")
 ]
+/// Windows has no menu bar: these two are the window's own keys.
+priv const WINDOW: [(str, str); 2] = [("Toggle Full Screen", "f11"), ("Quit Oriel", "alt-f4")]
 priv const EVERYWHERE: str = "Everywhere"
 
 priv fn sheet(a: App) -> Vec<SheetGroup> {
@@ -18,7 +20,8 @@ priv fn sheet(a: App) -> Vec<SheetGroup> {
     let own = a.mode_commands()
     for c in own { if c.group == "" { add_line(mut groups, EVERYWHERE, c.sheet, c.keys) } }
     for c in shell_commands() { add_line(mut groups, EVERYWHERE, c.sheet, c.keys) }
-    for (words, keys) in MENU_BAR { add_line(mut groups, EVERYWHERE, words, keys) }
+    if std.os.target() is .Windows { for (words, keys) in WINDOW { add_line(mut groups, EVERYWHERE, words, keys) } }
+    else { for (words, keys) in MENU_BAR { add_line(mut groups, EVERYWHERE, words, keys) } }
     add_line(mut groups, EVERYWHERE, "Shortcuts", "?")
     for c in own { if c.group != "" { add_line(mut groups, c.group, c.sheet, c.keys) } }
     groups

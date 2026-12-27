@@ -19,7 +19,7 @@ pub fn location_switcher<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, path: str
             v.describe(0u8, name)
             folder_tile(mut v, cx, if tight { 32.0 } else { 40.0 }, if tight { 18.0 } else { 20.0 })
         }
-        cx.tip(v.scope_id().child(key), path)
+        cx.tip(v.scope_id().child(key), oriel.domain.shown_path(path))
     } else {
         v.row(key, ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
             v.on_click(move msg)
@@ -29,8 +29,8 @@ pub fn location_switcher<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, path: str
             v.col("words", ui.Box { gap: 1.0 }) { mut v =>
                 let shown = fit(mut v, name, semibold(BODY), room, .End)
                 text(mut v, "name", shown, semibold(BODY), p.foreground)
-                let holder = std.path.parent(path) catch { _ => "" }
-                let at = fit(mut v, holder, regular(CAPTION), room, .Start)
+                let holder = oriel.domain.parent_folder(path) catch { _ => "" }
+                let at = fit(mut v, oriel.domain.shown_path(holder), regular(CAPTION), room, .Start)
                 if at != "" { text(mut v, "path", at, regular(CAPTION), p.muted) }
             }
             icon(mut v, "open", .ChevronsUpDown, 16.0, p.muted)
@@ -58,7 +58,7 @@ pub fn location_row<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, f: KnownFolder
         for m in f.modes { icon(mut v, m.key(), m.icon(), 14.0, p.muted) }
         if current { icon(mut v, "tick", .Check, 16.0, p.primary) }
     }
-    cx.tip(v.scope_id().child(key), f.path)
+    cx.tip(v.scope_id().child(key), oriel.domain.shown_path(f.path))
 }
 
 /// Folders the other modes use, for a mode with none open: at most four, as a card of rows.
@@ -84,7 +84,7 @@ pub fn offered_folders<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, folders: [K
                         text(mut v, "use", folders[i].describe_use(), regular(CAPTION), p.muted)
                     }
                 }
-                cx.tip(v.scope_id().index(i), folders[i].path)
+                cx.tip(v.scope_id().index(i), oriel.domain.shown_path(folders[i].path))
                 if i + 1 < n { line(mut v, "line-$i", 0.0, p.card_border, 0.0) }
             }
         }

@@ -144,7 +144,7 @@ pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
 }
 
 priv fn Checks.of(boot: oriel.kit.Boot) -> Option<Checks> {
-    let root = boot.variable("ORIEL_TIDY_ROOT") ?? ""
+    let root = oriel.domain.full_path(boot.variable("ORIEL_TIDY_ROOT") ?? "")
     let asked = boot.variable("ORIEL_TIDY_PAGE") ?? ""
     if root == "" && asked == "" { return .None }
     let parts = asked.split(":")

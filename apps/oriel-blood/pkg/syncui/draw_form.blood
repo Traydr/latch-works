@@ -58,7 +58,7 @@ fn draw_form(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, editin
                     labelled(mut v, cx, "source", "Source folder") { mut v =>
                         v.row("line", ui.Box { gap: 8.0 }) { mut v =>
                             v.col("wide", ui.Box {}) { mut v =>
-                                oriel.kit.field(mut v, cx, "field", "Source folder", f.source_root, "/path/to/archive") { move text => .Sync(.FormText { field: 2, text }) }
+                                oriel.kit.field(mut v, cx, "field", "Source folder", f.source_root, if std.os.target() is .Windows { "C:\\path\\to\\archive" } else { "/path/to/archive" }) { move text => .Sync(.FormText { field: 2, text }) }
                             }
                             oriel.kit.button(mut v, cx, "choose", oriel.kit.Button { label: "Choose…", icon: .Some(.FolderOpen) }, .Sync(.ChooseFolder))
                         }

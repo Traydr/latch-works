@@ -16,6 +16,8 @@ pub extern service ObjC {
     priv fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
     priv fn bytes(data: u64) -> u64 = "CFDataGetBytePtr";
     priv fn release(object: u64) = "CFRelease";
+    /// `ui`'s own reading of Windows' appearance, which its Blood side leaves out: flags first.
+    priv fn windows_appearance(mut flags: u32, room: u32) -> u32 = "blood_win_system_appearance";
 }
 
 /// `NSWindowStyleMaskFullScreen`.
@@ -23,9 +25,23 @@ const FULL_SCREEN: u64 = 1 << 14
 
 /// Whether the app's window fills the screen. Asked, not remembered: the green button, the menu
 /// bar and Mission Control change it without telling the app.
-fn is_full_screen() -> bool needs { ObjC } {
+fn is_full_screen(a: App, sh: ui.Window) -> bool needs { ObjC, ui.WindowHost } {
+    if std.os.target() is .Windows {
+        // A window with its title bar, even maximized, leaves less than all of the screen to the app.
+        let .Some(d) = sh.window_display() else { return false }
+        return a.w >= d.frame_rect().w - 0.5 && a.h >= d.frame_rect().h - 0.5
+    }
     let app = ObjC.send(ObjC.class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
     // A message to nil answers nil, so an app with no window answers no.
     let window = ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
     ObjC.send(window, ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+}
+
+/// `BLOOD_WIN_APPEARANCE_APPS_LIGHT`.
+const APPS_LIGHT: u32 = 1
+
+/// Whether Windows asks apps to be dark.
+fn windows_is_dark() -> bool needs { ObjC } {
+    let flags = 0u32
+    ObjC.windows_appearance(mut flags, 1) > 0 && flags & APPS_LIGHT == 0
 }

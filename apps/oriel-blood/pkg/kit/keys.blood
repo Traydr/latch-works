@@ -83,10 +83,21 @@ pub fn Stroke.edits(s: Stroke) -> bool {
     }
 }
 
-/// As the owner reads it: `cmd-alt-1` is `⌥⌘1`.
+/// What a command that shows a file in the system's file manager is called there.
+pub fn reveal_label() -> str { if std.os.target() is .Windows { "Show in Explorer" } else { "Show in Finder" } }
+
+/// As the owner reads it: `cmd-alt-1` is `⌥⌘1` on a Mac and `Ctrl+Alt+1` on Windows, where `ui` takes
+/// Ctrl for the command key.
 pub fn display(keystroke: str) -> str {
     let (held, name) = split_stroke(keystroke)
     let out = ""
+    if std.os.target() is .Windows {
+        if holds(held, "cmd") || holds(held, "ctrl") { out.push("Ctrl+") }
+        if holds(held, "alt") { out.push("Alt+") }
+        if holds(held, "shift") { out.push("Shift+") }
+        out.push(match name { "enter" => "Enter", "backspace" => "Backspace", "delete" => "Delete", "click" => "Click", _ => key_name(name) })
+        return out
+    }
     if holds(held, "ctrl") { out.push("⌃") }
     if holds(held, "alt") { out.push("⌥") }
     if holds(held, "shift") { out.push("⇧") }

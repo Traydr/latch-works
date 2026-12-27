@@ -44,10 +44,12 @@ priv fn start(move launch: Launch) -> u8 needs {
     else if place is .Some(p) { a.resized(p.bounds.width.to_f32(), p.bounds.height.to_f32()) }
     if a.launch.is_on("ORIEL_WELCOME") || (!a.launch.is_check() && !(std.sys.Fs.exists(a.launch.data.welcomed()) ?? true)) { a.dialog = .Welcome }
     let theme: ui.tokens.Theme = if a.is_dark() { .Dark } else { .Light }
-    let mode: ui.SurfaceMode = if a.launch.headless { .Headless {} } else { .Standard { unified_toolbar: true, min_w_pt: 800.0, min_h_pt: 560.0 } }
+    let mode: ui.SurfaceMode = if a.launch.headless { .Headless {} } else { .Standard { unified_toolbar: !(std.os.target() is .Windows), min_w_pt: 800.0, min_h_pt: 560.0 } }
     let sh = ui.Window.open(a.w, a.h, "Oriel", theme, mode)
     if !sh.is_open() { warn("No window could be opened."); return 2 }
     if place is .Some(p) { put_window(a, mut sh, p) }
+    // On Windows libvips reads the pictures too, and a worker finds it only once it is loaded.
+    if std.os.target() is .Windows { let _ = try oriel.media.open_libvips() }
     let decode = std.sync.Channel.unbounded<Task>()
     let tidy = std.sync.Channel.unbounded<Task>()
     let sync = std.sync.Channel.unbounded<Task>()
@@ -117,5 +119,6 @@ priv fn start(move launch: Launch) -> u8 needs {
 priv fn put_window(a: App, mut sh: ui.Window, p: WindowState) needs { ui.WindowHost } {
     if a.launch.headless { return }
     let .Some(d) = sh.window_display() else { return }
+    if d.top_left_origin() { let _ = sh.set_panel_origin(p.bounds.x.to_f32(), p.bounds.y.to_f32()); return }
     if d.is_primary() { let _ = sh.set_panel_origin(p.bounds.x.to_f32(), d.frame_rect().h - p.bounds.y.to_f32() - p.bounds.height.to_f32()) }
 }
