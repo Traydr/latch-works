@@ -27,21 +27,21 @@ test "the variable moves the root, and a link into the Rust app's data is refuse
             std.sys.Env.Test.set(home_variable(), home)
             let usual = DataRoot.of_run()?
             assert usual.root() == "$home/.latch-works/oriel-blood"
-            assert usual.is_sandboxed()
+            // The owner's own run takes any folder, but neither app's data nor what holds it.
+            assert !usual.is_sandboxed()
+            assert usual.admits_tidy_root("${drive()}/Users/someone/Pictures") && usual.admits_tidy_root("$home/Pictures")
+            assert usual.admits_tidy_root("${usual.sandbox()}/archive")
+            for bad in ["Pictures", owners.clone(), "$link/tidy", home.clone(), "$home/.latch-works", usual.root().to_owned(), usual.tidy_holding(), "${drive()}/Volumes/Disk/.latch-works/oriel-blood/holding/1-a"] {
+                std.test.assert_eq("$bad as a Tidy root", usual.admits_tidy_root(bad), false)
+            }
             std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
-            assert DataRoot.of_run()?.root() == "$home/elsewhere"
+            let chosen = DataRoot.of_run()?
+            assert chosen.root() == "$home/elsewhere" && chosen.is_sandboxed()
+            assert !chosen.admits_tidy_root("$home/Pictures")
             for bad in [link.clone(), "$link/tidy", home.clone(), owners.clone()] {
                 std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
                 assert (try DataRoot.of_run()).is_err()
             }
-            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
-            std.sys.Env.Test.set("ORIEL_BLOOD_ANY_ROOT", "1")
-            let any = DataRoot.of_run()?
-            assert !any.is_sandboxed()
-            assert any.admits_tidy_root("${drive()}/Users/someone/Pictures")
-            assert !any.admits_tidy_root("Pictures")
-            assert !any.admits_tidy_root(owners)
-            assert !any.admits_tidy_root("$link/tidy")
         }
     }
 }
@@ -108,10 +108,9 @@ test "the Rust app's data is known by its folder when its place is a link, in an
                 std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
                 std.test.assert_eq("$bad as the data root", (try DataRoot.of_run()).is_err(), true)
             }
-            std.sys.Env.Test.set("ORIEL_DATA_DIR", temp.join("own")?)
-            for any_root in ["", "1"] {
-                std.sys.Env.Test.set("ORIEL_BLOOD_ANY_ROOT", any_root)
-                let data = DataRoot.of_run()?
+            for own in [temp.join("own")?, ""] {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", own)
+                let data = if own == "" { DataRoot { root: temp.join("own")?, sandboxed: false } } else { DataRoot.of_run()? }
                 for bad in theirs { std.test.assert_eq("$bad as a Tidy root", data.admits_tidy_root(bad), false) }
                 assert data.admits_tidy_root(temp.join("archive")?)
             }

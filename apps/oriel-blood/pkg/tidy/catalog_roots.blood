@@ -53,7 +53,7 @@ pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs
     if !facts.is_folder() { fail RootError { reason: "$resolved is not a folder." } }
     // Without its folders' and files' ids Tidy cannot tell two names from two files (ReFS).
     if std.os.target() is .Windows { if facts.ino == 0 { fail RootError { reason: "$resolved is on a kind of disk Tidy cannot work on safely yet." } } }
-    if !data.admits_tidy_root(resolved) { fail RootError { reason: "$resolved is outside Tidy's sandbox. ${sandbox_rule(data)}" } }
+    if !data.admits_tidy_root(resolved) { fail RootError { reason: if data.is_sandboxed() { "$resolved is outside Tidy's sandbox. ${sandbox_rule(data)}" } else { "$resolved holds Oriel's own data, which Tidy does not touch." } } }
     resolved
 }
 

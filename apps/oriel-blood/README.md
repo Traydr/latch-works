@@ -1,7 +1,7 @@
 # Oriel in Blood
 
 Oriel, in [Blood](https://blood-lang.org) 0.0.25 with Blood's own `ui` package. It takes over from
-[the Rust app](../oriel), which is frozen but stays the one for your own archive until
+[the Rust app](../oriel), which is frozen and stays until
 [this list](../../docs/adr/0003-oriel-moves-to-blood.md) is done. It is for Apple silicon Macs, and runs
 on Windows x64 with some [gaps](#windows).
 
@@ -118,9 +118,12 @@ file beside it that only you can read. That keeps it out of plain sight, not fro
 
 ## Safety
 
-- Tidy changes files, so it only takes folders in the data folder's `sandbox/` or the temp folder.
-  Copy an archive there to try it. `ORIEL_BLOOD_ANY_ROOT=1` lifts that; do not set it for an archive
-  you have no copy of.
+- Tidy changes files in the folders you add to it. Adding one only scans it. What Tidy takes out goes to
+  Holding, and Undo brings it back until you empty Holding. It refuses both apps' own data, and folders
+  that hold or lie in one you added before.
+- The Rust app and this one know nothing of each other. Do not tidy one folder in both.
+- With `ORIEL_DATA_DIR` set, as every check and test does, Tidy keeps to that folder's `sandbox/` and the
+  temp folder.
 - Emptying Holding moves its files to the Trash. With Settings › Tidy › "Delete permanently" on, or after
   the Trash refused them, it deletes them for good instead, once you confirm. Undo cannot bring those back.
   Forgetting a folder empties its holding by the same setting.

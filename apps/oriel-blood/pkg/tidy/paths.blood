@@ -54,8 +54,7 @@ pub fn roots_overlap(left: str, right: str) -> bool {
 }
 
 /// Where a sandboxed run lets Tidy work, in one sentence, for wherever a folder or a move is
-/// refused by `DataRoot.admits_tidy_root`. Unlike the Rust app, this port is sandboxed unless
-/// `ORIEL_BLOOD_ANY_ROOT` is set.
+/// refused by `DataRoot.admits_tidy_root`.
 pub fn sandbox_rule(data: oriel.paths.DataRoot) -> str {
     "Tidy works only on folders inside ${data.sandbox()} or the temp folder."
 }

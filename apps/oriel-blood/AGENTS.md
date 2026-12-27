@@ -9,8 +9,9 @@ Windows x64 works from a terminal, with the gaps `README.md` lists.
 
 - The data root is `~/.latch-works/oriel-blood`, or `ORIEL_DATA_DIR`. Never open, read or write
   `~/.latch-works/oriel`, which is the owner's real app data.
-- Tidy only takes roots under the data root's `sandbox/` or the temp folder, unless
-  `ORIEL_BLOOD_ANY_ROOT=1` is set. Nothing in this repository sets it.
+- Always set `ORIEL_DATA_DIR` to a scratch folder, for the app and for every check. Such a run is
+  sandboxed: Tidy only takes roots under that folder's `sandbox/` or the temp folder. Without it the app
+  opens the owner's own data and Tidy takes any folder, so never start it that way.
 - Tests and checks change files only in temp folders. `~/.latch-works/oriel-fixtures` is read-only:
   copy from it with `cp -c`. No test talks to a real Pane View; use a loopback fake.
 - Blood's TLS and crypto are unaudited.

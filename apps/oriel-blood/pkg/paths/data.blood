@@ -39,7 +39,8 @@ pub struct DataRoot {
 }
 
 /// The root of this run: the folder `ORIEL_DATA_DIR` names, or `~/.latch-works/oriel-blood`.
-/// Sandboxed unless `ORIEL_BLOOD_ANY_ROOT` is 1, which nothing in the repository sets.
+/// A run in a folder chosen for it is sandboxed, as every check's, test's and agent's is; the owner's own
+/// is not.
 pub fn DataRoot.of_run() -> DataRoot needs { std.sys.Env, std.sys.Fs } fails { RootError } {
     let chosen = std.sys.Env.var("ORIEL_DATA_DIR") ?? ""
     let home = home_folder()
@@ -49,7 +50,7 @@ pub fn DataRoot.of_run() -> DataRoot needs { std.sys.Env, std.sys.Fs } fails { R
     }
     // Its name says nothing of the owner's data, but it could still lead there.
     if reaches_owner(data.root) { fail RootError.OwnersData { path: real_path(data.root) ?? data.root.clone() } }
-    data.sandboxed = (std.sys.Env.var("ORIEL_BLOOD_ANY_ROOT") ?? "") != "1"
+    data.sandboxed = !chosen.is_empty()
     data
 }
 
@@ -220,12 +221,14 @@ pub fn DataRoot.is_sandboxed(d: DataRoot) -> bool { d.sandboxed }
 
 /// Whether Tidy may change files in `root`: only a folder inside `sandbox` or the temp folder,
 /// and neither of those itself, unless the run is not sandboxed. Never one that reaches the Rust
-/// app's data. Whether it exists or overlaps another root is the catalog's to say.
+/// app's data, or this app's own outside `sandbox`, on whichever volume it holds files. Whether it exists or overlaps another root is the catalog's to say.
 pub fn DataRoot.admits_tidy_root(d: DataRoot, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let root = oriel.domain.full_path(root)
     if !oriel.domain.is_full_path(root) { return false }
     root = oriel.domain.normal_path(root)
     if reaches_owner(root) { return false }
+    if folders_overlap(root, d.root) && !is_inside_folder(root, d.sandbox()) { return false }
+    if volume_holding_mount(root) is .Some(_) { return false }
     if !d.sandboxed { return true }
     // Judged by where each really is, so that no link in the sandbox leads out of it, and no other
     // spelling of the sandbox (`/var` is `/private/var`) is taken for a folder outside.
