@@ -53,7 +53,7 @@ priv fn draw_general(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) 
     }
     // The Rust app opens this from the menu bar, which `ui` keeps to itself.
     oriel.kit.settings_group(mut v, cx, "about", "About") { mut v =>
-        oriel.kit.settings_row(mut v, cx, "version", "Oriel $VERSION", "The Blood version, which took over from the Rust app.", true) { mut v =>
+        oriel.kit.settings_row(mut v, cx, "version", "Oriel $VERSION (Blood)", "", true) { mut v =>
             oriel.kit.button(mut v, cx, "show", oriel.kit.Button { label: "About Oriel" }, .Shell(.Command { name: "oriel::About" }))
         }
     }

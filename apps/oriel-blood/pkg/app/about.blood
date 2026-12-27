@@ -12,7 +12,7 @@ pub fn draw_about(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let width = oriel.kit.ASK_WIDTH - 48.0
     oriel.kit.dialog(mut v, cx, "about", "Oriel", oriel.kit.ASK_WIDTH, .Some(.Shell(.DialogClose))) { mut v =>
         let root = a.launch.data.root()
-        oriel.kit.text(mut v, "version", "Version $VERSION, in Blood", oriel.kit.medium(oriel.kit.BODY), p.foreground)
+        oriel.kit.text(mut v, "version", "Version $VERSION (Blood)", oriel.kit.medium(oriel.kit.BODY), p.foreground)
         oriel.kit.paragraph(mut v, "words", "A desktop app for a local Latch Works archive: view it, tidy it and sync it. Its data stays in $root.", oriel.kit.regular(oriel.kit.BODY), p.muted, width)
         oriel.kit.text(mut v, "licences", "Licences", oriel.kit.semibold(oriel.kit.SMALL), p.foreground)
         let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.popover_border) })
