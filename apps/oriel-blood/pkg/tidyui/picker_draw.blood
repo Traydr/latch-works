@@ -87,6 +87,10 @@ priv fn folder_column(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, p: Pick
             oriel.kit.button(mut v, cx, "up", oriel.kit.Button { icon: .Some(.ArrowUp), disabled: p.at_top(), tip: oriel.kit.labelled("Enclosing folder", "cmd-up") }, picker_msg(.Up))
             v.col("field-place", ui.Box { w: .Fixed { pt: w - 48.0 } }) { mut v =>
                 oriel.kit.field(mut v, cx, "field", "Folder path", p.text, "Folder path") { move text => picker_msg(.Text { text }) }
+                // A focused field takes the arrows before the dialog's own keys do.
+                v.on_key(.Up, ui.Mods {}, picker_msg(.Step { step: -1 }))
+                v.on_key(.Down, ui.Mods {}, picker_msg(.Step { step: 1 }))
+                v.on_key(.Up, ui.Mods { cmd: true }, picker_msg(.Up))
                 cx.mark(PICKER_FIELD, v.scope_id().child("field"))
             }
         }

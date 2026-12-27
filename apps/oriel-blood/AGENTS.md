@@ -1,6 +1,6 @@
 # Oriel in Blood
 
-An experiment: `apps/oriel` (Rust, GPUI) ported to [Blood](https://blood-lang.org) 0.0.22 and its
+An experiment: `apps/oriel` (Rust, GPUI) ported to [Blood](https://blood-lang.org) 0.0.25 and its
 native `ui` package. The Rust app stays the reference and is not changed. macOS arm64 only.
 
 ## Safety
@@ -72,4 +72,5 @@ blood --db .blood/app build oriel.app.main -o build/oriel
 - The rules shared with TypeScript are pinned by `apps/oriel/conformance`; tests read those vectors
   in place. Commit tests that pin behavior worth keeping, as the root `AGENTS.md` says.
 - Stop and report if the file `DISK_STOP` appears in the notes folder you were given.
+- To move to a newer Blood, follow "Update Blood" in `README.md`.
 - Blood problems worth knowing go in `NOTES.md`, with the workaround.

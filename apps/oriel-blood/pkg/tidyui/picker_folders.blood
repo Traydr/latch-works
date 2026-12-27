@@ -25,7 +25,7 @@ priv fn why_unlisted(error: std.sys.IoError) -> str {
     match error.kind {
         .NotFound => "There is no folder here."
         .NotDir => "This is a file, not a folder."
-        .Denied => "Tidy is not allowed to read this folder."
+        .Denied | .NotPermitted => "Tidy is not allowed to read this folder."
         _ => "This folder could not be read."
     }
 }

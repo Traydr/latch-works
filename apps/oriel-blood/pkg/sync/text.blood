@@ -17,10 +17,9 @@ priv fn node_code(kind: std.sys.IoKind) -> Option<(str, str)> {
         .NotDir => .Some(("ENOTDIR", "not a directory")),
         .Denied => .Some(("EACCES", "permission denied")),
         .IsDir => .Some(("EISDIR", "illegal operation on a directory")),
+        .NotPermitted => .Some(("EPERM", "operation not permitted")),
         .Other { code } => {
-            if code == std.os.EPERM {
-                .Some(("EPERM", "operation not permitted"))
-            } else if code == std.os.ELOOP {
+            if code == std.os.ELOOP {
                 .Some(("ELOOP", "too many symbolic links encountered"))
             } else if code == std.os.ENAMETOOLONG {
                 .Some(("ENAMETOOLONG", "name too long"))

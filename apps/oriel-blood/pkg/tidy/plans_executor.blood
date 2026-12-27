@@ -116,7 +116,7 @@ priv fn is_file_in_use(kind: std.sys.IoKind) -> bool { kind is .Other { code } &
 priv fn io_words(kind: std.sys.IoKind, path: str) -> str {
     let why = match kind {
         .NotFound => "is no longer there"
-        .Denied => "may not be changed: permission denied"
+        .Denied | .NotPermitted => "may not be changed: permission denied"
         .Exists => "is in the way"
         _ => "could not be changed"
     }

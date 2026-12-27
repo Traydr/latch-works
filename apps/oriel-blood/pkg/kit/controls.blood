@@ -140,7 +140,7 @@ pub fn switch<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, label: str, on: bool
         v.row("track", ui.Box { style: track, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.all(2.0) }) { mut v =>
             let knob = v.style(ui.Style {
                 corners: .Circle, bg: .Some(p.background), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2
-                transition: .Curve(ui.motion.SNAP.enter), animate: true
+                transition: .Curve(motion.SNAP.enter), animate: true
             })
             if on { v.spacer("push", .Fill, .Fixed { pt: 1.0 }) }
             v.rect("thumb", ui.Box { style: knob, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } })

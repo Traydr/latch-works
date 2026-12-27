@@ -1,6 +1,6 @@
 # What building this in Blood was like
 
-Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain is 223 MB in
+Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB free before starting; the toolchain is 223 MB in
 `~/.blood`, fetched packages about 180 MB in `~/.cache/blood`, and each build store
 (`.blood/<name>`) 100 to 400 MB.
 
@@ -63,20 +63,31 @@ Blood 0.0.22, macOS arm64. Disk: 489.8 GiB free before starting; the toolchain i
 - Only the left mouse button arrives, the menu bar is fixed (App and Edit), and there is no masked
   text field and no query for the system's appearance.
 - Events are routed by running `draw` again in part, so `draw` must not keep books.
-- `v.key` beats a focused field: hold editing keys back while typing. `?` arrives as text with Shift.
+- `?` arrives as text with Shift. App keys that also edit text are held back while a field has focus.
 - `Effect.Animate` with `Prop.Scroll` does nothing: call `w.eph.scroll_by`.
 - `v.last_id()` is the last child; `v.scope_id().child(key)` names a node reliably.
 - Translucent colours blend in linear light: use `Color.over_srgb`.
 - A window has 256 image slots and 64 for external textures, so a gallery has to recycle them.
 - `image_styled` ignores `radius`: clip with a rounded parent. There are no scroll bars.
+- A focused text field takes ↑, ↓ and its editing keys before `v.key` does (since 0.0.23): bind them on
+  the field with `v.on_key`, straight after it.
 - KeyUp goes only to the focused control. An overlay with `blocks_input` cuts off the window's keys.
 - Bare keys arrive as text without a key code, chords as key events.
 - Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
 - `WindowHost` cannot be shared with workers, so `kit.Waker` binds `blood_ui_post_event` itself.
 
+## Moving from 0.0.22 to 0.0.25
+
+`blood rewrite` changed two lines and printed 399 notes, none of which applied. By hand:
+
+- `ui.KeyIn` gained `Insert`, the one thing that no longer compiled.
+- `EPERM` is now `IoKind.NotPermitted`, not `.Other { code: 1 }`. A `match` with a `_` arm still
+  compiles but misses it; three places needed the new name.
+- The folder picker's arrows went to its text field instead of its list. Only pictures showed it.
+
 ## Against the Rust app
 
-Full Tidy scan and analysis of the 21,136-file fixture, in a window, each run on a fresh copy, the
+Measured on Blood 0.0.22. Full Tidy scan and analysis of the 21,136-file fixture, in a window, each run on a fresh copy, the
 apps alternating (2026-12-24). The first run of each session was slow for either app, so compare
 within a column.
 

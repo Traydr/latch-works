@@ -139,7 +139,7 @@ priv fn send_key(sh: ui.Window, stroke: oriel.kit.Stroke, down: bool) needs { ui
     let code: u32 = match k.key {
         .Tab => 9, .Enter => 13, .Escape => 27, .Space => 32, .Backspace => 127
         .Up => 0xF700, .Down => 0xF701, .Left => 0xF702, .Right => 0xF703
-        .Delete => 0xF728, .Home => 0xF729, .End => 0xF72B, .PageUp => 0xF72C, .PageDown => 0xF72D
+        .Insert => 0xF727, .Delete => 0xF728, .Home => 0xF729, .End => 0xF72B, .PageUp => 0xF72C, .PageDown => 0xF72D
         .Char { ch } => ch
         .F { n } => 0xF703 + n.to_u32()
         .Hotkey { id: _ } => 0

@@ -1,6 +1,6 @@
 # Oriel in Blood
 
-An experiment: [Oriel](../oriel) rewritten in [Blood](https://blood-lang.org) 0.0.22 with Blood's own
+An experiment: [Oriel](../oriel) rewritten in [Blood](https://blood-lang.org) 0.0.25 with Blood's own
 `ui` package. The Rust app is still the real one. This one runs on Apple silicon Macs only.
 
 [AGENTS.md](AGENTS.md) has the design, and [NOTES.md](NOTES.md) what working in Blood was like.
@@ -45,7 +45,25 @@ blood check && blood lint
 ORIEL_DATA_DIR=/tmp/scratch ORIEL_HEADLESS=1 ORIEL_SCRIPT='idle; shot /tmp/view.png' build/oriel
 ```
 
-Blood keeps what it has built in `.blood`, up to about 1 GB. It can be deleted.
+Blood keeps what it has built, and the packages it fetched, in `~/.cache/blood`. With `--db .blood/x`
+it builds in this folder's `.blood` instead. Both can be deleted, and both grow to a GB or two.
+
+## Update Blood
+
+```sh
+blood update --check                  # is there a newer one?
+blood update                          # installs it beside the old one and makes it the default
+export BLOOD_TOOLCHAIN=local          # use it here before workspace.blood pins it
+blood pkg update                      # moves package.lock to the packages of that release
+blood rewrite --to <new> --from <old>              # shows what its migrations would change
+blood rewrite --to <new> --from <old> --apply --allow-dirty   # does it, and moves the pin
+unset BLOOD_TOOLCHAIN
+```
+
+The notes `rewrite` prints match on a method's name alone, so most are about other types. Read the
+[release notes](https://github.com/anomalyco/blood/releases) for changes that still compile, run
+every test, and compare `ORIEL_SCRIPT` pictures from the old and new build: the tests do not cover
+which control gets a key.
 
 ## Bundle
 
