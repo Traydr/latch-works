@@ -42,13 +42,13 @@ pub struct DataRoot {
 /// Sandboxed unless `ORIEL_BLOOD_ANY_ROOT` is 1, which nothing in the repository sets.
 pub fn DataRoot.of_run() -> DataRoot needs { std.sys.Env, std.sys.Fs } fails { RootError } {
     let chosen = std.sys.Env.var("ORIEL_DATA_DIR") ?? ""
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = home_folder()
     let data = if !chosen.is_empty() { DataRoot.at(chosen)? } else {
         if home.is_empty() { fail RootError.NoHome }
         DataRoot.under_home(home)?
     }
     // Its name says nothing of the owner's data, but it could still lead there.
-    if reaches_owner(data.root) { fail RootError.OwnersData { path: std.sys.Fs.resolve(data.root) ?? data.root.clone() } }
+    if reaches_owner(data.root) { fail RootError.OwnersData { path: real_path(data.root) ?? data.root.clone() } }
     data.sandboxed = (std.sys.Env.var("ORIEL_BLOOD_ANY_ROOT") ?? "") != "1"
     data
 }
@@ -60,14 +60,15 @@ pub fn DataRoot.under_home(home: str) -> DataRoot fails { RootError } {
 
 /// A sandboxed root at `root`, which must be absolute.
 pub fn DataRoot.at(root: str) -> DataRoot fails { RootError } {
-    if !root.starts_with("/") { fail RootError.NotAbsolute { path: root.clone() } }
-    let root = std.path.normalize(root)
+    let full = oriel.domain.full_path(root)
+    if !oriel.domain.is_full_path(full) { fail RootError.NotAbsolute { path: root.clone() } }
+    let root = oriel.domain.normal_path(full)
     if overlaps_owner(root) { fail RootError.OwnersData { path: root } }
     DataRoot { root, sandboxed: true }
 }
 
 /// Whether `path` is in a `.latch-works/oriel`, or is a `.latch-works` that could hold one. The
-/// Mac's volumes take any case for a name, so any case counts.
+/// Mac's volumes take any case for a name, and so do Windows', so any case counts.
 priv fn overlaps_owner(path: str) -> bool {
     let names = path.split("/")
     for i in 0..names.len() {
@@ -89,9 +90,9 @@ priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 /// the name it has once its links are followed, or because it is the same folder on disk, which a
 /// `~/.latch-works/oriel` that is itself a link leaves as the only sign.
 priv fn reaches_owner(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if overlaps_owner(path) || overlaps_owner(std.sys.Fs.resolve(path) ?? path.clone()) { return true }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.starts_with("/") { return false }
+    if overlaps_owner(path) || overlaps_owner(real_path(path) ?? path.clone()) { return true }
+    let home = home_folder()
+    if !oriel.domain.is_full_path(home) { return false }
     // The second is a folder that holds the link, when `oriel` is one, and not what it leads to.
     folders_overlap(path, join3(home, LATCH_WORKS_DIRECTORY_NAME, OWNER_DIRECTORY_NAME)) || is_held_by(std.path.join(home, LATCH_WORKS_DIRECTORY_NAME), path)
 }
@@ -157,12 +158,15 @@ pub fn volume_holding(mount: str) -> str {
 
 /// The mount whose `volume_holding` `path` is or lies in, the highest one when there are several.
 pub fn volume_holding_mount(path: str) -> Option<str> {
-    let names = std.path.normalize(path).split("/")
+    let names = oriel.domain.normal_path(path).split("/")
+    // A Windows path's first name is its drive, whose top ends in a slash.
+    let windows = std.os.target() is .Windows
     let mount = ""
     for i in 0..names.len() {
         if i + 2 < names.len() && names[i] == LATCH_WORKS_DIRECTORY_NAME && names[i + 1] == APP_DIRECTORY_NAME && names[i + 2] == HOLDING {
-            return .Some(if mount.is_empty() { "/" } else { mount })
+            return .Some(if mount.is_empty() { "/" } else if windows && i == 1 { "$mount/" } else { mount })
         }
+        if windows && i == 0 { mount = names[0].clone(); continue }
         if !names[i].is_empty() { mount.push("/${names[i]}") }
     }
     .None
@@ -218,13 +222,14 @@ pub fn DataRoot.is_sandboxed(d: DataRoot) -> bool { d.sandboxed }
 /// and neither of those itself, unless the run is not sandboxed. Never one that reaches the Rust
 /// app's data. Whether it exists or overlaps another root is the catalog's to say.
 pub fn DataRoot.admits_tidy_root(d: DataRoot, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !root.starts_with("/") { return false }
-    let root = std.path.normalize(root)
+    let root = oriel.domain.full_path(root)
+    if !oriel.domain.is_full_path(root) { return false }
+    root = oriel.domain.normal_path(root)
     if reaches_owner(root) { return false }
     if !d.sandboxed { return true }
     // Judged by where each really is, so that no link in the sandbox leads out of it, and no other
     // spelling of the sandbox (`/var` is `/private/var`) is taken for a folder outside.
-    for folder in [d.sandbox(), std.sys.temp_dir_for(std.path.host_flavor())] {
+    for folder in [d.sandbox(), temp_folder()] {
         if is_inside_folder(root, folder) && !is_same_folder(root, folder) { return true }
     }
     false

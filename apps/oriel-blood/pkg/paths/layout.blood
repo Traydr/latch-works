@@ -16,8 +16,7 @@ pub struct Bundle { pub contents: str }
 
 /// The bundle this process runs from, or `None` for a development build.
 pub fn Bundle.of_running_app() -> Option<Bundle> needs { std.sys.Process } {
-    let path = std.sys.Process.self_path() ?? ""
-    Bundle.of_executable(path)
+    Bundle.of_executable(program_path())
 }
 
 /// The bundle whose `Contents/MacOS` holds `executable`.
@@ -38,19 +37,19 @@ pub fn Bundle.media_tools(b: Bundle) -> str { std.path.join(b.contents, "Resourc
 /// `apps/oriel`, the Rust workspace, found by looking up from the working folder and then from
 /// this program: Blood has no constant for the folder a file was compiled in.
 pub fn rust_workspace() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let here = std.sys.Fs.resolve(".") ?? ""
-    let program = std.sys.Process.self_path() ?? ""
+    let here = real_path(".") ?? ""
     let found = workspace_above(here)
-    if found.is_some() { found } else { workspace_above(program) }
+    if found.is_some() { found } else { workspace_above(program_path()) }
 }
 
 priv fn workspace_above(start: str) -> Option<str> needs { std.sys.Fs } {
-    if !start.starts_with("/") { return .None }
+    if !oriel.domain.is_full_path(start) { return .None }
     loop (folder: str = start.clone()) {
         let candidate = std.path.join(folder, "apps/oriel")
         if is_file(std.path.join(candidate, "Cargo.toml")) { break .Some(candidate) }
-        if folder == "/" { break .None }
-        continue(std.path.parent(folder) ?? "/")
+        let above = oriel.domain.parent_folder(folder) catch { _ => break .None }
+        if above == folder { break .None }
+        continue(above)
     }
 }
 

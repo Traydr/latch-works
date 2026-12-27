@@ -229,6 +229,9 @@ priv fn kill(pid: u32, signal: i32) needs { std.sys.Process } {
 /// holds: when that closes, the shell kills the tool.
 priv fn hold(r: ToolRun, pid: u32) -> u64 needs { std.sys.Process, oriel.runtime.Sys } {
     let .Some(token) = r.cancel else { return 0 }
+    // Windows has no call that stops a process, so there a tool goes on through a pause, as the Rust
+    // app's does, and its time counts.
+    if std.os.target() is .Windows { return 0 }
     let since = oriel.runtime.uptime_ns()
     let command = std.sys.command("/bin/sh")
     command.args = ["-c", "read -r _; kill -KILL \"$$1\"", "oriel-tool-watch", "$pid"]

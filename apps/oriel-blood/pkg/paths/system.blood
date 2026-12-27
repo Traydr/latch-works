@@ -1,0 +1,19 @@
+/// The folders the system names, as `oriel.domain.full_path` keeps them.
+namespace oriel.paths
+
+/// The person's home folder, or `""`.
+pub fn home_folder() -> str needs { std.sys.Env } {
+    // A Windows shell from Unix may set `HOME` too, to a path of its own.
+    oriel.domain.full_path(std.sys.Env.var(home_variable()) ?? "")
+}
+
+priv fn home_variable() -> str { if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" } }
+
+/// Where temporary files go.
+pub fn temp_folder() -> str needs { std.sys.Env } { oriel.domain.full_path(std.sys.temp_dir_for(std.path.host_flavor())) }
+
+/// `path` with its links followed, absolute. A tail that does not exist stays as it is written.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { oriel.domain.full_path(std.sys.Fs.resolve(path)?) }
+
+/// This program's own file, or `""`.
+pub fn program_path() -> str needs { std.sys.Process } { oriel.domain.full_path(std.sys.Process.self_path() ?? "") }

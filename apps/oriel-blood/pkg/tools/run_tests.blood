@@ -6,6 +6,7 @@ priv const LONG: u64 = 30 * SECOND_NS
 
 priv fn shell(script: str) -> ToolRun { ToolRun.new("/bin/sh", ["-c", script.clone()], LONG) }
 
+@target(os: "macos")
 test "a run gives its output, its stderr and its exit" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let output = shell("echo out; echo err >&2; exit 3").run()?
@@ -18,6 +19,7 @@ test "a run gives its output, its stderr and its exit" {
     }
 }
 
+@target(os: "macos")
 test "a missing program fails to start" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let error = (try ToolRun.new("/nonexistent/ffmpeg", [], LONG).run()).err()
@@ -25,6 +27,7 @@ test "a missing program fails to start" {
     }
 }
 
+@target(os: "macos")
 test "a run past its timeout is killed and keeps what it said" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let started = oriel.runtime.uptime_ns()
@@ -39,6 +42,7 @@ test "a run past its timeout is killed and keeps what it said" {
     }
 }
 
+@target(os: "macos")
 test "cancelling kills the run" {
     provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
         let token = oriel.runtime.CancelToken.new()
@@ -56,6 +60,7 @@ test "cancelling kills the run" {
     }
 }
 
+@target(os: "macos")
 test "a held tool stops where it is and finishes when let go" {
     provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
         let token = oriel.runtime.CancelToken.new()
@@ -85,6 +90,7 @@ test "a held tool stops where it is and finishes when let go" {
     }
 }
 
+@target(os: "macos")
 test "a held tool stops for good when cancelled" {
     provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
         let token = oriel.runtime.CancelToken.new()
@@ -102,6 +108,7 @@ test "a held tool stops for good when cancelled" {
     }
 }
 
+@target(os: "macos")
 test "a kill from outside is not a failure of the file, and a crash may be" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         assert (try shell("kill -KILL $$$$").run()).err() == Option.Some(ToolError.Killed)
@@ -112,6 +119,7 @@ test "a kill from outside is not a failure of the file, and a crash may be" {
     }
 }
 
+@target(os: "macos")
 test "stdout past its bound is cut and the run killed" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let output = ToolRun.new("/bin/cat", ["/dev/zero"], LONG).run()?
@@ -121,6 +129,7 @@ test "stdout past its bound is cut and the run killed" {
     }
 }
 
+@target(os: "macos")
 test "stderr keeps its last 64 KiB" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let output = shell("i=0; while [ $$i -lt 2500 ]; do echo \"line $$i of the tool's chatter\" >&2; i=$$((i+1)); done").run()?
@@ -132,6 +141,7 @@ test "stderr keeps its last 64 KiB" {
     }
 }
 
+@target(os: "macos")
 test "lines arrive whole, whichever way they end" {
     provide { std.sys.Host, oriel.runtime.Sys } {
         let lines: Vec<str> = []

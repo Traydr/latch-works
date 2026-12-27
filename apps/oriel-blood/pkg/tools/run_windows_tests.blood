@@ -1,0 +1,67 @@
+/// The runner on Windows' own programs, as `run_tests.blood` is on a Mac's.
+namespace oriel.tools
+
+// `cmd` takes the slashes of its own path for switches.
+priv fn cmd(script: str) -> ToolRun { ToolRun.new("C:\\Windows\\System32\\cmd.exe", ["/d", "/c", script.clone()], 30 * SECOND_NS) }
+priv fn waiting() -> ToolRun { ToolRun.new("C:/Windows/System32/PING.EXE", ["-n", "20", "127.0.0.1"], 30 * SECOND_NS) }
+
+@target(os: "windows")
+test "a Windows run gives its output, its stderr and its exit" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let output = cmd("echo out& echo err>&2& exit 3").run()?
+        assert output.code() == Option.Some(3u8)
+        assert !output.success() && !output.timed_out
+        assert output.stdout.to_str()? == "out\r\n"
+        assert output.stderr == "err\r\n"
+        assert cmd("exit 0").run()?.success()
+        assert (try ToolRun.new("C:/nonexistent/ffmpeg.exe", [], SECOND_NS).run()).err() is .Some(.Start { .. })
+    }
+}
+
+@target(os: "windows")
+test "a Windows run past its timeout or cancelled is killed" {
+    provide { std.sys.Host, oriel.runtime.Sys, std.tasks.PoolTasks } {
+        let started = oriel.runtime.uptime_ns()
+        let run = waiting()
+        run.timeout_ns = SECOND_NS / 2
+        let output = run.run()?
+        assert output.timed_out && output.stdout.len() > 0
+        assert !output.success()
+        let token = oriel.runtime.CancelToken.new()
+        let again = waiting()
+        again.cancel = .Some(token)
+        scope {
+            let running = fork { (try again.run()).err() }
+            let _ = token.sleep(SECOND_NS / 5)
+            token.cancel()
+            assert std.tasks.Task.join_ok(move running) == Option.Some(ToolError.Cancelled)
+        }
+        assert oriel.runtime.uptime_ns() - started < 5 * SECOND_NS
+    }
+}
+
+@target(os: "windows")
+test "a held Windows tool goes on to its end" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let token = oriel.runtime.CancelToken.new()
+        token.hold(true)
+        let run = cmd("echo done")
+        run.cancel = .Some(token)
+        assert run.run()?.success()
+    }
+}
+
+@target(os: "windows")
+test "Windows output past its bound is cut, and stderr keeps its end" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let line = ""
+        for _ in 0..800 { line.push("xxxxxxxxxx") }
+        let flood = ToolRun.new("C:\\Windows\\System32\\cmd.exe", ["/d", "/v:on", "/c", "set L=$line& for /l %i in (1,1,9000) do @echo !L!"], 60 * SECOND_NS)
+        let output = flood.run()?
+        assert output.stdout.len() == MAX_STDOUT_BYTES && !output.timed_out && !output.success()
+        let chatter = cmd("for /l %i in (0,1,2499) do @echo line %i of the tool's chatter>&2").run()?
+        assert chatter.success()
+        assert chatter.stderr.len() <= MAX_STDERR_BYTES && chatter.stderr.len() > MAX_STDERR_BYTES - 64
+        assert chatter.stderr.ends_with("line 2499 of the tool's chatter\r\n") && !chatter.stderr.contains("line 0 of")
+    }
+}

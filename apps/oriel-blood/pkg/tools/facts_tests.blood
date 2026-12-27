@@ -53,17 +53,17 @@ test "the pinned tools read the smoke fixture's clips" {
 
 test "only the pinned version in the development cache is run" {
     provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tools-locate")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tools-locate")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let folder = temp.join("cache")?
         let places = oriel.paths.Places { bundle: .None, variable: .None, development: folder.clone() }
         assert (try MediaTools.locate_in(places)).err() == Option.Some(FindError.NotFetched { folder: folder.clone() })
         std.sys.Fs.make_dir_all(folder)?
-        for name in ["ffmpeg", "ffprobe"] { std.sys.write_text("$folder/$name", "")? }
+        for name in ["ffmpeg", "ffprobe"] { std.sys.write_text("$folder/${oriel.paths.program_name(name)}", "")? }
         assert (try MediaTools.locate_in(places)).err() == Option.Some(FindError.NotFetched { folder: folder.clone() })
         std.sys.write_text("$folder/pin.json", r#"{"version":"8.1"}"#)?
         assert (try MediaTools.locate_in(places)).err() == Option.Some(FindError.Stale { folder: folder.clone(), found: "8.1" })
         std.sys.write_text("$folder/pin.json", r#"{"version":"9.0.2"}"#)?
-        assert MediaTools.locate_in(places)?.ffprobe == "$folder/ffprobe"
+        assert MediaTools.locate_in(places)?.ffprobe == "$folder/${oriel.paths.program_name("ffprobe")}"
     }
 }

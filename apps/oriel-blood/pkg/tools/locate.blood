@@ -22,8 +22,8 @@ impl std.Show for FindError {
     fn show(x: Self, mut s: str) {
         let fetch = oriel.paths.NativeSet.MediaTools.fetch()
         match x {
-            .NotFetched { folder } => s.push("the pinned ffmpeg is not in $folder; run `$fetch` in apps/oriel"),
-            .Stale { folder, found } => s.push("$folder holds ffmpeg $found, not the pinned ${oriel.paths.MEDIA_TOOLS_VERSION}; run `$fetch` in apps/oriel"),
+            .NotFetched { folder } => s.push("the pinned ffmpeg is not in $folder; run `$fetch` in ${oriel.paths.fetch_folder()}"),
+            .Stale { folder, found } => s.push("$folder holds ffmpeg $found, not the pinned ${oriel.paths.MEDIA_TOOLS_VERSION}; run `$fetch` in ${oriel.paths.fetch_folder()}"),
             .Elsewhere { error } => error.show(mut s),
         }
     }
@@ -45,6 +45,7 @@ pub fn MediaTools.locate_in(places: oriel.paths.Places) -> MediaTools needs { st
         if version != oriel.paths.MEDIA_TOOLS_VERSION { fail FindError.Stale { folder: found.path.clone(), found: version } }
     }
     MediaTools {
-        ffmpeg: std.path.join(found.path, "ffmpeg"), ffprobe: std.path.join(found.path, "ffprobe"), source: found.source,
+        ffmpeg: std.path.join(found.path, oriel.paths.program_name("ffmpeg"))
+        ffprobe: std.path.join(found.path, oriel.paths.program_name("ffprobe")), source: found.source,
     }
 }

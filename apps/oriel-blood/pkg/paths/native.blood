@@ -45,7 +45,7 @@ impl std.Show for LocateError {
         match x {
             .PackagedWithout { set, folder } => s.push("the app was packaged without ${set.name()} in $folder"),
             .VariableIncomplete { set, folder } => s.push("${set.variable()} names $folder, which lacks ${set.name()}"),
-            .NotInDevelopment { set, folder } => s.push("no ${set.name()} in $folder: run `${set.fetch()}` in apps/oriel, or set ${set.variable()} to one"),
+            .NotInDevelopment { set, folder } => s.push("no ${set.name()} in $folder: run `${set.fetch()}` in ${fetch_folder()}, or set ${set.variable()} to one"),
         }
     }
 }
@@ -62,8 +62,17 @@ pub fn NativeSet.variable(set: NativeSet) -> str {
     }
 }
 
-/// The command that makes the development copy.
+/// The command that makes the development copy. The Rust app's xtask makes a Mac's; on Windows this
+/// app's own script fetches what that xtask pins.
 pub fn NativeSet.fetch(set: NativeSet) -> str {
+    if std.os.target() is .Windows {
+        return match set {
+            .Libvips => "pwsh tools/fetch-windows.ps1 libvips",
+            .Libavif => "pwsh tools/fetch-windows.ps1 libavif",
+            .Libmpv => "pwsh tools/fetch-windows.ps1 libmpv",
+            .MediaTools => "pwsh tools/fetch-windows.ps1 media-tools",
+        }
+    }
     match set {
         .Libvips => "cargo run -p xtask -- vendor libvips",
         .Libavif => "cargo run -p xtask -- vendor libavif",
@@ -72,8 +81,19 @@ pub fn NativeSet.fetch(set: NativeSet) -> str {
     }
 }
 
+/// Where `fetch` is run.
+pub fn fetch_folder() -> str { if std.os.target() is .Windows { "apps/oriel-blood" } else { "apps/oriel" } }
+
 /// The folder of the development copy, inside the Rust workspace.
 pub fn NativeSet.development(set: NativeSet) -> str {
+    if std.os.target() is .Windows {
+        return match set {
+            .Libvips => ".vendor/libvips-windows",
+            .Libavif => ".vendor/libavif-windows",
+            .Libmpv => ".libmpv/$CURRENT",
+            .MediaTools => ".media-tools/win32-x64",
+        }
+    }
     match set {
         .Libvips => ".vendor/libvips/$CURRENT/lib",
         .Libavif => ".vendor/libavif/$CURRENT",
@@ -120,10 +140,18 @@ pub fn NativeSet.locate_in(set: NativeSet, places: Places) -> Located needs { st
 
 /// What to load in `folder`: the library, or the folder itself when it holds both programs.
 priv fn NativeSet.find(set: NativeSet, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        match set {
+            .Libvips => return existing(folder, "libvips-42.dll"),
+            .Libavif => return existing(folder, "libavif-16.dll"),
+            .Libmpv => return existing(folder, "libmpv-2.dll"),
+            .MediaTools => (),
+        }
+    }
     match set {
         .Libavif => existing(folder, "libavif.16.dylib"),
         .MediaTools => {
-            let both = is_file(std.path.join(folder, "ffmpeg")) && is_file(std.path.join(folder, "ffprobe"))
+            let both = is_file(std.path.join(folder, program_name("ffmpeg"))) && is_file(std.path.join(folder, program_name("ffprobe")))
             if both { .Some(folder.clone()) } else { .None }
         },
         // Client API 2's name first, if there are several.
@@ -135,6 +163,9 @@ priv fn NativeSet.find(set: NativeSet, folder: str) -> Option<str> needs { std.s
         .Libvips => named(folder, "libvips-cpp.", true),
     }
 }
+
+/// A program's file name on this system.
+pub fn program_name(name: str) -> str { if std.os.target() is .Windows { "$name.exe" } else { name.clone() } }
 
 priv fn existing(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let path = std.path.join(folder, name)
