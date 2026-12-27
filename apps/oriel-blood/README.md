@@ -97,26 +97,22 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 - Number keys follow the character typed, so a French keyboard needs Shift.
 - No icon, installer or bundle: the program finds its libraries only inside this repository.
 
-## Bundle
+## Install on a Mac
 
 ```sh
 blood build oriel.app.main -o build/oriel
-blood run oriel.bundle.main
-open "build/Oriel.app"
+blood run oriel.bundle.main -- dmg    # build/Oriel.app and build/Oriel-<version>-arm64.dmg
+open build/Oriel-*.dmg                # quit Oriel, then drag it onto Applications
 ```
 
-The bundle is about 185 MB, 127 MB of it ffmpeg and ffprobe, and needs nothing from this repository.
-It is called Oriel, as the Rust app was, with an id of its own
-(`dev.traydr.latchworks.oriel-blood`); Settings › General says it is the Blood version. It
-is signed ad hoc and lacks ffmpeg's licence text, so it is for the Mac that made it, not for sharing.
-Making it takes Xcode's command-line tools.
+Without `dmg` it stops at the app. The app is about 185 MB, 127 MB of it ffmpeg and ffprobe, the image
+82 MB, and it needs nothing from this repository. It takes Xcode's command-line tools, and for the image
+Rust, since the Rust workspace's xtask lays it out. The app is called Oriel, as the Rust app was, with an
+id of its own (`dev.traydr.latchworks.oriel-blood`).
 
-There is no installer yet. To install or update it on this Mac, quit it, then:
-
-```sh
-rm -rf "/Applications/Oriel.app"
-cp -c -R "build/Oriel.app" /Applications/
-```
+It is signed ad hoc. A Mac that downloads it refuses it the first time: open it once, then allow it under
+System Settings › Privacy & Security. `licenses/` has the texts the packages owe, beside those the
+libraries bring; `NOTICE-macos.txt` is about the exact ffmpeg packed and changes with it.
 
 ## Where data goes
 

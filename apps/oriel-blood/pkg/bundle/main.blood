@@ -1,13 +1,15 @@
 /// Packs a built app as `build/Oriel.app`, which needs nothing from this repository to run:
 ///
-///     blood run oriel.bundle.main [-- <the built app, build/oriel by default>]
+///     blood run oriel.bundle.main [-- dmg]
 ///
-/// Run from `apps/oriel-blood`. The libraries and ffmpeg are the copies the Rust workspace's xtask
-/// made, put where `oriel.paths` looks in a bundle. The signature is ad hoc and ffmpeg's licence
-/// text is not packed, so the result is for this Mac, not for handing out.
+/// With `dmg` it also packs that app as `build/Oriel-<version>-arm64.dmg`, to install from. Run from
+/// `apps/oriel-blood`, with the app built as `build/oriel`. The libraries and ffmpeg are the copies the
+/// Rust workspace's xtask made, put where `oriel.paths` looks in a bundle, and that xtask lays out the
+/// disk image. The signature is ad hoc: another Mac asks before it opens the app the first time.
 namespace oriel.bundle
 
 const ICON: str = "oriel.icns"
+const BINARY: str = "build/oriel"
 
 /// Why there is no bundle, as a sentence.
 @derive(std.Eq)
@@ -17,10 +19,12 @@ impl std.Show for BundleError { fn show(x: Self, mut s: str) { s.push(x.why) } }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let asked = std.os.args()
-    let binary = if asked.len() > 0 { asked[0].clone() } else { "build/oriel" }
+    let image = asked.len() == 1 && asked[0] == "dmg"
+    if asked.len() > 0 && !image { std.sys.Stdio.eprintln("The one thing to ask for is `dmg`."); return 1 }
     try {
-        let app = make(binary)?
+        let app = make(BINARY)?
         std.sys.Stdio.write_out("$app, ${size_of(app)?}\n")?
+        if image { let made = make_image(app)?; std.sys.Stdio.write_out("$made, ${size_of(made)?}\n")? }
         0
     } catch {
         BundleError { why } => { std.sys.Stdio.eprintln(why); 1 },
@@ -33,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
 fn make(binary: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
     if !(std.sys.Fs.exists(binary)?) { fail BundleError { why: "$binary is not there: build it with `blood build oriel.app.main -o build/oriel`" } }
     let .Some(workspace) = oriel.paths.rust_workspace() else { fail BundleError { why: "apps/oriel, which has the libraries and the icon, was not found" } }
-    let version = app_version(std.sys.Fs.read_text("pkg/app/launch.blood") catch { _ => fail BundleError { why: "run this from apps/oriel-blood" } })?
+    let version = app_version(source("pkg/app/launch.blood")?)?
     let app = "build/${oriel.paths.APP_NAME}.app"
     let staging = "build/.${oriel.paths.APP_NAME}.app.staging"
     discard(staging)?
@@ -54,6 +58,7 @@ fn make(binary: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Bundle
         fail BundleError { why: "$tools does not hold ffmpeg ${oriel.paths.MEDIA_TOOLS_VERSION}: run `${oriel.paths.NativeSet.MediaTools.fetch()}` in apps/oriel" }
     }
     for tool in ["ffmpeg", "ffprobe"] { std.sys.Fs.copy_file("$tools/$tool", "${bundle.media_tools()}/$tool")? }
+    pack_licences("${bundle.resources()}/licenses")?
 
     let plist = "${bundle.contents}/Info.plist"
     std.sys.Fs.write(plist, std.bytes.of_str(info_plist(version, oldest)))?
@@ -67,7 +72,51 @@ fn make(binary: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Bundle
     app
 }
 
-/// Removes a bundle this program made before. Both names it is given are its own, in `build/`.
+/// A text file of this folder.
+fn source(path: str) -> str needs { std.sys.Fs } fails { BundleError } {
+    std.sys.Fs.read_text(path) catch { _ => fail BundleError { why: "$path could not be read: run this from apps/oriel-blood" } }
+}
+
+/// The licences of what no library set brings its own for: this app's, ffmpeg's, Blood's and the icons'.
+fn pack_licences(folder: str) needs { std.sys.Fs } fails { BundleError, std.sys.IoError } {
+    let notice = "licenses/ffmpeg/NOTICE-macos.txt"
+    // It names the exact builds and their source, so another ffmpeg needs another notice.
+    if !source(notice)?.contains("ffmpeg and ffprobe ${oriel.paths.MEDIA_TOOLS_VERSION},") {
+        fail BundleError { why: "$notice is not about ffmpeg ${oriel.paths.MEDIA_TOOLS_VERSION}" }
+    }
+    let files = [
+        ("../../LICENSE", "oriel/LICENSE"), (notice.clone(), "media-tools/NOTICE.txt")
+        ("licenses/ffmpeg/COPYING.GPLv3", "media-tools/COPYING.GPLv3"), ("licenses/ffmpeg/LICENSE.md", "media-tools/LICENSE.md")
+        ("licenses/blood/LICENSE", "blood/LICENSE"), ("licenses/blood/THIRD-PARTY-NOTICES.md", "blood/THIRD-PARTY-NOTICES.md")
+        ("licenses/lucide/LICENSE", "lucide/LICENSE")
+    ]
+    for (from, to) in files {
+        let target = "$folder/$to"
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? folder.clone())?
+        std.sys.Fs.copy_file(from, target)?
+    }
+}
+
+/// Packs `app` as a disk image beside it and returns its path. xtask names the image by the Rust app's
+/// version, so it works in a folder of its own and the result is named here.
+fn make_image(app: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
+    let work = "build/.dmg"
+    discard(work)?
+    std.sys.Fs.make_dir_all(work)?
+    let copy = "$work/${oriel.paths.APP_NAME}.app"
+    // As a clone, it takes no room.
+    let _ = run("/bin/cp", ["-c", "-R", app.clone(), copy.clone()])?
+    let _ = run_in("../oriel", "cargo", ["run", "--quiet", "-p", "xtask", "--", "dmg", "--app", "../oriel-blood/$copy"])?
+    let images = [entry.name.clone() for entry in std.sys.Fs.list(work)? if entry.name.ends_with(".dmg")]
+    if images.len() != 1 { fail BundleError { why: "xtask left ${images.len()} disk images in $work" } }
+    let version = app_version(source("pkg/app/launch.blood")?)?
+    let image = "build/${oriel.paths.APP_NAME}-$version-arm64.dmg"
+    std.sys.Fs.rename("$work/${images[0]}", image)?
+    discard(work)?
+    image
+}
+
+/// Removes what this program made before. Every name it is given is its own, in `build/`.
 fn discard(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
 }
@@ -134,9 +183,13 @@ fn size_of(app: str) -> str needs { std.sys.Process } fails { BundleError, std.s
 }
 
 /// Runs a system tool and returns what it wrote.
-fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
+fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } { run_in("", program, move args)? }
+
+/// Runs it in another folder: Cargo takes its toolchain from the one it starts in.
+fn run_in(folder: str, program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
     let command = std.sys.command(program)
     command.args = args
+    command.cwd = folder.clone()
     let output = std.sys.Process.run(command) catch { std.sys.Nonzero { output } => fail BundleError { why: "$program failed: ${output.stderr.trim()}" }, _ => ? }
     output.stdout
 }

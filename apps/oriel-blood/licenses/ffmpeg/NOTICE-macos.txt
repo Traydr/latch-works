@@ -1,0 +1,26 @@
+ffmpeg and ffprobe 9.0.2, in Contents/Resources/media-tools
+
+Oriel runs these two programs as separate processes, to read and convert media. They are not linked into Oriel.
+
+Licence: GPL-3.0-or-later. COPYING.GPLv3 here is the licence's text, and LICENSE.md
+is FFmpeg's own account of its licensing; both come from the FFmpeg source release
+named below.
+
+Where they come from: Martin Riedl's static builds for macOS, which ffmpeg.org's
+download page links to. Oriel fetches them from these addresses and checks each
+download's SHA-256 before using it:
+  https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip
+    SHA-256 c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924
+  https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip
+    SHA-256 fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6
+
+What they report:
+  ffmpeg version 9.0.2-https://www.martin-riedl.de Copyright (c) 2000-2026 the FFmpeg developers
+  configuration: --prefix=/Volumes/ffmpeg_arm64/out --pkg-config-flags=--static --extra-version='https://www.martin-riedl.de' --enable-gray --enable-libxml2 --enable-version3 --enable-gpl --enable-openssl --enable-libfreetype --enable-fontconfig --enable-libharfbuzz --enable-libbluray --enable-libsnappy --enable-libsrt --enable-libvmaf --enable-libass --enable-libklvanc --enable-libzimg --enable-libzvbi --enable-libaom --enable-libdav1d --enable-libopenh264 --enable-libopenjpeg --enable-librav1e --enable-libsvtav1 --enable-libvpx --enable-libvvenc --enable-libwebp --enable-libx264 --enable-libx265 --enable-libmp3lame --enable-libopus --enable-libvorbis --enable-libtheora
+
+Corresponding source:
+  FFmpeg 9.0.2: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+    SHA-256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+  The scripts the builds are made with: https://git.martin-riedl.de/ffmpeg/build-script
+  The libraries the configuration names are fetched by those scripts from their
+  publishers, at the versions the scripts pin.
