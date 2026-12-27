@@ -50,8 +50,9 @@ test "rules.json" {
             std.r#test.assert_eq("upload concurrency", resolved, c.resolved)
         }
         for c in vectors.local_paths {
-            let resolved: Option<str> = try { .Some(resolve_local_file_path("/archive/root", c.archive_path)?) } catch { _ => .None }
-            std.r#test.assert_eq(c.archive_path, resolved, c.resolved)
+            let resolved: Option<str> = try { .Some(resolve_local_file_path("${oriel.paths.drive()}/archive/root", c.archive_path)?) } catch { _ => .None }
+            let expected: Option<str> = if c.resolved is .Some(path) { .Some("${oriel.paths.drive()}$path") } else { .None }
+            std.r#test.assert_eq(c.archive_path, resolved, expected)
         }
         assert vectors.content_types.len() > 5 && vectors.local_paths.len() > 3
     }

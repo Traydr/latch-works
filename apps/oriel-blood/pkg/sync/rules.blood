@@ -48,18 +48,28 @@ priv fn resolve_local_file_path(source_root: str, archive_path: str) -> str fail
 
 /// Whether `path` is `folder` or inside it, both already folded.
 priv fn is_within(path: str, folder: str) -> bool {
-    path == folder || folder == "/" || (path.starts_with(folder) && path.byte(folder.len()) == '/')
+    path == folder || (folder == oriel.domain.top_of(folder) && path.starts_with(folder)) || (path.starts_with(folder) && path.byte(folder.len()) == '/')
 }
 
 /// `path.resolve`: absolute, with `.` and `..` folded lexically and no trailing separator.
 priv fn resolve(path: str) -> str needs { std.sys.Fs } {
-    if path.starts_with("/") { return fold_path(path) }
-    let folder = std.sys.Fs.resolve(".") ?? "/"
+    if oriel.domain.is_full_path(oriel.domain.full_path(path)) { return fold_path(path) }
+    let folder = oriel.paths.real_path(".") ?? "/"
     fold_path("${folder}/${path}")
 }
 
 /// An absolute path without its `.`, `..` and empty segments.
 priv fn fold_path(path: str) -> str {
+    if std.os.target() is .Windows {
+        // Its other separator is made this one first, so that no `..` hides behind it.
+        let full = oriel.domain.full_path(path)
+        if oriel.domain.is_full_path(full) { return "${full[0..2]}${fold_names(full[2..])}" }
+        return fold_names(full)
+    }
+    fold_names(path)
+}
+
+priv fn fold_names(path: str) -> str {
     let folded = std.text.with_capacity(path.len())
     for segment in path.split("/") {
         if segment == "" || segment == "." { continue }

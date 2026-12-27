@@ -39,7 +39,7 @@ pub fn full_path(path: str) -> str {
 
 /// A path as this system writes it, for a person to read and for other programs.
 pub fn shown_path(path: str) -> str {
-    if std.os.target() is .Windows { return std.text.replace(path, "/", "\\") }
+    if std.os.target() is .Windows && has_drive(path) { return std.text.replace(path, "/", "\\") }
     path.clone()
 }
 

@@ -2,6 +2,7 @@
 // which are compiler intrinsics there, and file calls whose error has to be read before anything
 // else runs on the thread. Only `sys.blood` names these.
 #include <windows.h>
+#include <psapi.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -81,4 +82,16 @@ uint32_t oriel_win_copy_new(const uint8_t *from, size_t from_length, const uint8
     free(a);
     free(b);
     return error;
+}
+
+// The machine's memory in bytes, or 0.
+uint64_t oriel_win_memory(void) {
+    MEMORYSTATUSEX status = { .dwLength = sizeof status };
+    return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
+}
+
+// The memory only this process uses, in bytes, or 0.
+uint64_t oriel_win_private_bytes(void) {
+    PROCESS_MEMORY_COUNTERS_EX counters = { .cb = sizeof counters };
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof counters) ? counters.PrivateUsage : 0;
 }

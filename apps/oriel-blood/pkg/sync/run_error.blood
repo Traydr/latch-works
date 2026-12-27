@@ -45,7 +45,7 @@ priv fn failed_text(action: RunAction, count: u64) -> str {
 
 /// The request that opens a run over `plan`.
 priv fn create_run_body(plan: LockstepPlan) -> CreateSyncRunRequest {
-    CreateSyncRunRequest { counts: plan.counts, source_root: plan.source_root.clone() }
+    CreateSyncRunRequest { counts: plan.counts, source_root: oriel.domain.shown_path(plan.source_root) }
 }
 
 /// The finalize request recording how a run over `plan` ended.

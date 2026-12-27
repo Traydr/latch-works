@@ -30,7 +30,7 @@ priv fn known_audio(fake: FakePaneView) -> Vec<(str, Option<bool>)> {
 
 test "an uploaded video registers whether it has audio" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-sync-audio")?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-audio")?
         defer temp.close()?
         let at = place(temp, [])?
         if !put_clips(at.source)? { return }
@@ -53,7 +53,7 @@ test "an uploaded video registers whether it has audio" {
 
 test "a push reports the audio of kept videos Pane View does not know" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-sync-facts")?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-facts")?
         defer temp.close()?
         let at = place(temp, [])?
         if !put_clips(at.source)? { return }

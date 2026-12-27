@@ -18,13 +18,13 @@ priv struct PruneDelete { path: str, outcome: str, reason: Option<str> = .None }
 priv struct RacyListing { name: str, listed_at_ns: str, modified_ns: str, changed_ns: str, reused: bool }
 
 /// The source folder at prune time: files, folders, and links to a file outside it.
-priv fn make_prune_tree(root: str, outside: str, tree: Vec<PruneTreeEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn make_prune_tree(root: str, outside: str, tree: Vec<PruneTreeEntry>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(root)?
     for entry in tree {
         let path = "${root}/${entry.path}"
         std.sys.Fs.make_dir_all(if entry.kind == "directory" { path } else { std.path.parent(path) ?? "/" })?
         if entry.kind == "file" { std.sys.Fs.write(path, b"x")? }
-        if entry.kind == "symlink" { std.sys.Fs.symlink(outside, path)? }
+        if entry.kind == "symlink" { oriel.paths.make_link(outside, path)? }
     }
 }
 
@@ -32,7 +32,7 @@ test "prune.json" {
     provide { std.sys.Host, oriel.runtime.Sys, oriel.domain.Unicode.Live } {
         let vectors: PruneVectors = std.json.decode(vector_file("prune.json")?)?
         assert vectors.cases.len() > 5 && vectors.racy_listings.len() > 2
-        let temp = std.r#test.TempDir.with_prefix("oriel-sync-aliases")?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-aliases")?
         defer temp.close()?
         let outside = temp.join("outside.jpg")?
         std.sys.Fs.write(outside, b"x")?
@@ -67,7 +67,7 @@ test "prune.json" {
 
 test "nothing is deleted once the source folder is another one" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-sync-replaced")?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-replaced")?
         defer temp.close()?
         let source = temp.join("source")?
         std.sys.Fs.make_dir_all(source)?

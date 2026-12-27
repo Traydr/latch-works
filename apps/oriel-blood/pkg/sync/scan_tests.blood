@@ -34,7 +34,7 @@ priv struct ScanVectors {
 
 /// Makes the vectors' tree under `root`, with each file's modified time three quarters into its
 /// second, as the TypeScript sets it.
-priv fn build_tree(root: str, vectors: ScanVectors) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn build_tree(root: str, vectors: ScanVectors) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     for entry in vectors.tree {
         match entry {
             .Directory { path } => std.sys.Fs.make_dir_all("$root/$path")?,
@@ -47,7 +47,7 @@ priv fn build_tree(root: str, vectors: ScanVectors) needs { std.sys.Fs } fails {
             .Symlink { path, target } => {
                 let link = "$root/$path"
                 std.sys.Fs.make_dir_all(std.path.parent(link) ?? "/")?
-                std.sys.Fs.symlink(target, link)?
+                oriel.paths.make_link(target, link)?
             },
         }
     }
@@ -67,10 +67,15 @@ priv fn check_scan(what: str, result: ScanResult, expected: ScanVector) needs { 
 test "scan.json" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Observer.Quiet } {
         let vectors: ScanVectors = std.json.decode(vector_file("scan.json")?)?
-        let scratch = std.r#test.TempDir.with_prefix("oriel-sync-scan")?
+        let scratch = oriel.paths.TempFolder.with_prefix("oriel-sync-scan")?
         defer scratch.close()?
         let root = scratch.join("scan")?
         build_tree(root, vectors)?
+        // Windows drops a dot at the end of a name.
+        if std.os.target() is .Windows {
+            for entry in mut vectors.scan.skipped_entries { if entry.path == "trailing." { entry.path = "trailing" } }
+            for entry in mut vectors.hashed.skipped_entries { if entry.path == "trailing." { entry.path = "trailing" } }
+        }
         let cancel = oriel.runtime.CancelToken.new()
         let progress = ProgressThrottle.new()
         defer ProgressThrottle.finish(move progress)

@@ -4,7 +4,7 @@ namespace oriel.sync
 
 test "an upload fails on its own checks even when the store accepts it" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-sync-upload")?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-upload")?
         defer temp.close()?
         let path = temp.join("a.jpg")?
         std.sys.Fs.write(path, b"one")?

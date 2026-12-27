@@ -37,6 +37,8 @@ pub shareable extern service Sys {
     priv fn win_wait(at: u64, seen: u32, ms: u32) = "oriel_win_wait";
     priv fn win_wake(at: u64) = "oriel_win_wake";
     priv fn win_uptime() -> u64 = "oriel_win_uptime";
+    fn win_memory() -> u64 = "oriel_win_memory";
+    fn win_private_bytes() -> u64 = "oriel_win_private_bytes";
     priv fn win_rename_new(from: [u8], to: [u8]) -> u32 = "oriel_win_rename_new";
     priv fn win_copy_new(from: [u8], to: [u8]) -> u32 = "oriel_win_copy_new";
 }

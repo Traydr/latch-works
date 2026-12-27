@@ -21,6 +21,8 @@ pub fn drive() -> str { if std.os.target() is .Windows { "C:" } else { "" } }
 /// a folder, which needs no rights, and to a file a symbolic link, which needs Developer Mode.
 pub fn make_link(target: str, link: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
+        // A target below the link's own folder, as a Mac's link may name it.
+        let target = if oriel.domain.is_full_path(target) { target.clone() } else { oriel.domain.normal_path(std.path.join(std.path.parent(link) ?? "", target)) }
         let command = std.sys.command("cmd.exe")
         std.sys.arg(mut command, "/d")
         std.sys.arg(mut command, "/c")
