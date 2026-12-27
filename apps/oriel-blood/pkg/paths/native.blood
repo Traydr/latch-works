@@ -121,7 +121,7 @@ pub fn NativeSet.locate(set: NativeSet) -> Located needs { std.sys.Env, std.sys.
 /// Finds the set in `places`.
 pub fn NativeSet.locate_in(set: NativeSet, places: Places) -> Located needs { std.sys.Fs } fails { LocateError } {
     if places.bundle is .Some(bundle) {
-        let folder = if set is .MediaTools { bundle.media_tools() } else { bundle.libraries() }
+        let folder = match set { .MediaTools => bundle.media_tools(), .Libavif => bundle.libavif(), .Libvips => bundle.libraries(), .Libmpv => bundle.libraries() }
         let .Some(path) = set.find(folder) else { fail LocateError.PackagedWithout { set, folder } }
         return Located { path, source: .Packaged }
     }

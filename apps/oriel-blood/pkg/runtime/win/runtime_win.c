@@ -326,3 +326,12 @@ uint64_t oriel_win_private_bytes(void) {
     PROCESS_MEMORY_COUNTERS_EX counters = { .cb = sizeof counters };
     return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof counters) ? counters.PrivateUsage : 0;
 }
+
+// Makes the process one with the shortcut that has this id, so that its window stands under it on the
+// taskbar. An `HRESULT`.
+uint32_t oriel_win_take_shortcut_id(const uint8_t *id, size_t length) {
+    // Windows' own limit.
+    wchar_t wide[129] = {0};
+    if (!length || length > 128 || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)id, (int)length, wide, 128)) return (uint32_t)E_INVALIDARG;
+    return (uint32_t)SetCurrentProcessExplicitAppUserModelID(wide);
+}

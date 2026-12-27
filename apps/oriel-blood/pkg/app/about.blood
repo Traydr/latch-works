@@ -3,7 +3,7 @@ namespace oriel.app
 
 /// What the app is made with, and under which licence.
 priv const PARTS: [(str, str); 8] = [
-    ("Oriel", "MIT"), ("libmpv", "LGPL-2.1-or-later"), ("libvips", "LGPL-3.0-or-later"), ("libavif", "BSD-2-Clause"), ("ffmpeg and ffprobe", "GPL-3.0-or-later")
+    ("Oriel", "MIT"), ("libmpv", if std.os.target() is .Windows { "GPL-3.0-or-later" } else { "LGPL-2.1-or-later" }), ("libvips", "LGPL-3.0-or-later"), ("libavif", "BSD-2-Clause"), ("ffmpeg and ffprobe", "GPL-3.0-or-later")
     ("Blood and its ui package", "MIT"), ("SQLite", "Public domain"), ("Lucide icons", "ISC")
 ]
 

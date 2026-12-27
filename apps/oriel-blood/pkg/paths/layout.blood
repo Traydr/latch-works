@@ -1,4 +1,4 @@
-/// What the app is called, where a Mac bundle keeps what it carries, and where the Rust app's
+/// What the app is called, where a packaged one keeps what it carries, and where the Rust app's
 /// workspace keeps the libraries its xtask fetched, which this port loads rather than fetching its own.
 namespace oriel.paths
 
@@ -11,29 +11,47 @@ pub const MAC_EXECUTABLE: str = "oriel"
 /// The link to a set's newest build.
 priv const CURRENT: str = "current"
 
-/// A Mac bundle, by its `Contents` folder.
+/// A packaged app: a Mac bundle, by its `Contents` folder, or on Windows the folder the executable is
+/// in, which `tools/package-windows.ps1` fills as the Rust app's installer did.
 @derive(std.Eq, std.Show)
 pub struct Bundle { pub contents: str }
 
 /// The bundle this process runs from, or `None` for a development build.
-pub fn Bundle.of_running_app() -> Option<Bundle> needs { std.sys.Process } {
+pub fn Bundle.of_running_app() -> Option<Bundle> needs { std.sys.Fs, std.sys.Process } {
     Bundle.of_executable(program_path())
 }
 
-/// The bundle whose `Contents/MacOS` holds `executable`.
-pub fn Bundle.of_executable(executable: str) -> Option<Bundle> {
+/// The bundle whose `Contents/MacOS` holds `executable`. Windows' has no name of its own, and is known by
+/// the licences beside the executable, which no build has.
+pub fn Bundle.of_executable(executable: str) -> Option<Bundle> needs { std.sys.Fs } {
     let folder = std.path.parent(executable) ?? ""
+    if std.os.target() is .Windows {
+        if !is_folder(std.path.join(folder, "licenses")) { return .None }
+        return .Some(Bundle { contents: folder.clone() })
+    }
     if !folder.ends_with("/Contents/MacOS") { return .None }
     .Some(Bundle { contents: std.path.parent(folder) ?? "" })
 }
 
 /// Where libmpv, libvips and libavif are, with the libraries they need.
-pub fn Bundle.libraries(b: Bundle) -> str { std.path.join(b.contents, "Frameworks") }
+pub fn Bundle.libraries(b: Bundle) -> str { if std.os.target() is .Windows { b.contents.clone() } else { std.path.join(b.contents, "Frameworks") } }
 
-pub fn Bundle.resources(b: Bundle) -> str { std.path.join(b.contents, "Resources") }
+/// Where libavif is: on Windows apart from the others, with the ten it needs.
+pub fn Bundle.libavif(b: Bundle) -> str { if std.os.target() is .Windows { std.path.join(b.contents, "libavif") } else { b.libraries() } }
+
+pub fn Bundle.resources(b: Bundle) -> str { if std.os.target() is .Windows { b.contents.clone() } else { std.path.join(b.contents, "Resources") } }
 
 /// The pinned ffmpeg and ffprobe.
-pub fn Bundle.media_tools(b: Bundle) -> str { std.path.join(b.contents, "Resources/media-tools") }
+pub fn Bundle.media_tools(b: Bundle) -> str { std.path.join(b.resources(), "media-tools") }
+
+/// The id Setup.exe gave the shortcuts it made, or `""`. Windows shows a window under the shortcut
+/// that has its id, so the app has to take the same one.
+pub fn Bundle.shortcut_id(b: Bundle) -> str needs { std.sys.Fs } {
+    let manifest = std.sys.Fs.read_text(std.path.join(b.contents, "sq.version")) ?? ""
+    let after = manifest.split("<shortcutAumid>")
+    if after.len() < 2 { return "" }
+    after[1].split("</shortcutAumid>")[0].trim().clone()
+}
 
 /// `apps/oriel`, the Rust workspace, found by looking up from the working folder and then from
 /// this program: Blood has no constant for the folder a file was compiled in.
@@ -56,6 +74,11 @@ priv fn workspace_above(start: str) -> Option<str> needs { std.sys.Fs } {
 
 /// The Rust workspace, or where it would be from here, so a message can name a folder.
 priv fn workspace_or_guess() -> str needs { std.sys.Fs, std.sys.Process } { rust_workspace() ?? "apps/oriel" }
+
+/// Whether `path` is a folder, through symlinks.
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
 
 /// Whether `path` is a file, through symlinks.
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } {

@@ -5,6 +5,7 @@ pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots
 } {
+    if std.os.target() is .Windows && is_setup_asking(std.os.args()) { return 0 }
     let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
     try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
     // Before anything of this data is read, and until the process ends however it ends: a second
@@ -20,6 +21,11 @@ pub fn main() -> u8 needs {
         provide { oriel.media.Native, ObjC, std.sys.Env.Snapshot } { start(move launch) }
     }
 }
+
+/// Whether Velopack's Setup.exe or uninstaller started the app only to say what it is doing
+/// (`--veloapp-install`, `--veloapp-uninstall` and the like). It waits for the app to end, and ends it by
+/// force if it does not, so this is answered before anything of the owner's is opened.
+priv fn is_setup_asking(args: Vec<str>) -> bool { args.len() > 0 && args[0].starts_with("--veloapp-") }
 
 /// The size `ORIEL_WINDOW=<w>x<h>` asks for.
 priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {
@@ -45,6 +51,7 @@ priv fn start(move launch: Launch) -> u8 needs {
     if a.launch.is_on("ORIEL_WELCOME") || (!a.launch.is_check() && !(std.sys.Fs.exists(a.launch.data.welcomed()) ?? true)) { a.dialog = .Welcome }
     let theme: ui.tokens.Theme = if a.is_dark() { .Dark } else { .Light }
     let mode: ui.SurfaceMode = if a.launch.headless { .Headless {} } else { .Standard { unified_toolbar: true, min_w_pt: 800.0, min_h_pt: 560.0 } }
+    if std.os.target() is .Windows { stand_under_shortcut() }
     let sh = ui.Window.open(a.w, a.h, "Oriel", theme, mode)
     if !sh.is_open() { warn("No window could be opened."); return 2 }
     if place is .Some(p) { put_window(a, mut sh, p) }
@@ -113,6 +120,13 @@ priv fn start(move launch: Launch) -> u8 needs {
     sh.close()
     oriel.kit.close_book(book)
     0
+}
+
+/// Makes an installed app one with the shortcuts its installer made, before it has a window.
+priv fn stand_under_shortcut() needs { oriel.runtime.Sys, std.sys.Fs, std.sys.Process } {
+    let .Some(bundle) = oriel.paths.Bundle.of_running_app() else { return }
+    let id = bundle.shortcut_id()
+    if id != "" { let _ = oriel.runtime.Sys.win_take_shortcut_id(id) }
 }
 
 /// Puts the window back where it was, unless that is off every screen now.

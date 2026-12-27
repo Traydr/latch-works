@@ -24,10 +24,10 @@ test "a bundle looks only in itself, then the variable, then the development cop
         places.variable = .Some("/elsewhere/libvips.dylib")
         assert set.locate_in(places)? == Located { path: "/elsewhere/libvips.dylib", source: .Variable }
 
-        let contents = temp.join("Oriel.app/Contents")?
-        places.bundle = .Some(Bundle { contents: contents.clone() })
-        assert (try set.locate_in(places)).is_err()
-        let bundled = put("$contents/Frameworks/${library()}")?
+        let bundle = Bundle { contents: temp.join("Oriel.app/Contents")? }
+        places.bundle = .Some(bundle.clone())
+        assert (try set.locate_in(places)).err() == Option.Some(LocateError.PackagedWithout { set, folder: bundle.libraries() })
+        let bundled = put("${bundle.libraries()}/${library()}")?
         assert set.locate_in(places)? == Located { path: bundled, source: .Packaged }
     }
 }
@@ -45,10 +45,34 @@ test "the media tools variable names a folder holding both" {
     }
 }
 
+@target(os: "macos")
 test "a bundle is known by its executable" {
-    let bundle = Bundle.of_executable("/Applications/Oriel.app/Contents/MacOS/oriel")
-    assert bundle == Option.Some(Bundle { contents: "/Applications/Oriel.app/Contents" })
-    assert Bundle.of_executable("/repo/target/debug/oriel").is_none()
+    provide { std.sys.Host } {
+        let bundle = Bundle.of_executable("/Applications/Oriel.app/Contents/MacOS/oriel")
+        assert bundle == Option.Some(Bundle { contents: "/Applications/Oriel.app/Contents" })
+        assert Bundle.of_executable("/repo/target/debug/oriel").is_none()
+    }
+}
+
+@target(os: "windows")
+test "an installed app is known by its licences, and finds each set where the installer puts it" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-installed")?
+        defer TempFolder.close(move temp)?
+        let executable = put(temp.join("current/oriel.exe")?)?
+        assert Bundle.of_executable(executable).is_none()
+        let folder = temp.join("current")?
+        for file in ["licenses/oriel/LICENSE", "libmpv-2.dll", "libvips-42.dll", "libavif/libavif-16.dll", "media-tools/ffmpeg.exe", "media-tools/ffprobe.exe"] {
+            let _ = put("$folder/$file")?
+        }
+        let bundle = Bundle.of_executable(executable)
+        assert bundle == Option.Some(Bundle { contents: folder.clone() })
+        let places = Places { bundle, variable: .Some("C:/elsewhere"), development: "C:/elsewhere" }
+        assert NativeSet.Libmpv.locate_in(places)?.path == "$folder/libmpv-2.dll"
+        assert NativeSet.Libvips.locate_in(places)?.path == "$folder/libvips-42.dll"
+        assert NativeSet.Libavif.locate_in(places)?.path == "$folder/libavif/libavif-16.dll"
+        assert NativeSet.MediaTools.locate_in(places)?.path == "$folder/media-tools"
+    }
 }
 
 test "the Rust workspace's own sets are found from the repository" {
