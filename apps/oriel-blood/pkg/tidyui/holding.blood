@@ -69,8 +69,8 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
                 out.shell.push(.Toast(oriel.kit.Toast { text: "Deleted ${oriel.domain.format.plural(files, "file")}", detail: if bytes > 0 { "${size_label(bytes)} freed" } else { "" } }))
             } else if refused.is_empty() {
                 out.shell.push(.Toast(oriel.kit.Toast {
-                    text: "Moved ${oriel.domain.format.plural(files, "file")} to the Trash"
-                    detail: if bytes > 0 { "${size_label(bytes)} freed once the Trash is emptied" } else { "" }
+                    text: "Moved ${oriel.domain.format.plural(files, "file")} to the $TRASH"
+                    detail: if bytes > 0 { "${size_label(bytes)} freed once the $TRASH is emptied" } else { "" }
                 }))
             } else {
                 let what = if for_good { oriel.domain.format.plural(refused.len().to_i64(), "file") } else { oriel.domain.format.plural_as(refused.len(), "batch", "batches") }

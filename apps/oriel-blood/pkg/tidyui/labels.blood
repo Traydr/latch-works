@@ -2,6 +2,9 @@
 /// `oriel.domain`'s.
 namespace oriel.tidyui
 
+/// What this system calls the place deleted files go to.
+const TRASH: str = if std.os.target() is .Windows { "Recycle Bin" } else { "Trash" }
+
 /// A format's name as people write it.
 pub fn format_label(format: Option<oriel.tidy.FileFormat>) -> str {
     let .Some(f) = format else { return "Unread" }

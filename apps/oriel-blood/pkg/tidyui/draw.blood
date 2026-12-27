@@ -48,11 +48,11 @@ pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     match s.question {
         .Some(.Forget { root: _, name }) => oriel.kit.confirm(mut v, cx, "forget", oriel.kit.Question {
             title: "Forget “$name”?", act: "Forget folder", danger: true
-            words: "Tidy forgets this folder's catalog and undo history, and ${if s.deletes_held() { "permanently deletes what it holds for this folder" } else { "moves what it holds for this folder to the Trash" }}. The folder itself is not touched."
+            words: "Tidy forgets this folder's catalog and undo history, and ${if s.deletes_held() { "permanently deletes what it holds for this folder" } else { "moves what it holds for this folder to the $TRASH" }}. The folder itself is not touched."
         }, .Tidy(.Forget { yes: true }), .Tidy(.Forget { yes: false }))
         .Some(.DeleteHeld { root: _, files, bytes }) => oriel.kit.confirm(mut v, cx, "delete-held", oriel.kit.Question {
             title: "Delete ${oriel.domain.format.plural(files, "file")} permanently?", act: "Delete permanently", danger: true
-            words: "This frees ${size_label(bytes)}. The files can't be brought back, not even from the Trash or with Undo."
+            words: "This frees ${size_label(bytes)}. The files can't be brought back, not even from the $TRASH or with Undo."
         }, .Tidy(.DeleteHeld { yes: true }), .Tidy(.DeleteHeld { yes: false }))
         .Some(.Take { path, why }) => {
             let name = oriel.kit.file_name(path)
