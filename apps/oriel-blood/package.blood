@@ -1,0 +1,6 @@
+/// The workspace's own package, so `blood build` and `blood run` here mean the app.
+Package {
+    name: "oriel"
+    entry: "oriel.app.main"
+    deps: [Dep { name: "oriel.app", allow_ffi: true }]
+}

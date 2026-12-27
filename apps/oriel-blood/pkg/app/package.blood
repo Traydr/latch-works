@@ -1,6 +1,7 @@
 /// Main, the event loop, workers and the shell.
 Package {
     name: "oriel.app"
+    entry: "oriel.app.main"
     deps: [
         Dep { name: "oriel.domain", allow_ffi: true }
         Dep { name: "oriel.paths", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

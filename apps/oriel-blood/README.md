@@ -30,19 +30,22 @@ cargo run -p xtask -- fetch-media-tools
 From `apps/oriel-blood`:
 
 ```sh
-blood build oriel.app.main -o build/oriel
-build/oriel
+blood run               # builds the app and opens it
+blood build             # writes it to ./app
 
 blood test pkg/view     # one package
 blood test              # all of them
 blood check && blood lint
 ```
 
+The root `package.blood` is what makes the app the default here. Run it from inside this repository, or
+it does not find its libraries.
+
 `ORIEL_OPEN=<file or folder>` opens View on it. `ORIEL_SCRIPT` plays input and takes pictures, and
 `ORIEL_HEADLESS=1` does that with no window; [script.blood](pkg/app/script.blood) lists the steps:
 
 ```sh
-ORIEL_DATA_DIR=/tmp/scratch ORIEL_HEADLESS=1 ORIEL_SCRIPT='idle; shot /tmp/view.png' build/oriel
+ORIEL_DATA_DIR=/tmp/scratch ORIEL_HEADLESS=1 ORIEL_SCRIPT='idle; shot /tmp/view.png' blood run
 ```
 
 Blood keeps what it has built, and the packages it fetched, in `~/.cache/blood`. With `--db .blood/x`
@@ -115,7 +118,7 @@ View:
 Tidy:
 
 - Without ffmpeg, a scan finishes early and leaves videos and sound out without a word, as in the
-  Rust app. A binary run from outside `build/` or the bundle does not find ffmpeg.
+  Rust app. Only the bundle finds ffmpeg from outside this repository.
 - Folders are checked for symlinks right before each change, not in the same step.
 
 Sync:
