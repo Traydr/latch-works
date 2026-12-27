@@ -110,6 +110,13 @@ It has its own name and id (`dev.traydr.latchworks.oriel-blood`), so it sits bes
 is signed ad hoc and lacks ffmpeg's licence text, so it is for the Mac that made it, not for sharing.
 Making it takes Xcode's command-line tools.
 
+There is no installer yet. To install or update it on this Mac, quit it, then:
+
+```sh
+rm -rf "/Applications/Oriel Blood.app"
+cp -c -R "build/Oriel Blood.app" /Applications/
+```
+
 ## Where data goes
 
 `~/.latch-works/oriel-blood`, or the folder `ORIEL_DATA_DIR` names. The Rust app's data, in

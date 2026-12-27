@@ -8,7 +8,10 @@
 
 `apps/oriel-blood`, Oriel in [Blood](https://blood-lang.org), is where Oriel is developed from now on.
 `apps/oriel`, the Rust app on GPUI, is frozen: it gets no features, and a fix only when it could lose or
-damage the owner's files. It stays in the repository and installed until the list below is done.
+damage the owner's files. It stays in the repository until the list below is done.
+
+On the owner's Mac the Blood app replaced it in Applications on 2026-12-27. The Rust app is kept as
+`~/.latch-works/Oriel-rust-1.4.1.app`, because only it can show, undo and restore what it did itself.
 
 ## Why
 
