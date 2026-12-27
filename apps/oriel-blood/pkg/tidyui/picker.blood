@@ -8,6 +8,9 @@ namespace oriel.tidyui
 pub const PICKER_FIELD: str = "tidy-picker-path"
 pub const PICKER_LIST: str = "tidy-picker-folders"
 
+/// The rule outside a sandboxed run.
+priv const OWN_DATA_RULE: str = "Tidy can't take a folder that holds Oriel's own data or is part of it."
+
 /// What a folder is chosen for.
 pub enum Purpose {
     /// A folder for Tidy to look after.
@@ -29,7 +32,7 @@ pub struct Listing { folders: Vec<ListedFolder>, admitted: bool = true }
 
 pub struct Picker {
     purpose: Purpose
-    /// The rule Tidy's folders are held to, in words; none once it may take any.
+    /// The rule Tidy's folders are held to, in words, for when the folder chosen breaks it.
     rule: str = ""
     text: str = ""
     path: str = ""
@@ -133,7 +136,7 @@ pub fn Picker.is_outside(p: Picker) -> bool {
 pub fn State.open_add_picker(mut s: State, mut out: Out) {
     if s.picker is .Some(_) || !s.is_ready() { return }
     s.locations = false
-    s.picker = .Some(Picker { purpose: .Add, rule: if s.data.is_sandboxed() { oriel.tidy.sandbox_rule(s.data) } else { "" } })
+    s.picker = .Some(Picker { purpose: .Add, rule: if s.data.is_sandboxed() { oriel.tidy.sandbox_rule(s.data) } else { OWN_DATA_RULE } })
     s.ask(mut out, .Places { data: s.data.clone() })
     out.shell.push(.Focus { name: PICKER_FIELD })
 }

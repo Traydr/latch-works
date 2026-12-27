@@ -63,7 +63,8 @@ pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs
 pub fn add_root(mut db: bsqlite.Database, resolved: str) -> Root needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, RootError } {
     for existing in list_roots(mut db)? {
         if roots_overlap(resolved, existing.path) || oriel.paths.folders_overlap(resolved, existing.path) {
-            fail RootError { reason: "$resolved overlaps the root ${existing.path}." }
+            let how = if oriel.paths.is_inside_folder(resolved, existing.path) { "is inside" } else { "holds" }
+            fail RootError { reason: "This folder $how ${existing.path}, which Tidy already looks after." }
         }
     }
     let _ = db.exec_params("INSERT INTO roots (path, added_at) VALUES (?1, ?2)", [bsqlite.OwnedVal.text(resolved), .Int(catalog_now_ms())])?
