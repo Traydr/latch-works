@@ -30,14 +30,16 @@ priv fn delete_batch(catalog: Catalog, places: HoldingPlaces, root_id: i64, batc
 }
 
 /// Removes a folder of holding and those in it, as far as they are empty. Finder's own note on a folder
-/// does not count.
+/// does not count. A link is left as it is, the batch's own folder too, so nothing outside is ever looked
+/// into.
 priv fn remove_empty_folders(folder: str) needs { std.sys.Fs, oriel.runtime.Sys } {
+    // `facts` does not follow a link, and `list` would.
+    let found = try oriel.runtime.facts(folder)
+    if found is .Ok(facts) && facts.is_folder() {} else { return }
     let entries = std.sys.Fs.list(folder) ?? []
     for entry in entries {
         let path = std.path.join(folder, entry.name)
-        // `facts` does not follow a link, so nothing outside is ever looked into.
-        let found = try oriel.runtime.facts(path)
-        if found is .Ok(facts) && facts.is_folder() { remove_empty_folders(path) } else if entry.name == ".DS_Store" { discard(path) }
+        if entry.name == ".DS_Store" { discard(path) } else { remove_empty_folders(path) }
     }
     discard(folder)
 }

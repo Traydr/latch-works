@@ -29,6 +29,27 @@ test "deleting what is held takes the held files and nothing else" {
     } }
 }
 
+test "a batch that is now a link is left alone, with what it leads to" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-delete-link")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        let _ = bench.perform(.Hold { file_ids: [bench.id("docs/a.txt")?] })?
+        let held = bench.held()?[0].hold_path.clone()
+        let batch = held[..held.len() - "/docs/a.txt".len()].clone()
+        let outside = "${bench.folder}/outside"
+        std.sys.Fs.rename(batch, outside)?
+        std.sys.Fs.make_dir_all("$outside/the owner's/empty folder")?
+        oriel.paths.make_link(outside, batch)?
+
+        let done = bench.delete_held()?
+        assert (done.emptied, done.failed.len()) == (0, 1)
+        assert std.sys.Fs.exists("$outside/docs/a.txt")? && std.sys.Fs.exists("$outside/the owner's/empty folder")?
+        assert path_exists(batch) && bench.held()?.len() == 1
+    } }
+}
+
 test "a stopped deletion leaves the rest held" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
         let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-delete-stop")?
