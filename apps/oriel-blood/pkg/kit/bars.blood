@@ -1,7 +1,9 @@
 /// The sidebar's items, the top bar, and what a page says when it has nothing to show.
 namespace oriel.kit
 
-pub const TOP_BAR: f32 = 60.0
+/// The Mac centres the window's buttons 26 down, in its unified title bar, and nothing holds them
+/// elsewhere. The line below takes the last point, so this centres the bar's own contents there too.
+pub const TOP_BAR: f32 = 53.0
 
 pub struct NavItem {
     label: str
