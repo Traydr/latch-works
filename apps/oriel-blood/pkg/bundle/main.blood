@@ -77,7 +77,8 @@ fn source(path: str) -> str needs { std.sys.Fs } fails { BundleError } {
     std.sys.Fs.read_text(path) catch { _ => fail BundleError { why: "$path could not be read: run this from apps/oriel-blood" } }
 }
 
-/// The licences of what no library set brings its own for: this app's, ffmpeg's, Blood's and the icons'.
+/// The licences no library set brings: this app's, ffmpeg's, Blood's, the icons', and the text of the one
+/// libvips names.
 fn pack_licences(folder: str) needs { std.sys.Fs } fails { BundleError, std.sys.IoError } {
     let notice = "licenses/ffmpeg/NOTICE-macos.txt"
     // It names the exact builds and their source, so another ffmpeg needs another notice.
@@ -88,6 +89,7 @@ fn pack_licences(folder: str) needs { std.sys.Fs } fails { BundleError, std.sys.
         ("../../LICENSE", "oriel/LICENSE"), (notice.clone(), "media-tools/NOTICE.txt")
         ("licenses/ffmpeg/COPYING.GPLv3", "media-tools/COPYING.GPLv3"), ("licenses/ffmpeg/LICENSE.md", "media-tools/LICENSE.md")
         ("licenses/blood/LICENSE", "blood/LICENSE"), ("licenses/blood/THIRD-PARTY-NOTICES.md", "blood/THIRD-PARTY-NOTICES.md")
+        ("licenses/blood/UNICODE-LICENSE.txt", "blood/UNICODE-LICENSE.txt"), ("licenses/libvips/COPYING.LGPLv3", "libvips/COPYING.LGPLv3")
         ("licenses/lucide/LICENSE", "lucide/LICENSE")
     ]
     for (from, to) in files {
