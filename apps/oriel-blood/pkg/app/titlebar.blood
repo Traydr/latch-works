@@ -1,0 +1,38 @@
+/// The header as Windows' title bar. `ui` draws minimize, maximize and close over its end and Windows
+/// moves the window by the rest, so the parts of ours that take presses have to be named to it.
+/// A Mac needs none of this: its header's empty parts move the window by themselves.
+namespace oriel.app
+
+/// Tells Windows where the header's own controls are, when that changed. A window behind another
+/// app's cannot be found, so what could not be said is said on a later frame.
+fn note_title_bar(a: App, mut s: Loop) needs { ObjC } {
+    if a.launch.headless || !(std.os.target() is .Windows) { return }
+    let taken = header_controls(a)
+    if taken == s.title_bar { return }
+    let window = ObjC.active_window()
+    if window == 0 { return }
+    if ObjC.set_title_bar(window, oriel.kit.TOP_BAR, 0, taken, (taken.len() / 4).to_u32()) == 1 { s.title_bar = taken }
+}
+
+/// Whether something with controls of its own lies over the header.
+priv fn App.is_covered(a: App) -> bool {
+    match a.mode {
+        .View => a.view.viewer.open || a.view.reader.open || a.view.browser is .Some(_)
+        .Tidy => a.tidy.picker is .Some(_) || a.tidy.question is .Some(_) || a.tidy.library.look || a.tidy.holding.look
+        .Sync => !(a.sync.question is .None)
+    }
+}
+
+/// `x, y, width, height` of each part of the header that is not for moving the window by. What lies
+/// over the whole window has controls of its own there, so then all of it is taken.
+priv fn header_controls(a: App) -> Vec<f32> {
+    let cx = a.look()
+    let end = ui.nonneg_f32(a.w - cx.captions)
+    let all: Vec<f32> = [0.0, 0.0, end, oriel.kit.TOP_BAR]
+    if !(a.dialog is .None) || a.is_covered() { return all }
+    if a.settings is .Some(_) { return [] }
+    let .Some(toggle) = cx.anchor(oriel.kit.HEAD_TOGGLE) else { return all }
+    let .Some(gap) = cx.anchor(oriel.kit.HEAD_GAP) else { return all }
+    let after = gap.x + gap.w
+    [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR, after, 0.0, ui.nonneg_f32(end - after), oriel.kit.TOP_BAR]
+}

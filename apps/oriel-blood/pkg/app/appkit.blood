@@ -18,6 +18,9 @@ pub extern service ObjC {
     priv fn release(object: u64) = "CFRelease";
     /// `ui`'s own reading of Windows' appearance, which its Blood side leaves out: flags first.
     priv fn windows_appearance(mut flags: u32, room: u32) -> u32 = "blood_win_system_appearance";
+    /// This thread's window in front, or 0 while another app's is.
+    priv fn active_window() -> u64 = "GetActiveWindow";
+    priv fn set_title_bar(window: u64, height: f32, flags: u32, @ptr taken: [f32], count: u32) -> u32 = "blood_win_set_titlebar";
 }
 
 /// `NSWindowStyleMaskFullScreen`.

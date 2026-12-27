@@ -19,7 +19,7 @@ pub fn draw_settings_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.L
 
 pub fn draw_settings(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, section: u8) {
     let p = cx.p
-    v.row("settings-head", ui.Box { h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+    v.row("settings-head", ui.Box { h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, align: .Center, pad: ui.Insets { left: 20.0 + cx.head_inset(), top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.text(mut v, "title", section_label(section), oriel.kit.semibold(oriel.kit.TITLE), p.foreground)
     }
     let st = v.style(ui.Style { bg: .Some(p.border) })

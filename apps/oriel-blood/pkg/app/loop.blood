@@ -23,6 +23,8 @@ struct Loop {
     /// When the mark of a mode at work next breathes.
     breathe_at: Option<u64> = .None
     done: bool = false
+    /// The header's controls as Windows last heard of them: see `titlebar.blood`.
+    title_bar: Vec<f32> = []
 }
 
 pub fn now_ms() -> u64 needs { ui.WindowHost } { ui.WindowHost.now_ns() / 1_000_000 }
@@ -51,6 +53,7 @@ pub fn run_loop(
         if s.done { break }
         s.crew.feed(l, a.look(), mut sh)
         draw_frame(mut a, mut s, mut sh, mut w)
+        note_title_bar(a, mut s)
         if s.player.drawn > shown { s.meter.frames.push((ui.WindowHost.now_ns() - began) / 1000) }
         ask_for_pictures(mut a)
         let typing = w.field_route(w.focused()) is .Some(_)

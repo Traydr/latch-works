@@ -5,6 +5,10 @@ namespace oriel.kit
 /// elsewhere. The line below takes the last point, so this centres the bar's own contents there too.
 pub const TOP_BAR: f32 = 53.0
 
+/// The names of the header's toggle and of the empty part a window is dragged by, for `Look.anchor`.
+pub const HEAD_TOGGLE: str = "head-toggle"
+pub const HEAD_GAP: str = "head-gap"
+
 pub struct NavItem {
     label: str
     icon: Icon
@@ -79,14 +83,16 @@ pub fn line<Msg>(mut v: ui.View<Msg>, key: str, width: f32, ink: ui.Color, margi
 pub fn top_bar<Msg>(mut v: ui.View<Msg>, cx: Look, title: str, note: str, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
     let p = cx.p
     v.col("top-bar", ui.Box { h: .Fixed { pt: TOP_BAR } }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: TOP_BAR - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: TOP_BAR - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0 + cx.head_inset(), top: 0.0, right: 12.0 + cx.captions, bottom: 0.0 } }) { mut v =>
             button(mut v, cx, "toggle-sidebar", Button {
                 icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
                 tip: labelled(if cx.rail { "Expand sidebar" } else { "Compact sidebar" }, SIDEBAR_KEYS)
             }, move toggle)
+            cx.mark(HEAD_TOGGLE, v.scope_id().child("toggle-sidebar"))
             text(mut v, "title", title, semibold(TITLE), p.foreground)
             if note != "" && !cx.narrow_bar() { text(mut v, "note", note, regular(SMALL), p.muted) }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            cx.mark(HEAD_GAP, v.scope_id().child("gap"))
             body(mut v)
         }
         let st = v.style(ui.Style { bg: .Some(p.border) })

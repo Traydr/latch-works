@@ -19,6 +19,9 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
                 }
             }
         }
+        draw_name(mut v, cx)
+        // Asked for here so that the frame settles with them: see `titlebar.blood`.
+        if std.os.target() is .Windows { for name in [oriel.kit.HEAD_TOGGLE, oriel.kit.HEAD_GAP] { let _ = cx.anchor(name) } }
         oriel.kit.scroll_bars(mut v, cx, false)
         if a.settings is .None {
             match a.mode {
@@ -56,21 +59,30 @@ priv fn bind(mut v: ui.View<oriel.msg.Msg>, a: App, c: oriel.kit.Command) {
     for s in c.strokes(a.typing) { v.key(s.key, s.mods, .Shell(.Command { name: c.name.clone() })) }
 }
 
+/// The app's name, in the header beside the window's own buttons, whatever the sidebar's width.
+priv fn draw_name(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look) {
+    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), cx.p.foreground)
+    }
+}
+
 priv fn draw_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let p = cx.p
     let w = cx.sidebar_w()
-    let st = v.style(ui.Style { bg: .Some(p.sidebar) })
-    v.row("sidebar", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: cx.h } }) { mut v =>
-        v.col("column", ui.Box { w: .Fixed { pt: w - 1.0 }, h: .Fixed { pt: cx.h } }) { mut v =>
-            // The traffic lights stand here, over the name's strip. Windows keeps its buttons in a title bar of their own.
-            let left: f32 = if std.os.target() is .Windows { 16.0 } else { 90.0 }
-            v.row("strip", ui.Box { h: .Fixed { pt: oriel.kit.TOP_BAR }, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 1.0 } }) { mut v =>
-                if !cx.rail { oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), p.foreground) }
+    v.col("side", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        // The header's part over the sidebar, whose line goes on into the page's.
+        v.spacer("strip", .Fill, .Fixed { pt: oriel.kit.TOP_BAR - 1.0 })
+        let under = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("strip-line", ui.Box { style: under, w: .Fill, h: .Fixed { pt: 1.0 } })
+        let high = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR)
+        let st = v.style(ui.Style { bg: .Some(p.sidebar) })
+        v.row("sidebar", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
+            v.col("column", ui.Box { w: .Fixed { pt: w - 1.0 }, h: .Fixed { pt: high }, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if a.settings is .Some(section) { draw_settings_side(mut v, a, cx, section) } else { draw_mode_side(mut v, a, cx) }
             }
-            if a.settings is .Some(section) { draw_settings_side(mut v, a, cx, section) } else { draw_mode_side(mut v, a, cx) }
+            let edge = v.style(ui.Style { bg: .Some(p.sidebar_border) })
+            v.rect("edge", ui.Box { style: edge, w: .Fixed { pt: 1.0 }, h: .Fill })
         }
-        let edge = v.style(ui.Style { bg: .Some(p.sidebar_border) })
-        v.rect("edge", ui.Box { style: edge, w: .Fixed { pt: 1.0 }, h: .Fill })
     }
 }
 
@@ -114,7 +126,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
 
 /// What the strip, the switcher and Settings leave of the sidebar's height.
 priv fn nav_room(cx: oriel.kit.Look) -> f32 {
-    let taken: f32 = oriel.kit.TOP_BAR + (if !cx.rail { 48.0 + 14.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 153.0 + 6.0 + 36.0 } else { 201.0 + 14.0 + 48.0 })
+    let taken: f32 = oriel.kit.TOP_BAR + 8.0 + (if !cx.rail { 48.0 + 14.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 153.0 + 6.0 + 36.0 } else { 201.0 + 14.0 + 48.0 })
     ui.nonneg_f32(cx.h - taken)
 }
 

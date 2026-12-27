@@ -8,7 +8,7 @@ pub fn draw_top_bar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     let count = if s.comic() && !s.comics.is_empty() { oriel.domain.format.plural(s.comics.len(), "comic") } else { oriel.domain.format.plural(if s.comic() { 0 } else { s.items.len() }, "item") }
     // The name gives way to what stands beside it.
     let taken: f32 = if !open { 160.0 } else if narrow { 420.0 } else { 780.0 }
-    let title = oriel.kit.fit(mut v, if open { oriel.kit.file_name(s.folder) } else { "View" }, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.page_w() - taken, 90.0), .End)
+    let title = oriel.kit.fit(mut v, if open { oriel.kit.file_name(s.folder) } else { "View" }, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.bar_w() - taken, 90.0), .End)
     oriel.kit.top_bar(mut v, cx, title, "", .Shell(.ToggleRail)) { mut v =>
         if !open { return }
         if s.problem != "" {

@@ -39,7 +39,7 @@ fn draw_overview(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
 priv fn overview_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
     let scanning = if s.root is .Some(id) { s.queue.is_scanning(id) } else { false }
     let note = if scanning { "Scanning" } else if s.overview.data is .Some(o) && o.scanned != "" { "Scanned ${o.scanned}" } else { "" }
-    let tight = cx.page_w() < 720.0
+    let tight = cx.bar_w() < 720.0
     oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut v =>
         if note != "" && !cx.narrow_bar() { caption(mut v, cx, "scanned", note) }
         oriel.kit.button(mut v, cx, "open-in-view", oriel.kit.Button {

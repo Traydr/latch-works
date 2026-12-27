@@ -112,8 +112,8 @@ pub fn draw_heading(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>,
         }
         // The window's own buttons stand at the left on a Mac, but not in full screen.
         let left: f32 = if s.full || std.os.target() is .Windows { 12.0 } else { 88.0 }
-        v.row("bar", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: 72.0 }, gap: 12.0, pad: ui.Insets { left, top: 16.0, right: 12.0, bottom: 0.0 } }) { mut v =>
-            let room = cx.w - left - 12.0 - 280.0
+        v.row("bar", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: 72.0 }, gap: 12.0, pad: ui.Insets { left, top: 16.0, right: 12.0 + cx.captions, bottom: 0.0 } }) { mut v =>
+            let room = cx.w - left - 12.0 - cx.captions - 280.0
             v.col("words", ui.Box { h: .Fixed { pt: 44.0 }, gap: 6.0, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, oriel.kit.regular(oriel.kit.BODY), room, .Middle), oriel.kit.regular(oriel.kit.BODY), oriel.kit.white())
                 oriel.kit.text(mut v, "detail", detail, oriel.kit.regular(oriel.kit.CAPTION), pale(0.85))

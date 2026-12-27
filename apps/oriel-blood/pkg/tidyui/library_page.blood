@@ -59,7 +59,7 @@ priv fn library_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look)
         if l.is_filtered() && s.root_at() is .Some(i) { note = "$shown of ${oriel.domain.format.plural(s.roots[i].file_count, "file")} · ${size_label(l.bytes)}" }
     }
     // The field and the buttons leave room for the count alone beside the title.
-    if l.total is .Some(total) && cx.page_w() < 900.0 { note = oriel.domain.format.plural(total, "file") }
+    if l.total is .Some(total) && cx.bar_w() < 900.0 { note = oriel.domain.format.plural(total, "file") }
     let tight = cx.narrow_bar()
     let active = l.filters.active()
     let p = cx.p

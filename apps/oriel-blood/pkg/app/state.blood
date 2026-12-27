@@ -127,6 +127,8 @@ pub fn App.look(a: App) -> oriel.kit.Look {
     oriel.kit.Look {
         p: oriel.kit.Palette.of(a.is_dark()), w: a.w, h: a.h, mode: a.mode, rail: a.is_rail(), now_ms: a.now_ms
         still: a.launch.headless, book: a.book
+        // A window that fills the screen has none.
+        captions: if std.os.target() is .Windows && !a.view.full { oriel.kit.CAPTIONS_WIDTH } else { 0.0 }
     }
 }
 
