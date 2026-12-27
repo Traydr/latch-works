@@ -25,13 +25,13 @@ fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process, oriel.runtime
     if !output.success() { std.test.assert_eq(std.text.join(args, " "), output.stderr, "") }
 }
 
-/// Windows' programs for the ones that the tests name.
 /// Moves the change time of these files and nothing else, as a `chmod` or a sync client's tag does on a
 /// Mac. Windows leaves the time alone when the attribute was so already, so it is turned both ways.
 fn turn_attribute(files: str) needs { std.sys.Process, oriel.runtime.Sys } fails { oriel.tools.ToolError } {
     for way in ["+a", "-a"] { let _ = oriel.tools.ToolRun.new("C:\\Windows\\System32\\attrib.exe", [way.clone(), oriel.domain.shown_path(files)], 120 * oriel.tools.SECOND_NS).run()? }
 }
 
+/// Windows' programs for the ones that the tests name.
 priv fn run_windows_tool(program: str, args: Vec<str>) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
     if program == "/bin/chmod" { turn_attribute(args[1])?; return }
     let own = [oriel.domain.shown_path(arg) for arg in args]

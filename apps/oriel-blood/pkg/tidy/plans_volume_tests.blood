@@ -1,12 +1,20 @@
 /// Roots on another disk: a small disk image, mounted in the test's own folder. No rename reaches
 /// from one to the other, so what is held, restored or moved away is copied, checked, and only then
-/// removed.
+/// removed. A disk image takes an administrator on Windows, so there the disk is a plain folder that
+/// `oriel.runtime` is told to rename nothing into or out of.
 namespace oriel.tidy
 
 /// Attaches a new disk image at `folder/disk`. `detach_disk` must follow.
-fn attach_disk(folder: str, megabytes: u64) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
+fn attach_disk(folder: str, megabytes: u64) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys, KillSys, std.test.Asserts } fails { std.sys.IoError, oriel.tools.ToolError } {
     let (image, mount) = ("$folder/disk.sparseimage", "$folder/disk")
     std.sys.Fs.make_dir_all(mount)?
+    if std.os.target() is .Windows {
+        set_apart(mount)?
+        std.sys.Fs.make_dir_all("$mount/archive")?
+        let refused = try oriel.runtime.rename_new("$mount/archive", "$folder/archive")
+        std.test.assert_eq("no rename reaches the disk", refused is .Err(error) && oriel.runtime.can_copy_instead(error), true)
+        return oriel.paths.make_link("$mount/archive", "$folder/archive")?
+    }
     run_tool("/usr/bin/hdiutil", ["create", "-quiet", "-size", "${megabytes}m", "-fs", "APFS", "-volname", "oriel-tidy-test", "-type", "SPARSE", image.clone()])?
     run_tool("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", mount.clone(), image.clone()])?
     // A failed assertion ends the process without its `defer`s, so something else sees to it then.
@@ -18,13 +26,18 @@ fn attach_disk(folder: str, megabytes: u64) needs { std.sys.Fs, std.sys.Process,
     oriel.paths.make_link("$mount/archive", "$folder/archive")?
 }
 
-fn detach_disk(folder: str) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+/// Makes this folder stand for another disk, on Windows alone.
+fn set_apart(disk: str) needs { std.sys.Fs, KillSys, std.test.Asserts } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { std.test.assert_eq("the disk is set apart", KillSys.win_disk(oriel.paths.real_path(disk)?), 0) }
+}
+
+fn detach_disk(folder: str) needs { std.sys.Process, oriel.runtime.Sys, KillSys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    if std.os.target() is .Windows { let _ = KillSys.win_disk(""); return }
     run_tool("/usr/bin/hdiutil", ["detach", "-quiet", "-force", "$folder/disk"])?
 }
 
-@target(os: "macos")
 test "changes on another disk are copied across and undone" {
-    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
         let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-volume")?
         defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
@@ -32,7 +45,7 @@ test "changes on another disk are copied across and undone" {
         let bench = small_bench(temp.path())?
         bench.engine = open_engine(bench.folder, bench.media)?
         defer bench.engine.close()
-        assert volume_of(bench.archive) != volume_of(bench.holding())
+        if std.os.target() is .MacOs { assert volume_of(bench.archive) != volume_of(bench.holding()) }
         for kind in [KillCase.Cleanup, .Move, .Remux, .Strip] {
             let plan = bench.perform(request_for(bench, kind)?)?
             bench.check_holding()?
@@ -44,9 +57,9 @@ test "changes on another disk are copied across and undone" {
     } }
 }
 
-@target(os: "macos")
 test "a change and an undo on another disk killed at any point lose nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        if was_the_child()? { return }
         let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-volume")?
         defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
@@ -56,13 +69,13 @@ test "a change and an undo on another disk killed at any point lose nothing" {
         bench.engine.close()
         let converted = kill_everywhere(mut bench, [], .Strip)?
         bench.engine.close()
-        assert points > 40 && converted > 20
+        assert points >= least_points(40, 60) && converted >= least_points(20, 36)
     } }
 }
 
-@target(os: "macos")
 test "files moved to another disk and killed at any point are whole in one place or both" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        if was_the_child()? { return }
         let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-across")?
         defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
@@ -103,7 +116,7 @@ test "files moved to another disk and killed at any point are whole in one place
             if end == .Finished { break }
             at += 1
         }
-        assert at > 20 && both > 0
+        assert at >= least_points(20, 43) && both > 0
     } }
 }
 
@@ -163,7 +176,7 @@ test "a copy that came out different, or whose source changed meanwhile, replace
 
 @target(os: "macos")
 test "an undo to a full disk leaves the files held, and works once there is room" {
-    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
         let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-full")?
         defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 32)?

@@ -62,12 +62,61 @@ static wchar_t *wide_path(const uint8_t *utf8, size_t length) {
     return whole;
 }
 
+// Tidy's kill tests alone turn these on, through the two calls below; in the app both stay off.
+// `test_at`: the process ends just before its change number so many, or never when 0.
+// `test_disk`: a folder that no rename reaches into or out of, as if another disk were mounted there.
+static volatile LONG64 test_at, test_count;
+static wchar_t *test_disk;
+
+void oriel_win_test_kill_at(uint64_t at) {
+    test_count = 0;
+    test_at = (LONG64)at;
+}
+
+// 0, or Windows' error. An empty path is no disk.
+uint32_t oriel_win_test_disk(const uint8_t *path, size_t length) {
+    free(test_disk);
+    test_disk = NULL;
+    if (!length) return 0;
+    test_disk = wide_path(path, length);
+    return test_disk ? 0 : GetLastError();
+}
+
+// One more change is about to be made, or has just been. The code is the one a kill by signal 9 leaves.
+void oriel_win_test_point(void) {
+    if (!test_at) return;
+    DWORD error = GetLastError();
+    if (InterlockedIncrement64(&test_count) == test_at) TerminateProcess(GetCurrentProcess(), 0xC0000009u);
+    SetLastError(error);
+}
+
+static int on_test_disk(const wchar_t *path) {
+    int length = (int)wcslen(test_disk);
+    return CompareStringOrdinal(path, (int)wcsnlen(path, (size_t)length), test_disk, length, TRUE) == CSTR_EQUAL
+        && (path[length] == L'\\' || path[length] == 0);
+}
+
+// Windows calls this once the copy's file is made, and again after each piece of it.
+static DWORD CALLBACK test_copy_point(LARGE_INTEGER size, LARGE_INTEGER copied, LARGE_INTEGER stream_size, LARGE_INTEGER stream_copied,
+                                      DWORD stream, DWORD why, HANDLE from, HANDLE to, LPVOID data) {
+    (void)size, (void)copied, (void)stream_size, (void)stream_copied, (void)stream, (void)why, (void)from, (void)to, (void)data;
+    oriel_win_test_point();
+    return PROGRESS_CONTINUE;
+}
+
 // Renames in one step on one volume, a folder whole. It never replaces (no MOVEFILE_REPLACE_EXISTING)
 // and never copies (no MOVEFILE_COPY_ALLOWED). 0, or Windows' error.
 uint32_t oriel_win_rename_new(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     wchar_t *a = wide_path(from, from_length);
     wchar_t *b = a ? wide_path(to, to_length) : NULL;
-    uint32_t error = (a && b && MoveFileExW(a, b, MOVEFILE_WRITE_THROUGH)) ? 0 : GetLastError();
+    uint32_t error;
+    if (a && b && test_disk && on_test_disk(a) != on_test_disk(b)) {
+        error = ERROR_NOT_SAME_DEVICE;
+    } else {
+        oriel_win_test_point();
+        error = (a && b && MoveFileExW(a, b, MOVEFILE_WRITE_THROUGH)) ? 0 : GetLastError();
+        oriel_win_test_point();
+    }
     free(a);
     free(b);
     return error;
@@ -78,7 +127,9 @@ uint32_t oriel_win_rename_new(const uint8_t *from, size_t from_length, const uin
 uint32_t oriel_win_copy_new(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     wchar_t *a = wide_path(from, from_length);
     wchar_t *b = a ? wide_path(to, to_length) : NULL;
-    uint32_t error = (a && b && CopyFileExW(a, b, NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK)) ? 0 : GetLastError();
+    oriel_win_test_point();
+    uint32_t error = (a && b && CopyFileExW(a, b, test_at ? test_copy_point : NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK)) ? 0 : GetLastError();
+    oriel_win_test_point();
     free(a);
     free(b);
     return error;

@@ -100,6 +100,10 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
 - `ui` does not pass on whether Windows is dark, though its C has `blood_win_system_appearance`: `app`
   binds it. Emoji are drawn in one colour. `ui.desktop` has no badge or notifications.
 - `Process` can kill a tool but not suspend it. A kill reads as signal 9.
+- `bsqlite`'s writer takes the whole file for itself until it closes, with no `-shm` beside the log. One
+  commit is one write there.
+- A layer cannot pass on the calls of a C service (`..` is `layer_service_mismatch`), so tests that need
+  to stop inside one do it in C: `oriel_win_test_*` in `runtime_win.c`, off unless a test asks.
 - Programs need `VCRUNTIME140.dll`, which a new Windows does not have.
 - `blood profile` shows no memory or counters.
 - The tests' verdict cache is off for packages with C, so `tidy` runs in full each time.

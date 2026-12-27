@@ -86,7 +86,8 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 `%USERPROFILE%\.latch-works\oriel-blood`. Missing there, next to the Mac:
 
 - Holding cannot be emptied into the Recycle Bin, so Tidy refuses it. In a `sandbox/` it can be emptied.
-- Tidy refuses volumes that give no file identity, and has not been tried between two disks.
+- Tidy refuses volumes that give no file identity, and has not been tried between two
+  real disks: its tests make a folder stand in for the second one.
 - No network folders (`\\server\share`), and a running ffmpeg cannot be paused.
 - No hardware AVIF decoding, and no HEIC or BMP pictures.
 - Number keys follow the character typed, so a French keyboard needs Shift.

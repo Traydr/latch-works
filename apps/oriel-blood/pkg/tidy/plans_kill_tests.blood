@@ -7,17 +7,24 @@
 /// work in `CHILD_WORK`; each test begins by asking whether it is that child.
 namespace oriel.tidy
 
-priv extern service KillSys {
+priv shareable extern service KillSys {
     fn fork() -> i32 = "fork";
     fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
     /// Ends a child that hangs, so a test fails rather than waits.
     fn alarm(seconds: u32) -> u32 = "alarm";
     fn exit_now(status: i32) = "_exit";
+
+    // Windows' own, from `oriel.runtime`'s `win/runtime_win.c`, whose renames and copies are points too.
+    fn win_kill_at(at: u64) = "oriel_win_test_kill_at";
+    fn win_point() = "oriel_win_test_point";
+    /// Has no rename reach into or out of this folder, as if a disk were mounted there.
+    fn win_disk(folder: [u8]) -> u32 = "oriel_win_test_disk";
 }
 
 /// Counts the calls that change the disk and kills the process before number `at`. The catalog's
 /// writes go through here too, so there is a point before and after each rename, which does not.
-priv layer Dying(at: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+/// On Windows the count is kept in C, where the renames and copies add their own points to it.
+priv layer Dying(at: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Process, KillSys } {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     /// Without it the catalog writes through the calls below, not past them.
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
@@ -39,7 +46,8 @@ priv layer Dying(at: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
     ..
 }
 
-priv fn die_at(count: std.sync.Atomic<u64>, at: u64) needs { std.sys.Process } {
+priv fn die_at(count: std.sync.Atomic<u64>, at: u64) needs { std.sys.Process, KillSys } {
+    if std.os.target() is .Windows { return KillSys.win_point() }
     if count.fetch_add(1, .AcqRel) + 1 == at {
         let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)
         while true {}
@@ -84,7 +92,7 @@ priv fn in_a_program(folder: str, work: ChildWork, at: u64) -> ChildEnd needs { 
 }
 
 /// Whether this is such a program, and its work is done.
-priv fn was_the_child() -> bool needs { Works } fails { TidyError, oriel.paths.RootError } {
+priv fn was_the_child() -> bool needs { Killing } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
     let .Some(asked) = std.sys.Env.var(CHILD_WORK) else { return false }
     let parts = asked.split("|")
     let ids = [std.text.parse_i64(id) ?? 0 for id in parts[3].split(",")]
@@ -99,6 +107,7 @@ priv fn was_the_child() -> bool needs { Works } fails { TidyError, oriel.paths.R
         "empty" => .Run { operation: .EmptyHolding { root_id: ids[0] } }
         _ => fail TidyError.Refused { reason: "a child cannot do that: $asked" }
     }
+    if std.sys.Fs.exists("${parts[1]}/disk")? { set_apart("${parts[1]}/disk")? }
     child_work(parts[1], work, std.text.parse_u64(parts[0]) ?? 0)?
     true
 }
@@ -125,14 +134,18 @@ priv fn ChildWork.words(work: ChildWork) -> str {
 
 priv fn listed(ids: Vec<i64>) -> str { std.text.join(["$id" for id in ids], ",") }
 
-priv fn child_work(folder: str, work: ChildWork, at: u64) needs { Works } fails { TidyError, oriel.paths.RootError } {
+priv fn child_work(folder: str, work: ChildWork, at: u64) needs { Killing } fails { TidyError, oriel.paths.RootError } {
     let media = child_media()
     match work {
         .Run { operation } => {
             let engine = open_engine(folder, media)?
+            if std.os.target() is .Windows { KillSys.win_kill_at(at) }
             let _ = provide { Dying(at) } { engine.run(engine.ask(operation))? }
         }
-        .Open => { let _ = provide { Dying(at) } { open_engine(folder, media)? } }
+        .Open => {
+            if std.os.target() is .Windows { KillSys.win_kill_at(at) }
+            let _ = provide { Dying(at) } { open_engine(folder, media)? }
+        }
     }
 }
 
@@ -207,8 +220,10 @@ priv fn request_for(bench: Bench, kind: KillCase) -> PlanRequest needs { std.sys
     }
 }
 
-/// The fewest points a change must have had, or its test killed next to nothing. Windows' renames and
-/// copies do not go through `Dying`, so it counts fewer there.
+/// The fewest points a change must have had, or its test killed next to nothing. The two systems
+/// differ in the catalog's writes: on Windows its writer has the file to itself and keeps no shared
+/// index (`-shm`) beside the log, so a commit there is one write. The renames and copies, which are
+/// points on Windows alone, make up for some of it.
 priv fn least_points(mac: u64, windows: u64) -> u64 { if std.os.target() is .Windows { windows } else { mac + 1 } }
 
 /// Kills the change, and then the recovery and the undo, at every point there is. How many points
@@ -259,7 +274,7 @@ test "a cleanup killed at any point loses nothing" {
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Cleanup)?
         bench.engine.close()
-        assert points >= least_points(40, 25)
+        assert points >= least_points(40, 36)
     } }
 }
 
@@ -271,7 +286,7 @@ test "a move killed at any point loses nothing" {
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, ["moved"], .Move)?
         bench.engine.close()
-        assert points >= least_points(20, 12)
+        assert points >= least_points(20, 19)
     } }
 }
 
@@ -283,7 +298,7 @@ test "a conversion to another name killed at any point loses nothing" {
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Remux)?
         bench.engine.close()
-        assert points >= least_points(20, 12)
+        assert points >= least_points(20, 24)
     } }
 }
 
@@ -295,7 +310,7 @@ test "a conversion in place killed at any point loses nothing" {
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Strip)?
         bench.engine.close()
-        assert points >= least_points(20, 12)
+        assert points >= least_points(20, 24)
     } }
 }
 
@@ -331,7 +346,7 @@ test "a restore from holding killed at any point loses nothing" {
             if end == .Finished { break }
             at += 1
         }
-        assert at >= least_points(10, 8)
+        assert at >= least_points(10, 14)
         bench.check_tree(bench.before)?
     } }
 }
@@ -370,6 +385,6 @@ test "an emptying of holding killed at any point leaves every file held or in th
             if end == .Finished { break }
             at += 1
         }
-        assert at >= least_points(10, 8)
+        assert at >= least_points(10, 12)
     } }
 }
