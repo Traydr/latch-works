@@ -20,18 +20,19 @@ fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg
                 let _ = sh.set_theme(a.window_theme())
                 a.dirty = true
             }
-            .PickFolder { mode, ask, prompt } => {
-                let paths = pick(mut a, prompt, true, [])
+            .PickFolder { mode, ask, title, button, from } => {
+                let paths = pick(mut a, title, button, from, true, [])
+                if from != "" { paths = [oriel.paths.true_path(each) catch { std.sys.IoError { .. } => each.clone() } for each in paths] }
                 a.tell(mode, .Picked { ask, paths })
                 a.refresh()
             }
             .PickFile { mode, ask, prompt, extensions } => {
-                let paths = pick(mut a, prompt, false, extensions)
+                let paths = pick(mut a, prompt, "Choose", "", false, extensions)
                 a.tell(mode, .Picked { ask, paths })
                 a.refresh()
             }
             .PickWelcome => {
-                let paths = pick(mut a, "Choose your archive folder", true, [])
+                let paths = pick(mut a, "Choose your archive folder", "Choose", "", true, [])
                 if !paths.is_empty() {
                     a.welcome.admitted = a.launch.data.admits_tidy_root(paths[0])
                     a.welcome.folder = paths[0].clone()
@@ -89,13 +90,15 @@ priv fn scroll_to(mut a: App, mut w: ui.Scene<oriel.msg.Msg>, id: ui.Id, y: f32)
 
 /// The system's picker. It holds the window until it is answered; none chosen gives an empty list.
 /// A script can answer it first, and a headless run has nobody else to.
-priv fn pick(mut a: App, prompt: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host } {
+priv fn pick(mut a: App, title: str, button: str, from: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host } {
     if std.mem.take(mut a.picks) is .Some(path) { return [oriel.domain.full_path(path)] }
     if a.launch.headless { return [] }
     let kinds: Vec<str> = []
     for each in extensions { kinds.push(each.clone()) }
     let options = ui.desktop.OpenFileOptions {
-        title: .Some(prompt.clone()), prompt: .Some("Choose"), directory: .None, can_choose_files: !folders, can_choose_directories: folders
+        title: .Some(title.clone()), prompt: .Some(button.clone())
+        directory: if from == "" { .None } else { .Some(oriel.domain.shown_path(from)) }
+        can_choose_files: !folders, can_choose_directories: folders
         allows_multiple: false, allowed_extensions: kinds
     }
     let got: Option<Vec<str>> = try { ui.desktop.open_files(options)? } catch {

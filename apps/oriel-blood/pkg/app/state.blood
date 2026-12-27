@@ -24,7 +24,7 @@ pub enum Todo {
     Pause { mode: oriel.kit.ModeId, key: str, paused: bool }
     SavePrefs
     ApplyTheme
-    PickFolder { mode: oriel.kit.ModeId, ask: u32, prompt: str }
+    PickFolder { mode: oriel.kit.ModeId, ask: u32, title: str, button: str, from: str }
     PickFile { mode: oriel.kit.ModeId, ask: u32, prompt: str, extensions: Vec<str> }
     PickWelcome
     ShowInFinder { path: str }
@@ -231,7 +231,7 @@ priv fn App.take(mut a: App, mode: oriel.kit.ModeId, move r: oriel.kit.Request) 
         .ShowInFinder { path } => a.todo.push(.ShowInFinder { path })
         .OpenUrl { url } => a.todo.push(.OpenUrl { url })
         .Copy { text } => a.todo.push(.Copy { text })
-        .PickFolder { ask, prompt } => a.todo.push(.PickFolder { mode, ask, prompt })
+        .PickFolder { ask, title, button, from } => a.todo.push(.PickFolder { mode, ask, title, button, from })
         .PickFile { ask, prompt, extensions } => a.todo.push(.PickFile { mode, ask, prompt, extensions })
         .Cancel { key } => a.todo.push(.Cancel { mode, key })
         .Pause { key, paused } => a.todo.push(.Pause { mode, key, paused })

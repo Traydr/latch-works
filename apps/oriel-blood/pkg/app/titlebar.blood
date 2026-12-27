@@ -28,10 +28,10 @@ fn note_title_bar(a: App, mut s: Loop, mut sh: ui.Window) needs { ObjC, ui.Windo
 
 /// Whether something with controls of its own lies over the header.
 priv fn App.is_covered(a: App) -> bool {
-    if a.settings is .Some(_) { return a.tidy.picker is .Some(_) }
+    if a.settings is .Some(_) { return false }
     match a.mode {
         .View => a.view.viewer.open || a.view.reader.open || a.view.browser is .Some(_)
-        .Tidy => a.tidy.picker is .Some(_) || a.tidy.question is .Some(_) || a.tidy.library.look || a.tidy.holding.look
+        .Tidy => a.tidy.question is .Some(_) || a.tidy.library.look || a.tidy.holding.look
         .Sync => !(a.sync.question is .None)
     }
 }

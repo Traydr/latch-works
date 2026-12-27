@@ -79,8 +79,6 @@ pub struct Library {
     renaming: Option<Renaming> = .None
     /// The file at the cursor is shown large.
     look: bool = false
-    /// What the folder picker moves once a folder is chosen.
-    moving: Vec<i64> = []
 }
 
 pub fn Library.new(prefs: oriel.kit.Prefs) -> Library {

@@ -7,7 +7,7 @@ pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
         .Locations { open } => { s.locations = open }
         .Root { id } => { s.locations = false; s.select_root(id, mut out) }
         .Offered { at } => s.offered(at, mut out)
-        .AddFolder => s.open_add_picker(mut out)
+        .AddFolder => s.choose_root(mut out)
         .Rescan => { s.locations = false; if s.root is .Some(root) { s.start_scan(root, false, mut out) } }
         .RevealRoot => { s.locations = false; if s.root is .Some(_) { out.shell.push(.ShowInFinder { path: s.root_path() }) } }
         .AskForget => { s.locations = false; if s.root is .Some(root) { s.question = .Some(.Forget { root, name: s.root_name() }) } }
@@ -19,7 +19,6 @@ pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
         .UndoLast => s.undo_last(mut out)
         .Plan(m) => s.on_plan(m, mut out)
         .Library(m) => s.on_library(move m, mut out)
-        .Picker(m) => s.on_picker(move m, mut out)
         .Duplicates(m) => s.on_duplicates(m, mut out)
         .History(m) => s.on_history(m, mut out)
         .Holding(m) => s.on_holding(m, mut out)
@@ -47,7 +46,7 @@ pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
         .SetUp(f) => if f.tidy { if s.is_ready() { s.add_folder(f.folder, mut out) } else { s.waiting.push(.Folder { path: f.folder.clone() }) } }
         .Folders { folders } => { s.known = folders }
         .Shown { on } => if !on { s.hide_clips(mut out) }
-        .Picked { .. } => {}
+        .Picked { paths, ask: _ } => s.folder_chosen(move paths, mut out)
     }
 }
 
@@ -95,8 +94,6 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
         .Folders { stamp, answer } => { let _ = s.library.folders.land(stamp, move answer) }
         .AllIds { stamp, answer } => s.take_all_ids(stamp, move answer, mut out)
         .Summary { stamp, answer } => { let _ = s.library.targets.land(stamp, move answer) }
-        .Places { groups } => s.take_places(move groups, mut out)
-        .FolderListed { stamp, path, answer } => s.take_listing(stamp, path, move answer)
         .Picture { key, w, h, rgba } => tex.put(mut sh, key, rgba, w, h)
         .NoPicture { key } => tex.fail(key)
         .Duplicates(e) => s.take_duplicates(move e, mut out, mut sh)
@@ -202,7 +199,7 @@ priv fn library_command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
 
 /// Something floats over the page and has the keys.
 priv fn State.is_covered(s: State) -> bool {
-    s.picker is .Some(_) || s.question is .Some(_) || s.locations || s.library.filter_open || s.library.more_open
+    s.question is .Some(_) || s.locations || s.library.filter_open || s.library.more_open
         || s.duplicates.matching || s.duplicates.menu is .Some(_)
 }
 
@@ -245,7 +242,7 @@ priv fn State.library_takes(s: State, name: str) -> bool {
 pub fn State.command(mut s: State, name: str, mut out: Out) {
     for p in Page.all() { if p.command() == name { s.go(p, mut out); return } }
     match name {
-        "tidy::AddFolder" => s.open_add_picker(mut out)
+        "tidy::AddFolder" => s.choose_root(mut out)
         "tidy::Rescan" => if s.root is .Some(root) { s.start_scan(root, false, mut out) }
         "tidy::UndoChange" => s.undo_last(mut out)
         "tidy::MainAction" => s.tidy_up(mut out)

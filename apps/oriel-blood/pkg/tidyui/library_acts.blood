@@ -208,7 +208,7 @@ pub fn State.act(mut s: State, a: Act, mut out: Out) {
             s.library.filters.dir = .Some(row.dir.clone())
             s.read_library(true, mut out)
         }
-        .Move => s.open_move_picker(ids, mut out)
+        .Move => s.choose_target(ids, mut out)
         .Hold => s.act_on(.Hold { file_ids: ids }, mut out)
         .Reencode => {}
     }

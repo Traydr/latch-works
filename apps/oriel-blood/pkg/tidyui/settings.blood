@@ -88,7 +88,7 @@ pub fn State.on_settings(mut s: State, m: oriel.msg.TidySettingsMsg, mut out: Ou
     match m {
         .Similarity { level } => s.set_similarity(level, mut out)
         .Variants { on } => s.set_variants(on, mut out)
-        .AddPreferred => s.open_prefer_picker(mut out)
+        .AddPreferred => s.choose_preferred(mut out)
         .RemovePreferred { at } => if at < now.preferred_folders.len() {
             let _ = now.preferred_folders.remove(at) catch { _ => return }
             s.update_settings(move now, mut out)

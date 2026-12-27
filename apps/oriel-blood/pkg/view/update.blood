@@ -17,7 +17,7 @@ pub fn on(mut s: State, move m: oriel.msg.ViewMsg, mut out: Out) {
         .Hover { at, on } => s.hover(at, on, mut out)
         .ChooseFolder => {
             s.locations = false
-            out.shell.push(.PickFolder { ask: PICK, prompt: "Open" })
+            out.shell.push(.PickFolder { ask: PICK, title: "Open a folder", button: "Open", from: "" })
         }
         .Open { path } => { s.locations = false; s.open_path(path, mut out) }
         .Browse { path } => { s.locations = false; s.browse(path, "", mut out) }

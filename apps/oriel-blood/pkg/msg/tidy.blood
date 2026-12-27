@@ -26,7 +26,6 @@ pub enum TidyMsg {
     /// The Tidy page.
     Plan(TidyPlanMsg)
     Library(TidyLibraryMsg)
-    Picker(TidyPickerMsg)
     /// The pages in `tidy_pages.blood`.
     Duplicates(TidyDuplicatesMsg)
     History(TidyHistoryMsg)
@@ -78,20 +77,4 @@ pub enum TidyLibraryMsg {
     /// Shows the file the cursor is on, large; `step` goes on to another.
     Look { open: bool }
     LookStep { step: i8 }
-}
-
-/// Tidy's own folder picker.
-pub enum TidyPickerMsg {
-    Text { text: str }
-    /// Goes into a folder of the list.
-    Enter { at: u64 }
-    /// Marks one without going into it.
-    Mark { at: u64 }
-    Place { at: u64 }
-    Up
-    Step { step: i8 }
-    /// Return: the marked folder, or the one shown.
-    Return
-    Choose
-    Close
 }

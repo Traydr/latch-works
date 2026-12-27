@@ -30,8 +30,6 @@ pub enum Work {
     Folders { stamp: u64, root: i64 }
     AllIds { stamp: u64, filter: oriel.tidy.FileFilter }
     Summary { stamp: u64, ids: Vec<i64> }
-    Places { data: oriel.paths.DataRoot }
-    ListFolder { stamp: u64, path: str, data: Option<oriel.paths.DataRoot> }
     /// Makes the picture a draw wanted; its key says of what (`thumbs.blood`).
     Picture { key: str, ffmpeg: str }
     Duplicates(DuplicatesWork)
@@ -67,8 +65,6 @@ pub enum Event {
     Folders { stamp: u64, answer: Answer<Vec<str>> }
     AllIds { stamp: u64, answer: Answer<oriel.tidy.FileIdList> }
     Summary { stamp: u64, answer: Answer<Targets> }
-    Places { groups: Vec<PlaceGroup> }
-    FolderListed { stamp: u64, path: str, answer: Answer<Listing> }
     Picture { key: str, w: u32, h: u32, rgba: Vec<u8> }
     NoPicture { key: str }
     Duplicates(DuplicatesEvent)

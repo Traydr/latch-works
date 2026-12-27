@@ -68,11 +68,6 @@ test "with AV1 on, a video Convert would take is encoded once" {
     std.r#test.assert_eq("saving", row.saving, .Known { before: 2300.0, after: 800.0 })
 }
 
-test "folders that start with what is typed come first" {
-    let folders: Vec<ListedFolder> = [ListedFolder { name: "Old comics", path: "" }, ListedFolder { name: "stills", path: "" }, ListedFolder { name: "Comics", path: "" }]
-    provide { oriel.domain.Unicode.Live } { std.r#test.assert_eq("order", matching(folders, "com"), [2, 0]) }
-}
-
 priv fn at_work(move p: Progress, paused: bool) -> Item {
     Item { id: 1, kind: .Change, label: "Tidy up", root: 1, what: .Scan { root: 1 }, begun: true, paused, progress: p, since_ms: 0, seen_ms: 20_000 }
 }

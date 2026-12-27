@@ -17,7 +17,7 @@ pub fn on(mut s: State, move m: oriel.msg.SyncMsg, mut out: Out) {
         }
         .FormToken(e) => { let edit = field_change(e); s.form.token.apply(move edit) }
         .ForgetToken { on } => { s.form.clear_token = on; if on { s.form.token.clear() } }
-        .ChooseFolder => out.shell.push(.PickFolder { ask: PICK_SOURCE, prompt: "Choose" })
+        .ChooseFolder => out.shell.push(.PickFolder { ask: PICK_SOURCE, title: "Choose the folder to sync", button: "Choose", from: "" })
         .SaveProfile => s.save_profile(mut out)
         .CloseForm => s.close_form()
         .SessionToken(e) => { let edit = field_change(e); s.session_token.apply(move edit) }

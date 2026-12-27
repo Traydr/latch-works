@@ -32,8 +32,6 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
                 .Tidy => oriel.tidyui.draw_overlay(a.tidy, cx, mut v)
                 .Sync => oriel.syncui.draw_overlay(a.sync, cx, mut v)
             }
-        } else if a.settings == .Some(2) {
-            oriel.tidyui.draw_over_settings(a.tidy, cx, mut v)
         }
         draw_corner(mut v, a, cx)
         oriel.kit.scroll_bars(mut v, cx, true)

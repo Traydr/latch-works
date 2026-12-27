@@ -44,7 +44,6 @@ pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
             .Overview => {}
         }
     }
-    if s.picker is .Some(p) { draw_picker(p, cx, mut v) }
     match s.question {
         .Some(.Forget { root: _, name }) => oriel.kit.confirm(mut v, cx, "forget", oriel.kit.Question {
             title: "Forget “$name”?", act: "Forget folder", danger: true
@@ -63,11 +62,6 @@ pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
         }
         .None => {}
     }
-}
-
-/// What floats over Tidy's section of Settings: choosing a folder to prefer.
-pub fn draw_over_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
-    if s.picker is .Some(p) && p.purpose is .Prefer { .. } { draw_picker(p, cx, mut v) }
 }
 
 /// How much of the page's foot the mode's own bar takes.

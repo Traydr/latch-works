@@ -118,7 +118,8 @@ pub struct State {
     started: Vec<PlanRow> = []
     skipped_open: bool = false
     library: Library
-    picker: Option<Picker> = .None
+    /// What the system's picker is open for.
+    choosing: Option<Purpose> = .None
     /// A `std.hot` box with a `Layout`.
     layout: u64
     duplicates: DuplicatesPage = DuplicatesPage {}

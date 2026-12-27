@@ -10,8 +10,6 @@ pub fn run(
     let Job { engine, work } = move j
     match move work {
         .Open { data } => { let _ = post.send(.Opened { answer: answer_of(try open(data)) }); return }
-        .Places { data } => { let _ = post.send(.Places { groups: find_places(data) }); return }
-        .ListFolder { stamp, path, data } => { let _ = post.send(.FolderListed { stamp, answer: list_folder(path, data), path }); return }
         .Picture { key, ffmpeg } => { make_picture(key, ffmpeg, post, cancel); return }
         .Duplicates(.Reel { reel }) => { run_reel(reel, post, cancel); return }
         work => {
@@ -46,7 +44,7 @@ priv fn run_on_engine(
         .History(w) => { run_history(e, move w, post); return }
         .Holding(w) => { run_holding(e, move w, post); return }
         .Settings(w) => { run_settings(e, move w, post); return }
-        .Open { .. } | .Places { .. } | .ListFolder { .. } | .Picture { .. } => return
+        .Open { .. } | .Picture { .. } => return
     }
     let _ = post.send(move event)
 }
