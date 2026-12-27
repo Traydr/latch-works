@@ -18,8 +18,8 @@ priv fn reopen(mut bench: Bench) needs { Works } fails { TidyError, oriel.paths.
 
 test "a move half done on another disk keeps both files unless they are the same" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-both")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-both")?
+        defer oriel.paths.TempFolder.close(move temp)?
         for state in ["moving", "restoring"] { for same in [true, false] {
             let folder = temp.join("$state-$same")?
             let bench = text_bench(folder)?
@@ -41,8 +41,8 @@ test "a move half done on another disk keeps both files unless they are the same
 
 test "a batch with a file left halfway is not emptied" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-halfway")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-halfway")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = text_bench(temp.path())?
         let _ = bench.perform(.Hold { file_ids: [bench.id("a.txt")?, bench.id("b.txt")?] })?
         let kept = bench.held_from("a.txt")?
@@ -62,8 +62,8 @@ test "a batch with a file left halfway is not emptied" {
 
 test "a moved file that changed since is not moved back" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-moved-changed")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-moved-changed")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = text_bench(temp.path())?
         defer bench.engine.close()
         let plan = bench.perform(.Rename { renames: [Rename { file_id: bench.id("a.txt")?, name: "z.txt" }] })?
@@ -76,8 +76,8 @@ test "a moved file that changed since is not moved back" {
 
 test "a plan's steps are undone newest first" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-order")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-order")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = text_bench(temp.path())?
         defer bench.engine.close()
         let first = bench.perform(.Rename { renames: [Rename { file_id: bench.id("a.txt")?, name: "y.txt" }] })?
@@ -89,16 +89,24 @@ test "a plan's steps are undone newest first" {
     } }
 }
 
+/// Writes after the end of a file, which stays the file it is.
+priv fn append_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.read(path)?.len()
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close(move fd)?
+    let _ = std.sys.Fs.write_at(fd, end, std.bytes.of_str(text))?
+}
+
 test "a file written in place since the scan is not converted" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-written")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-written")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         bench.engine = open_engine(bench.folder, bench.media)?
         defer bench.engine.close()
         // The same file by its inode, with no hash to tell: only its size and date do.
         let source = "${bench.archive}/clips/talk.mov"
-        run_tool("/bin/sh", ["-c", "printf x >> '$source'"])?
+        append_to(source, "x")?
         let applied = bench.change(request_for(bench, .Remux)?)?
         assert (applied.plan.done, applied.plan.skipped) == (0, 1)
         assert applied.follow_up.rescan == [bench.root.id]
@@ -106,10 +114,11 @@ test "a file written in place since the scan is not converted" {
     } }
 }
 
+@target(os: "macos")
 test "a result that is too short is not kept" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-short")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-short")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         // An ffmpeg that stops early and says it went well.
         let shim = temp.join("ffmpeg-that-stops-early")?
@@ -125,10 +134,11 @@ test "a result that is too short is not kept" {
     } }
 }
 
+@target(os: "macos")
 test "a file a sync client tagged since the scan still converts, and is held when its hash stands" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tagged")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-tagged")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         // Attributes move the change time alone. The MOV has no hash, and the copy of a PNG has one.

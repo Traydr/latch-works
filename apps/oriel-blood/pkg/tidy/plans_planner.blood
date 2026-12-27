@@ -42,7 +42,7 @@ struct PlanDraft {
 /// sandbox.
 fn EngineCore.draft(core: EngineCore, request: PlanRequest) -> PlanPreview needs { std.sys.Clock, std.sys.Env, std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
     if request is .Move { file_ids, target_dir } {
-        if !target_dir.starts_with("/") { fail TidyError.Refused { reason: "\"$target_dir\" is not a full path." } }
+        if !oriel.domain.is_full_path(oriel.domain.full_path(target_dir)) { fail TidyError.Refused { reason: "\"$target_dir\" is not a full path." } }
         // Stored as the disk has it, so that a link on the way when the move runs is a new one, and a
         // folder of a root is known for one however it was spelled.
         let target = oriel.paths.true_path(resolved_by_name(target_dir)) catch { std.sys.IoError { .. } => fail TidyError.Refused { reason: "$target_dir cannot be a folder." } }
@@ -203,8 +203,22 @@ priv fn junk_records(mut db: bsqlite.Database, root_id: i64, dir: Option<str>) -
 priv fn junk_hold(record: FileRecord) -> DraftStep { file_step(record, .Hold { reason: "System junk", keepers: [], suggested: [] }, .None) }
 
 /// A plain file name: no path separators, no NUL, not `.` or `..`, and at most 255 UTF-16 units.
+/// Whether Windows gives a file this name as it is written: it has characters of its own that no name
+/// may hold, drops a dot or a space at the end, and keeps some names for devices.
+priv fn windows_takes(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*' { return false }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    !(stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '1' && stem.byte(3) <= '9')
+}
+
 priv fn is_plain_file_name(name: str) -> bool {
     if name.is_empty() || name == "." || name == ".." { return false }
+    if std.os.target() is .Windows { if !windows_takes(name) { return false } }
     let units: u64 = 0
     for c in std.text.chars(name) {
         if c == std.text.Char('/') || c == std.text.Char('\\') || c == std.text.Char(0) { return false }

@@ -29,8 +29,8 @@ test "file names are checked" {
 
 test "a taken name gets a number" {
     provide { std.sys.Host, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-free")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-free")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let target = temp.join("a.tar.gz")?
         assert free_path(target) == target
         for name in ["a.tar.gz", "a.tar (2).gz", ".DS_Store"] { std.sys.Fs.write(temp.join(name)?, [1])? }
@@ -42,8 +42,8 @@ test "a taken name gets a number" {
 /// The rule behind Restore, Undo and Empty Holding: only this app's own holding.
 test "only Tidy's holding folders are held places" {
     provide { std.sys.Host, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-holds")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-holds")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let data = oriel.paths.DataRoot.under_home(temp.join("home")?)?
         let batch = "${data.tidy_holding()}/1-Photos/2026-10-31_000000-manual"
         std.sys.Fs.make_dir_all(batch)?
@@ -51,7 +51,7 @@ test "only Tidy's holding folders are held places" {
         std.sys.Fs.make_dir_all(other)?
         let fake = temp.join("Volumes/X/.latch-works/oriel-blood/holding/1-Photos/b")?
         std.sys.Fs.make_dir_all(fake)?
-        std.sys.Fs.symlink(other, "${data.tidy_holding()}/2-Linked")?
+        oriel.paths.make_link(other, "${data.tidy_holding()}/2-Linked")?
         let places = HoldingPlaces { data: data.clone() }
         assert places.holds(batch)
         assert places.holds("$batch/a.jpg")
@@ -91,8 +91,8 @@ fn temps_catalog() -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
 
 test "a file moves by a rename or a checked copy and never over another" {
     provide { std.sys.Host, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-move")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-move")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let catalog = temps_catalog()?
         defer Catalog.close(move catalog)
         let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)

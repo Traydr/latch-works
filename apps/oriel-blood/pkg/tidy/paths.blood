@@ -27,8 +27,9 @@ pub fn extension_of(name: str) -> str {
 /// `target`'s place inside `root` with `/` between names, `""` for the root itself, or `.None`
 /// when it lies outside. `.` and `..` are resolved by name first, as Node's `path.relative` does.
 pub fn relative_within(target: str, root: str) -> Option<str> {
-    let inner = path_names(target)
-    let outer = path_names(root)
+    let windows = std.os.target() is .Windows
+    let inner = path_names(if windows { oriel.domain.normal_path(target) } else { target.clone() })
+    let outer = path_names(if windows { oriel.domain.normal_path(root) } else { root.clone() })
     if inner.len() < outer.len() { return .None }
     for index in 0..outer.len() {
         if inner[index] != outer[index] { return .None }
@@ -60,7 +61,10 @@ pub fn sandbox_rule(data: oriel.paths.DataRoot) -> str {
 }
 
 /// An absolute path with its `.` and `..` resolved by name, as Node's `path.resolve`.
-pub fn resolved_by_name(path: str) -> str { "/${std.text.join(path_names(path), "/")}" }
+pub fn resolved_by_name(path: str) -> str {
+    if std.os.target() is .Windows { return oriel.domain.normal_path(path) }
+    "/${std.text.join(path_names(path), "/")}"
+}
 
 priv fn path_names(path: str) -> Vec<str> {
     let names: Vec<str> = []

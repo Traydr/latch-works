@@ -53,7 +53,7 @@ priv fn sample_estimate(core: EngineCore, category: OptimizeCategory, move pool:
     if category is .RenameAvif | .RenameMp4 || sample.is_empty() { return unchanged }
 
     // Several estimates run at once, one per category, so each has a folder of its own.
-    let folder = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "oriel-tidy-estimate-${category.as_str()}-${oriel.runtime.uptime_ns()}")
+    let folder = std.path.join(oriel.paths.temp_folder(), "oriel-tidy-estimate-${category.as_str()}-${oriel.runtime.uptime_ns()}")
     // Nothing can be measured without it, which says "unknown", not "no saving".
     if (try std.sys.Fs.make_dir_all(folder)).is_err() {
         unchanged.sampled = 0

@@ -42,8 +42,8 @@ priv fn check_one_encode(bench: Bench, plan_id: i64, copies: [str]) needs { std.
 
 test "convert makes AVIF and MP4, keeps dates and undoes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-convert")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-convert")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let plan = bench.perform(.Optimize { root_id: bench.root.id, categories: convert_all(), file_ids: .None })?
@@ -67,8 +67,8 @@ test "convert makes AVIF and MP4, keeps dates and undoes" {
 
 test "identical copies stay identical through convert with one encode" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-copies")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-copies")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let originals: Vec<str> = ["photos/forest.png", "dup/forest (1).png", "photos/forest copy.png"]
@@ -107,8 +107,8 @@ test "identical copies stay identical through convert with one encode" {
 
 test "removing a silent soundtrack keeps the picture and undoes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-silent")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-silent")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         assert bench.engine.overview(bench.root.id)?.silent_tracks.files == 1
@@ -131,8 +131,8 @@ test "removing a silent soundtrack keeps the picture and undoes" {
 
 test "tidy up runs every step but duplicates and one undo takes it back" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tidy-up")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-tidy-up")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let tidied = bench.tidy_up(TidyUpChoices.convert(convert_all()))?
@@ -152,8 +152,8 @@ test "tidy up runs every step but duplicates and one undo takes it back" {
 
 test "tidy up with AV1 converts an animation once" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-animation")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-animation")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let _ = bench.tidy_up(TidyUpChoices { categories: convert_all(), clean_up: false, silent: false, av1: true })?
@@ -166,8 +166,8 @@ test "tidy up with AV1 converts an animation once" {
 
 test "shrink re-encodes a busy video to AV1 and undoes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-shrink")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-shrink")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Shrink)?
         defer bench.engine.close()
         let plan = bench.perform(.ShrinkVideos { root_id: bench.root.id, limit_bytes: .Some(5_000_000_000.0) })?
@@ -192,8 +192,8 @@ test "shrink re-encodes a busy video to AV1 and undoes" {
 
 test "identical copies stay identical through shrink with one encode" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-copies-shrink")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-copies-shrink")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         let archive = temp.join("archive")?
         put_archive(.Shrink, media, archive)?
@@ -236,8 +236,8 @@ test "identical copies stay identical through shrink with one encode" {
 
 test "a re-encode is preferred only while its original is held" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-rule")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-rule")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         let archive = temp.join("archive")?
         put_archive(.Shrink, media, archive)?
@@ -258,8 +258,8 @@ test "a re-encode is preferred only while its original is held" {
 
 test "tidy up with AV1 encodes a MOV once, straight to AV1 MP4" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-av1-mov")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-av1-mov")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         let archive = temp.join("archive")?
         put_archive(.Shrink, media, archive)?
@@ -278,10 +278,11 @@ test "tidy up with AV1 encodes a MOV once, straight to AV1 MP4" {
     } }
 }
 
+@target(os: "macos")
 test "a source changed during its conversion is left alone" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-changed-during")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-changed-during")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         let archive = temp.join("archive")?
         put_archive(.Shrink, media, archive)?
@@ -310,8 +311,8 @@ test "a source changed during its conversion is left alone" {
 
 test "a plan whose undo failed is not called undone" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-undo-failed")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-undo-failed")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Shrink)?
         defer bench.engine.close()
         let plan = bench.perform(.Reencode { file_ids: [bench.id("clips/busy.mp4")?], codec: .Av1, quality: .High })?
@@ -355,6 +356,7 @@ priv layer Tagging(folder: str): Progress needs { Progress, std.sys.Process, ori
 
 priv fn tag_all(folder: str) needs { std.sys.Process, oriel.runtime.Sys } {
     let _ = oriel.runtime.CancelToken.new().sleep(5_000_000)
+    if std.os.target() is .Windows { let _ = try turn_attribute("$folder/*"); return }
     let _ = try oriel.tools.ToolRun.new("/bin/sh", ["-c", "chmod 644 '$folder'/*"], oriel.tools.SECOND_NS * 20).run()
 }
 
@@ -362,14 +364,14 @@ priv fn tag_all(folder: str) needs { std.sys.Process, oriel.runtime.Sys } {
 /// second Tidy up; and a video AV1 cannot shrink is not offered again for its tag either.
 test "tidy up finishes a video a sync client tags on the way" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-tidy-up-tagged")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-tidy-up-tagged")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         let clips = temp.join("archive/clips")?
         put_archive(.Shrink, media, temp.join("archive")?)?
         run_tool(media.ffmpeg.clone() ?? "", ["-y", "-loglevel", "error", "-i", "$clips/busy.mp4", "-c:v", "copy", "-af", "volume=0", "-c:a", "aac", "$clips/silent.mp4"])?
         std.sys.Fs.rename("$clips/silent.mp4", "$clips/busy.mp4")?
-        run_tool("/bin/sh", ["-c", "chmod 644 '$clips'/*"])?
+        tag_all(clips)
         let bench = Bench.over(temp.path(), media)?
         defer bench.engine.close()
         let tidied = provide { Tagging("${bench.archive}/clips") } { bench.tidy_up(TidyUpChoices { categories: convert_all(), clean_up: false, silent: true, av1: true })? }

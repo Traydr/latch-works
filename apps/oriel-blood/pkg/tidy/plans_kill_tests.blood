@@ -2,6 +2,9 @@
 /// whose file calls are counted, and which kills itself (SIGKILL, so nothing of it runs on) just
 /// before the one it was told to. Then the engine opens again as after a crash, and every file must
 /// be where the catalog says, whole, with the Undo putting all of it back.
+///
+/// Windows has no `fork`, so there the child is this test's own program started again, with its
+/// work in `CHILD_WORK`; each test begins by asking whether it is that child.
 namespace oriel.tidy
 
 priv extern service KillSys {
@@ -53,6 +56,7 @@ bundle Killing = { Works, KillSys }
 
 /// Does the work in a child that dies before its call number `at`. No engine may be open here.
 priv fn in_a_child(folder: str, work: ChildWork, at: u64) -> ChildEnd needs { Killing } {
+    if std.os.target() is .Windows { return in_a_program(folder, work, at) }
     let pid = KillSys.fork()
     if pid == 0 {
         let _ = KillSys.alarm(60)
@@ -64,6 +68,62 @@ priv fn in_a_child(folder: str, work: ChildWork, at: u64) -> ChildEnd needs { Ki
     let _ = KillSys.waitpid(pid, mut status, 0)
     match status { 0 => .Finished, 9 => .Killed, _ => .Failed { status } }
 }
+
+priv const CHILD_WORK: str = "ORIEL_TIDY_KILL_TEST"
+
+/// The same, in this test's program started again.
+priv fn in_a_program(folder: str, work: ChildWork, at: u64) -> ChildEnd needs { Works } {
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    c.args = std.os.args()
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars()]
+    env.push("$CHILD_WORK=$at|$folder|${work.words()}")
+    c.env = .Some(env)
+    c.timeout_ns = 60_000_000_000
+    let ran = std.sys.Process.run_status(c) catch { _ => return .Failed { status: -1 } }
+    match ran.status { .Code(code) => if code == 0 { .Finished } else { .Failed { status: code.to_i32() } }, .Signal(signal) => if signal == 9 { .Killed } else { .Failed { status: signal.to_i32() } }, _ => .Failed { status: -1 } }
+}
+
+/// Whether this is such a program, and its work is done.
+priv fn was_the_child() -> bool needs { Works } fails { TidyError, oriel.paths.RootError } {
+    let .Some(asked) = std.sys.Env.var(CHILD_WORK) else { return false }
+    let parts = asked.split("|")
+    let ids = [std.text.parse_i64(id) ?? 0 for id in parts[3].split(",")]
+    let work: ChildWork = match parts[2] {
+        "open" => .Open
+        "cleanup" => .Run { operation: .Perform { request: .Cleanup { root_id: ids[0] } } }
+        "move" => .Run { operation: .Perform { request: .Move { file_ids: ids, target_dir: parts[4].clone() } } }
+        "remux" => .Run { operation: .Perform { request: .Optimize { root_id: ids[0], categories: [.VideoRemux], file_ids: .None } } }
+        "strip" => .Run { operation: .Perform { request: .StripAudio { file_ids: ids } } }
+        "undo" => .Run { operation: .Undo { plan_ids: ids } }
+        "restore" => .Run { operation: .RestoreHolding { ids } }
+        "empty" => .Run { operation: .EmptyHolding { root_id: ids[0] } }
+        _ => fail TidyError.Refused { reason: "a child cannot do that: $asked" }
+    }
+    child_work(parts[1], work, std.text.parse_u64(parts[0]) ?? 0)?
+    true
+}
+
+/// The work as `was_the_child` reads it.
+priv fn ChildWork.words(work: ChildWork) -> str {
+    match work {
+        .Open => "open|0"
+        .Run { operation } => match operation {
+            .Perform { request } => match request {
+                .Cleanup { root_id } => "cleanup|$root_id"
+                .Move { file_ids, target_dir } => "move|${listed(file_ids)}|$target_dir"
+                .Optimize { root_id, .. } => "remux|$root_id"
+                .StripAudio { file_ids } => "strip|${listed(file_ids)}"
+                _ => "unknown|0"
+            }
+            .Undo { plan_ids } => "undo|${listed(plan_ids)}"
+            .RestoreHolding { ids } => "restore|${listed(ids)}"
+            .EmptyHolding { root_id } => "empty|$root_id"
+            _ => "unknown|0"
+        }
+    }
+}
+
+priv fn listed(ids: Vec<i64>) -> str { std.text.join(["$id" for id in ids], ",") }
 
 priv fn child_work(folder: str, work: ChildWork, at: u64) needs { Works } fails { TidyError, oriel.paths.RootError } {
     let media = child_media()
@@ -147,6 +207,10 @@ priv fn request_for(bench: Bench, kind: KillCase) -> PlanRequest needs { std.sys
     }
 }
 
+/// The fewest points a change must have had, or its test killed next to nothing. Windows' renames and
+/// copies do not go through `Dying`, so it counts fewer there.
+priv fn least_points(mac: u64, windows: u64) -> u64 { if std.os.target() is .Windows { windows } else { mac + 1 } }
+
 /// Kills the change, and then the recovery and the undo, at every point there is. How many points
 /// the change had.
 priv fn kill_everywhere(mut bench: Bench, left: [str], kind: KillCase) -> u64 needs { Killing } fails { TidyError, std.sys.IoError, oriel.paths.RootError } {
@@ -189,45 +253,49 @@ priv fn kill_everywhere(mut bench: Bench, left: [str], kind: KillCase) -> u64 ne
 
 test "a cleanup killed at any point loses nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-cleanup")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-cleanup")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Cleanup)?
         bench.engine.close()
-        assert points > 40
+        assert points >= least_points(40, 25)
     } }
 }
 
 test "a move killed at any point loses nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-move")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-move")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, ["moved"], .Move)?
         bench.engine.close()
-        assert points > 20
+        assert points >= least_points(20, 12)
     } }
 }
 
 test "a conversion to another name killed at any point loses nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-remux")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-remux")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Remux)?
         bench.engine.close()
-        assert points > 20
+        assert points >= least_points(20, 12)
     } }
 }
 
 test "a conversion in place killed at any point loses nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-strip")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-strip")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let points = kill_everywhere(mut bench, [], .Strip)?
         bench.engine.close()
-        assert points > 20
+        assert points >= least_points(20, 12)
     } }
 }
 
@@ -244,8 +312,9 @@ priv const TWO: [str; 2] = ["docs/a.txt", "docs/b.txt"]
 
 test "a restore from holding killed at any point loses nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-restore")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-restore")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let at: u64 = 1
         loop {
@@ -262,15 +331,16 @@ test "a restore from holding killed at any point loses nothing" {
             if end == .Finished { break }
             at += 1
         }
-        assert at > 10
+        assert at >= least_points(10, 8)
         bench.check_tree(bench.before)?
     } }
 }
 
 test "an emptying of holding killed at any point leaves every file held or in the trash" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-empty")?
-        defer std.r#test.TempDir.close(move temp)?
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-empty")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = small_bench(temp.path())?
         let at: u64 = 1
         loop {
@@ -300,6 +370,6 @@ test "an emptying of holding killed at any point leaves every file held or in th
             if end == .Finished { break }
             at += 1
         }
-        assert at > 10
+        assert at >= least_points(10, 8)
     } }
 }

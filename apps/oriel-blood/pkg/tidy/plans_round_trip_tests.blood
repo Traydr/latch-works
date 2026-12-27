@@ -4,8 +4,8 @@ namespace oriel.tidy
 
 test "clean up holds junk, fixes an extension, removes empty folders and undoes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-cleanup")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-cleanup")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let plan = bench.perform(.Cleanup { root_id: bench.root.id })?
@@ -37,8 +37,8 @@ test "clean up holds junk, fixes an extension, removes empty folders and undoes"
 
 test "a restored file stays put when its change is undone" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-restore")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-restore")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let plan = bench.perform(.Cleanup { root_id: bench.root.id })?
@@ -64,8 +64,8 @@ test "a restored file stays put when its change is undone" {
 
 test "a duplicate decision holds the copies and undoes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-duplicates")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-duplicates")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         // The zero-byte files are nobody's duplicates.
@@ -92,8 +92,8 @@ test "a duplicate decision holds the copies and undoes" {
 
 test "a held copy names the kept copy of its picture" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kept-for")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kept-for")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let pages = bench.set_with("pages/pixiv/900_p1.png")?
@@ -109,8 +109,8 @@ test "a held copy names the kept copy of its picture" {
 
 test "keeping several versions remembers them until undone" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-variants")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-variants")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         // A resized and recompressed copy is one picture with its original, however hard its edges.
@@ -133,8 +133,8 @@ test "keeping several versions remembers them until undone" {
 
 test "a rename, a move and a hold come back with one undo" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-library")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-library")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let rename = bench.perform(.Rename { renames: [Rename { file_id: bench.id("photos/sunset-small.jpg")?, name: "sunset-thumb.jpg" }] })?
@@ -158,8 +158,8 @@ test "a rename, a move and a hold come back with one undo" {
 
 test "a move and an undo never replace a file that took the place" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-taken")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-taken")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let someone = std.bytes.of_str("someone else's")
@@ -188,8 +188,8 @@ test "a move and an undo never replace a file that took the place" {
 
 test "a file changed since the scan is left where it is" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-changed")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-changed")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let ids: Vec<i64> = [bench.id("notes.txt")?, bench.id("photos/sunset.png")?, bench.id("extra/field.jpg")?, bench.id("clips/talk.mov")?]
@@ -213,8 +213,8 @@ test "a file changed since the scan is left where it is" {
 
 test "a sandboxed run empties holding into its own trash and nothing emptied comes back" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-empty")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-empty")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Full)?
         defer bench.engine.close()
         let plan = bench.perform(.Cleanup { root_id: bench.root.id })?

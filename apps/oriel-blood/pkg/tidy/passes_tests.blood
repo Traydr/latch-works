@@ -55,8 +55,8 @@ priv fn count_up(done: std.sync.Atomic<u64>) -> Option<TidyError> needs { std.ta
 
 test "a reported read waits while asked-for work is paused" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-hash")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-hash")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let path = temp.join("long.mp4")?
         std.sys.Fs.write(path, Vec.filled(3 * 1024 * 1024, 7u8))?
         let expected = HashedState.of(oriel.runtime.facts_followed(path)?)

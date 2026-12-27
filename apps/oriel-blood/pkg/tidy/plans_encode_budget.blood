@@ -35,6 +35,10 @@ fn EncodeMemory.give(mut memory: EncodeMemory, bytes: u64) { memory.used -= std.
 
 /// A quarter of this machine's memory.
 priv fn encode_memory_limit() -> u64 needs { std.sys.Process, oriel.runtime.Sys } {
+    if std.os.target() is .Windows {
+        let memory = oriel.runtime.Sys.win_memory()
+        return (if memory == 0 { FALLBACK_MEMORY } else { memory }) / MEMORY_SHARE
+    }
     let ran = try oriel.tools.ToolRun.new("/usr/sbin/sysctl", ["-n", "hw.memsize"], 5 * oriel.tools.SECOND_NS).run()
     let memory = FALLBACK_MEMORY
     if ran is .Ok(output) && output.success() { memory = std.num.parse_u64(std.text.from_utf8_lossy(output.stdout).trim()) ?? FALLBACK_MEMORY }

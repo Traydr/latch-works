@@ -249,8 +249,8 @@ priv fn run_logged(engine: TidyEngine, queued: Queued, name: str, log: EventLog,
 
 test "background analysis steps aside for a scan and goes on after" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-aside")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-aside")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let media = Media.locate()
         put_archive(.Full, media, temp.join("archive")?)?
         let engine = open_engine(temp.path(), media)?
@@ -282,8 +282,8 @@ test "background analysis steps aside for a scan and goes on after" {
 
 test "a paused scan holds its root and what waits behind it, and stops when cancelled" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-paused")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-paused")?
+        defer oriel.paths.TempFolder.close(move temp)?
         put_archive(.Shrink, Media.locate(), temp.join("archive")?)?
         let engine = open_engine(temp.path(), Media {})?
         defer engine.close()
@@ -344,10 +344,11 @@ priv fn slow_ffmpeg(folder: str, real: str) -> str needs { std.sys.Fs, std.sys.P
 
 priv fn length_of(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read(path) ?? []).len() }
 
+@target(os: "macos")
 test "a paused change keeps its tool suspended and goes on when resumed" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-suspended")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-suspended")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let bench = Bench.open(temp.path(), .Shrink)?
         bench.engine.close()
         bench.engine = open_engine(temp.path(), Media { ffmpeg: .Some(slow_ffmpeg(temp.path(), bench.media.ffmpeg.clone() ?? "")?), ..bench.media.clone() })?

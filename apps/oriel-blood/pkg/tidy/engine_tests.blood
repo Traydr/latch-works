@@ -14,14 +14,17 @@ priv fn root_refusal(engine: TidyEngine, folder: str) -> str needs { Works } {
     }
 }
 
+/// A folder of the system's own.
+priv fn outside_folder() -> str { if std.os.target() is .Windows { "C:/Windows/Web" } else { "/usr/share" } }
+
 test "a root outside the sandbox is refused, through a link too, and roots never nest" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-sandbox")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-sandbox")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let engine = open_engine(temp.path(), Media {})?
         defer engine.close()
-        assert root_refusal(engine, "/usr/share").contains("sandbox")
-        std.sys.Fs.symlink("/usr/share", temp.join("link")?)?
+        assert root_refusal(engine, outside_folder()).contains("sandbox")
+        oriel.paths.make_link(outside_folder(), temp.join("link")?)?
         assert root_refusal(engine, temp.join("link")?).contains("sandbox")
         assert engine.roots()?.is_empty()
         std.sys.Fs.make_dir_all(temp.join("archive/inner")?)?
@@ -33,8 +36,8 @@ test "a root outside the sandbox is refused, through a link too, and roots never
 
 test "a change in a root that is outside the sandbox now is refused" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-outside")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-outside")?
+        defer oriel.paths.TempFolder.close(move temp)?
         write_text(temp.join("archive/._junk.png")?, "junk")?
         let bench = Bench.over(temp.path(), Media {})?
         defer bench.engine.close()
@@ -44,7 +47,7 @@ test "a change in a root that is outside the sandbox now is refused" {
         bench.scan()?
         let again = bench.id("._junk.png")?
         // An old catalog, or one edited by hand.
-        bench.sql("UPDATE roots SET path = '/usr/share'")?
+        bench.sql("UPDATE roots SET path = '${outside_folder()}'")?
         let refused = match try bench.change(.Hold { file_ids: [again] }) { .Ok(_) => "", .Err(error) => "$error" }
         assert refused.contains("outside Tidy's sandbox")
         bench.check_tree(bench.before)?
@@ -56,8 +59,8 @@ test "a change in a root that is outside the sandbox now is refused" {
 /// elsewhere, as another app's catalog might, leaves that file where it is.
 test "only Tidy's own holding is restored, undone or emptied" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-foreign")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-foreign")?
+        defer oriel.paths.TempFolder.close(move temp)?
         write_text(temp.join("archive/a.txt")?, "mine")?
         let bench = Bench.over(temp.path(), Media {})?
         defer bench.engine.close()
@@ -91,8 +94,8 @@ test "only Tidy's own holding is restored, undone or emptied" {
 
 test "a stopped scan records nothing and says it was stopped" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-stop-scan")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-stop-scan")?
+        defer oriel.paths.TempFolder.close(move temp)?
         write_text(temp.join("archive/a.txt")?, "mine")?
         let engine = open_engine(temp.path(), Media {})?
         defer engine.close()
@@ -110,8 +113,8 @@ test "a stopped scan records nothing and says it was stopped" {
 
 test "an undo asked for while its change still waits takes back what that change makes" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-undo-work")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-undo-work")?
+        defer oriel.paths.TempFolder.close(move temp)?
         write_text(temp.join("archive/a.txt")?, "mine")?
         let bench = Bench.over(temp.path(), Media {})?
         defer bench.engine.close()

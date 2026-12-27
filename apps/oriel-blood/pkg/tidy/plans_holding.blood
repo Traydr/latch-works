@@ -48,7 +48,7 @@ priv fn volume_of(path: str) -> Option<u64> needs { std.sys.Fs, oriel.runtime.Sy
 priv fn mount_point_of(path: str, device: u64) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
     let current = path.clone()
     loop {
-        let parent = std.path.parent(current) ?? ""
+        let parent = oriel.domain.parent_folder(current) ?? ""
         if parent.is_empty() || parent == current || volume_of(parent) != .Some(device) { return current }
         current = move parent
     }
@@ -84,7 +84,7 @@ fn HoldingPlaces.on_volume(places: HoldingPlaces, root: str, name: str) -> Optio
 /// one) never moves another app's files. A place that climbs out (`..`), or whose folders lead
 /// elsewhere through a link, is refused too.
 fn HoldingPlaces.holds(places: HoldingPlaces, path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
-    if !path.starts_with("/") { return false }
+    if !oriel.domain.is_full_path(path) || oriel.domain.full_path(path) != path { return false }
     for part in path.split("/") { if part == "." || part == ".." { return false } }
     let own = places.data.tidy_holding()
     if path.starts_with("$own/") { return resolves_inside(path, own) }
@@ -102,9 +102,9 @@ priv fn resolves_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
     let name = name_of(path)
     if name.is_empty() { return false }
     let parent = std.path.parent(path) ?? ""
-    let resolved = try std.sys.Fs.resolve(parent)
+    let resolved = try oriel.paths.real_path(parent)
     let .Ok(real_parent) = resolved else { return true }
-    let real_folder = std.sys.Fs.resolve(folder) ?? folder.clone()
+    let real_folder = oriel.paths.real_path(folder) ?? folder.clone()
     std.path.join(real_parent, name).starts_with("$real_folder/")
 }
 
@@ -333,7 +333,7 @@ priv fn mark_batch_emptied(catalog: Catalog, places: HoldingPlaces, root_id: i64
 /// its trash there too: its files would mix with the owner's.
 fn HoldingPlaces.uses_system_trash(places: HoldingPlaces) -> bool needs { std.sys.Env } {
     if !(std.sys.Env.var("ORIEL_DATA_DIR") ?? "").is_empty() { return false }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = oriel.paths.home_folder()
     let own = try oriel.paths.DataRoot.under_home(home)
     !home.is_empty() && own is .Ok(data) && data.root() == places.data.root()
 }
@@ -345,6 +345,9 @@ fn HoldingPlaces.trash(places: HoldingPlaces, path: str) needs { std.sys.Env, st
         let _ = places.data.move_to_sandbox_trash(path) catch { error => fail TidyError.Refused { reason: "Moving $path to the sandbox's trash failed: $error" } }
         return
     }
+    // The Recycle Bin deletes for good what it has no room for, and says nothing. Until Tidy can tell
+    // the two apart, held files stay in holding.
+    if std.os.target() is .Windows { fail TidyError.Refused { reason: "Tidy cannot empty holding into the Recycle Bin yet, so $path stays where it is." } }
     // macOS's own tool, through which the owner can put a batch back. It must not claim success
     // for a file still there.
     let ran = try oriel.tools.ToolRun.new("/usr/bin/trash", ["-s", path.clone()], 600 * oriel.tools.SECOND_NS).run()

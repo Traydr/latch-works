@@ -15,17 +15,18 @@ fn attach_disk(folder: str, megabytes: u64) needs { std.sys.Fs, std.sys.Process,
     std.test.assert_eq("the image is another volume", volume_of(folder) == volume_of(mount), false)
     // The bench's archive is on it, reached through a link.
     std.sys.Fs.make_dir_all("$mount/archive")?
-    std.sys.Fs.symlink("$mount/archive", "$folder/archive")?
+    oriel.paths.make_link("$mount/archive", "$folder/archive")?
 }
 
 fn detach_disk(folder: str) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
     run_tool("/usr/bin/hdiutil", ["detach", "-quiet", "-force", "$folder/disk"])?
 }
 
+@target(os: "macos")
 test "changes on another disk are copied across and undone" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-volume")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-volume")?
+        defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
         defer detach_disk(temp.path())?
         let bench = small_bench(temp.path())?
@@ -43,10 +44,11 @@ test "changes on another disk are copied across and undone" {
     } }
 }
 
+@target(os: "macos")
 test "a change and an undo on another disk killed at any point lose nothing" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-volume")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-volume")?
+        defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
         defer detach_disk(temp.path())?
         let bench = small_bench(temp.path())?
@@ -58,10 +60,11 @@ test "a change and an undo on another disk killed at any point lose nothing" {
     } }
 }
 
+@target(os: "macos")
 test "files moved to another disk and killed at any point are whole in one place or both" {
     provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-kill-across")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-across")?
+        defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 64)?
         defer detach_disk(temp.path())?
         let bench = small_bench(temp.path())?
@@ -137,8 +140,8 @@ priv layer Harming(harm: Harm): std.sys.Fs needs { std.sys.Fs } {
 
 test "a copy that came out different, or whose source changed meanwhile, replaces nothing" {
     provide { std.sys.Host, oriel.runtime.Sys } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-harm")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-harm")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let catalog = temps_catalog()?
         defer Catalog.close(move catalog)
         let (source, target) = (temp.join("a.bin")?, temp.join("there/b.bin")?)
@@ -158,10 +161,11 @@ test "a copy that came out different, or whose source changed meanwhile, replace
     }
 }
 
+@target(os: "macos")
 test "an undo to a full disk leaves the files held, and works once there is room" {
     provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-tidy-full")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-full")?
+        defer oriel.paths.TempFolder.close(move temp)?
         attach_disk(temp.path(), 32)?
         defer detach_disk(temp.path())?
         let big = temp.join("archive/big.bin")?

@@ -220,10 +220,10 @@ fn Bench.holding(bench: Bench) -> str { "${bench.folder}/data/tidy/holding" }
 /// Holding's rows and holding's folder agree: every held row's file is there, at its size, inside
 /// Tidy's data folder and outside the archive, and every file there is a held row's.
 fn Bench.check_holding(bench: Bench) needs { std.sys.Fs, oriel.runtime.Sys, std.test.Asserts } fails { TidyError, std.sys.IoError } {
-    let holding = std.sys.Fs.resolve(bench.holding())?
+    let holding = oriel.paths.real_path(bench.holding())?
     let rows: Vec<str> = []
     for item in bench.held()? {
-        let path = std.sys.Fs.resolve(item.hold_path)?
+        let path = oriel.paths.real_path(item.hold_path)?
         std.test.assert_eq("$path is in holding", path.starts_with("$holding/") && !path.starts_with("${bench.archive}/"), true)
         std.test.assert_eq("$path has its size", oriel.runtime.facts(path)?.size.to_i64(), item.size)
         rows.push(path[holding.len() + 1..path.len()].clone())

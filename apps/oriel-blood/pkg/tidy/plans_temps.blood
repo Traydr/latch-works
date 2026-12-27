@@ -14,7 +14,7 @@ fn prepare_temp_journal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { b
 
 /// Makes an empty temp file beside `target` and answers its path. `drop_temp` must follow.
 priv fn make_temp(catalog: Catalog, target: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    let folder = std.sys.Fs.resolve(std.path.parent(target) ?? "/")?
+    let folder = oriel.paths.real_path(oriel.domain.parent_folder(target) ?? "/")?
     let (pid, seed) = std.sys.Fs.temp_seed(name_of(target))
     let attempt: u64 = 0
     loop {

@@ -52,11 +52,11 @@ priv fn spot(path: str) -> Spot { Spot { path: path.clone() } }
 
 /// Whether the folders above the path are the ones it names. Those that do not exist yet pass.
 fn Spot.is_in_place(s: Spot) -> bool needs { std.sys.Fs } {
-    let folder = std.path.parent(s.path) ?? "/"
-    let found = try std.sys.Fs.resolve(folder)
+    let folder = oriel.domain.parent_folder(s.path) ?? "/"
+    let found = try oriel.paths.real_path(folder)
     let .Ok(real) = found else { return false }
     if s.base.is_empty() { return real == folder }
-    let base = std.sys.Fs.resolve(s.base) ?? s.base.clone()
+    let base = oriel.paths.real_path(s.base) ?? s.base.clone()
     real == "$base${folder[s.base.len()..]}"
 }
 
@@ -90,9 +90,15 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
     if !before.is_file() { fail TidyError.Refused { reason: "${source.path} is not a file, so it is not copied to another disk." } }
     let temp = make_temp(catalog, target.path)?
     defer drop_temp(catalog, temp)
+    if std.os.target() is .Windows {
+        // Windows' own copy keeps the dates, attributes and named streams, and makes the file itself.
+        discard(temp)
+        oriel.runtime.copy_new(source.path, temp)?
+    } else {
     // `cp -p` keeps the dates, flags, tags and other attributes, which std's copy does not.
     let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.path.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
     if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "${source.path} could not be copied to another disk." } }
+    }
     if digest_of(temp)? != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
     oriel.runtime.set_modified(temp, before.mtime_ns)?
     flush_file(temp)?
@@ -102,7 +108,7 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
     target.check()?
     oriel.runtime.rename_new(temp, target.path)?
     errdefer discard(target.path)
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target.path) ?? "/"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(oriel.domain.parent_folder(target.path) ?? "/"))?
     source.check()?
     std.sys.Fs.remove(source.path)?
 }
@@ -110,7 +116,8 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
 /// Puts a file's bytes on the disk itself, so a power cut cannot lose them after what they replace
 /// has gone.
 priv fn flush_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
+    // Windows flushes only through a handle that may write.
+    let fd = std.sys.Fs.open(path, if std.os.target() is .Windows { .ReadWrite } else { .Read })?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.sync(fd, .Stable)?
 }

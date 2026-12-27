@@ -20,7 +20,29 @@ priv const COPIED_NS: i64 = 1_672_628_645_000_000_000
 
 /// Runs a tool of the test's own to its end.
 fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    if std.os.target() is .Windows { return run_windows_tool(program, args)? }
     let output = oriel.tools.ToolRun.new(program, args.clone(), 120 * oriel.tools.SECOND_NS).run()?
+    if !output.success() { std.test.assert_eq(std.text.join(args, " "), output.stderr, "") }
+}
+
+/// Windows' programs for the ones that the tests name.
+/// Moves the change time of these files and nothing else, as a `chmod` or a sync client's tag does on a
+/// Mac. Windows leaves the time alone when the attribute was so already, so it is turned both ways.
+fn turn_attribute(files: str) needs { std.sys.Process, oriel.runtime.Sys } fails { oriel.tools.ToolError } {
+    for way in ["+a", "-a"] { let _ = oriel.tools.ToolRun.new("C:\\Windows\\System32\\attrib.exe", [way.clone(), oriel.domain.shown_path(files)], 120 * oriel.tools.SECOND_NS).run()? }
+}
+
+priv fn run_windows_tool(program: str, args: Vec<str>) needs { std.sys.Process, oriel.runtime.Sys, std.test.Asserts } fails { oriel.tools.ToolError } {
+    if program == "/bin/chmod" { turn_attribute(args[1])?; return }
+    let own = [oriel.domain.shown_path(arg) for arg in args]
+    let limit = 120 * oriel.tools.SECOND_NS
+    if program == "/bin/cp" && args[0] == "-Rpc" {
+        // Robocopy's own codes below 8 all say that it went well. It copies folders alone.
+        let output = oriel.tools.ToolRun.new("C:\\Windows\\System32\\Robocopy.exe", [own[1].clone(), own[2].clone(), "/E", "/COPY:DAT", "/DCOPY:T", "/R:0"], limit).run()?
+        if (output.code() ?? 16) < 8 { return }
+    }
+    let run = if program == "/bin/cp" { oriel.tools.ToolRun.new("C:\\Windows\\System32\\cmd.exe", ["/d", "/c", "copy", "/y", own[1].clone(), own[2].clone()], limit) } else { oriel.tools.ToolRun.new(program, args.clone(), limit) }
+    let output = run.run()?
     if !output.success() { std.test.assert_eq(std.text.join(args, " "), output.stderr, "") }
 }
 
@@ -32,7 +54,7 @@ fn copy_tree(from: str, to: str) needs { std.sys.Process, oriel.runtime.Sys, std
 /// A copy of the archive of that kind at `to`.
 fn put_archive(kind: ArchiveKind, media: Media, to: str) needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error } {
     let name = if kind is .Full { "full" } else { "shrink" }
-    let built = "${std.r#test.tmp_root()?}/oriel-blood-test-archive-$RECIPE-$name"
+    let built = "${oriel.domain.full_path(std.r#test.tmp_root()?)}/oriel-blood-test-archive-$RECIPE-$name"
     if !path_exists(built) {
         let making = "$built-${std.sys.Process.pid()}-${oriel.runtime.uptime_ns()}"
         std.sys.Fs.make_dir_all(making)?

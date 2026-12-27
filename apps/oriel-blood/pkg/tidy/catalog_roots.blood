@@ -47,10 +47,12 @@ priv fn base_name(path: str) -> str {
 /// sandboxed run one outside the sandbox and the temp folder. The resolved path is what is checked,
 /// so a symlink in the sandbox pointing elsewhere is refused too.
 pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs { std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { RootError } {
-    if !folder.starts_with("/") { fail RootError { reason: "$folder is not a full path." } }
+    if !oriel.domain.is_full_path(oriel.domain.full_path(folder)) { fail RootError { reason: "$folder is not a full path." } }
     let resolved = oriel.paths.true_path(folder) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
     let facts = oriel.runtime.facts(resolved) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
     if !facts.is_folder() { fail RootError { reason: "$resolved is not a folder." } }
+    // Without its folders' and files' ids Tidy cannot tell two names from two files (ReFS).
+    if std.os.target() is .Windows { if facts.ino == 0 { fail RootError { reason: "$resolved is on a kind of disk Tidy cannot work on safely yet." } } }
     if !data.admits_tidy_root(resolved) { fail RootError { reason: "$resolved is outside Tidy's sandbox. ${sandbox_rule(data)}" } }
     resolved
 }
