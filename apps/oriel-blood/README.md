@@ -1,8 +1,9 @@
 # Oriel in Blood
 
-An experiment: [Oriel](../oriel) rewritten in [Blood](https://blood-lang.org) 0.0.25 with Blood's own
-`ui` package. The Rust app is still the real one. This one is for Apple silicon Macs, and
-runs on Windows x64 with some [gaps](#windows).
+Oriel, in [Blood](https://blood-lang.org) 0.0.25 with Blood's own `ui` package. It takes over from
+[the Rust app](../oriel), which is frozen but stays the one for your own archive until
+[this list](../../docs/adr/0003-oriel-moves-to-blood.md) is done. It is for Apple silicon Macs, and runs
+on Windows x64 with some [gaps](#windows).
 
 [AGENTS.md](AGENTS.md) has the design, and [NOTES.md](NOTES.md) what working in Blood was like.
 

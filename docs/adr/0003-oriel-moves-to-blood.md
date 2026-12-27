@@ -1,0 +1,40 @@
+# ADR 0003: Oriel moves to Blood, and the Rust app is frozen
+
+- **Status**: Accepted
+- **Date**: 2026-12-27
+- **Decision owners**: Latch Works maintainers
+
+## Decision
+
+`apps/oriel-blood`, Oriel in [Blood](https://blood-lang.org), is where Oriel is developed from now on.
+`apps/oriel`, the Rust app on GPUI, is frozen: it gets no features, and a fix only when it could lose or
+damage the owner's files. It stays in the repository and installed until the list below is done.
+
+## Why
+
+- A clean build takes 10 to 20 seconds, against about 4.5 minutes in Rust, and an agent waits for many.
+- The port does View, Tidy and Sync with the Rust app's results. On the 21,136-file fixture the two
+  catalogs were equal, in about the same time.
+- On copies of a real 369-file archive (2026-12-27), both apps recorded the same scan. With conversions,
+  duplicates, junk and odd names added, Tidy up and Duplicates left the same files byte for byte, and
+  undoing all of it gave back the start, dates and tags included. Twelve kills during a run lost nothing.
+
+## What it costs
+
+- Blood is early pre-alpha. Each release may break the code, and may change behaviour without a compile
+  error, so an update follows "Update Blood" in `apps/oriel-blood/README.md`.
+- Compiler bugs are likelier than in Rust. Tidy's kill, undo and round-trip tests are what guards the
+  archive, and must not be weakened.
+- Its TLS and cryptography are unaudited.
+
+## Before the Rust app goes
+
+- [ ] Tidy empties holding into the system Trash, and on Windows into the Recycle Bin.
+- [ ] Tidy works on the owner's own folders. Until then it takes only a `sandbox/` or the temp folder.
+- [ ] Roots, history, holding, settings and Sync profiles move over from `~/.latch-works/oriel`.
+- [ ] Sync has run against a real Pane View over HTTPS, and the owner accepts Blood's TLS or Sync uses
+      the system's.
+- [ ] Installers for macOS and Windows.
+- [ ] Right-click menus and folders dropped on the window, which wait for Blood's `ui`.
+- [ ] The libraries and ffmpeg come from the port's own scripts. On a Mac the Rust workspace's `xtask`
+      still fetches them.

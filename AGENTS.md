@@ -1,15 +1,19 @@
 # Latch Works
 
-A TypeScript pnpm workspace with one Rust app. Under `apps/`: `pane-view` is the web viewer;
-`oriel` is the desktop app, in Rust on GPUI (`docs/runbooks/oriel.md`), whose View, Tidy and Sync
-modes (once Frame View, Glazier and the Lockstep desktop app) live in its `crates/mode-*`;
+A TypeScript pnpm workspace with a desktop app in Blood. Under `apps/`: `pane-view` is the web viewer;
+`oriel-blood` is Oriel, the desktop app, with its View, Tidy and Sync modes (read its `AGENTS.md`
+first); `oriel` is the Rust app it replaces, on GPUI (`docs/runbooks/oriel.md`);
 `gather-box` is a Chrome extension; `lockstep-cli` is the sync CLI; and `showcase` is the Astro
 site. The domain vocabulary is in `CONTEXT.md`; decisions, plans and runbooks go in `docs/`.
 
+- Work on Oriel goes in `apps/oriel-blood`. `apps/oriel` is frozen
+  (`docs/adr/0003-oriel-moves-to-blood.md`): change it only for a bug that could lose or damage the
+  owner's files, or when asked. Do not delete it: the port reads its conformance vectors, and on a Mac
+  the libraries its `xtask` fetches.
 - `vendor/` is copied from the Shutter repo and `tools/oxlint/anti-slop` is a vendored lint plugin:
   do not edit them here.
 - `tools/conformance` is the harness the packages' tests use to write the conformance vectors that
-  Oriel's Rust tests read.
+  both Oriels' tests read.
 - The local archive is the source of truth. Document any command that mutates archive data,
   PostgreSQL state or object storage.
 
@@ -17,13 +21,14 @@ site. The domain vocabulary is in `CONTEXT.md`; decisions, plans and runbooks go
 
 - `pnpm check:all` builds, formats, lints, typechecks and runs Knip, but no tests. It rewrites files
   through `pnpm format`, so inspect the diff.
-- `pnpm test` runs the Vitest suites. It does not cover Oriel, which is `pnpm oriel:check`.
+- `pnpm test` runs the Vitest suites. It does not cover Oriel: that is `blood check` and `blood test`
+  in `apps/oriel-blood`, and `pnpm oriel:check` for the Rust app.
 - `pnpm e2e:pane` is the final check before a PR is ready: Playwright on Pane View against the local
   compose stack (`docs/runbooks/e2e.md`).
 - CI covers only the typecheck, the shared packages' tests and Rust formatting, so run the rest
   locally.
 
-While working on Oriel, build and test only the crate you are changing: in `apps/oriel`,
+When the Rust Oriel does need a fix, build and test only the crate you are changing: in `apps/oriel`,
 `cargo test -p oriel-core-domain`, the package being `oriel-` and the folder's name under `crates/`
 (`oriel` for `app`, `xtask` for `xtask`). A test build of the whole workspace links every test
 program again and writes about 2 GB to disk after each edit, against about 0.1 GB for one small

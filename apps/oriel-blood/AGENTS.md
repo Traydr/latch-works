@@ -1,8 +1,9 @@
 # Oriel in Blood
 
-An experiment: `apps/oriel` (Rust, GPUI) ported to [Blood](https://blood-lang.org) 0.0.25 and its
-native `ui` package. The Rust app stays the reference and is not changed. It is made for
-macOS arm64; Windows x64 works from a terminal, with the gaps `README.md` lists.
+Oriel, ported from `apps/oriel` (Rust, GPUI) to [Blood](https://blood-lang.org) 0.0.25 and its native
+`ui` package. New work goes here; the Rust app is frozen and is the reference for how things behave
+([why, and what is left](../../docs/adr/0003-oriel-moves-to-blood.md)). It is made for macOS arm64;
+Windows x64 works from a terminal, with the gaps `README.md` lists.
 
 ## Safety
 

@@ -1,5 +1,8 @@
 # Oriel Runbook
 
+> The Rust app is frozen. Oriel is developed in `apps/oriel-blood`: see
+> [ADR 0003](../adr/0003-oriel-moves-to-blood.md).
+
 Oriel views, tidies and syncs a local archive in one native window: Rust on GPUI with GPUI Kit,
 version 1.0.0. It began as Electron Oriel's port ([plan 063](../plans/063-oriel-rs.md), where it
 was called Oriel RS) and has replaced the Electron app, which is gone from the repository. Its
