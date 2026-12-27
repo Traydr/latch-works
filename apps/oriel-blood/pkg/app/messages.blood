@@ -84,7 +84,8 @@ priv fn App.start_welcomed(mut a: App) {
     a.tell(.View, .SetUp(set_up.clone()))
     a.tell(.Tidy, .SetUp(set_up.clone()))
     a.tell(.Sync, .SetUp(oriel.kit.FolderSetUp { token: w.token.reveal().trim().clone(), ..set_up }))
-    a.go(if w.tidies() { .Tidy } else { .View })
+    // The folder opens in View, and Tidy scans it meanwhile: its mark on the switcher says so.
+    a.go(.View)
 }
 
 /// The shell's own commands, in the order the shortcut sheet lists them.
