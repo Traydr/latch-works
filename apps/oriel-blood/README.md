@@ -77,6 +77,7 @@ Blood per user with its `tools/install/install.ps1`, then from `apps/oriel-blood
 
 ```powershell
 pwsh -File tools/fetch-windows.ps1    # libvips, libavif, libmpv and ffmpeg, about 600 MB
+blood pkg fetch                       # Blood's own packages, once
 . ./tools/windows-env.ps1             # this shell uses the SDK Blood accepts
 blood build oriel.app.main -o build/oriel.exe
 $env:ORIEL_DATA_DIR = "$env:TEMP\oriel-scratch"; ./build/oriel.exe
@@ -95,7 +96,6 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 - No network folders (`\\server\share`), and a running ffmpeg cannot be paused.
 - No hardware AVIF decoding, and no HEIC or BMP pictures.
 - Number keys follow the character typed, so a French keyboard needs Shift.
-- No icon, installer or bundle: the program finds its libraries only inside this repository.
 
 ## Install on a Mac
 
@@ -113,6 +113,28 @@ id of its own (`dev.traydr.latchworks.oriel-blood`).
 It is signed ad hoc. A Mac that downloads it refuses it the first time: open it once, then allow it under
 System Settings › Privacy & Security. `licenses/` has the texts the packages owe, beside those the
 libraries bring; `NOTICE-macos.txt` is about the exact ffmpeg packed and changes with it.
+
+## Install on Windows
+
+With what [Windows](#windows) needs, a .NET SDK, 8 or later, and the libraries fetched:
+
+```powershell
+pwsh -File tools/package-windows.ps1    # build/Oriel-<version>-win-x64-Setup.exe
+```
+
+Quit Oriel, then run the Setup.exe. It installs for you alone, to `%LOCALAPPDATA%\Oriel`, and asks for no
+administrator. It has the Rust app's id, so it offers to update that app and takes its place, shortcuts and
+all; choose Update, as the button already chosen is Cancel. Setup ends an Oriel that is still open by force.
+Uninstall it in Settings › Apps, which leaves your data.
+
+The Setup.exe is about 250 MB and installs 610 MB, 430 MB of it ffmpeg and ffprobe. It is not signed, so
+Windows warns about a copy that was downloaded: "More info", then "Run anyway". It is Velopack's, by the
+release the Rust app used, which the script downloads and checks. The `NOTICE-windows.txt` files in
+`licenses/` are about the exact ffmpeg, libmpv and libvips packed and change with them.
+
+To try the installer beside an Oriel you use, give it another id:
+`-PackId OrielSetupTest -Version 9.9.9`. Set `ORIEL_DATA_DIR` before you run that one, or it opens your own
+data.
 
 ## Where data goes
 
@@ -142,10 +164,10 @@ Shell:
 - The menu bar has only what `ui` puts there: no File or Help menu, and no commands of the modes.
   About is in Settings › General instead.
 - No right-click menus anywhere: `ui` reports only the left button.
-- A second copy on the same data refuses to start and says so on stderr, so from Finder it looks as
-  if nothing happened. It does not pass the file it was asked to open to the first copy.
+- A second copy on the same data refuses to start and says so on stderr, so from Finder or a
+  Windows shortcut it looks as if nothing happened. It does not pass the file it was asked to open to the first copy.
 - No progress on the Dock icon.
-- No offer to move to Applications, no DMG, no Windows installer.
+- No offer to move to Applications.
 - Scroll bars show the place but cannot be dragged.
 - About names the licences but does not show their texts. The bundle has those of the libraries.
 
@@ -157,7 +179,7 @@ View:
 Tidy:
 
 - Without ffmpeg, a scan finishes early and leaves videos and sound out without a word, as in the
-  Rust app. Only the bundle finds ffmpeg from outside this repository.
+  Rust app. Only a packaged app finds ffmpeg from outside this repository.
 - Folders are checked for symlinks right before each change, not in the same step.
 
 Sync:

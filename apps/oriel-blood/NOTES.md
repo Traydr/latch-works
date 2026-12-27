@@ -118,7 +118,10 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
 - `Fs.remove` takes a read-only file, a path over 260 characters, and a junction as itself, leaving what it leads
   to. Tried on NTFS only. A file open elsewhere is `Denied`, as a missing permission is;
   `oriel.runtime.is_open_elsewhere` tells them apart. `Fs.list` follows a junction, `facts` does not.
-- Programs need `VCRUNTIME140.dll`, which a new Windows does not have.
+- Programs need `VCRUNTIME140.dll`, which a new Windows does not have. The installer puts it beside the app.
+- `ld_flags` takes `/SUBSYSTEM:WINDOWS` but no resource file, and Blood writes a version resource of its own.
+  `tools/package-windows.ps1` changes both in the finished program, so a build keeps its console. `ui` shows icon 1
+  of the program on the window and the taskbar if there is one.
 - `blood profile` shows no memory or counters.
 - The tests' verdict cache is off for packages with C, so `tidy` runs in full each time.
 

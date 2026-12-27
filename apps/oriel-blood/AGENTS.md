@@ -72,6 +72,10 @@ One thread owns the window, all UI state and the textures. Workers own blocking 
 - Paths inside the app use `/` on both systems, with a drive on Windows (`C:/Users/…`). Use
   `oriel.domain`'s `full_path`, `is_full_path`, `top_of` and `parent_folder`, and `oriel.paths`'
   `home_folder`, `temp_folder` and `real_path`. `shown_path` is only for text the owner reads.
+- A packaged app finds its libraries only in itself (`paths/layout.blood`): on a Mac in the bundle, on Windows
+  beside the executable, where a `licenses` folder marks it. `tools/package-windows.ps1` makes the latter.
+- Velopack's installer runs the Windows app with `--veloapp-…` and waits for it to end. `main` answers before it
+  opens anything: keep that first.
 - Windows calls live in `pkg/runtime/win/runtime_win.c`. Renames there never replace a file, and a
   volume that gives no file identity is refused: Tidy's safety rests on both.
 

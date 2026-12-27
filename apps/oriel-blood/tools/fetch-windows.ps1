@@ -1,7 +1,8 @@
 <#
 Fetches the libraries and ffmpeg Oriel loads on Windows, into the Rust workspace's own folders
-(git ignores them): libmpv, libvips, libavif and its DLLs, ffmpeg and ffprobe. The addresses and
-SHA-256 hashes are read from the Rust xtask's pins, and nothing is unpacked before its hash matches.
+(git ignores them): libmpv, libvips, libavif and its DLLs, ffmpeg and ffprobe, and the licences that
+come with them. The addresses and SHA-256 hashes are read from the Rust xtask's pins, and nothing is
+unpacked before its hash matches.
 
     pwsh -File tools/fetch-windows.ps1            # all of them, about 700 MB on disk
     pwsh -File tools/fetch-windows.ps1 libvips    # one: libmpv, libvips, libavif or media-tools
@@ -53,36 +54,64 @@ function Copy-Named([string]$from, [string[]]$names, [string]$to) {
     }
 }
 
+# Notes what a set was made from, for `package-windows.ps1` to check.
+function Save-Pin([string]$to, $pin, [string]$version) {
+    Set-Content (Join-Path $to 'pin.json') (@{ version = $version; url = $pin.Url; sha256 = $pin.Sha256 } | ConvertTo-Json)
+}
+
 try {
     foreach ($set in $Sets) {
         switch ($set) {
             'libvips' {
                 $pin = Get-Pin 'WINDOWS_LIBVIPS'
-                Copy-Named (Expand-Pinned $pin.Url $pin.Sha256 'libvips') @('libvips-42.dll') (Join-Path $oriel '.vendor\libvips-windows')
+                $from = Expand-Pinned $pin.Url $pin.Sha256 'libvips'
+                $to = Join-Path $oriel '.vendor\libvips-windows'
+                Copy-Named $from @('libvips-42.dll') $to
+                Copy-Named $from @('README.md', 'versions.json', 'package.json') (Join-Path $to 'licenses')
+                Save-Pin $to $pin (Get-Content -Raw (Join-Path $to 'licenses\package.json') | ConvertFrom-Json).version
             }
             'libmpv' {
                 $pin = Get-Pin 'WINDOWS_LIBMPV'
-                Copy-Named (Expand-Pinned $pin.Url $pin.Sha256 'libmpv') @('libmpv-2.dll') (Join-Path $oriel '.libmpv\current')
+                $to = Join-Path $oriel '.libmpv\current'
+                Copy-Named (Expand-Pinned $pin.Url $pin.Sha256 'libmpv') @('libmpv-2.dll') $to
+                Save-Pin $to $pin ([IO.Path]::GetFileNameWithoutExtension($pin.Url))
             }
             'media-tools' {
                 $pin = Get-Pin 'WINDOWS_MEDIA_TOOLS'
                 $to = Join-Path $oriel '.media-tools\win32-x64'
                 Copy-Named (Expand-Pinned $pin.Url $pin.Sha256 'media-tools') @('ffmpeg.exe', 'ffprobe.exe') $to
                 if ($pin.Url -notmatch '/download/([^/]+)/') { throw 'the ffmpeg address names no version' }
-                Set-Content (Join-Path $to 'pin.json') (@{ version = $Matches[1]; url = $pin.Url; sha256 = $pin.Sha256 } | ConvertTo-Json)
+                Save-Pin $to $pin $Matches[1]
             }
             'libavif' {
                 $at = $pins.IndexOf('pub const WINDOWS_LIBAVIF: [')
                 $text = $pins.Substring($at, $pins.IndexOf('];', $at) - $at)
-                $packages = [regex]::Matches($text, '(?s)name: "([^"]+)",\s*version: "([^"]+)",\s*sha256: "([0-9a-f]{64})",\s*dlls: &\[([^\]]+)\]')
+                $packages = [regex]::Matches($text, '(?s)name: "([^"]+)",\s*version: "([^"]+)",\s*sha256: "([0-9a-f]{64})",\s*dlls: &\[([^\]]+)\],\s*licence: "([^"]+)"')
                 if ($packages.Count -ne 11) { throw "read $($packages.Count) of libavif's 11 packages from pins.rs" }
+                $to = Join-Path $oriel '.vendor\libavif-windows'
+                $notice = @(
+                    "libavif-16.dll and the DLLs it needs, in libavif", ''
+                    "Oriel loads libavif to write and read AVIF pictures. Each folder here has a package's licence texts.", ''
+                    "Each package was fetched from MSYS2's UCRT64 repository, and its SHA-256 checked before use. Its recipe, which"
+                    "names its source and the patches made to it, is in a folder of its name at"
+                    "https://github.com/msys2/MINGW-packages (mingw-w64-<name>, or mingw-w64-gcc for libgcc and libstdc++).", ''
+                )
                 foreach ($package in $packages) {
                     $name = $package.Groups[1].Value
                     $file = "mingw-w64-ucrt-x86_64-$name-$($package.Groups[2].Value)-any.pkg.tar.zst".Replace('+', '%2B')
                     $dlls = [regex]::Matches($package.Groups[4].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
                     $urls = @("https://repo.msys2.org/mingw/ucrt64/$file", "https://mirror.msys2.org/mingw/ucrt64/$file")
-                    Copy-Named (Expand-Pinned $urls $package.Groups[3].Value "avif-$name") $dlls (Join-Path $oriel '.vendor\libavif-windows')
+                    $from = Expand-Pinned $urls $package.Groups[3].Value "avif-$name"
+                    Copy-Named $from $dlls $to
+                    $texts = Join-Path $from "ucrt64\share\licenses\$name"
+                    if (-not (Get-ChildItem -Recurse -File $texts)) { throw "$name brings no licence" }
+                    $kept = Join-Path $to "licenses\$name"
+                    if (Test-Path $kept) { Remove-Item -Recurse -Force $kept }
+                    New-Item -ItemType Directory -Force (Split-Path $kept) | Out-Null
+                    Copy-Item -Recurse $texts $kept
+                    $notice += "$name $($package.Groups[2].Value): $($dlls -join ', ')", "  Licence: $($package.Groups[5].Value)", "  $($urls[0])", "    SHA-256 $($package.Groups[3].Value)", ''
                 }
+                Set-Content (Join-Path $to 'licenses\NOTICE.txt') $notice
             }
         }
         "fetched $set"

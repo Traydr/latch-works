@@ -1,0 +1,16 @@
+libvips-42.dll: libvips 8.18.7, with the libraries it reads pictures with, built as one file
+
+Oriel loads it to read pictures.
+
+Licence: LGPL-3.0-or-later as a whole. COPYING.LGPLv3 here is the licence's text, and
+COPYING.GPLv3 the one it adds to. README.md lists each library in it with its own licence,
+and versions.json their versions. libvips-42.dll can be replaced by another build of it.
+
+Where it comes from: sharp's prebuilt libvips, @img/sharp-libvips-win32-x64 1.3.4. Oriel
+fetches it from this address and checks its SHA-256 before using it:
+  https://registry.npmjs.org/@img/sharp-libvips-win32-x64/-/sharp-libvips-win32-x64-1.3.4.tgz
+    SHA-256 3d6d4c909ffcf72d70b7d42a29fd8c69b71fd8afa786ce46cd88ebadfd187114
+
+Corresponding source:
+  The scripts the build is made with, which fetch each library's source at the version above:
+  https://github.com/lovell/sharp-libvips/tree/v1.3.4

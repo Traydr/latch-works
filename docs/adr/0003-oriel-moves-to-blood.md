@@ -43,7 +43,7 @@ On the owner's Mac the Blood app replaced it in Applications on 2026-12-27. The 
 - [ ] Sync has run against a real Pane View over HTTPS, and the owner accepts Blood's TLS or Sync uses
       the system's.
 - [x] An installer for macOS, a disk image (2026-12-28).
-- [ ] An installer for Windows.
+- [x] An installer for Windows, through Velopack as before (2026-12-28).
 - [ ] Right-click menus and folders dropped on the window, which wait for Blood's `ui`.
 - [ ] The libraries and ffmpeg come from the port's own scripts. On a Mac the Rust workspace's `xtask`
       still fetches them, and lays out the disk image.
