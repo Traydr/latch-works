@@ -1,7 +1,8 @@
 # Oriel in Blood
 
 An experiment: [Oriel](../oriel) rewritten in [Blood](https://blood-lang.org) 0.0.25 with Blood's own
-`ui` package. The Rust app is still the real one. This one runs on Apple silicon Macs only.
+`ui` package. The Rust app is still the real one. This one is for Apple silicon Macs, and
+runs on Windows x64 with some [gaps](#windows).
 
 [AGENTS.md](AGENTS.md) has the design, and [NOTES.md](NOTES.md) what working in Blood was like.
 
@@ -68,6 +69,29 @@ The notes `rewrite` prints match on a method's name alone, so most are about oth
 every test, and compare `ORIEL_SCRIPT` pictures from the old and new build: the tests do not cover
 which control gets a key.
 
+## Windows
+
+It needs Visual Studio's C++ tools with Windows SDK 10.0.22621, LLVM 21, and PowerShell 7. Install
+Blood per user with its `tools/install/install.ps1`, then from `apps/oriel-blood`:
+
+```powershell
+pwsh -File tools/fetch-windows.ps1    # libvips, libavif, libmpv and ffmpeg, about 600 MB
+. ./tools/windows-env.ps1             # this shell uses the SDK Blood accepts
+blood build oriel.app.main -o build/oriel.exe
+$env:ORIEL_DATA_DIR = "$env:TEMP\oriel-scratch"; ./build/oriel.exe
+blood test pkg/tidy --timeout 900     # its longest tests take a minute or two
+```
+
+Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
+`%USERPROFILE%\.latch-works\oriel-blood`. Missing there, next to the Mac:
+
+- Holding cannot be emptied into the Recycle Bin, so Tidy refuses it. In a `sandbox/` it can be emptied.
+- Tidy refuses volumes that give no file identity, and has not been tried between two disks.
+- No network folders (`\\server\share`), and a running ffmpeg cannot be paused.
+- No hardware AVIF decoding, and no HEIC or BMP pictures.
+- Number keys follow the character typed, so a French keyboard needs Shift.
+- No icon, installer or bundle: the program finds its libraries only inside this repository.
+
 ## Bundle
 
 ```sh
@@ -106,7 +130,7 @@ Shell:
 - A second copy on the same data refuses to start and says so on stderr, so from Finder it looks as
   if nothing happened. It does not pass the file it was asked to open to the first copy.
 - No progress on the Dock icon.
-- No offer to move to Applications, no DMG, no Windows build.
+- No offer to move to Applications, no DMG, no Windows installer.
 - Scroll bars show the place but cannot be dragged.
 - About names the licences but does not show their texts. The bundle has those of the libraries.
 

@@ -1,7 +1,8 @@
 # Oriel in Blood
 
 An experiment: `apps/oriel` (Rust, GPUI) ported to [Blood](https://blood-lang.org) 0.0.25 and its
-native `ui` package. The Rust app stays the reference and is not changed. macOS arm64 only.
+native `ui` package. The Rust app stays the reference and is not changed. It is made for
+macOS arm64; Windows x64 works from a terminal, with the gaps `README.md` lists.
 
 ## Safety
 
@@ -57,6 +58,17 @@ One thread owns the window, all UI state and the textures. Workers own blocking 
   the loop sleeps until there is input or an answer. It never polls on a short timer.
 - `ORIEL_SCRIPT` plays input as in `docs/runbooks/oriel.md`, plus `shot <file.png>`, and
   `ORIEL_HEADLESS=1` opens an offscreen surface. Every screen must be reachable this way.
+
+## Platforms
+
+- Branch with `if std.os.target() is .Windows { … } else { … }`. The other system's branch is dropped
+  before linking, so its C functions need not exist. Leave the macOS branch as it was.
+- A test of what only one system has takes `@target(os: "macos")`, and shows as skipped elsewhere.
+- Paths inside the app use `/` on both systems, with a drive on Windows (`C:/Users/…`). Use
+  `oriel.domain`'s `full_path`, `is_full_path`, `top_of` and `parent_folder`, and `oriel.paths`'
+  `home_folder`, `temp_folder` and `real_path`. `shown_path` is only for text the owner reads.
+- Windows calls live in `pkg/runtime/win/runtime_win.c`. Renames there never replace a file, and a
+  volume that gives no file identity is refused: Tidy's safety rests on both.
 
 ## Working here
 

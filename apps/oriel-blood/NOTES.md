@@ -76,6 +76,34 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
 - Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
 - `WindowHost` cannot be shared with workers, so `kit.Waker` binds `blood_ui_post_event` itself.
 
+## Windows
+
+Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler, `std`, `ui` and
+`bsqlite` hold up well; most of the work was in our own macOS calls and paths.
+
+- **`ui.desktop` is refused with Windows SDK 10.0.26100**: "inline assembly keyword `__asm__` is not
+  allowed on MSVC x86 targets". Its `wchar.h` includes `intrin.h`, and clang's copy has `__asm__`.
+  `tools/windows-env.ps1` points at SDK 10.0.22621.
+- `blood toolchain install` and `blood toolchain default` say they are not supported on Windows. Use
+  `install.ps1` and `BLOOD_TOOLCHAIN`.
+- `Fs.symlink` answers ENOSYS. Tests make junctions with `cmd /c mklink /J`.
+- `std.path` knows only `/`, so `C:\a` is one name and `C:/a` is not absolute. `oriel.domain` has its
+  own.
+- `Fs.resolve` keeps the letter case it was given, not the disk's, so compare folders with
+  `oriel.paths.is_same_folder` and `is_inside_folder`, which go by file identity.
+- `Fs.sync` needs a handle open for writing.
+- An `@c_fn` callback of another system is linked even when nothing reaches it. Return early in its body
+  under `std.os.target()`.
+- Every C function called must be in `ffi.symbols` of `package.blood`, or only linking says so.
+- `ui` turns Ctrl into `cmd` and the Windows key into `ctrl`, so ⌘ shortcuts work unchanged. A key event
+  holds the scan code. Screen positions start at the top left.
+- `ui` does not pass on whether Windows is dark, though its C has `blood_win_system_appearance`: `app`
+  binds it. Emoji are drawn in one colour. `ui.desktop` has no badge or notifications.
+- `Process` can kill a tool but not suspend it. A kill reads as signal 9.
+- Programs need `VCRUNTIME140.dll`, which a new Windows does not have.
+- `blood profile` shows no memory or counters.
+- The tests' verdict cache is off for packages with C, so `tidy` runs in full each time.
+
 ## Moving from 0.0.22 to 0.0.25
 
 `blood rewrite` changed two lines and printed 399 notes, none of which applied. By hand:
