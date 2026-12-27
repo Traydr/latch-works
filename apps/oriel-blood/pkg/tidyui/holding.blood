@@ -62,7 +62,7 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
             if refused.is_empty() { out.shell.push(.Toast(oriel.kit.Toast.done(words))) }
             else { out.shell.push(.Toast(oriel.kit.Toast.fault("$words; ${oriel.domain.format.count(refused.len())} could not go back", refused[0]))) }
         }
-        .Emptied { files, refused, by_trash } => {
+        .Emptied { files, refused, by_trash, left } => {
             let for_good = item.what is .Empty { for_good: true, .. }
             let bytes = if s.holding.list.data is .Some(list) { list.bytes } else { 0 }
             if refused.is_empty() && for_good {
@@ -73,8 +73,8 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
                     detail: if bytes > 0 { "${size_label(bytes)} freed once the $TRASH is emptied" } else { "" }
                 }))
             } else {
-                let what = if for_good { oriel.domain.format.plural(refused.len().to_i64(), "file") } else { oriel.domain.format.plural_as(refused.len(), "batch", "batches") }
-                let t = oriel.kit.Toast.fault("$what stayed in holding", if by_trash { reason_alone(refused[0]) } else { refused[0].clone() })
+                let went = if files == 0 { "" } else if for_good { "Deleted ${oriel.domain.format.plural(files, "file")}. " } else { "Moved ${oriel.domain.format.plural(files, "file")} to the $TRASH. " }
+                let t = oriel.kit.Toast.fault("${oriel.domain.format.plural(left, "file")} stayed in holding", std.text.concat(went, reason_alone(refused[0])))
                 if by_trash {
                     s.undo.next_ask += 1
                     s.holding.delete_ask = s.undo.next_ask
@@ -89,11 +89,16 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
     }
 }
 
-/// Why a batch stayed, without its long path, which says nothing to the owner.
+/// Why something stayed, as a sentence, without a batch's long path, which says nothing to the owner.
 priv fn reason_alone(refusal: str) -> str {
     let parts = refusal.split(": ")
-    if parts.len() < 2 || !oriel.domain.is_full_path(parts[0]) { return refusal.clone() }
-    refusal[parts[0].len() + 2..].clone()
+    let words = if parts.len() < 2 || !oriel.domain.is_full_path(parts[0]) { refusal.clone() } else { refusal[parts[0].len() + 2..].clone() }
+    if words == "" { return "" }
+    // Only a plain small letter is made a capital: a name may begin with any other.
+    let sentence = std.text.with_capacity(words.len() + 1)
+    if words.byte(0) >= 'a' && words.byte(0) <= 'z' { sentence.push_byte(words.byte(0) - 32); sentence.push(words[1..]) } else { sentence.push(words) }
+    if !sentence.ends_with(".") { sentence.push(".") }
+    sentence
 }
 
 fn HoldingPage.count(h: HoldingPage) -> u64 { if h.list.data is .Some(list) { list.items.len() } else { 0 } }

@@ -51,7 +51,7 @@ pub enum Outcome {
     TidiedUp { plans: Vec<oriel.tidy.PlanSummary>, notes: Vec<str>, follow: oriel.tidy.FollowUp }
     Undone { complete: bool, why: str, follow: oriel.tidy.FollowUp }
     /// What the Trash or the disk refused, in words.
-    Emptied { files: i64, refused: Vec<str>, by_trash: bool }
+    Emptied { files: i64, refused: Vec<str>, by_trash: bool, left: i64 }
     /// A folder forgotten, unless some of what was held for it was refused.
     Forgot { refused: Vec<str> }
     Restored { files: i64, refused: Vec<str>, follow: oriel.tidy.FollowUp }

@@ -222,6 +222,8 @@ pub struct EmptyHoldingResult {
     failed: Vec<str> = []
     /// How many of those the Trash itself would not take. They can still be deleted for good.
     refused_by_trash: i64 = 0
+    /// How many of the root's files are still held.
+    still_held: i64 = 0
 }
 
 /// What converting a category would save, from a sample converted into a temp folder.

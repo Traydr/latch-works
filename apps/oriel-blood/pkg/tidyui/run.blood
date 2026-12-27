@@ -240,7 +240,7 @@ priv fn outcome_of(move o: oriel.tidy.Outcome) -> Outcome {
         .TidiedUp(t) => .TidiedUp { plans: t.plans.clone(), notes: t.notes.clone(), follow: t.follow_up.clone() }
         .Undone(u) => .Undone { complete: u.complete, why: u.message ?? "", follow: u.follow_up.clone() }
         .Restored(r) => .Restored { files: r.restored, refused: r.failed.clone(), follow: r.follow_up.clone() }
-        .Emptied(x) => .Emptied { files: x.emptied, refused: x.failed.clone(), by_trash: x.refused_by_trash > 0 }
+        .Emptied(x) => .Emptied { files: x.emptied, refused: x.failed.clone(), by_trash: x.refused_by_trash > 0, left: x.still_held }
         .Scanned(r) => .Scanned { analysis_due: r.analysis_due }
         .Analyzed(_) | .FollowedUp(_) | .Joined => .Analysed
     }

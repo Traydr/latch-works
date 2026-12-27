@@ -247,5 +247,8 @@ priv fn empty_locked(core: EngineCore, root_id: i64, for_good: bool) -> EmptyHol
         }
         result.emptied += mark_batch_emptied(core.catalog, places, root_id, batch)?
     }
+    if !result.failed.is_empty() {
+        result.still_held = core.catalog.ask { mut db => try { cell_int(db.query_params("SELECT COUNT(*) FROM holding WHERE root_id = ?1 AND state = 'held'", [.Int(root_id)])?.rows[0], 0)? } }?
+    }
     result
 }

@@ -18,7 +18,7 @@ test "deleting what is held takes the held files and nothing else" {
         oriel.paths.make_link(outside, inner)?
 
         let done = bench.delete_held()?
-        assert (done.emptied, done.failed.len(), done.refused_by_trash) == (1, 1, 0)
+        assert (done.emptied, done.failed.len(), done.refused_by_trash, done.still_held) == (1, 1, 0, 1)
         assert !path_exists(a_path)
         assert std.sys.Fs.read_text(beside)? == "the owner's"
         assert std.sys.Fs.exists("$outside/c.txt")?
