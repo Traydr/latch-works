@@ -88,7 +88,8 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 
 - Holding empties into the Recycle Bin, batch by batch, but a batch stays held when it is larger than the
   bin, has a path over 260 characters, or its drive has no bin or has it off: Windows would delete it
-  for good. Such a batch can be deleted permanently from the message, or taken out by hand. A batch with a file open in another program stays too.
+  for good. Such a batch can be deleted permanently from the message, or taken out by hand. A batch with a
+  file open in another program stays too; deleted permanently, only the open file stays.
 - Tidy refuses volumes that give no file identity, and has not been tried between two
   real disks: its tests make a folder stand in for the second one.
 - No network folders (`\\server\share`), and a running ffmpeg cannot be paused.

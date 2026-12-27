@@ -115,6 +115,9 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   elsewhere fails in `PostDeleteItem` alone: `PerformOperations` and `GetAnyOperationsAborted` say all is well.
 - Blood's programs are `longPathAware`, and in those `IFileOperation` recycles no folder with a path over
   260 characters in it. `ITransferSource::RecycleItem` takes some of them and never deletes; it is not used.
+- `Fs.remove` takes a read-only file, a path over 260 characters, and a junction as itself, leaving what it leads
+  to. Tried on NTFS only. A file open elsewhere is `Denied`, as a missing permission is;
+  `oriel.runtime.is_open_elsewhere` tells them apart. `Fs.list` follows a junction, `facts` does not.
 - Programs need `VCRUNTIME140.dll`, which a new Windows does not have.
 - `blood profile` shows no memory or counters.
 - The tests' verdict cache is off for packages with C, so `tidy` runs in full each time.
