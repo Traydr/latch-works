@@ -21,6 +21,7 @@ priv fn constant(name: str) -> u64 needs { Native } fails { Error } {
 /// Decodes the still at `path` with its EXIF orientation applied and its longer side at most
 /// `max_side` pixels; a smaller still keeps its own size.
 pub fn decode(path: str, max_side: u32) -> Still needs { Native } fails { Error } {
+    if std.os.target() is .Windows { return vips_decode(path, max_side)? }
     // A worker thread has no autorelease pool of its own for what ImageIO autoreleases.
     let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
     let still = try decode_file(path, max_side)
@@ -31,6 +32,7 @@ pub fn decode(path: str, max_side: u32) -> Still needs { Native } fails { Error 
 /// [[decode]] for an encoded image held in memory (PNG, JPEG and the rest), such as the frame
 /// ffmpeg writes for a video's thumbnail.
 pub fn decode_bytes(bytes: [u8], max_side: u32) -> Still needs { Native } fails { Error } {
+    if std.os.target() is .Windows { return vips_decode_bytes(bytes, max_side)? }
     let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
     let still = try decode_data(bytes, max_side)
     Native.v_1(symbol(EVERY_IMAGE, "objc_autoreleasePoolPop")?, pool)
@@ -39,6 +41,7 @@ pub fn decode_bytes(bytes: [u8], max_side: u32) -> Still needs { Native } fails 
 
 /// Reads a still's header: its format, size, orientation and frame count, decoding nothing.
 pub fn probe(path: str) -> StillInfo needs { Native } fails { Error } {
+    if std.os.target() is .Windows { return vips_probe(path)? }
     let pool = Native.u_0(symbol(EVERY_IMAGE, "objc_autoreleasePoolPush")?)
     let info = try probe_file(path)
     Native.v_1(symbol(EVERY_IMAGE, "objc_autoreleasePoolPop")?, pool)

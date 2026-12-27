@@ -43,6 +43,7 @@ Package {
         macos: Link {
             frameworks: ["CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "VideoToolbox"]
         }
+        windows: Link { c_sources: ["win/media_win.c"], c_flags: ["-std=c23"] }
     }
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/media/*_tests.blood"] }

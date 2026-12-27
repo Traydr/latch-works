@@ -46,8 +46,8 @@ test "a thumbnail comes back from its WebP" {
 
 test "an archive AVIF is close to its still, and is checked against its size" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-avif")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-avif")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let (vips, libavif) = (open_libvips()?, open_libavif()?)
         let still = chart(320, 200, false)
         let path = temp.join("still.avif")?
@@ -66,8 +66,8 @@ test "an archive AVIF is close to its still, and is checked against its size" {
 
 test "grey pixels are the ones the Rust app reads" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-grey")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-grey")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let vips = open_libvips()?
         let path = temp.join("chart.webp")?
         std.sys.Fs.write(path, vips.encode_webp(chart(120, 80, false), WebpSettings.lossless(0))?)?

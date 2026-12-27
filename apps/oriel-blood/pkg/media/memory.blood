@@ -18,6 +18,8 @@ priv const FLUSH_BLOCK_BYTES: u64 = 2_113_536
 /// Gives memory the allocator keeps free back to the system. Call it once work that allocated large
 /// buffers is done with them; it takes about a fifth of a millisecond.
 pub fn release_free_memory() needs { Native } {
+    // Windows' allocator keeps no such blocks.
+    if std.os.target() is .Windows { return }
     // No zone means every zone, and no goal as much as each can give.
     let _ = Native.pressure_relief(0, 0)
     let blocks: [u64; 128] = [0; 128]

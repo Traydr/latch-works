@@ -5,6 +5,8 @@ namespace oriel.media
 /// read the header so far, so a still the decoder declines costs it nothing.
 fn Vips.open_still(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
     let (image, kind) = v.open_input(mut refs, file, page)?
+    // The decoder is the Mac's.
+    if std.os.target() is .Windows { return (image, kind) }
     if page == -1 && kind == Loader.Heif {
         let pixels = try v.hardware_image(mut refs, image, file)
         if pixels is .Ok(.Ok(made)) { return (made, kind) }
@@ -15,6 +17,7 @@ fn Vips.open_still(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Load
 /// Whether a still takes the hardware route, for tests and checks: `.None` when it does, else why
 /// libvips reads it.
 pub fn Vips.hardware_declines(v: Vips, path: str) -> Option<Declined> needs { Native } fails { Error } {
+    if std.os.target() is .Windows { return .Some(.Decoder) }
     let refs = Refs { images: [] }
     let asked = try v.hardware_route(mut refs, path)
     v.release(refs)?

@@ -61,8 +61,8 @@ priv fn drive(mut player: Player) needs { Native } fails { Error } {
 
 test "a clip opens, seeks, steps and plays to its end" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-player")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let path = temp.join("clip.y4m")?
         write_clip(path)?
         let mpv = open_libmpv()?
@@ -77,8 +77,8 @@ test "a clip opens, seeks, steps and plays to its end" {
 
 test "a file that is not a video fails" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-player")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let path = temp.join("clip.mp4")?
         std.sys.write_text(path, "not a video")?
         let (mpv, wake) = (open_libmpv()?, Wake.new())
@@ -98,8 +98,8 @@ test "a file that is not a video fails" {
 
 test "a worker plays while another thread commands it" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-player")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-player")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let path = temp.join("clip.y4m")?
         write_clip(path)?
         let (mpv, wake) = (open_libmpv()?, Wake.new())

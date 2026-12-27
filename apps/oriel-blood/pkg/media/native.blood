@@ -10,7 +10,11 @@
 /// every variadic one in its own 8-byte stack slot, so a call with all eight integer registers
 /// filled puts what follows exactly where the callee's `va_arg` reads it: the `va_*` shapes
 /// spell that out. A `double` option is passed as its bits, since it sits in a slot like any
-/// other. This holds on Apple arm64 only, the one platform this port runs on.
+/// other. This holds on Apple arm64 only.
+///
+/// Windows gives every argument, named or not, the next of four registers and then of the 8-byte
+/// stack slots, so there the options just follow the named arguments: the `wa_*` shapes. Only a
+/// named `double` has to be passed as one.
 namespace oriel.media
 
 pub shareable extern service Native {
@@ -82,6 +86,20 @@ pub shareable extern service Native {
     priv fn plane_stride(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane";
     priv fn plane_address(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBaseAddressOfPlane";
 
+    // Windows' own of the above, from `win/media_win.c`.
+    priv fn win_open(@ptr path: [u8]) -> u64 = "oriel_media_win_open";
+    priv fn win_error() -> u64 = "oriel_media_win_error";
+    priv fn win_symbol(library: u64, @ptr name: [u8]) -> u64 = "oriel_media_win_symbol";
+    priv fn win_loaded(@ptr name: [u8]) -> u64 = "oriel_media_win_loaded";
+    priv fn win_semaphore() -> u64 = "oriel_media_win_semaphore";
+    priv fn win_signal(semaphore: u64) = "oriel_media_win_signal";
+    priv fn win_signaller() -> u64 = "oriel_media_win_signaller";
+    priv fn win_wait(semaphore: u64, ms: u32) -> i32 = "oriel_media_win_wait";
+    priv fn win_release(semaphore: u64) = "oriel_media_win_release";
+    priv fn win_aligned_alloc(alignment: u64, size: u64) -> u64 = "oriel_media_win_aligned_alloc";
+    priv fn win_aligned_free(memory: u64) = "oriel_media_win_aligned_free";
+    priv fn win_thread_priority(high: i32) = "oriel_media_win_thread_priority";
+
     @indirect priv fn i_0(fp: u64) -> i32;
     @indirect priv fn i_1(fp: u64, a: u64) -> i32;
     @indirect priv fn i_2(fp: u64, a: u64, b: u64) -> i32;
@@ -92,6 +110,7 @@ pub shareable extern service Native {
     @indirect priv fn i_p_text(fp: u64, a: u64, @ptr b: [u8]) -> i32;
     @indirect priv fn i_p_text_text(fp: u64, a: u64, @ptr b: [u8], @ptr c: [u8]) -> i32;
     @indirect priv fn i_text_p_text(fp: u64, @ptr a: [u8], b: u64, @ptr c: [u8]) -> i32;
+    @indirect priv fn i_p_text_out(fp: u64, a: u64, @ptr b: [u8], mut c: u64) -> i32;
     @indirect priv fn i_p_text_int(fp: u64, a: u64, @ptr b: [u8], mut c: i32) -> i32;
     @indirect priv fn i_p_text_out_int(fp: u64, a: u64, @ptr b: [u8], mut c: u64, mut d: i32) -> i32;
     @indirect priv fn i_p_u_text_int(fp: u64, a: u64, b: u64, @ptr c: [u8], d: i32) -> i32;
@@ -141,6 +160,15 @@ pub shareable extern service Native {
         fp: u64, input: u64, mut out: u64, mut size: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
         s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64,
     ) -> i32;
+
+    // Windows' shapes of the four, with as many slots as the longest call fills.
+    @indirect priv fn wa_open(fp: u64, @ptr file: [u8], a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64;
+    @indirect priv fn wa_load(fp: u64, @ptr file: [u8], mut out: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64) -> i32;
+    @indirect priv fn wa_op(fp: u64, input: u64, mut out: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> i32;
+    @indirect priv fn wa_double_op(fp: u64, input: u64, mut out: u64, value: f64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> i32;
+    @indirect priv fn wa_save(fp: u64, input: u64, mut out: u64, mut size: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> i32;
+    @indirect priv fn wa_thumbnail(fp: u64, @ptr file: [u8], mut out: u64, width: i32, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> i32;
+    @indirect priv fn wa_thumbnail_buffer(fp: u64, @ptr bytes: [u8], length: u64, mut out: u64, width: i32, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> i32;
 }
 
 priv const RTLD_NOW: i32 = 2
@@ -189,16 +217,18 @@ priv fn read_i32(from: u64) -> i32 needs { Native } {
 
 /// Opens the library at `path`. It is never closed: libvips and libmpv keep threads of their own.
 priv fn open_library(path: str) -> u64 needs { Native } fails { Error } {
-    let handle = Native.dlopen(c_bytes(path)?, RTLD_NOW)
+    let windows = std.os.target() is .Windows
+    let handle = if windows { Native.win_open(c_bytes(path)?) } else { Native.dlopen(c_bytes(path)?, RTLD_NOW) }
     if handle == 0 {
-        fail Error { message: "could not load $path: ${read_text(Native.dlerror())}" }
+        let why = if windows { Native.win_error() } else { Native.dlerror() }
+        fail Error { message: "could not load $path: ${read_text(why)}" }
     }
     handle
 }
 
 /// The address of `name` in `library`.
 priv fn symbol(library: u64, name: str) -> u64 needs { Native } fails { Error } {
-    let found = Native.dlsym(library, c_bytes(name)?)
+    let found = if std.os.target() is .Windows { Native.win_symbol(library, c_bytes(name)?) } else { Native.dlsym(library, c_bytes(name)?) }
     if found == 0 { fail Error { message: "the library has no $name" } }
     found
 }

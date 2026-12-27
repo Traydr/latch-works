@@ -72,6 +72,7 @@ priv const JOB_WORDS: u64 = 11
 
 /// The decoder, when this Mac decodes AV1 in hardware.
 fn Hardware.open() -> Hardware needs { Native } {
+    if std.os.target() is .Windows { return Hardware { shared: 0 } }
     if Native.hardware_decodes(CODEC_AV1) == 0 { return Hardware { shared: 0 } }
     // Anything missing leaves every still to libvips.
     try { Hardware.set_up()? } catch { Error { .. } => Hardware { shared: 0 } }
@@ -104,6 +105,7 @@ priv fn Hardware.set_up() -> Hardware needs { Native } fails { Error } {
 
 /// Whether there is a decoder, and it has not hung.
 fn Hardware.present(h: Hardware) -> bool needs { Native } {
+    if std.os.target() is .Windows { return false }
     h.shared != 0 && Native.or_word(0, h.shared + SHARED_HUNG * 8) == 0
 }
 
@@ -165,6 +167,8 @@ priv fn set_job_word(job: u64, at: u64, value: u64) needs { VideoToolbox } {
 /// The decoder's thread: decodes the job, and says it has.
 @c_fn("oriel_media_av1_thread")
 pub fn hardware_decoder_thread(job: u64) -> u64 {
+    // Linked everywhere, and called only on a Mac.
+    if std.os.target() is .Windows { return 0 }
     provide { VideoToolbox } {
         decode_job(job)
         // The caller frees the job after joining this thread, so the word is still there.
@@ -176,6 +180,7 @@ pub fn hardware_decoder_thread(job: u64) -> u64 {
 /// What the decoder hands a frame to: `frame` is the job, which outlives the decode.
 @c_fn("oriel_media_av1_frame")
 pub fn hardware_decoder_frame(_context: u64, frame: u64, status: i32, _flags: u32, buffer: u64, _time: u64, _duration: u64) {
+    if std.os.target() is .Windows { return }
     provide { VideoToolbox } {
         if status != 0 { set_job_word(frame, JOB_FRAME_FAILED, 1) }
         set_job_word(frame, JOB_FRAMES, job_word(frame, JOB_FRAMES) + 1)

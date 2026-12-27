@@ -88,6 +88,11 @@ pub fn Vips.open(path: str) -> Vips needs { Native } fails { Error } {
     }
     // Tidy rewrites files in place, so a cached load could describe bytes that are gone.
     Native.v_int(symbol(library, "vips_cache_set_max")?, 0)
+    Vips.of_library(library)?
+}
+
+/// A libvips that has been loaded and started.
+fn Vips.of_library(library: u64) -> Vips needs { Native } fails { Error } {
     let nick = symbol(library, "vips_enum_from_nick")?
     let access = type_id(library, "vips_access_get_type")?
     let fail_on = type_id(library, "vips_fail_on_get_type")?
@@ -162,7 +167,7 @@ priv struct Refs {
 priv struct VipsPixels { data: u64, length: u64 }
 
 /// libvips' last error, or `context` when it left none, and clears it.
-priv fn Vips.error(v: Vips, context: str) -> Error needs { Native } fails { Error } {
+fn Vips.error(v: Vips, context: str) -> Error needs { Native } fails { Error } {
     let message = read_text(Native.u_0(symbol(v.library, "vips_error_buffer")?)).trim()
     Native.v_0(symbol(v.library, "vips_error_clear")?)
     if message.is_empty() { Error { message: context.clone() } } else { Error { message: "$context: $message" } }
@@ -187,9 +192,34 @@ fn Vips.op(v: Vips, mut refs: Refs, name: str, input: u64, r2: u64, d0: f64, opt
     let s: [u64; 7] = [0; 7]
     for i in 0..options.len() { s[i] = options[i] }
     let out: u64 = 0
+    if std.os.target() is .Windows {
+        let f = symbol(v.library, name)?
+        let status = match name {
+            "vips_copy" | "vips_flatten" | "vips_premultiply" | "vips_unpremultiply" => Native.wa_op(f, input, mut out, s[0], s[1], s[2], s[3], s[4], s[5], s[6], 0),
+            "vips_resize" | "vips_bandjoin_const1" => Native.wa_double_op(f, input, mut out, d0, s[0], s[1], s[2], s[3], s[4], s[5], s[6]),
+            _ => Native.wa_op(f, input, mut out, r2, s[0], s[1], s[2], s[3], s[4], s[5], s[6]),
+        }
+        if status != 0 { fail v.error("A libvips operation failed")? }
+        return v.own(mut refs, out, "A libvips operation returned no image")?
+    }
     let status = Native.va_op(symbol(v.library, name)?, input, mut out, r2, 0, 0, 0, 0, 0, d0, s[0], s[1], s[2], s[3], s[4], s[5], s[6])
     if status != 0 { fail v.error("A libvips operation failed")? }
     v.own(mut refs, out, "A libvips operation returned no image")?
+}
+
+/// Runs loader `name` on `file`, with its variadic name and value pairs.
+priv fn Vips.load(v: Vips, mut out: u64, name: str, file: [u8], options: [u64]) -> i32 needs { Native } fails { Error } {
+    let s: [u64; 11] = [0; 11]
+    for i in 0..options.len() { s[i] = options[i] }
+    let f = symbol(v.library, name)?
+    if std.os.target() is .Windows { return Native.wa_load(f, file, mut out, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10]) }
+    Native.va_load(f, file, mut out, 0, 0, 0, 0, 0, 0, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10])
+}
+
+/// `path` as libvips is given it. On Windows it opens none past 260 characters without `\\?\`.
+priv fn vips_file(path: str) -> Vec<u8> fails { Error } {
+    if std.os.target() is .Windows { if path.len() > 2 && path.byte(1) == ':' { return c_bytes("\\\\?\\${std.text.replace(path, "/", "\\")}")? } }
+    c_bytes(path)?
 }
 
 /// One with an int and no options: `vips_rot`, `vips_cast`, `vips_colourspace` and the like.
@@ -206,7 +236,7 @@ fn Vips.interpretation(v: Vips, image: u64) -> u64 needs { Native } fails { Erro
     v.get("vips_image_get_interpretation", image)?.to_u64()
 }
 
-priv fn Vips.has_alpha(v: Vips, image: u64) -> bool needs { Native } fails { Error } {
+fn Vips.has_alpha(v: Vips, image: u64) -> bool needs { Native } fails { Error } {
     v.get("vips_image_hasalpha", image)? != 0
 }
 
@@ -255,6 +285,12 @@ fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Load
 priv fn Vips.open_page(v: Vips, mut refs: Refs, file: [u8], kind: Loader, page: i32) -> u64 needs { Native } fails { Error } {
     let open = symbol(v.library, "vips_image_new_from_file")?
     let e = v.enums
+    if std.os.target() is .Windows {
+        let paged = kind.supports_page()
+        let image = Native.wa_open(open, file, addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none,
+            if paged { addr(c"n") } else { 0 }, 1, addr(c"page"), std.num.max(page, 0).to_u64(), 0)
+        return v.own(mut refs, image, "Input file has corrupt header")?
+    }
     let image = if kind.supports_page() {
         Native.va_open(open, file, 0, 0, 0, 0, 0, 0, 0, addr(c"access"), e.access_sequential,
             addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1, addr(c"page"), std.num.max(page, 0).to_u64(), 0)
@@ -344,7 +380,7 @@ priv fn Vips.write_pixels(v: Vips, image: u64) -> VipsPixels needs { Native } fa
 }
 
 /// Copies pixels out of libvips' memory and frees it.
-priv fn Vips.take_pixels(v: Vips, pixels: VipsPixels) -> Vec<u8> needs { Native } fails { Error } {
+fn Vips.take_pixels(v: Vips, pixels: VipsPixels) -> Vec<u8> needs { Native } fails { Error } {
     let bytes = read_bytes(pixels.data, pixels.length)
     Native.v_1(symbol(v.library, "g_free")?, pixels.data)
     bytes
@@ -361,7 +397,7 @@ pub fn Vips.grey_pixels(v: Vips, path: str, size: u32, page: Option<u32> = .None
 
 priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Option<u32>) -> Vec<u8> needs { Native } fails { Error } {
     let e = v.enums
-    let file = c_bytes(path)?
+    let file = vips_file(path)?
     let wanted: i32 = match page { .Some(p) => p.to_i32(), .None => -1 }
     let (image, kind) = v.open_still(mut refs, file, wanted)?
 
@@ -378,16 +414,14 @@ priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Opti
         if factor > 1 && shrink.to_u64() == factor { factor /= 2 }
         if factor > 1 {
             let out: u64 = 0
-            let status = Native.va_load(symbol(v.library, "vips_jpegload")?, file, mut out, 0, 0, 0, 0, 0, 0,
-                addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"shrink"), factor, 0, 0, 0, 0, 0)
+            let status = v.load(mut out, "vips_jpegload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"shrink"), factor, 0])?
             if status != 0 { fail v.error("Could not reload the image shrunk")? }
             image = v.own(mut refs, out, "Could not reload the image shrunk")?
         }
     } else if kind == Loader.Webp && shrink > 1.0 {
         let out: u64 = 0
-        let status = Native.va_load(symbol(v.library, "vips_webpload")?, file, mut out, 0, 0, 0, 0, 0, 0,
-            addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1,
-            addr(c"page"), std.num.max(wanted, 0).to_u64(), addr(c"scale"), (1.0 / shrink).to_bits(), 0)
+        let status = v.load(mut out, "vips_webpload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1,
+            addr(c"page"), std.num.max(wanted, 0).to_u64(), addr(c"scale"), (1.0 / shrink).to_bits(), 0])?
         if status != 0 { fail v.error("Could not reload the image shrunk")? }
         image = v.own(mut refs, out, "Could not reload the image shrunk")?
     }
@@ -467,13 +501,18 @@ priv fn Vips.rgba_through(v: Vips, path: str, hardware: bool) -> Still needs { N
 }
 
 priv fn Vips.rgba_with(v: Vips, mut refs: Refs, path: str, hardware: bool) -> (u32, u32, VipsPixels) needs { Native } fails { Error } {
-    let e = v.enums
-    let file = c_bytes(path)?
+    let file = vips_file(path)?
     let (image, _) = if hardware { v.open_still(mut refs, file, -1)? } else { v.open_input(mut refs, file, -1)? }
     let (rotation, flop) = v.exif_rotation(image)?
     image = v.to_srgb_profile(mut refs, image)?
     image = v.turn(mut refs, image, rotation, flop)?
+    v.straight_rgba(mut refs, image)?
+}
 
+/// The image's pixels as 8-bit sRGB with alpha.
+fn Vips.straight_rgba(v: Vips, mut refs: Refs, from: u64) -> (u32, u32, VipsPixels) needs { Native } fails { Error } {
+    let e = v.enums
+    let image = from
     // EnsureAlpha(image, 1): an opaque band at the interpretation's full alpha.
     if !v.has_alpha(image)? {
         let full = Native.d_int(symbol(v.library, "vips_interpretation_max_alpha")?, v.interpretation(image)?.to_i32())
@@ -504,7 +543,7 @@ pub fn Vips.probe(v: Vips, path: str) -> ImageProbe needs { Native } fails { Err
 }
 
 priv fn Vips.probe_with(v: Vips, mut refs: Refs, path: str) -> ImageProbe needs { Native } fails { Error } {
-    let (image, _) = v.open_input(mut refs, c_bytes(path)?, -1)?
+    let (image, _) = v.open_input(mut refs, vips_file(path)?, -1)?
     let width = v.get("vips_image_get_width", image)?
     let height = v.get("vips_image_get_height", image)?
     if width <= 0 || height <= 0 { fail Error { message: "The image has no dimensions." } }
@@ -553,9 +592,15 @@ priv fn Vips.webp_with(v: Vips, mut refs: Refs, still: Still, settings: WebpSett
     let data: u64 = 0
     let size: u64 = 0
     // `keep` 0 leaves out the EXIF chunk libvips would add, so the file is libwebp's alone.
-    let status = Native.va_save(symbol(v.library, "vips_webpsave_buffer")?, image, mut data, mut size, 0, 0, 0, 0, 0,
-        addr(c"Q"), settings.quality.to_u64(), addr(c"effort"), settings.effort.to_u64(),
-        addr(c"lossless"), (if settings.lossless { 1u64 } else { 0u64 }), addr(c"keep"), 0, 0)
+    let save = symbol(v.library, "vips_webpsave_buffer")?
+    let lossless: u64 = if settings.lossless { 1 } else { 0 }
+    let status = if std.os.target() is .Windows {
+        Native.wa_save(save, image, mut data, mut size, addr(c"Q"), settings.quality.to_u64(), addr(c"effort"), settings.effort.to_u64(),
+            addr(c"lossless"), lossless, addr(c"keep"), 0, 0)
+    } else {
+        Native.va_save(save, image, mut data, mut size, 0, 0, 0, 0, 0, addr(c"Q"), settings.quality.to_u64(), addr(c"effort"), settings.effort.to_u64(),
+            addr(c"lossless"), lossless, addr(c"keep"), 0, 0)
+    }
     if status != 0 || data == 0 { fail v.error("libwebp could not encode the picture")? }
     let bytes = read_bytes(data, size)
     Native.v_1(symbol(v.library, "g_free")?, data)

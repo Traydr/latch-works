@@ -64,10 +64,11 @@ test "a location of no bytes is declined at once" {
     assert (try read_location(location, Fields.over(location), 1)).err() == .Some(Declined.Container)
 }
 
+@target(os: "macos")
 test "the hardware route makes what libvips makes, and leaves it the rest" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
-        let temp = std.r#test.TempDir.with_prefix("oriel-media-hardware")?
-        defer std.r#test.TempDir.close(move temp)?
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-hardware")?
+        defer oriel.paths.TempFolder.close(move temp)?
         let (hardware, libavif) = (open_libvips()?, open_libavif()?)
         let software = hardware.without_hardware_decoder()
         for size in [(320u32, 200u32), (321, 203), (1500, 1001)] {
@@ -90,6 +91,7 @@ test "the hardware route makes what libvips makes, and leaves it the rest" {
     } }
 }
 
+@target(os: "macos")
 test "a decoder that hung once is not asked again" {
     provide { std.sys.Host, std.Unsafe } { provide { Native } {
         let decoder = Hardware.open()

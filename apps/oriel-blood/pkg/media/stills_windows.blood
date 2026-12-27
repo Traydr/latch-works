@@ -1,0 +1,99 @@
+/// Stills on Windows, where ImageIO is not: libvips decodes them, the one the process has loaded, as
+/// the Rust app does there. `vips_thumbnail` reads a JPEG or WebP no larger than it needs. Its build
+/// has no BMP or HEVC reader, so a BMP or a HEIC from a phone does not show, as in the Rust app.
+namespace oriel.media
+
+/// The libvips [[open_libvips]] loaded: the app opens it before any worker starts.
+priv fn loaded_libvips() -> Vips needs { Native } fails { Error } {
+    let library = Native.win_loaded(b"libvips-42.dll\0")
+    if library == 0 { fail Error { message: "libvips is not loaded" } }
+    Vips.of_library(library)?
+}
+
+priv fn vips_decode(path: str, max_side: u32) -> Still needs { Native } fails { Error } {
+    let v = loaded_libvips()?
+    let refs = Refs { images: [] }
+    let made = try v.decode_with(mut refs, path, [], max_side)
+    v.finish_still(refs, move made)?
+}
+
+priv fn vips_decode_bytes(bytes: [u8], max_side: u32) -> Still needs { Native } fails { Error } {
+    if bytes.len() == 0 { fail Error { message: "there is no image in no bytes" } }
+    let v = loaded_libvips()?
+    let refs = Refs { images: [] }
+    let made = try v.decode_with(mut refs, "", bytes, max_side)
+    v.finish_still(refs, move made)?
+}
+
+priv fn Vips.finish_still(v: Vips, refs: Refs, move made: Result<(u32, u32, VipsPixels), Error>) -> Still needs { Native } fails { Error } {
+    v.release(refs)?
+    let (width, height, pixels) = match move made { .Ok(m) => m, .Err(e) => fail e }
+    let rgba = v.take_pixels(pixels)?
+    let opaque = is_opaque(rgba)
+    Still { width, height, rgba, opaque }
+}
+
+/// The picture no larger than `max_side`, upright, as sRGB RGBA: from `bytes` when there are any.
+priv fn Vips.decode_with(v: Vips, mut refs: Refs, path: str, bytes: [u8], max_side: u32) -> (u32, u32, VipsPixels) needs { Native } fails { Error } {
+    if max_side == 0 { fail Error { message: "a still needs a size to decode at" } }
+    let down = enum_value(symbol(v.library, "vips_enum_from_nick")?, type_id(v.library, "vips_size_get_type")?, "down")?
+    let options: [u64; 7] = [addr(c"height"), max_side.to_u64(), addr(c"size"), down, addr(c"output_profile"), addr(c"srgb"), 0]
+    let out: u64 = 0
+    let status = if bytes.len() == 0 {
+        Native.wa_thumbnail(symbol(v.library, "vips_thumbnail")?, vips_file(path)?, mut out, max_side.to_i32(),
+            options[0], options[1], options[2], options[3], options[4], options[5], options[6])
+    } else {
+        Native.wa_thumbnail_buffer(symbol(v.library, "vips_thumbnail_buffer")?, bytes, bytes.len(), mut out, max_side.to_i32(),
+            options[0], options[1], options[2], options[3], options[4], options[5], options[6])
+    }
+    if status != 0 { fail v.error("Could not decode the image")? }
+    let image = v.own(mut refs, out, "Could not decode the image")?
+    v.straight_rgba(mut refs, image)?
+}
+
+priv fn vips_probe(path: str) -> StillInfo needs { Native } fails { Error } {
+    let v = loaded_libvips()?
+    let refs = Refs { images: [] }
+    let read = try v.still_info(mut refs, path)
+    v.release(refs)?
+    match read { .Ok(info) => info, .Err(e) => fail e }
+}
+
+priv fn Vips.still_info(v: Vips, mut refs: Refs, path: str) -> StillInfo needs { Native } fails { Error } {
+    let (image, kind) = v.open_input(mut refs, vips_file(path)?, -1)?
+    let format: StillFormat = match kind {
+        .Jpeg => .Jpeg,
+        .Png => .Png,
+        .Webp => .Webp,
+        .Gif => .Gif,
+        .Tiff => .Tiff,
+        .Heif => if v.text_field(image, "heif-compression")? == "av1" { .Avif } else { .Heic },
+        _ => .Other,
+    }
+    let width = v.get("vips_image_get_width", image)?
+    let whole = v.get("vips_image_get_height", image)?
+    let height = v.int_field(image, "page-height")? ?? whole
+    if width <= 0 || height <= 0 { fail Error { message: "$path has no dimensions" } }
+    let stated = v.int_field(image, "orientation")? ?? 1
+    let orientation: i32 = if stated >= 1 && stated <= 8 { stated } else { 1 }
+    let frames = if format is .Gif | .Png | .Webp { std.num.max(v.int_field(image, "n-pages")? ?? 1, 1) } else { 1 }
+    StillInfo {
+        format
+        width: (if orientation >= 5 { height } else { width }).to_u32()
+        height: (if orientation >= 5 { width } else { height }).to_u32()
+        orientation: orientation.to_u32()
+        frames: frames.to_u32()
+        has_alpha: v.has_alpha(image)?
+    }
+}
+
+/// A text field, or `""` when the image has none of the name.
+priv fn Vips.text_field(v: Vips, image: u64, field: str) -> str needs { Native } fails { Error } {
+    if v.type_of(image, field)? == 0 { return "" }
+    let text: u64 = 0
+    if Native.i_p_text_out(symbol(v.library, "vips_image_get_string")?, image, c_bytes(field)?, mut text) != 0 {
+        Native.v_0(symbol(v.library, "vips_error_clear")?)
+        return ""
+    }
+    read_text(text)
+}

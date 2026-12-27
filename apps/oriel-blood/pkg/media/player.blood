@@ -12,15 +12,27 @@ namespace oriel.media
 @derive(Copy)
 pub struct Wake { priv semaphore: u64 }
 
-pub fn Wake.new() -> Wake needs { Native } { Wake { semaphore: Native.semaphore_create(0) } }
+pub fn Wake.new() -> Wake needs { Native } {
+    Wake { semaphore: if std.os.target() is .Windows { Native.win_semaphore() } else { Native.semaphore_create(0) } }
+}
 
-pub fn Wake.signal(w: Wake) needs { Native } { let _ = Native.semaphore_signal(w.semaphore) }
+pub fn Wake.signal(w: Wake) needs { Native } {
+    if std.os.target() is .Windows { Native.win_signal(w.semaphore) } else { let _ = Native.semaphore_signal(w.semaphore) }
+}
 
-pub fn Wake.release(w: Wake) needs { Native } { Native.semaphore_release(w.semaphore) }
+pub fn Wake.release(w: Wake) needs { Native } {
+    if std.os.target() is .Windows { Native.win_release(w.semaphore) } else { Native.semaphore_release(w.semaphore) }
+}
 
 /// Sleeps until signalled or `nanoseconds` pass, and takes every signal that came meanwhile.
 /// Whether one did.
 pub fn Wake.wait(w: Wake, nanoseconds: i64) -> bool needs { Native } {
+    if std.os.target() is .Windows {
+        // Whole milliseconds, and a frame's wait ends early rather than late.
+        if Native.win_wait(w.semaphore, (std.num.max(nanoseconds, 0) / 1_000_000).to_u32()) != 0 { return false }
+        while Native.win_wait(w.semaphore, 0) == 0 {}
+        return true
+    }
     if Native.semaphore_wait(w.semaphore, Native.dispatch_time(0, std.num.max(nanoseconds, 0))) != 0 { return false }
     // 0 is `DISPATCH_TIME_NOW`: do not wait.
     while Native.semaphore_wait(w.semaphore, 0) == 0 {}
@@ -152,7 +164,7 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
         // then drops the soundtrack.
         ("audio-format", "float"), ("audio-channels", "stereo"),
         // The software renderer reads frames in memory, so decoded frames are copied back.
-        ("hwdec", "videotoolbox-copy"),
+        ("hwdec", if std.os.target() is .Windows { "d3d11va-copy" } else { "videotoolbox-copy" }),
         ("pause", if options.autoplay { "no" } else { "yes" }),
         ("mute", if options.muted { "yes" } else { "no" }),
         ("volume", "${mpv_volume(options.volume)}"),
@@ -189,7 +201,7 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
     let made = Native.i_out_p_p(symbol(mpv.library, "mpv_render_context_create")?, mut context, handle, params)
     if made < 0 { fail Error { message: "mpv's software renderer would not start: ${mpv_describe(mpv, made)?}" } }
     // Both callbacks take one pointer, which here is the semaphore they signal.
-    let signal = symbol(EVERY_IMAGE, "dispatch_semaphore_signal")?
+    let signal = if std.os.target() is .Windows { Native.win_signaller() } else { symbol(EVERY_IMAGE, "dispatch_semaphore_signal")? }
     Native.v_3(symbol(mpv.library, "mpv_render_context_set_update_callback")?, context, signal, wake.semaphore)
     Native.v_3(symbol(mpv.library, "mpv_set_wakeup_callback")?, handle, signal, wake.semaphore)
     context
@@ -206,7 +218,11 @@ pub fn Player.close(move p: Player) needs { Native } {
         Native.v_1(symbol(mpv.library, "mpv_terminate_destroy")?, handle)
     }
     Native.free(block)
-    Native.free(pixels)
+    free_picture(pixels)
+}
+
+priv fn free_picture(pixels: u64) needs { Native } {
+    if std.os.target() is .Windows { Native.win_aligned_free(pixels) } else { Native.free(pixels) }
 }
 
 /// mpv's volume runs 0 to 100 on a cubic curve, so a gain is given to it as its cube root.
@@ -416,7 +432,14 @@ priv fn Player.settle(mut p: Player) needs { Native } {
 priv fn Player.frame_came(mut p: Player) needs { Native } {
     p.current = true
     let info = p.block + AT_INFO
-    let _ = Native.i_3(p.mpv.render_info, p.context, RENDER_NEXT_FRAME_INFO.to_u64(), info)
+    // The parameter is a struct of 16 bytes by value: two registers on a Mac, and on Windows the
+    // address of a copy.
+    if std.os.target() is .Windows {
+        p.render_params([(RENDER_NEXT_FRAME_INFO, info)])
+        let _ = Native.i_2(p.mpv.render_info, p.context, p.block + AT_PARAMS)
+    } else {
+        let _ = Native.i_3(p.mpv.render_info, p.context, RENDER_NEXT_FRAME_INFO.to_u64(), info)
+    }
     if p.display.0 <= 0 || p.display.1 <= 0 {
         // No size yet: take the frame as drawn at once, since mpv's core waits for it, and draw
         // it again when the size comes.
@@ -465,8 +488,8 @@ pub fn Player.render(mut p: Player, mut frame: VideoFrame) -> bool needs { Nativ
     let stride = (row + FRAME_ALIGN - 1) / FRAME_ALIGN * FRAME_ALIGN
     let size = stride * height.to_u64()
     if size > p.pixels_size {
-        Native.free(p.pixels)
-        p.pixels = Native.aligned_alloc(FRAME_ALIGN, size)
+        free_picture(p.pixels)
+        p.pixels = if std.os.target() is .Windows { Native.win_aligned_alloc(FRAME_ALIGN, size) } else { Native.aligned_alloc(FRAME_ALIGN, size) }
         p.pixels_size = if p.pixels == 0 { 0 } else { size }
         if p.pixels == 0 { fail Error { message: "out of memory" } }
     }
@@ -512,12 +535,17 @@ pub fn play_video(
     on: (move VideoUpdate) -> (),
 ) needs { Native } fails { Error } {
     // `QOS_CLASS_USER_INTERACTIVE`: at the default class a frame's sleep ends 2 to 10 ms late.
-    let _ = Native.set_thread_class(0x21, 0)
+    hurry_thread(true)
     let player = Player.open(mpv, path, options, wake)?
     let played = try play_loop(mut player, commands, spare, on)
     player.close()
-    let _ = Native.set_thread_class(0x15, 0)
+    hurry_thread(false)
     match played { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+/// Puts this thread before others while a video plays, and back.
+priv fn hurry_thread(on: bool) needs { Native } {
+    if std.os.target() is .Windows { Native.win_thread_priority(if on { 1 } else { 0 }) } else { let _ = Native.set_thread_class(if on { 0x21 } else { 0x15 }, 0) }
 }
 
 priv fn play_loop(
