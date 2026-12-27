@@ -4,13 +4,16 @@ Package {
     deps: [
     ]
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
-    // The words behind the tokens (`words.blood`) and macOS's file calls (`darwin.blood`).
+    // The words behind the tokens (`words.blood`) and the file calls (`facts.blood`, `files.blood`).
     ffi: Ffi {
         symbols: [
             "calloc", "OSAtomicOr32OrigBarrier", "OSAtomicAnd32OrigBarrier",
             "os_sync_wait_on_address_with_timeout", "os_sync_wake_by_address_all",
             "clock_gettime_nsec_np",
             "getattrlist", "getattrlistbulk", "clonefile", "renamex_np",
+            "oriel_win_*",
         ]
+        // `synchronization` holds WaitOnAddress, `mincore` the clock that stops in sleep.
+        windows: Link { c_sources: ["win/runtime_win.c"], c_flags: ["-std=c23"], libs: ["synchronization", "mincore"] }
     }
 }

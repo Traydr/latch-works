@@ -16,6 +16,7 @@ pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys
 /// Renames `from` to `to` in one step, failing `Exists` when anything stands at `to`, and
 /// `Other(EXDEV)` when `to` is on another volume. A folder moves whole.
 pub fn rename_new(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return settle(errno_of(Sys.win_rename_new(from, to)), from, to)? }
     loop {
         let code = provide { std.mem.Arena } {
             try {
@@ -29,8 +30,9 @@ pub fn rename_new(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
 
 /// Makes `to` an APFS clone of the file `from`: its bytes shared until either changes, and its
 /// times, flags and extended attributes kept. Fails `Exists` when anything stands at `to`, and
-/// when the volume can't clone or `to` is on another one: see `can_copy_instead`.
+/// when the volume can't clone or `to` is on another one: see `can_copy_instead`. NTFS never can.
 pub fn clone_file(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOTSUP, from) }
     loop {
         let code = provide { std.mem.Arena } {
             try {
@@ -39,6 +41,22 @@ pub fn clone_file(from: str, to: str) needs { Sys } fails { std.sys.IoError } {
             } catch { std.os.Errno { code } => code, std.Malformed { .. } => std.os.EINVAL }
         }
         if code != std.os.EINTR { return settle(code, from, to)? }
+    }
+}
+
+/// Windows' error as the `errno` that means the same here. A file another program holds is `EBUSY`,
+/// which says to try later.
+priv fn errno_of(error: u32) -> i32 {
+    match error {
+        0 => 0
+        2 | 3 => std.os.ENOENT
+        5 => std.os.EACCES
+        17 => std.os.EXDEV
+        32 | 33 => std.os.EBUSY
+        80 | 183 => std.os.EEXIST
+        39 | 112 => std.os.ENOSPC
+        123 | 161 | 1113 => std.os.EINVAL
+        _ => std.os.EIO
     }
 }
 
@@ -60,6 +78,8 @@ pub fn can_copy_instead(error: std.sys.IoError) -> bool {
 /// Copies the file `from` to `to`, which must not exist, keeping its modification time: a clone
 /// where the volume can, and otherwise its bytes.
 pub fn copy_new(from: str, to: str) needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    // Windows' own copy, which keeps the times, the attributes and the named streams.
+    if std.os.target() is .Windows { return settle(errno_of(Sys.win_copy_new(from, to)), from, to)? }
     let refused = try {
         clone_file(from, to)?
         return

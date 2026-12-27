@@ -30,4 +30,13 @@ pub shareable extern service Sys {
     priv fn getattrlistbulk(dir: i32, mut attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
     priv fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
     priv fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+
+    // Windows' own of the above, from `win/runtime_win.c`. The file calls answer 0 or Windows' error.
+    priv fn win_or(mask: u32, at: u64) -> u32 = "oriel_win_or";
+    priv fn win_and(mask: u32, at: u64) -> u32 = "oriel_win_and";
+    priv fn win_wait(at: u64, seen: u32, ms: u32) = "oriel_win_wait";
+    priv fn win_wake(at: u64) = "oriel_win_wake";
+    priv fn win_uptime() -> u64 = "oriel_win_uptime";
+    priv fn win_rename_new(from: [u8], to: [u8]) -> u32 = "oriel_win_rename_new";
+    priv fn win_copy_new(from: [u8], to: [u8]) -> u32 = "oriel_win_copy_new";
 }

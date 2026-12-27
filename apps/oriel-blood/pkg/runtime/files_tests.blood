@@ -14,15 +14,18 @@ test "a folder reads as readdir and stat read it" {
             let filler = ""
             for _ in 0..(i % 97) { filler.push("x") }
             put(path, filler)?
-            set_modified(path, (1_700_000_000 + i.to_i64()) * 1_000_000_000 + i.to_i64() * 7_919)?
+            // NTFS keeps hundreds of nanoseconds.
+            let step: i64 = if std.os.target() is .Windows { 7_900 } else { 7_919 }
+            set_modified(path, (1_700_000_000 + i.to_i64()) * 1_000_000_000 + i.to_i64() * step)?
         }
         std.sys.Fs.make_dir_all(temp.join("sub")?)?
-        std.sys.Fs.symlink(temp.join("still 1 é.jpg")?, temp.join("link.jpg")?)?
+        // std makes no links on Windows.
+        let links: u64 = if std.os.target() is .Windows { 0 } else { std.sys.Fs.symlink(temp.join("still 1 é.jpg")?, temp.join("link.jpg")?)?; 1 }
         std.sys.Fs.link_os(std.path.OsPath.from_str(temp.join("still 2 é.jpg")?), std.path.OsPath.from_str(temp.join("twin.jpg")?))?
 
         let listing = read_folder(temp.path())?
         assert listing.skipped == 0
-        assert listing.entries.len() == 1503
+        assert listing.entries.len() == 1502 + links
         for entry in listing.entries {
             let path = temp.join(entry.name)?
             let st = std.sys.Fs.stat(path)?
@@ -39,14 +42,16 @@ test "a folder reads as readdir and stat read it" {
             }
             assert facts(path)? == got
             // `stat` can't say it, so this is the bulk read and not the fallback.
-            assert got.birth_ns != 0
+            assert got.birth_ns != 0 || std.os.target() is .Windows
         }
         let twin = facts(temp.join("twin.jpg")?)?
         assert twin.links == 2
         assert twin.same_file(facts(temp.join("still 2 é.jpg")?)?)
         assert !twin.same_file(facts(temp.join("still 3 é.jpg")?)?)
-        assert facts(temp.join("link.jpg")?)?.kind == std.sys.FileKind.Symlink
-        assert facts_followed(temp.join("link.jpg")?)?.same_file(facts(temp.join("still 1 é.jpg")?)?)
+        if links > 0 {
+            assert facts(temp.join("link.jpg")?)?.kind == std.sys.FileKind.Symlink
+            assert facts_followed(temp.join("link.jpg")?)?.same_file(facts(temp.join("still 1 é.jpg")?)?)
+        }
         let missing = try facts(temp.join("missing")?)
         assert missing.err() == Option.Some(std.sys.io(.NotFound, temp.join("missing")?))
     }
@@ -82,6 +87,25 @@ test "a rename never replaces what is there" {
     }
 }
 
+test "a copy keeps the bytes and the time, and replaces nothing" {
+    provide { std.sys.Host, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-copy")?
+        defer std.r#test.TempDir.close(move temp)?
+        let (a, b) = (temp.join("a é.txt")?, temp.join("b.txt")?)
+        put(a, "bytes")?
+        set_modified(a, 1_600_000_000_987_654_300)?
+        copy_new(a, b)?
+        let (was, is) = (facts(a)?, facts(b)?)
+        assert !was.same_file(is) && is.size == 5
+        assert is.mtime_ns == 1_600_000_000_987_654_300
+        put(b, "kept")?
+        assert (try copy_new(a, b)).is_err()
+        assert std.sys.Fs.read_text(b)? == "kept"
+    }
+}
+
+// NTFS has no clones.
+@target(os: "macos")
 test "a clone keeps the bytes, the time and the flags, and is another file" {
     provide { std.sys.Host, Sys } {
         let temp = std.r#test.TempDir.with_prefix("oriel-runtime-clone")?
