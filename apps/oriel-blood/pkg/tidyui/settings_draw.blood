@@ -26,6 +26,11 @@ pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>
             oriel.kit.switch(mut v, cx, "switch", "Background analysis", now.auto_analyze, settings_msg(.AutoAnalyze { on: !now.auto_analyze }))
         }
     }
+    oriel.kit.settings_group(mut v, cx, "holding", "Holding") { mut v =>
+        oriel.kit.settings_row(mut v, cx, "delete", "Delete permanently", "Emptying Holding deletes the files at once instead of moving them to the Trash. They can't be brought back.", true) { mut v =>
+            oriel.kit.switch(mut v, cx, "switch", "Delete permanently", now.delete_held, settings_msg(.DeleteHeld { on: !now.delete_held }))
+        }
+    }
     if s.data.is_sandboxed() {
         oriel.kit.settings_group(mut v, cx, "sandbox", "Sandbox") { mut v =>
             oriel.kit.settings_row(mut v, cx, "rule", "Tidy changes files only in its sandbox", oriel.tidy.sandbox_rule(s.data), true) { mut _v => }

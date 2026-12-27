@@ -7,7 +7,7 @@ pub fn draw_holding(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     let note = if h.list.data is .Some(list) && total > 0 { "${oriel.domain.format.plural(total, "file")} · ${size_label(list.bytes)}" } else { "" }
     let busy = s.is_moving_held()
     oriel.kit.top_bar(mut v, cx, Page.label(.Holding), note, .Shell(.ToggleRail)) { mut v =>
-        if total > 0 { empty_button(mut v, cx, busy) }
+        if total > 0 { empty_button(mut v, cx, busy, if s.deletes_held() { "Delete permanently" } else { "Empty to Trash" }) }
     }
     let .Some(list) = h.list.data else {
         if h.list.error != "" { oriel.kit.notice(mut v, cx, "error", .Archive, "Holding could not be read", h.list.error) { mut _v => } }
@@ -38,8 +38,8 @@ pub fn draw_holding(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     }
 }
 
-/// Outlined in red: it takes something away, but only as far as the Trash.
-priv fn empty_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, busy: bool) {
+/// Outlined in red: it takes something away, as far as the Trash or for good.
+priv fn empty_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, busy: bool, label: str) {
     let p = cx.p
     let ground = if p.dark { p.background } else { p.popover }
     let over = ui.Color.over_srgb(ground, p.danger, 0.1)
@@ -49,10 +49,10 @@ priv fn empty_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, busy: bo
     })
     v.row("empty", ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, pad: insets(12.0, 0.0) }) { mut v =>
         if !busy { v.on_click(holding_msg(.Empty)) }
-        v.describe(if busy { ui.DISABLED } else { 0u8 }, "Empty to Trash")
-        oriel.kit.text(mut v, "label", "Empty to Trash", oriel.kit.regular(oriel.kit.LABEL), p.danger)
+        v.describe(if busy { ui.DISABLED } else { 0u8 }, label)
+        oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.LABEL), p.danger)
     }
-    cx.tip(v.scope_id().child("empty"), oriel.kit.labelled("Empty to Trash", "cmd-shift-backspace"))
+    cx.tip(v.scope_id().child("empty"), oriel.kit.labelled(label, "cmd-shift-backspace"))
 }
 
 priv fn held_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, held: Held, at: u64, wide: f32, busy: bool) {

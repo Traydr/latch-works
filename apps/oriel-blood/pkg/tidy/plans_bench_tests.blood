@@ -300,6 +300,12 @@ fn Bench.empty_holding(bench: Bench) -> EmptyHoldingResult needs { Works } fails
     emptied.clone()
 }
 
+/// Empties holding by deleting what is in it.
+fn Bench.delete_held(bench: Bench) -> EmptyHoldingResult needs { Works } fails { TidyError } {
+    let .Emptied(emptied) = bench.run(.EmptyHolding { root_id: bench.root.id, for_good: true })? else { fail TidyError.Refused { reason: "not emptied" } }
+    emptied.clone()
+}
+
 fn Bench.tidy_up(bench: Bench, choices: TidyUpChoices) -> TidiedUp needs { Works } fails { TidyError } {
     let .TidiedUp(tidied) = bench.run(.TidyUp { root_id: bench.root.id, choices: choices.clone() })? else { fail TidyError.Refused { reason: "not a tidy up" } }
     bench.follow_up(tidied.follow_up)?

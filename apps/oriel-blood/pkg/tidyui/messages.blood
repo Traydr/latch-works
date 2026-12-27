@@ -12,6 +12,7 @@ pub fn on(mut s: State, move m: oriel.msg.TidyMsg, mut out: Out) {
         .RevealRoot => { s.locations = false; if s.root is .Some(_) { out.shell.push(.ShowInFinder { path: s.root_path() }) } }
         .AskForget => { s.locations = false; if s.root is .Some(root) { s.question = .Some(.Forget { root, name: s.root_name() }) } }
         .Forget { yes } => if std.mem.take(mut s.question) is .Some(.Forget { root, name }) && yes { s.forget_root(root, name, mut out) }
+        .DeleteHeld { yes } => if std.mem.take(mut s.question) is .Some(.DeleteHeld { root, .. }) && yes { s.delete_held(root, mut out) }
         .TakeFolder { yes } => if std.mem.take(mut s.question) is .Some(.Take { path, .. }) && yes { s.add_folder(path, mut out) }
         .OpenInView => if s.root is .Some(_) { out.shell.push(.HandOff { to: .View, what: .Folder { path: s.root_path() } }) }
         .SyncFolder => if s.root is .Some(_) { out.shell.push(.HandOff { to: .Sync, what: .Folder { path: s.root_path() } }) }

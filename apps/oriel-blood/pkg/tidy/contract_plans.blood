@@ -214,12 +214,14 @@ pub struct HoldingRequest {
     limit: i64
 }
 
-/// What emptying a root's holding into the Trash did.
+/// What emptying a root's holding did.
 @derive(Eq, Show)
 pub struct EmptyHoldingResult {
     emptied: i64 = 0
-    /// Batch folders the Trash refused, with why; their files stay held.
+    /// Batch folders, or files, that stay held, with why.
     failed: Vec<str> = []
+    /// How many of those the Trash itself would not take. They can still be deleted for good.
+    refused_by_trash: i64 = 0
 }
 
 /// What converting a category would save, from a sample converted into a temp folder.

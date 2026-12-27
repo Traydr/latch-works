@@ -23,8 +23,8 @@ pub enum Operation {
     TidyUp { root_id: i64, choices: TidyUpChoices }
     /// Moves held files back where they came from.
     RestoreHolding { ids: Vec<i64> }
-    /// Empties a root's holding into the Trash.
-    EmptyHolding { root_id: i64 }
+    /// Empties a root's holding into the Trash, or deletes what is in it for good.
+    EmptyHolding { root_id: i64, for_good: bool = false }
     /// What a change left to do; see `FollowUp`.
     FollowUp { follow_up: FollowUp }
 }

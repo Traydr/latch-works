@@ -51,7 +51,7 @@ pub enum Outcome {
     TidiedUp { plans: Vec<oriel.tidy.PlanSummary>, notes: Vec<str>, follow: oriel.tidy.FollowUp }
     Undone { complete: bool, why: str, follow: oriel.tidy.FollowUp }
     /// What the Trash or the disk refused, in words.
-    Emptied { files: i64, refused: Vec<str> }
+    Emptied { files: i64, refused: Vec<str>, by_trash: bool }
     /// A folder forgotten, unless some of what was held for it was refused.
     Forgot { refused: Vec<str> }
     Restored { files: i64, refused: Vec<str>, follow: oriel.tidy.FollowUp }
@@ -324,7 +324,7 @@ pub fn State.undo_from_journal(mut s: State, plan: Option<oriel.tidy.PlanSummary
 
 // Folders and settings.
 
-/// Forgets a folder: what is held for it goes to the Trash first, in its turn behind the changes
+/// Forgets a folder: what is held for it is emptied first, in its turn behind the changes
 /// asked for before, and the folder stays with Tidy if any of it can't.
 pub fn State.forget_root(mut s: State, root: i64, name: str, mut out: Out) {
     s.enqueue(.Change, "Forget “$name”", root, .Forget { root, name: name.clone() }, Options {}, false, mut out)
@@ -333,11 +333,11 @@ pub fn State.forget_root(mut s: State, root: i64, name: str, mut out: Out) {
 priv fn State.report_forget(mut s: State, name: str, move outcome: Outcome, mut out: Out) {
     match move outcome {
         .Forgot { refused } => if !refused.is_empty() {
-            out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not go to the Trash.", "")))
+            out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not be emptied.", "In Holding they can be deleted for good, and then the folder can be forgotten.")))
         }
         .Failed { why, refused, .. } => {
             if refused { out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't forget the folder", why))) }
-            else { out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not go to the Trash.", why))) }
+            else { out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not be emptied.", why))) }
         }
         _ => {}
     }
@@ -368,6 +368,7 @@ pub fn State.prefer_folder(mut s: State, dir: str, mut out: Out) {
 
 /// A toast's Undo was pressed.
 pub fn State.undo_offered(mut s: State, ask: u32, mut out: Out) {
+    if ask != 0 && ask == s.holding.delete_ask { s.ask_delete_held(mut out); return }
     let .Some(offer) = std.mem.take(mut s.undo.offered) else { return }
     if offer.0 != ask { return }
     // It is the newest entry of the history too, unless another change has landed since.

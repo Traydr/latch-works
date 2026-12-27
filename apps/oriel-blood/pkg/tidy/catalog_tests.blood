@@ -115,6 +115,7 @@ test "settings read back, and a missing or damaged setting is its default" {
             similarity: .Strict
             spot_variants: false
             reencode_quality: .Medium
+            delete_held: true
         }
         write_settings(mut db, settings)?
         assert read_settings(mut db)? == settings

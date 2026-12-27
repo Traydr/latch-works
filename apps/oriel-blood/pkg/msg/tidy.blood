@@ -16,6 +16,8 @@ pub enum TidyMsg {
     /// Asks before a folder is forgotten, then does it or not.
     AskForget
     Forget { yes: bool }
+    /// Whether what is held is deleted for good.
+    DeleteHeld { yes: bool }
     /// Whether the folder of a file handed over should become one of Tidy's.
     TakeFolder { yes: bool }
     OpenInView

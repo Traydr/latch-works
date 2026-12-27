@@ -229,7 +229,7 @@ priv fn operate(e: oriel.tidy.TidyEngine, move what: What) -> Outcome needs {
         .Scan { root } => .Scan { root_id: root }
         .Analyse { root, kind } => .Analyze { root_id: root, kind }
         .Restore { items } => .RestoreHolding { ids: items }
-        .Empty { root } => .EmptyHolding { root_id: root }
+        .Empty { root, for_good } => .EmptyHolding { root_id: root, for_good }
     }
     outcome_of(e.run(e.ask(operation))?)
 }
@@ -240,19 +240,19 @@ priv fn outcome_of(move o: oriel.tidy.Outcome) -> Outcome {
         .TidiedUp(t) => .TidiedUp { plans: t.plans.clone(), notes: t.notes.clone(), follow: t.follow_up.clone() }
         .Undone(u) => .Undone { complete: u.complete, why: u.message ?? "", follow: u.follow_up.clone() }
         .Restored(r) => .Restored { files: r.restored, refused: r.failed.clone(), follow: r.follow_up.clone() }
-        .Emptied(x) => .Emptied { files: x.emptied, refused: x.failed.clone() }
+        .Emptied(x) => .Emptied { files: x.emptied, refused: x.failed.clone(), by_trash: x.refused_by_trash > 0 }
         .Scanned(r) => .Scanned { analysis_due: r.analysis_due }
         .Analyzed(_) | .FollowedUp(_) | .Joined => .Analysed
     }
 }
 
-/// What is held for a folder goes to the Trash first, and the folder stays with Tidy if any of it
+/// What is held for a folder is emptied first, as the owner's setting says, and the folder stays with Tidy if any of it
 /// can't, or if the owner stops it. The engine refuses to remove a folder with files in holding.
 priv fn forget_folder(e: oriel.tidy.TidyEngine, root: i64) -> Outcome needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.tidy.Progress, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
 } fails { oriel.tidy.TidyError } {
     e.check_root_removable(root)?
-    if e.run(e.ask(.EmptyHolding { root_id: root }))? is .Emptied(x) && !x.failed.is_empty() { return .Forgot { refused: x.failed.clone() } }
+    if e.run(e.ask(.EmptyHolding { root_id: root, for_good: e.settings()?.delete_held }))? is .Emptied(x) && !x.failed.is_empty() { return .Forgot { refused: x.failed.clone() } }
     let _ = e.remove_root(root)?
     .Forgot { refused: [] }
 }

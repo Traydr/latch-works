@@ -450,6 +450,8 @@ pub struct Settings {
     reencode_quality: VideoQuality = .High
     /// Find similar versions and measure soundtracks in the background after each scan.
     auto_analyze: bool = true
+    /// Emptying holding deletes the files for good instead of moving them to the Trash.
+    delete_held: bool = false
 }
 
 /// The video encoders a re-encode can use.

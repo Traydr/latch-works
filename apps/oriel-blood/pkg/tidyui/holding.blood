@@ -27,6 +27,8 @@ pub struct HoldingPage {
     selection: Selection = Selection {}
     cursor: Option<u64> = .None
     look: bool = false
+    /// The toast that offers to delete what the Trash refused, or 0.
+    delete_ask: u32 = 0
 }
 
 /// The page's reads, and their answers. Restoring and emptying are the queue's (`What.Restore` and
@@ -60,20 +62,38 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
             if refused.is_empty() { out.shell.push(.Toast(oriel.kit.Toast.done(words))) }
             else { out.shell.push(.Toast(oriel.kit.Toast.fault("$words; ${oriel.domain.format.count(refused.len())} could not go back", refused[0]))) }
         }
-        .Emptied { files, refused } => {
-            if refused.is_empty() {
-                let bytes = if s.holding.list.data is .Some(list) { list.bytes } else { 0 }
+        .Emptied { files, refused, by_trash } => {
+            let for_good = item.what is .Empty { for_good: true, .. }
+            let bytes = if s.holding.list.data is .Some(list) { list.bytes } else { 0 }
+            if refused.is_empty() && for_good {
+                out.shell.push(.Toast(oriel.kit.Toast { text: "Deleted ${oriel.domain.format.plural(files, "file")}", detail: if bytes > 0 { "${size_label(bytes)} freed" } else { "" } }))
+            } else if refused.is_empty() {
                 out.shell.push(.Toast(oriel.kit.Toast {
                     text: "Moved ${oriel.domain.format.plural(files, "file")} to the Trash"
                     detail: if bytes > 0 { "${size_label(bytes)} freed once the Trash is emptied" } else { "" }
                 }))
             } else {
-                out.shell.push(.Toast(oriel.kit.Toast.fault("${oriel.domain.format.plural_as(refused.len(), "batch", "batches")} stayed in holding", refused[0])))
+                let what = if for_good { oriel.domain.format.plural(refused.len().to_i64(), "file") } else { oriel.domain.format.plural_as(refused.len(), "batch", "batches") }
+                let t = oriel.kit.Toast.fault("$what stayed in holding", if by_trash { reason_alone(refused[0]) } else { refused[0].clone() })
+                if by_trash {
+                    s.undo.next_ask += 1
+                    s.holding.delete_ask = s.undo.next_ask
+                    t.action = "Delete permanently…"
+                    t.ask = s.holding.delete_ask
+                }
+                out.shell.push(.Toast(move t))
             }
         }
         .Failed { why, .. } => out.shell.push(.Toast(oriel.kit.Toast.fault(if item.what is .Empty { .. } { "Couldn't empty holding" } else { "Couldn't restore the files" }, why)))
         _ => {}
     }
+}
+
+/// Why a batch stayed, without its long path, which says nothing to the owner.
+priv fn reason_alone(refusal: str) -> str {
+    let parts = refusal.split(": ")
+    if parts.len() < 2 || !oriel.domain.is_full_path(parts[0]) { return refusal.clone() }
+    refusal[parts[0].len() + 2..].clone()
 }
 
 fn HoldingPage.count(h: HoldingPage) -> u64 { if h.list.data is .Some(list) { list.items.len() } else { 0 } }
@@ -133,12 +153,32 @@ priv fn State.restore_held(mut s: State, move ids: Vec<i64>, mut out: Out) {
     s.enqueue(.Change, "Restore", s.root ?? 0, .Restore { items: move ids }, Options { source: HOLDING_SOURCE }, false, mut out)
 }
 
-/// The Trash can put a file back, so nothing is asked first.
+/// Whether emptying deletes for good, as the owner's setting says.
+fn State.deletes_held(s: State) -> bool { if s.settings is .Some(now) { now.delete_held } else { false } }
+
+/// The Trash can put a file back, so nothing is asked first. Deleting for good asks.
 priv fn State.empty_holding(mut s: State, mut out: Out) {
     let .Some(root) = s.root else { return }
     let .Some(list) = s.holding.list.data else { return }
     if list.total == 0 || s.is_moving_held() { return }
-    s.enqueue(.Change, "Empty holding", root, .Empty { root }, Options { source: HOLDING_SOURCE }, false, mut out)
+    if s.deletes_held() { s.ask_delete_held(mut out); return }
+    s.enqueue(.Change, "Empty holding", root, .Empty { root, for_good: false }, Options { source: HOLDING_SOURCE }, false, mut out)
+}
+
+/// Asks before what is held is deleted for good.
+fn State.ask_delete_held(mut s: State, mut out: Out) {
+    s.holding.delete_ask = 0
+    let .Some(root) = s.root else { return }
+    let .Some(list) = s.holding.list.data else { out.shell.push(.Toast(oriel.kit.Toast.info("Open Holding to delete what is in it"))); return }
+    if list.total == 0 || s.is_moving_held() { return }
+    // It could put more in holding than the owner is asked about.
+    if s.queue.is_changing() { out.shell.push(.Toast(oriel.kit.Toast.info("Wait until the running change is done, then delete what is held"))); return }
+    s.question = .Some(.DeleteHeld { root, files: list.total, bytes: list.bytes })
+}
+
+fn State.delete_held(mut s: State, root: i64, mut out: Out) {
+    if s.root != .Some(root) || s.is_moving_held() { return }
+    s.enqueue(.Change, "Delete held files", root, .Empty { root, for_good: true }, Options { source: HOLDING_SOURCE }, false, mut out)
 }
 
 pub fn State.take_holding(mut s: State, move e: HoldingEvent, mut _out: Out) {
@@ -160,7 +200,7 @@ pub fn State.take_holding(mut s: State, move e: HoldingEvent, mut _out: Out) {
 /// The page's keys. All names start with `holding::`.
 pub fn holding_commands() -> Vec<oriel.kit.Command> {
     [
-        holding_command("Restore", "cmd-backspace", "Restore"), holding_command("Empty", "cmd-shift-backspace", "Empty to Trash")
+        holding_command("Restore", "cmd-backspace", "Restore"), holding_command("Empty", "cmd-shift-backspace", "Empty holding")
         holding_command("SelectAll", "cmd-a", "Select all"), holding_command("Look", "space", ""), holding_command("Clear", "escape", "")
         holding_command("Up", "up", ""), holding_command("Down", "down", ""), holding_command("Left", "left", ""), holding_command("Right", "right", "")
         holding_command("ExtendUp", "shift-up", ""), holding_command("ExtendDown", "shift-down", "")

@@ -17,6 +17,9 @@ Windows x64 works from a terminal, with the gaps `README.md` lists.
 - One process per data root: `main` takes `instance.lock` and the engine locks its catalog, since a
   second one's crash recovery would undo the first one's running change. Keep both locks.
 - Temporary files are noted in the catalog before they are made, and only noted ones are deleted.
+- Only `plans_delete.blood` deletes the owner's files for good, and only ones the catalog has as held,
+  inside Tidy's own holding, after the owner confirmed. Nothing else may. (A move to another disk removes
+  the source once its copy is checked.)
 
 ## Packages (`pkg/<dir>`, package and namespace `oriel.<dir>`)
 

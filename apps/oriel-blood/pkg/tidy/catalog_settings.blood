@@ -39,7 +39,10 @@ pub fn settings_json(settings: Settings) -> str {
         out.push_str("]")
     }
     out.push_str(",\"similarity\":\"${settings.similarity.as_str()}\",\"spotVariants\":${settings.spot_variants}")
-    out.push_str(",\"reencodeQuality\":\"${settings.reencode_quality.as_str()}\",\"autoAnalyze\":${settings.auto_analyze}}")
+    out.push_str(",\"reencodeQuality\":\"${settings.reencode_quality.as_str()}\",\"autoAnalyze\":${settings.auto_analyze}")
+    // Left out while off: the Rust app has no such setting.
+    if settings.delete_held { out.push_str(",\"deleteHeld\":true") }
+    out.push_str("}")
     std.text.from_utf8_lossy(out)
 }
 
@@ -119,5 +122,6 @@ pub fn parse_settings(text: str) -> Settings {
     if json_text(stored, "reencodeQuality") is .Some(name) { settings.reencode_quality = VideoQuality.parse(name) ?? settings.reencode_quality }
     settings.spot_variants = json_bool(stored, "spotVariants") ?? settings.spot_variants
     settings.auto_analyze = json_bool(stored, "autoAnalyze") ?? settings.auto_analyze
+    settings.delete_held = json_bool(stored, "deleteHeld") ?? settings.delete_held
     settings
 }

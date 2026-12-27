@@ -206,9 +206,9 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
     restored
 }
 
-/// Empties a root's holding into the Trash, batch by batch. A batch the Trash refuses stays held
-/// and is reported. Only folders inside Tidy's own holding are ever trashed.
-priv fn empty_locked(core: EngineCore, root_id: i64) -> EmptyHoldingResult needs {
+/// Empties a root's holding, batch by batch: into the Trash, or with `for_good` by deleting the files.
+/// What cannot go stays held and is reported. Only what is inside Tidy's own holding is ever touched.
+priv fn empty_locked(core: EngineCore, root_id: i64, for_good: bool) -> EmptyHoldingResult needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
 } fails { TidyError } {
     let _ = admit_root(core.catalog, core.data, root_id)?
@@ -234,12 +234,14 @@ priv fn empty_locked(core: EngineCore, root_id: i64) -> EmptyHoldingResult needs
             result.failed.push("$batch: a file was left halfway into it or out of it, so it stays")
             continue
         }
+        if for_good { result.emptied += delete_batch(core.catalog, places, root_id, batch, mut result.failed)?; continue }
         // A batch whose folder is gone from its holding place (held files taken out by hand) has
         // nothing to trash; it empties all the same, rather than staying in holding for good.
         if path_exists(batch) {
             let trashed = try places.trash(batch)
             if trashed is .Err(error) {
                 result.failed.push("$batch: $error")
+                result.refused_by_trash += 1
                 continue
             }
         }

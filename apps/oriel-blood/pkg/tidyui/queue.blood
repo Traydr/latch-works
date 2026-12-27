@@ -25,7 +25,7 @@ pub enum What {
     Analyse { root: i64, kind: oriel.tidy.AnalysisKind }
     /// History's and Holding's own work on held files.
     Restore { items: Vec<i64> }
-    Empty { root: i64 }
+    Empty { root: i64, for_good: bool }
 }
 
 /// How a change is reported.

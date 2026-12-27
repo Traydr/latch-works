@@ -1,0 +1,45 @@
+/// Emptying holding by deleting: what may be deleted, and what never is.
+namespace oriel.tidy
+
+test "deleting what is held takes the held files and nothing else" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-delete")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        for rel in ["docs/a.txt", "other/c.txt"] { let _ = bench.perform(.Hold { file_ids: [bench.id(rel)?] })? }
+        let (a, c) = (bench.held_from("docs/a.txt")?, bench.held_from("other/c.txt")?)
+        let (a_path, c_path) = (if a is .Some(x) { x.hold_path.clone() } else { "" }, if c is .Some(x) { x.hold_path.clone() } else { "" })
+        // A file the catalog knows nothing of, and a folder of holding that now leads out of it.
+        let beside = std.path.join(std.path.parent(a_path) ?? "", "not mine.txt")
+        write_text(beside, "the owner's")?
+        let (inner, outside) = (std.path.parent(c_path) ?? "", "${bench.folder}/outside")
+        std.sys.Fs.rename(inner, outside)?
+        oriel.paths.make_link(outside, inner)?
+
+        let done = bench.delete_held()?
+        assert (done.emptied, done.failed.len(), done.refused_by_trash) == (1, 1, 0)
+        assert !path_exists(a_path)
+        assert std.sys.Fs.read_text(beside)? == "the owner's"
+        assert std.sys.Fs.exists("$outside/c.txt")?
+        assert bench.held()?.len() == 1 && bench.held_from("other/c.txt")?.is_some()
+        assert !path_exists("${bench.folder}/data/sandbox-trash")
+        // What is gone cannot be put back, and says so.
+        assert !path_exists("${bench.archive}/docs/a.txt")
+    } }
+}
+
+test "a stopped deletion leaves the rest held" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-delete-stop")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = folders_bench(temp.path())?
+        defer bench.engine.close()
+        for rel in ["docs/a.txt", "other/c.txt"] { let _ = bench.perform(.Hold { file_ids: [bench.id(rel)?] })? }
+        let done = provide { StopsAfter(1) } { bench.delete_held()? }
+        assert done.emptied == 1 && done.failed.len() == 1 && done.failed[0].contains("stopped")
+        assert bench.held()?.len() == 1 && path_exists(bench.held()?[0].hold_path)
+        assert provide { Progress.Quiet(unwatched()) } { bench.delete_held()?.emptied } == 1
+        assert bench.held()?.is_empty() && Tree.of(bench.holding())?.files.is_empty()
+    } }
+}

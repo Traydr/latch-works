@@ -105,6 +105,7 @@ priv fn was_the_child() -> bool needs { Killing } fails { TidyError, std.sys.IoE
         "undo" => .Run { operation: .Undo { plan_ids: ids } }
         "restore" => .Run { operation: .RestoreHolding { ids } }
         "empty" => .Run { operation: .EmptyHolding { root_id: ids[0] } }
+        "delete" => .Run { operation: .EmptyHolding { root_id: ids[0], for_good: true } }
         _ => fail TidyError.Refused { reason: "a child cannot do that: $asked" }
     }
     if std.sys.Fs.exists("${parts[1]}/disk")? { set_apart("${parts[1]}/disk")? }
@@ -126,7 +127,7 @@ priv fn ChildWork.words(work: ChildWork) -> str {
             }
             .Undo { plan_ids } => "undo|${listed(plan_ids)}"
             .RestoreHolding { ids } => "restore|${listed(ids)}"
-            .EmptyHolding { root_id } => "empty|$root_id"
+            .EmptyHolding { root_id, for_good } => if for_good { "delete|$root_id" } else { "empty|$root_id" }
             _ => "unknown|0"
         }
     }
@@ -386,5 +387,39 @@ test "an emptying of holding killed at any point leaves every file held or in th
             at += 1
         }
         assert at >= least_points(10, 12)
+    } }
+}
+
+test "a deletion of what is held killed at any point takes only that, and is finished by the next" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-delete")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = small_bench(temp.path())?
+        let at: u64 = 1
+        loop {
+            let _ = hold_two(mut bench)?
+            let end = in_a_child(bench.folder, .Run { operation: .EmptyHolding { root_id: bench.root.id, for_good: true } }, at)
+            std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+            bench.engine = open_engine(bench.folder, bench.media)?
+            // What is still there is whole, and nothing in the archive went with it.
+            let kept = Tree.of(bench.holding())?.files.values()
+            for state in kept { std.test.assert_eq("at $at, only what was held is there", state == bench.before.file(TWO[0]) || state == bench.before.file(TWO[1]), true) }
+            let now = Tree.of(bench.archive)?
+            for rel in bench.before.files.keys() { if rel != TWO[0] && rel != TWO[1] { std.test.assert_eq("at $at, $rel is as it was", now.has(rel) && now.file(rel) == bench.before.file(rel), true) } }
+            assert bench.delete_held()?.failed.is_empty()
+            assert bench.held()?.is_empty() && Tree.of(bench.holding())?.files.is_empty()
+            assert !path_exists("${bench.folder}/data/sandbox-trash")
+            bench.check_holding()?
+            for rel in TWO {
+                std.sys.Fs.write("${bench.archive}/$rel", std.bytes.of_str(if rel == TWO[0] { "first" } else { "second" }))?
+                oriel.runtime.set_modified("${bench.archive}/$rel", bench.before.file(rel).mtime_ns)?
+            }
+            bench.scan()?
+            bench.engine.close()
+            if end == .Finished { break }
+            at += 1
+        }
+        assert at >= 6
     } }
 }

@@ -62,7 +62,7 @@ pub enum TidyHoldingMsg {
     RestoreSelected
     Reveal
     ClearSelection
-    /// Asks for everything held to go to the Trash.
+    /// Asks for everything held to go to the Trash, or to be deleted.
     Empty
     More
     Look { open: bool }
@@ -85,4 +85,6 @@ pub enum TidySettingsMsg {
     Quality { quality: u8 }
     Encoders
     AutoAnalyze { on: bool }
+    /// Emptying holding deletes for good.
+    DeleteHeld { on: bool }
 }

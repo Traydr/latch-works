@@ -118,6 +118,9 @@ file beside it that only you can read. That keeps it out of plain sight, not fro
 - Tidy changes files, so it only takes folders in the data folder's `sandbox/` or the temp folder.
   Copy an archive there to try it. `ORIEL_BLOOD_ANY_ROOT=1` lifts that; do not set it for an archive
   you have no copy of.
+- Emptying Holding moves its files to the Trash. With Settings › Tidy › "Delete permanently" on, or after
+  the Trash refused them, it deletes them for good instead, once you confirm. Undo cannot bring those back.
+  Forgetting a folder empties its holding by the same setting.
 - View only reads the folders it shows.
 - Sync talks to the server you name, and pushing and pruning change what is there. Blood's TLS and
   cryptography have not been audited: use a test server.

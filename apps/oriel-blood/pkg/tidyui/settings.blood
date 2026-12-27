@@ -109,6 +109,7 @@ pub fn State.on_settings(mut s: State, m: oriel.msg.TidySettingsMsg, mut out: Ou
         }
         .Encoders => { s.settings_page.encoders = .Some(!s.encoders_open()) }
         .AutoAnalyze { on } => { now.auto_analyze = on; s.update_settings(move now, mut out) }
+        .DeleteHeld { on } => { now.delete_held = on; s.update_settings(move now, mut out) }
     }
 }
 

@@ -342,7 +342,7 @@ fn HoldingPlaces.uses_system_trash(places: HoldingPlaces) -> bool needs { std.sy
 /// the system's Trash, so no route can forget the sandbox.
 fn HoldingPlaces.trash(places: HoldingPlaces, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
     if !places.uses_system_trash() {
-        let _ = places.data.move_to_sandbox_trash(path) catch { error => fail TidyError.Refused { reason: "Moving $path to the sandbox's trash failed: $error" } }
+        let _ = places.data.move_to_sandbox_trash(path) catch { std.sys.IoError { kind, .. } => fail TidyError.Refused { reason: "The sandbox's trash did not take it: ${kind.message()}." } }
         return
     }
     // The Recycle Bin deletes for good what it has no room for, and says nothing. Until Tidy can tell
