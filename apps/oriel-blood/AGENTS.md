@@ -38,7 +38,7 @@ Windows x64 works from a terminal, with the gaps `README.md` lists.
 | `msg` | (none) | the one `Msg` enum the window uses |
 | `view`, `tidyui`, `syncui` | `mode-view`, `mode-tidy`, `mode-sync` | the three modes |
 | `app` | `app`, `launch` | main, the event loop, workers, shell, welcome, settings, scripts |
-| `bundle` | `xtask` | the program that makes `build/Oriel Blood.app` |
+| `bundle` | `xtask` | the program that makes `build/Oriel.app` |
 
 Engines never depend on `ui`. Function names follow the Rust, so each can be found in both.
 

@@ -1,5 +1,5 @@
 <#
-Fetches the libraries and ffmpeg Oriel Blood loads on Windows, into the Rust workspace's own folders
+Fetches the libraries and ffmpeg Oriel loads on Windows, into the Rust workspace's own folders
 (git ignores them): libmpv, libvips, libavif and its DLLs, ffmpeg and ffprobe. The addresses and
 SHA-256 hashes are read from the Rust xtask's pins, and nothing is unpacked before its hash matches.
 

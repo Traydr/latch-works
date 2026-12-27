@@ -1,4 +1,4 @@
-/// The step that packs the built app as `Oriel Blood.app`.
+/// The step that packs the built app as `Oriel.app`.
 Package {
     name: "oriel.bundle"
     entry: "oriel.bundle.main"

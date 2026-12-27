@@ -102,19 +102,20 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 ```sh
 blood build oriel.app.main -o build/oriel
 blood run oriel.bundle.main
-open "build/Oriel Blood.app"
+open "build/Oriel.app"
 ```
 
 The bundle is about 185 MB, 127 MB of it ffmpeg and ffprobe, and needs nothing from this repository.
-It has its own name and id (`dev.traydr.latchworks.oriel-blood`), so it sits beside the Rust app. It
+It is called Oriel, as the Rust app was, with an id of its own
+(`dev.traydr.latchworks.oriel-blood`); Settings › General says it is the Blood version. It
 is signed ad hoc and lacks ffmpeg's licence text, so it is for the Mac that made it, not for sharing.
 Making it takes Xcode's command-line tools.
 
 There is no installer yet. To install or update it on this Mac, quit it, then:
 
 ```sh
-rm -rf "/Applications/Oriel Blood.app"
-cp -c -R "build/Oriel Blood.app" /Applications/
+rm -rf "/Applications/Oriel.app"
+cp -c -R "build/Oriel.app" /Applications/
 ```
 
 ## Where data goes

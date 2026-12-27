@@ -2,8 +2,9 @@
 /// workspace keeps the libraries its xtask fetched, which this port loads rather than fetching its own.
 namespace oriel.paths
 
-/// The app's name, in the menu bar and the bundle: not the Rust app's, so the two can't be confused.
-pub const APP_NAME: str = "Oriel Blood"
+/// The app's name, in the menu bar and the bundle.
+pub const APP_NAME: str = "Oriel"
+/// Not the Rust app's, so that the system does not take one for the other.
 pub const BUNDLE_ID: str = "dev.traydr.latchworks.oriel-blood"
 /// The executable's name in the bundle's `Contents/MacOS`.
 pub const MAC_EXECUTABLE: str = "oriel"

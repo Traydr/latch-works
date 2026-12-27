@@ -1,4 +1,4 @@
-/// Packs a built app as `build/Oriel Blood.app`, which needs nothing from this repository to run:
+/// Packs a built app as `build/Oriel.app`, which needs nothing from this repository to run:
 ///
 ///     blood run oriel.bundle.main [-- <the built app, build/oriel by default>]
 ///
