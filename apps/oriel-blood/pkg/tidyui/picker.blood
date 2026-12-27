@@ -247,6 +247,8 @@ priv fn State.type_in_picker(mut s: State, move text: str, mut out: Out) {
         while end > 1 && p.text.byte(end - 1) == '/' { end -= 1 }
         // A drive's top keeps its slash: `C:` is wherever this program is on it.
         wanted = oriel.domain.full_path(p.expanded(p.text[0..end].clone()))
+        // The path typed now decides, so a listing still on its way for an earlier one is dropped.
+        p.stamp += 1
     }
     let inside = if p.root() is .Some(root) { oriel.kit.relative_inside(root, wanted) is .Some(_) } else { true }
     let moved = wanted != p.path
