@@ -19,7 +19,7 @@ const NOTE: f32 = 260.0
 
 fn draw_workspace(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, profile: Profile) {
     let title = if cx.tight_bar() { oriel.kit.fit(mut v, profile.name, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.bar_w() - 365.0, 60.0), .End) } else { profile.name.clone() }
-    oriel.kit.top_bar(mut v, cx, title, "", .Shell(.ToggleRail)) { mut v =>
+    oriel.kit.top_bar(mut v, cx, title, "") { mut v =>
         if s.reviewed is .Some(r) && !cx.narrow_bar() {
             oriel.kit.text(mut v, "planned", "Planned ${s.ago(cx, r.planned_at, r.date)}", oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
         }

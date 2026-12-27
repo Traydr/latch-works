@@ -237,9 +237,8 @@ priv fn draw_job(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, i: u64, mode
     v.col_ix(i, ui.Box {}) { mut v =>
         v.col("job", ui.Box { gap: 6.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 } }) { mut v =>
             v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                oriel.kit.text(mut v, "mode", mode.label(), caption_font, p.muted)
                 let counts = row.counts()
-                let used = v.measure_text(counts, caption_font) + v.measure_text(mode.label(), caption_font) + 20.0
+                let used = if counts == "" { 0.0 } else { v.measure_text(counts, caption_font) + 18.0 }
                 let name = oriel.kit.fit(mut v, row.label, oriel.kit.medium(oriel.kit.BODY), width - used, .End)
                 oriel.kit.text(mut v, "label", name, oriel.kit.medium(oriel.kit.BODY), p.foreground)
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
@@ -252,7 +251,9 @@ priv fn draw_job(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, i: u64, mode
             }
             v.row("acts", ui.Box { gap: 4.0, align: .Center }) { mut v =>
                 state_mark(mut v, cx, row.state)
-                oriel.kit.text(mut v, "state", row.caption(), caption_font, p.muted)
+                let buttons: f32 = (if row.pausable { 104.0 } else { 0.0 }) + (if row.stoppable { 40.0 } else { 0.0 })
+                let state = oriel.kit.fit(mut v, "${mode.label()} · ${row.caption()}", caption_font, width - buttons - 30.0, .End)
+                oriel.kit.text(mut v, "state", state, caption_font, p.muted)
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                 if row.pausable {
                     let paused = row.state is .Paused

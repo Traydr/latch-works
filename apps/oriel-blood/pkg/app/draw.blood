@@ -62,10 +62,16 @@ priv fn bind(mut v: ui.View<oriel.msg.Msg>, a: App, c: oriel.kit.Command) {
     for s in c.strokes(a.typing) { v.key(s.key, s.mods, .Shell(.Command { name: c.name.clone() })) }
 }
 
-/// The app's name, in the header beside the window's own buttons, whatever the sidebar's width.
+/// The app's name and the sidebar's toggle, in the header beside the window's own buttons, whatever the
+/// sidebar's width.
 priv fn draw_name(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look) {
-    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), cx.p.foreground)
+        oriel.kit.button(mut v, cx, "toggle-sidebar", oriel.kit.Button {
+            icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
+            tip: oriel.kit.labelled(if cx.rail { "Expand sidebar" } else { "Compact sidebar" }, oriel.kit.SIDEBAR_KEYS)
+        }, .Shell(.ToggleRail))
+        cx.mark(oriel.kit.HEAD_TOGGLE, v.scope_id().child("toggle-sidebar"))
     }
 }
 
@@ -102,7 +108,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
         v.col("switcher", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
             let items: Vec<oriel.kit.Segment> = []
             for m in oriel.kit.ModeId.all() {
-                items.push(oriel.kit.Segment { label: m.label().clone(), icon: .Some(m.icon()), tip: mode_tip(a, m), busy: a.mark_of(m) })
+                items.push(oriel.kit.Segment { label: m.label().clone(), icon: .Some(m.icon()), tip: mode_tip(a, m) })
             }
             oriel.kit.segmented(mut v, cx, "modes", items, a.mode.index().to_u64(), true) { i => .Shell(.Go { mode: i.to_u8() }) }
         }
@@ -133,7 +139,7 @@ priv fn nav_room(cx: oriel.kit.Look) -> f32 {
     ui.nonneg_f32(cx.h - taken)
 }
 
-/// The mark on the switcher: only for a mode that is not on screen.
+/// What a mode that is not on screen is doing.
 priv fn App.mark_of(a: App, m: oriel.kit.ModeId) -> Option<oriel.kit.Activity> {
     if a.mode == m { .None } else { a.marks[m.index().to_u64()] }
 }
@@ -151,13 +157,10 @@ priv fn rail_mode(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, m: 
         radius: oriel.kit.RADIUS_LG, bg: .Some(if on { p.sidebar_active } else { ui.Color.clear() })
         hover_bg: .Some(if on { p.sidebar_active } else { p.sidebar_hover })
     })
-    v.stack(m.key(), ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: h } }) { mut v =>
+    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(.Shell(.Go { mode: m.index() }))
         v.describe(if on { ui.SELECTED } else { 0u8 }, m.label())
-        v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", m.icon(), 26.0, if on { p.primary } else { p.muted }) }
-        if a.mark_of(m) is .Some(activity) {
-            v.row("mark", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 4.0, bottom: 0.0 } }) { mut v => oriel.kit.activity_mark(mut v, cx, "busy", activity) }
-        }
+        oriel.kit.icon(mut v, "icon", m.icon(), 26.0, if on { p.primary } else { p.muted })
     }
     cx.tip(v.scope_id().child(m.key()), mode_tip(a, m))
 }

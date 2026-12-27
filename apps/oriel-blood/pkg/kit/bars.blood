@@ -9,6 +9,9 @@ pub const TOP_BAR: f32 = 53.0
 pub const HEAD_TOGGLE: str = "head-toggle"
 pub const HEAD_GAP: str = "head-gap"
 
+/// Where a page's own part of the header starts.
+pub const BAR_LEFT: f32 = 20.0
+
 pub struct NavItem {
     label: str
     icon: Icon
@@ -17,7 +20,6 @@ pub struct NavItem {
     current: bool = false
     /// Muted text: a place that is not one of the mode's pages.
     quiet: bool = false
-    busy: Option<Activity> = .None
     tip: str = ""
     disabled: bool = false
 }
@@ -56,7 +58,6 @@ pub fn nav_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: NavItem, mov
         text(mut v, "name", name, font, ink)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if item.note != "" { text(mut v, "note", item.note, regular(CAPTION), p.muted) }
-        if item.busy is .Some(a) { activity_mark(mut v, cx, "busy", a) }
     }
     if item.tip != "" { cx.tip(v.scope_id().child(key), item.tip) }
 }
@@ -77,19 +78,14 @@ pub fn line<Msg>(mut v: ui.View<Msg>, key: str, width: f32, ink: ui.Color, margi
     }
 }
 
-/// A page's bar: the sidebar's toggle, the title with a quiet note, then `body` from the right.
-/// `toggle` is `oriel.msg.Msg.Shell(.ToggleRail)`; the kit does not know the shell's messages.
+/// A page's bar: the name of what it shows with a quiet note, then `body` from the right. The mode and
+/// its page go unnamed, as the sidebar marks them.
 @inline
-pub fn top_bar<Msg>(mut v: ui.View<Msg>, cx: Look, title: str, note: str, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
+pub fn top_bar<Msg>(mut v: ui.View<Msg>, cx: Look, title: str, note: str, body: |mut ui.View<Msg>| -> ()) {
     let p = cx.p
     v.col("top-bar", ui.Box { h: .Fixed { pt: TOP_BAR } }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: TOP_BAR - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0 + cx.head_inset(), top: 0.0, right: 12.0 + cx.captions, bottom: 0.0 } }) { mut v =>
-            button(mut v, cx, "toggle-sidebar", Button {
-                icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
-                tip: labelled(if cx.rail { "Expand sidebar" } else { "Compact sidebar" }, SIDEBAR_KEYS)
-            }, move toggle)
-            cx.mark(HEAD_TOGGLE, v.scope_id().child("toggle-sidebar"))
-            text(mut v, "title", title, semibold(TITLE), p.foreground)
+        v.row("bar", ui.Box { h: .Fixed { pt: TOP_BAR - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: BAR_LEFT + cx.head_inset(), top: 0.0, right: 12.0 + cx.captions, bottom: 0.0 } }) { mut v =>
+            if title != "" { text(mut v, "title", title, semibold(TITLE), p.foreground) }
             if note != "" && !cx.narrow_bar() { text(mut v, "note", note, regular(SMALL), p.muted) }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             cx.mark(HEAD_GAP, v.scope_id().child("gap"))

@@ -1,12 +1,13 @@
 /// What `ui` does not say about its window and the keyboard, asked of the system.
 namespace oriel.app
 
-/// The Objective-C runtime, and what reads the keyboard's layout (`number_keys.blood`). Every message
-/// here takes no argument and answers a word. The main thread, which is the window's, may do all of it.
+/// The Objective-C runtime, and what reads the keyboard's layout (`number_keys.blood`). A message here
+/// takes no argument, or for `tell` one, and answers a word. The main thread, which is the window's, may do all of it.
 pub extern service ObjC {
     priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
     priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
     priv fn send(object: u64, selector: u64) -> u64 = "objc_msgSend";
+    priv fn tell(object: u64, selector: u64, about: u64) -> u64 = "objc_msgSend";
     priv fn input_source() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource";
     priv fn input_property(source: u64, name: u64) -> u64 = "TISGetInputSourceProperty";
     priv fn keyboard_kind() -> u8 = "LMGetKbdType";
@@ -52,10 +53,24 @@ fn is_full_screen() -> bool needs { ObjC } {
         let window = windows_window()
         return window != 0 && ObjC.window_long(window, STYLE) & SIZING_FRAME == 0
     }
+    ObjC.send(mac_window(), ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+}
+
+/// The app's window on a Mac, or 0: a message to nil answers nil.
+priv fn mac_window() -> u64 needs { ObjC } {
     let app = ObjC.send(ObjC.class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
-    // A message to nil answers nil, so an app with no window answers no.
-    let window = ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
-    ObjC.send(window, ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+    ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
+}
+
+/// What two clicks on a Mac's title bar do, by the owner's choice in System Settings: fill the screen or
+/// go back, minimize, or nothing.
+fn double_click_title_bar() needs { ObjC, std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    c.args = ["read", "-g", "AppleActionOnDoubleClick"]
+    // Never chosen, it has no value there and the tool fails.
+    let choice = try { std.sys.Process.run(c)?.stdout.trim().clone() } catch { _ => "Maximize" }
+    if choice == "None" { return }
+    let _ = ObjC.tell(mac_window(), if choice == "Minimize" { ObjC.selector(c"miniaturize:") } else { ObjC.selector(c"zoom:") }, 0)
 }
 
 /// `BLOOD_WIN_APPEARANCE_APPS_LIGHT`.

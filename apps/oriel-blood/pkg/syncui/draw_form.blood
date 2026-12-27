@@ -3,7 +3,7 @@ namespace oriel.syncui
 
 fn draw_welcome(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let p = cx.p
-    oriel.kit.top_bar(mut v, cx, "Sync", "", .Shell(.ToggleRail)) { mut _v => }
+    oriel.kit.top_bar(mut v, cx, "", "") { mut _v => }
     let _ = draw_error(s, cx, mut v)
     let offered = s.offered()
     v.col("welcome", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets { left: 40.0, top: 40.0, right: 40.0, bottom: 100.0 } }) { mut v =>
@@ -34,7 +34,7 @@ fn draw_form(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, editin
     let token: oriel.sync.TokenState = match profile { .Some(each) => each.token, .None => .None }
     let saved = !(token is .None)
     let f = s.form
-    oriel.kit.top_bar(mut v, cx, if old { "Edit profile" } else { "New profile" }, "", .Shell(.ToggleRail)) { mut _v => }
+    oriel.kit.top_bar(mut v, cx, if old { "Edit profile" } else { "New profile" }, "") { mut _v => }
     let banner = draw_error(s, cx, mut v)
     let wide = std.num.min<f32>(560.0, cx.page_w()) - 48.0
     v.scroll("form-scroll", ui.Box { h: .Fixed { pt: ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR - banner) } }) { mut v =>

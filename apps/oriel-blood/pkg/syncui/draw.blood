@@ -3,7 +3,7 @@ namespace oriel.syncui
 
 pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     // The profiles take a moment to be read; "Add a profile" must not flash up before them.
-    if !s.loaded { oriel.kit.top_bar(mut v, cx, "", "", .Shell(.ToggleRail)) { mut _v => }; return }
+    if !s.loaded { oriel.kit.top_bar(mut v, cx, "", "") { mut _v => }; return }
     match s.screen {
         .Form { editing } => draw_form(s, cx, mut v, editing)
         .Workspace => match s.active() {

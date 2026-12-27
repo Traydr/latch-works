@@ -172,8 +172,6 @@ pub struct Segment {
     label: str
     icon: Option<Icon> = .None
     tip: str = ""
-    /// Work under way behind it: a mark at its end.
-    busy: Option<Activity> = .None
 }
 
 /// One of a few, side by side. `fill` shares the width between them, as the mode switcher does.
@@ -192,11 +190,9 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, items: [Segment],
                 shadow_blur: if on { 2.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }
                 shadow_alpha: if on { 0.12 } else { 0.0 }
             })
-            // A mark needs more than an even share of the width, so the others give way.
-            let busy = items[i].busy is .Some(_)
             v.row_ix(i, ui.Box {
-                style: item, w: if fill && !busy { .Fill } else { .Hug }, h: .Fixed { pt: item_h }, gap: if busy { 4.0 } else { 6.0 }, align: .Center, justify: .Center
-                pad: if fill { let side: f32 = if busy { 3.0 } else { 0.0 }; ui.Insets { left: side, top: 0.0, right: side, bottom: 0.0 } } else { ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }
+                style: item, w: if fill { .Fill } else { .Hug }, h: .Fixed { pt: item_h }, gap: 6.0, align: .Center, justify: .Center
+                pad: if fill { ui.Insets.all(0.0) } else { ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }
             }) { mut v =>
                 v.on_click(msg(i))
                 v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, items[i].label)
@@ -206,26 +202,10 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, items: [Segment],
                     font: medium(BODY), color: .Some(ink), hover_color: .Some(p.tab_active_ink), inherit_hover: true
                 })
                 v.text("label", items[i].label, words)
-                if items[i].busy is .Some(a) { activity_mark(mut v, cx, "busy", a) }
             }
             cx.tip(v.scope_id().index(i), items[i].tip)
         }
     }
-}
-
-/// The mark of a mode's work: a ring that fills, or a dot that breathes.
-pub fn activity_mark<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, a: Activity) {
-    let p = cx.p
-    match a {
-        .Progress { ratio } => ring(mut v, key, ratio, 14.0, p.primary, p.outline)
-        .Working => {
-            let phase = (cx.now_ms % 2000).to_f32() / 2000.0
-            let wave = 0.5 + 0.5 * std.f32.cos(phase * 6.2831855)
-            let st = v.style(ui.Style { corners: .Circle, bg: .Some(p.primary), opacity: if cx.still { 1.0 } else { 0.4 + 0.6 * wave } })
-            v.rect(key, ui.Box { style: st, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
-        }
-    }
-    v.decorative()
 }
 
 /// How far something has come, as a ring that fills from the top.

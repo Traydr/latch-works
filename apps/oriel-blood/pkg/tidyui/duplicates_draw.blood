@@ -32,7 +32,7 @@ fn folders_width(cx: oriel.kit.Look) -> f32 { if cx.w >= FOLDERS_LEAST_WINDOW { 
 
 pub fn draw_duplicates(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let d = s.duplicates
-    oriel.kit.top_bar(mut v, cx, Page.label(.Duplicates), "", .Shell(.ToggleRail)) { mut v =>
+    oriel.kit.top_bar(mut v, cx, "", "") { mut v =>
         if d.read.data is .Some(q) && q.counts.checking > 0 { checking_line(mut v, s, cx, q.counts.checking) }
         // What counts as similar matters only where similar versions are shown.
         if !(s.duplicates_scope() is .Exact) && s.settings is .Some(now) {
@@ -212,7 +212,8 @@ priv fn draw_decision_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit
     }
 }
 
-/// The second click of two on the control just drawn is on the next set, so it does nothing.
+/// The second click of two on the control just drawn is on the next set, so it does nothing. Only for
+/// Keep, which moves files: Skip and keeping every version may be clicked as fast as the owner likes.
 priv fn single_clicks(mut v: ui.View<oriel.msg.Msg>) {
     v.on_input { move e => match e.kind {
         .Down { button: .Left, clicks } => if clicks > 1 { .Take } else { .Pass }
@@ -231,7 +232,6 @@ priv fn decision_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: 
         v.describe(0u8, label)
         oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.LABEL), p.foreground)
     }
-    single_clicks(mut v)
     cx.tip(v.scope_id().child(key), tip)
 }
 

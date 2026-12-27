@@ -12,8 +12,8 @@ pub const RAIL_WIDTH: f32 = 72.0
 /// Where the app's name starts in the header: past a Mac's window buttons, and at the edge on Windows,
 /// whose own are at the other end.
 pub const NAME_LEFT: f32 = if std.os.target() is .Windows { 16.0 } else { 90.0 }
-/// The name and what stands clear of it.
-priv const NAME_ROOM: f32 = 60.0
+/// The name, the sidebar's toggle after it, and what stands clear of them.
+priv const NAME_ROOM: f32 = 100.0
 /// Windows' minimize, maximize and close, which `ui` draws over the end of the header.
 pub const CAPTIONS_WIDTH: f32 = 138.0
 /// Below this width the sidebar is a rail unless the owner opens it.

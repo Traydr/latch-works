@@ -6,7 +6,7 @@ const UNDER: f32 = 60.0
 
 pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let h = s.history
-    oriel.kit.top_bar(mut v, cx, Page.label(.History), "", .Shell(.ToggleRail)) { mut _v => }
+    oriel.kit.top_bar(mut v, cx, "", "") { mut _v => }
     let .Some(log) = h.log.data else {
         if h.log.error != "" { oriel.kit.notice(mut v, cx, "error", .RotateCcw, "History could not be read", h.log.error) { mut _v => } }
         return

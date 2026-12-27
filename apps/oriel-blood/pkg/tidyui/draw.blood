@@ -14,7 +14,7 @@ pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
 
 /// Before there is a folder to show.
 priv fn draw_start(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
-    oriel.kit.top_bar(mut v, cx, "Tidy", "", .Shell(.ToggleRail)) { mut _v => }
+    oriel.kit.top_bar(mut v, cx, "", "") { mut _v => }
     match s.phase {
         .Starting => v.row("starting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             oriel.kit.text(mut v, "words", "Starting…", oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)

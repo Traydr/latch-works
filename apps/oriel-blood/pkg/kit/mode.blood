@@ -25,7 +25,7 @@ pub fn ModeId.index(m: ModeId) -> u8 { match m { .View => 0, .Tidy => 1, .Sync =
 
 pub fn ModeId.at(index: u8) -> ModeId { match index { 1 => .Tidy, 2 => .Sync, _ => .View } }
 
-/// The mark a mode shows on the switcher while it works and is not on screen.
+/// What a mode does while it works and is not on screen, as its tooltip on the switcher says it.
 @derive(Copy, Eq, Show)
 pub enum Activity { Working, Progress { ratio: f32 } }
 
@@ -41,7 +41,7 @@ pub fn Activity.describe(a: Activity, m: ModeId) -> str {
 
 /// What a mode is doing, asked for after every change: `work(s: State) -> Work`.
 pub struct Work {
-    /// The mark on the switcher.
+    /// What the switcher's tooltip says of it.
     shown: Option<Activity> = .None
     /// Whether quitting now would cut off a change to the owner's files.
     holds_quit: bool = false

@@ -20,12 +20,12 @@ struct Loop {
     /// The size to go back to from a zoom.
     normal: Option<SavedBounds> = .None
     main_h: f32 = 900.0
-    /// When the mark of a mode at work next breathes.
-    breathe_at: Option<u64> = .None
     done: bool = false
     /// The header's controls as Windows last heard of them: see `titlebar.blood`.
     title_bar: Vec<f32> = []
     dark_window: Option<bool> = .None
+    /// When and where a Mac's header was last pressed, until a second press.
+    pressed: Option<(u64, f32, f32)> = .None
 }
 
 pub fn now_ms() -> u64 needs { ui.WindowHost } { ui.WindowHost.now_ns() / 1_000_000 }
@@ -122,9 +122,7 @@ priv fn take_answers(
 /// Draws the state if it changed, and again when the layout says so: a menu's button moved, or a
 /// list scrolled past what was drawn of it. Only the last of these is shown.
 priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>) needs { ui.WindowHost } {
-    let breathes = if s.breathe_at is .Some(at) { a.now_ms >= at } else { false }
-    if breathes { s.breathe_at = .None }
-    if a.dirty || breathes { redraw(a, mut w); a.dirty = false }
+    if a.dirty { redraw(a, mut w); a.dirty = false }
     let kind = w.step_host_with(a, mut sh) { a, mut v => draw(a, mut v) }
     for _ in 0..4 {
         if !a.look().settle(w) { break }
@@ -160,7 +158,7 @@ priv fn ask_for_pictures(mut a: App) {
     a.dirty = was
 }
 
-/// The tooltip, the breathing mark and the window's saved place; the soonest of all deadlines.
+/// The tooltip, the scroll bars and the window's saved place; the soonest of all deadlines.
 priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, sh: ui.Window, soonest: Option<u64>) -> Option<u64> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     let next = soonest
     let now = a.now_ms
@@ -177,14 +175,6 @@ priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, 
     }
     if cx.bars_until() is .Some(at) { if now >= at { a.dirty = true } else { next = sooner(next, at) } }
     if s.save_at is .Some(at) { if now >= at { save_window(a, mut s, sh) } else { next = sooner(next, at) } }
-    if !cx.still {
-        for m in oriel.kit.ModeId.all() {
-            if m == a.mode || a.marks[m.index().to_u64()] != .Some(oriel.kit.Activity.Working) { continue }
-            let at = s.breathe_at ?? now + 100
-            s.breathe_at = .Some(at)
-            next = sooner(next, at)
-        }
-    }
     if a.dirty { sooner(next, now) } else { next }
 }
 
@@ -219,6 +209,7 @@ priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
         s.tip_at = .None
     }
     let _ = sh.route_event_with(by_digit(a, e), mut w, mut a, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
+    if e.kind == ui.engine.EV_DOWN { press_title_bar(a, mut s, w, e) }
 }
 
 /// Quits at once, or, while a mode is changing files, hides the window and quits when that ends.

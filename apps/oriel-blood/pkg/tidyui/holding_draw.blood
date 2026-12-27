@@ -6,7 +6,7 @@ pub fn draw_holding(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     let total: i64 = if h.list.data is .Some(list) { list.total } else { 0 }
     let note = if h.list.data is .Some(list) && total > 0 { "${oriel.domain.format.plural(total, "file")} · ${size_label(list.bytes)}" } else { "" }
     let busy = s.is_moving_held()
-    oriel.kit.top_bar(mut v, cx, Page.label(.Holding), note, .Shell(.ToggleRail)) { mut v =>
+    oriel.kit.top_bar(mut v, cx, "", note) { mut v =>
         if total > 0 { empty_button(mut v, cx, busy, if s.deletes_held() { "Delete permanently" } else { "Empty to $TRASH" }) }
     }
     let .Some(list) = h.list.data else {
