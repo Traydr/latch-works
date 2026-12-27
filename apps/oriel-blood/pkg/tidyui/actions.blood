@@ -205,22 +205,28 @@ priv fn State.announce_all(mut s: State, plans: [oriel.tidy.PlanSummary], notes:
     let held: i64 = 0
     let before: i64 = 0
     let after: i64 = 0
+    let (done, skipped) = (0i64, 0i64)
     for p in plans {
         if p.can_undo() { undoable.push(p.clone()) }
         ids.push(p.id)
         held += p.held.bytes
         before += p.bytes_before
         after += p.bytes_after
+        done += p.done
+        skipped += p.skipped
     }
+    // Files that changed since the scan are all left alone, and a check mark would say they were not.
+    let idle = done == 0 && skipped > 0 && notes.len == 0
     let title = item.options.title
     let saved = std.num.max<i64>(before - after, 0)
     let summary: Vec<str> = []
     if saved > 0 { summary.push("${size_label(saved)} out") }
     if held > 0 { summary.push("${size_label(held)} in holding") }
+    if idle { summary.push("${oriel.domain.format.plural(skipped, "item")} skipped; History says why") }
     for n in notes { summary.push(n.clone()) }
     if item.what is .TidyUp { root, .. } { s.tidied = .Some(Tidied { root, saved, plans: move ids }) }
-    let words = if plans.len == 0 { if notes.len == 0 { "Nothing to tidy" } else { "That didn't work" } } else if saved > 0 { "$title · ${size_label(saved)}" } else { title.clone() }
-    let t = oriel.kit.Toast { tone: if notes.len > 0 { .Fault } else if plans.len == 0 { .Info } else { .Done }, text: words, detail: std.text.join(summary, " · ") }
+    let words = if plans.len == 0 { if notes.len == 0 { "Nothing to tidy" } else { "That didn't work" } } else if idle { "Nothing was tidied" } else if saved > 0 { "$title · ${size_label(saved)}" } else { title.clone() }
+    let t = oriel.kit.Toast { tone: if notes.len > 0 { .Fault } else if plans.len == 0 || idle { .Info } else { .Done }, text: words, detail: std.text.join(summary, " · ") }
     if !undoable.is_empty() {
         let entry = UndoEntry { act: .Plans { plans: move undoable }, title: title.clone() }
         s.undo.push(entry.clone())

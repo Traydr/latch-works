@@ -348,11 +348,26 @@ fn HoldingPlaces.trash(places: HoldingPlaces, path: str) needs { std.sys.Env, st
     // The Recycle Bin deletes for good what it has no room for, and says nothing. Until Tidy can tell
     // the two apart, held files stay in holding.
     if std.os.target() is .Windows { fail TidyError.Refused { reason: "Tidy cannot empty holding into the Recycle Bin yet, so $path stays where it is." } }
-    // macOS's own tool, through which the owner can put a batch back. It must not claim success
-    // for a file still there.
+    // macOS's own tool, through which the owner can put a batch back. It uses the Trash of the disk the
+    // batch is on, and where there is none it fails and leaves the batch. It must not claim success for
+    // a file still there.
     let ran = try oriel.tools.ToolRun.new("/usr/bin/trash", ["-s", path.clone()], 600 * oriel.tools.SECOND_NS).run()
-    if ran is .Ok(output) && output.success() && !path_exists(path) { return }
-    fail TidyError.Refused { reason: "Moving $path to the Trash failed." }
+    match ran {
+        .Ok(output) => {
+            if output.success() && !path_exists(path) { return }
+            fail TidyError.Refused { reason: "The Trash did not take it.${trash_words(output.stderr)}" }
+        }
+        .Err(error) => fail TidyError.Refused { reason: "The Trash could not be asked: $error" }
+    }
+}
+
+/// What the system says in the tool's report, a space before it: the first words it quotes after the
+/// error's number, as in `Code=512 "“batch” couldn’t be moved to the trash."`.
+priv fn trash_words(report: str) -> str {
+    let parts = report.split("Code=")
+    if parts.len() < 2 { return "" }
+    let quoted = parts[1].split("\"")
+    if quoted.len() < 3 { "" } else { " ${quoted[1]}" }
 }
 
 /// Keeps held files findable when the data folder moves, since the catalog records each one's
