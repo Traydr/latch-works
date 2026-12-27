@@ -108,6 +108,13 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   commit is one write there.
 - A layer cannot pass on the calls of a C service (`..` is `layer_service_mismatch`), so tests that need
   to stop inside one do it in C: `oriel_win_test_*` in `runtime_win.c`, off unless a test asks.
+- `IFileOperation` deletes for good what the Recycle Bin does not take, and answers success. For a single
+  file over the bin's size even `PreDeleteItem` has `TSF_DELETE_RECYCLE_IF_POSSIBLE` set; only
+  `PostDeleteItem`, too late, names no new item. A folder is asked about again file by file, without the
+  flag, so `runtime_win.c` recycles only folders and refuses every item after the first. A file open
+  elsewhere fails in `PostDeleteItem` alone: `PerformOperations` and `GetAnyOperationsAborted` say all is well.
+- Blood's programs are `longPathAware`, and in those `IFileOperation` recycles no folder with a path over
+  260 characters in it. `ITransferSource::RecycleItem` takes some of them and never deletes; it is not used.
 - Programs need `VCRUNTIME140.dll`, which a new Windows does not have.
 - `blood profile` shows no memory or counters.
 - The tests' verdict cache is off for packages with C, so `tidy` runs in full each time.

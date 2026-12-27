@@ -31,7 +31,9 @@ damage the owner's files. It stays in the repository and installed until the lis
 
 - [x] On a Mac, Tidy empties holding into the Trash of the disk it is on, or keeps it and says why (run
       on 2026-12-27 on the system disk, another disk, and one without a usable Trash).
-- [ ] On Windows, Tidy empties holding into the Recycle Bin.
+- [x] On Windows, Tidy empties holding into the Recycle Bin, or keeps it and says why (run on 2026-12-27
+      on the system disk, with a batch too large, one with a long path, one with an open file, and the
+      app killed before and after the shell's call).
 - [ ] Tidy works on the owner's own folders. Until then it takes only a `sandbox/` or the temp folder.
 - [ ] Roots, history, holding, settings and Sync profiles move over from `~/.latch-works/oriel`.
 - [ ] Sync has run against a real Pane View over HTTPS, and the owner accepts Blood's TLS or Sync uses

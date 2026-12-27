@@ -86,7 +86,9 @@ blood test pkg/tidy --timeout 900     # its longest tests take a minute or two
 Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
 `%USERPROFILE%\.latch-works\oriel-blood`. Missing there, next to the Mac:
 
-- Holding cannot be emptied into the Recycle Bin, so Tidy refuses it. In a `sandbox/` it can be emptied.
+- Holding empties into the Recycle Bin, batch by batch, but a batch stays held when it is larger than the
+  bin, has a path over 260 characters, or its drive has no bin or has it off: Windows would delete it
+  for good. Take such a batch out by hand. A batch with a file open in another program stays too.
 - Tidy refuses volumes that give no file identity, and has not been tried between two
   real disks: its tests make a folder stand in for the second one.
 - No network folders (`\\server\share`), and a running ffmpeg cannot be paused.
