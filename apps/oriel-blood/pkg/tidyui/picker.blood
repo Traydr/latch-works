@@ -236,14 +236,17 @@ pub fn State.on_picker(mut s: State, move m: oriel.msg.TidyPickerMsg, mut out: O
 priv fn State.type_in_picker(mut s: State, move text: str, mut out: Out) {
     let .Some(p) = std.mem.take(mut s.picker) else { return }
     // A path typed or pasted the Windows way is kept, and shown, the way the list writes its own.
-    p.text = if std.os.target() is .Windows { oriel.domain.full_path(text) } else { move text }
+    // A drive's letter alone waits for its slash, which would be there twice otherwise.
+    let only_drive = text.len() == 2 && text.ends_with(":")
+    p.text = if std.os.target() is .Windows && !only_drive { oriel.domain.full_path(text) } else { move text }
     p.marked = .None
     let cut = p.text.len() - p.query().len()
     let wanted = p.path.clone()
     if cut > 0 {
         let end = cut
         while end > 1 && p.text.byte(end - 1) == '/' { end -= 1 }
-        wanted = p.expanded(p.text[0..end].clone())
+        // A drive's top keeps its slash: `C:` is wherever this program is on it.
+        wanted = oriel.domain.full_path(p.expanded(p.text[0..end].clone()))
     }
     let inside = if p.root() is .Some(root) { oriel.kit.relative_inside(root, wanted) is .Some(_) } else { true }
     let moved = wanted != p.path
