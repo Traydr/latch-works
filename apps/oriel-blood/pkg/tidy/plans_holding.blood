@@ -345,9 +345,12 @@ fn HoldingPlaces.trash(places: HoldingPlaces, path: str) needs { std.sys.Env, st
         let _ = places.data.move_to_sandbox_trash(path) catch { std.sys.IoError { kind, .. } => fail TidyError.Refused { reason: "The sandbox's trash did not take it: ${kind.message()}." } }
         return
     }
-    // The Recycle Bin deletes for good what it has no room for, and says nothing. Until Tidy can tell
-    // the two apart, held files stay in holding.
-    if std.os.target() is .Windows { fail TidyError.Refused { reason: "Tidy cannot empty holding into the Recycle Bin yet, so $path stays where it is." } }
+    if std.os.target() is .Windows {
+        let moved = try oriel.runtime.recycle_folder(path)
+        if moved is .Err(error) { fail TidyError.Refused { reason: "The Recycle Bin did not take it. ${error.words}" } }
+        if path_exists(path) { fail TidyError.Refused { reason: "The Recycle Bin did not take all of it." } }
+        return
+    }
     // macOS's own tool, through which the owner can put a batch back. It uses the Trash of the disk the
     // batch is on, and where there is none it fails and leaves the batch. It must not claim success for
     // a file still there.

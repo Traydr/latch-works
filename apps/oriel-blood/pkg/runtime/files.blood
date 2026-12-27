@@ -90,6 +90,34 @@ pub fn copy_new(from: str, to: str) needs { Sys, std.sys.Fs } fails { std.sys.Io
     set_modified(to, before.mtime_ns)?
 }
 
+/// Why the Recycle Bin did not take a folder, as a sentence.
+@derive(std.Eq)
+pub struct NotRecycled { pub words: str }
+
+/// Moves the folder `path` into Windows' Recycle Bin whole, from where the owner can restore it, or
+/// leaves it whole. Windows deletes for good what the bin does not take (a folder larger than the bin,
+/// or with a path over 260 characters in it), so that is refused. Only a folder, and not a link to
+/// one: a single file too large for the bin is deleted without a sign beforehand.
+pub fn recycle_folder(path: str) needs { Sys } fails { NotRecycled } {
+    let code = Sys.win_recycle(path)
+    if code != 0 { fail NotRecycled { words: recycle_words(code) } }
+}
+
+priv fn recycle_words(code: u32) -> str needs { Sys } {
+    match code {
+        // `COPYENGINE_E_RECYCLE_FORCE_NUKE`, for which the shell has no words of its own, nor for these.
+        0x8027_0036 => "It is too large for the bin, a path in it is too long, or this drive has no bin or has it off. Windows would have deleted it for good."
+        0x8027_0027 | 0x8027_0028 => "A file in it is open in another program."
+        0x8027_0021 | 0x8027_0022 => "Windows does not allow it."
+        _ => {
+            let room: [u8; 1024] = [0; 1024]
+            let length = Sys.win_words(code, mut room)
+            let words = if length == 0 { "" } else { std.text.from_utf8_lossy(room[..length]) }
+            if words.is_empty() { "Windows gives the error $code." } else { words }
+        }
+    }
+}
+
 /// Sets the modification time of `path` itself to `ns` since 1970, leaving its access time.
 pub fn set_modified(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: std.time.Timestamp { ns } })?

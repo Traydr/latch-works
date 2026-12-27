@@ -132,3 +132,36 @@ test "a clone keeps the bytes, the time and the flags, and is another file" {
         assert std.sys.Fs.read_text(temp.join("new/folder/settings.json")?)? == "{}"
     }
 }
+
+/// Windows would delete each of these for good, or without asking the sink that guards against it. None
+/// of them can reach the owner's Recycle Bin: no bin takes 15 TB.
+@target(os: "windows")
+test "what the recycle bin would delete for good stays whole" {
+    provide { std.sys.Host, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-recycle")?
+        defer std.r#test.TempDir.close(move temp)?
+        let batch = temp.join("batch")?
+        std.sys.Fs.make_dir_all("$batch/inner")?
+        put("$batch/a.txt", "first")?
+        put("$batch/inner/b.txt", "second")?
+        // Sparse, so it takes no disk.
+        let huge = "$batch/inner/huge.bin"
+        put(huge, "")?
+        for asked in ["sparse setflag $huge", "file seteof $huge 15000000000000"] {
+            let c = std.sys.command("fsutil")
+            c.args = asked.split(" ")
+            assert std.sys.Process.run_status(c)?.status == .Code(0)
+        }
+        assert std.sys.Fs.stat(huge)?.len == 15_000_000_000_000
+
+        let refused = try recycle_folder(batch)
+        assert refused is .Err(error) && error.words.contains("deleted it for good")
+        assert std.sys.Fs.read_text("$batch/a.txt")? == "first"
+        assert std.sys.Fs.read_text("$batch/inner/b.txt")? == "second"
+        assert std.sys.Fs.exists(huge)?
+
+        assert (try recycle_folder(huge)).is_err()
+        assert std.sys.Fs.exists(huge)?
+        assert (try recycle_folder("$batch/none")).is_err()
+    }
+}

@@ -41,4 +41,8 @@ pub shareable extern service Sys {
     fn win_private_bytes() -> u64 = "oriel_win_private_bytes";
     priv fn win_rename_new(from: [u8], to: [u8]) -> u32 = "oriel_win_rename_new";
     priv fn win_copy_new(from: [u8], to: [u8]) -> u32 = "oriel_win_copy_new";
+    /// Answers 0 or an `HRESULT`.
+    priv fn win_recycle(path: [u8]) -> u32 = "oriel_win_recycle";
+    /// Windows' words for an `HRESULT`, and how many bytes of `out` they take.
+    priv fn win_words(code: u32, mut out: [u8]) -> u64 = "oriel_win_words";
 }

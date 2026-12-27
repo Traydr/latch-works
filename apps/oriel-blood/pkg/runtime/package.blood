@@ -13,7 +13,8 @@ Package {
             "getattrlist", "getattrlistbulk", "clonefile", "renamex_np",
             "oriel_win_*",
         ]
-        // `synchronization` holds WaitOnAddress, `mincore` the clock that stops in sleep.
-        windows: Link { c_sources: ["win/runtime_win.c"], c_flags: ["-std=c23"], libs: ["synchronization", "mincore"] }
+        // `synchronization` holds WaitOnAddress, `mincore` the clock that stops in sleep, and the last
+        // three the shell's calls behind the Recycle Bin.
+        windows: Link { c_sources: ["win/runtime_win.c"], c_flags: ["-std=c23"], libs: ["synchronization", "mincore", "ole32", "shell32", "uuid"] }
     }
 }

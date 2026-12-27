@@ -1,8 +1,11 @@
 // What the runtime asks of Windows that Blood cannot declare as it stands: atomics on an address,
 // which are compiler intrinsics there, and file calls whose error has to be read before anything
 // else runs on the thread. Only `sys.blood` names these.
+#define COBJMACROS
 #include <windows.h>
 #include <psapi.h>
+#include <shobjidl.h>
+#include <sherrors.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -133,6 +136,167 @@ uint32_t oriel_win_copy_new(const uint8_t *from, size_t from_length, const uint8
     free(a);
     free(b);
     return error;
+}
+
+// The Recycle Bin, through the shell's IFileOperation, which has no answer for "this would be deleted
+// for good" but its progress sink. The sink lets one item through, the folder itself, and only while
+// the shell means to recycle it. A folder the bin cannot take comes back file by file, to be deleted;
+// each of those is refused, and a folder cannot go before what is in it. So the folder goes whole or
+// not at all. A single file has no such second question: one larger than the bin is deleted with
+// every answer a success, which is why `oriel_win_recycle` takes folders alone.
+typedef struct {
+    IFileOperationProgressSink face;
+    LONG owners;
+    int asked, refused, binned;
+    HRESULT failed;
+} RecycleSink;
+
+static HRESULT STDMETHODCALLTYPE sink_query(IFileOperationProgressSink *self, REFIID wanted, void **out) {
+    *out = NULL;
+    if (!IsEqualIID(wanted, &IID_IUnknown) && !IsEqualIID(wanted, &IID_IFileOperationProgressSink)) return E_NOINTERFACE;
+    *out = self;
+    InterlockedIncrement(&((RecycleSink *)self)->owners);
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE sink_add(IFileOperationProgressSink *self) { return (ULONG)InterlockedIncrement(&((RecycleSink *)self)->owners); }
+
+static ULONG STDMETHODCALLTYPE sink_release(IFileOperationProgressSink *self) {
+    LONG left = InterlockedDecrement(&((RecycleSink *)self)->owners);
+    if (!left) free(self);
+    return (ULONG)left;
+}
+
+static HRESULT STDMETHODCALLTYPE sink_before_delete(IFileOperationProgressSink *self, DWORD flags, IShellItem *item) {
+    (void)item;
+    RecycleSink *sink = (RecycleSink *)self;
+    if (!sink->asked++ && (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) return S_OK;
+    sink->refused = 1;
+    return E_ABORT;
+}
+
+// `made` is the item in the bin; without one, nothing went there.
+static HRESULT STDMETHODCALLTYPE sink_after_delete(IFileOperationProgressSink *self, DWORD flags, IShellItem *item, HRESULT result, IShellItem *made) {
+    (void)flags, (void)item;
+    RecycleSink *sink = (RecycleSink *)self;
+    if (FAILED(result)) { if (!sink->failed) sink->failed = result; }
+    else if (made) sink->binned = 1;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sink_start(IFileOperationProgressSink *self) { (void)self; return S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_finish(IFileOperationProgressSink *self, HRESULT result) { (void)self, (void)result; return S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_progress(IFileOperationProgressSink *self, UINT total, UINT done) { (void)self, (void)total, (void)done; return S_OK; }
+
+// A recycling never asks for these.
+static HRESULT STDMETHODCALLTYPE sink_before_rename(IFileOperationProgressSink *self, DWORD flags, IShellItem *item, LPCWSTR name) {
+    (void)self, (void)flags, (void)item, (void)name;
+    return E_ABORT;
+}
+static HRESULT STDMETHODCALLTYPE sink_after_rename(IFileOperationProgressSink *self, DWORD flags, IShellItem *item, LPCWSTR name, HRESULT result, IShellItem *made) {
+    (void)self, (void)flags, (void)item, (void)name, (void)result, (void)made;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE sink_before_put(IFileOperationProgressSink *self, DWORD flags, IShellItem *item, IShellItem *folder, LPCWSTR name) {
+    (void)self, (void)flags, (void)item, (void)folder, (void)name;
+    return E_ABORT;
+}
+static HRESULT STDMETHODCALLTYPE sink_after_put(IFileOperationProgressSink *self, DWORD flags, IShellItem *item, IShellItem *folder, LPCWSTR name, HRESULT result, IShellItem *made) {
+    (void)self, (void)flags, (void)item, (void)folder, (void)name, (void)result, (void)made;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE sink_before_new(IFileOperationProgressSink *self, DWORD flags, IShellItem *folder, LPCWSTR name) {
+    (void)self, (void)flags, (void)folder, (void)name;
+    return E_ABORT;
+}
+static HRESULT STDMETHODCALLTYPE sink_after_new(IFileOperationProgressSink *self, DWORD flags, IShellItem *folder, LPCWSTR name, LPCWSTR model, DWORD attributes, HRESULT result, IShellItem *made) {
+    (void)self, (void)flags, (void)folder, (void)name, (void)model, (void)attributes, (void)result, (void)made;
+    return S_OK;
+}
+
+static IFileOperationProgressSinkVtbl sink_calls = {
+    .QueryInterface = sink_query, .AddRef = sink_add, .Release = sink_release,
+    .StartOperations = sink_start, .FinishOperations = sink_finish,
+    .PreRenameItem = sink_before_rename, .PostRenameItem = sink_after_rename,
+    .PreMoveItem = sink_before_put, .PostMoveItem = sink_after_put,
+    .PreCopyItem = sink_before_put, .PostCopyItem = sink_after_put,
+    .PreDeleteItem = sink_before_delete, .PostDeleteItem = sink_after_delete,
+    .PreNewItem = sink_before_new, .PostNewItem = sink_after_new,
+    .UpdateProgress = sink_progress, .ResetTimer = sink_start, .PauseTimer = sink_start, .ResumeTimer = sink_start,
+};
+
+static HRESULT recycle_with(IFileOperation *work, IShellItem *item, RecycleSink *sink) {
+    HRESULT result = IFileOperation_SetOperationFlags(work, FOF_NO_UI | FOFX_ADDUNDORECORD | FOF_NOERRORUI | FOF_SILENT | FOFX_SHOWELEVATIONPROMPT | FOFX_RECYCLEONDELETE);
+    if (SUCCEEDED(result)) result = IFileOperation_DeleteItem(work, item, &sink->face);
+    if (FAILED(result)) return result;
+    oriel_win_test_point();
+    result = IFileOperation_PerformOperations(work);
+    oriel_win_test_point();
+    BOOL aborted = TRUE;
+    HRESULT told = IFileOperation_GetAnyOperationsAborted(work, &aborted);
+    // The sink's refusal ends the whole with E_ABORT, which says less.
+    if (sink->refused) return COPYENGINE_E_RECYCLE_FORCE_NUKE;
+    if (sink->failed) return sink->failed;
+    if (FAILED(result)) return result;
+    if (FAILED(told)) return told;
+    if (aborted) return COPYENGINE_E_CANCELLED;
+    return sink->binned ? S_OK : COPYENGINE_E_RECYCLE_UNKNOWN_ERROR;
+}
+
+typedef struct { const wchar_t *path; HRESULT result; } Recycling;
+
+static DWORD WINAPI recycle_on_thread(LPVOID given) {
+    Recycling *asked = given;
+    asked->result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(asked->result)) return 0;
+    IFileOperation *work = NULL;
+    IShellItem *item = NULL;
+    RecycleSink *sink = calloc(1, sizeof *sink);
+    asked->result = sink ? CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_ALL, &IID_IFileOperation, (void **)&work) : E_OUTOFMEMORY;
+    if (sink) { sink->face.lpVtbl = &sink_calls; sink->owners = 1; }
+    if (SUCCEEDED(asked->result)) asked->result = SHCreateItemFromParsingName(asked->path, NULL, &IID_IShellItem, (void **)&item);
+    if (SUCCEEDED(asked->result)) asked->result = recycle_with(work, item, sink);
+    if (item) IShellItem_Release(item);
+    if (work) IFileOperation_Release(work);
+    if (sink) sink_release(&sink->face);
+    CoUninitialize();
+    return 0;
+}
+
+// Moves a folder into the Recycle Bin whole, or leaves it whole. 0, or the HRESULT that says why not:
+// COPYENGINE_E_RECYCLE_FORCE_NUKE when the bin would not have it and Windows would have deleted it.
+uint32_t oriel_win_recycle(const uint8_t *path, size_t length) {
+    wchar_t *whole = wide_path(path, length);
+    if (!whole) return (uint32_t)HRESULT_FROM_WIN32(GetLastError());
+    DWORD kind = GetFileAttributesW(whole);
+    DWORD error = kind == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+    // A link would go without a question for what is behind it.
+    if (!error && (!(kind & FILE_ATTRIBUTE_DIRECTORY) || (kind & FILE_ATTRIBUTE_REPARSE_POINT))) error = ERROR_DIRECTORY;
+    Recycling asked = { .result = HRESULT_FROM_WIN32(error) };
+    if (!error) {
+        // The shell takes no verbatim path, and any length of a plain one.
+        int share = !wcsncmp(whole, L"\\\\?\\UNC\\", 8);
+        if (share) whole[6] = L'\\';
+        asked.path = whole + (share ? 6 : 4);
+        // An apartment of its own: the caller's thread may be of another kind, and it only waits.
+        HANDLE thread = CreateThread(NULL, 0, recycle_on_thread, &asked, 0, NULL);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        } else {
+            asked.result = HRESULT_FROM_WIN32(GetLastError());
+        }
+    }
+    free(whole);
+    return (uint32_t)asked.result;
+}
+
+// Windows' words for an HRESULT, as UTF-8 without a line's end. Their length, 0 when it has none.
+uint64_t oriel_win_words(uint32_t code, uint8_t *out, size_t room) {
+    wchar_t text[512];
+    int length = (int)FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, text, 512, NULL);
+    while (length > 0 && text[length - 1] <= L' ') length--;
+    return length > 0 ? (uint64_t)WideCharToMultiByte(CP_UTF8, 0, text, length, (char *)out, (int)room, NULL, NULL) : 0;
 }
 
 // The machine's memory in bytes, or 0.
