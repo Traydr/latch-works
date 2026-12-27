@@ -71,6 +71,8 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
 - `image_styled` ignores `radius`: clip with a rounded parent. There are no scroll bars.
 - A focused text field takes ↑, ↓ and its editing keys before `v.key` does (since 0.0.23): bind them on
   the field with `v.on_key`, straight after it.
+- `ui` tells of a new window size only if the last draw read the size through the view (`v.width()`).
+  Otherwise it lays the old page out again and drops the event.
 - KeyUp goes only to the focused control. An overlay with `blocks_input` cuts off the window's keys.
 - Bare keys arrive as text without a key code, chords as key events.
 - Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
@@ -101,8 +103,6 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   binds it. Emoji are drawn in one colour. `ui.desktop` has no badge or notifications.
 - With `unified_toolbar` `ui` draws minimize, maximize and close itself, 46 points wide and 32 high whatever the
   header's height, dark or light by the window's theme. It gives out no window handle: `appkit.blood` finds it.
-- `ui` tells of a new window size only if the last draw read the size through the view (`v.width()`).
-  Otherwise it lays the old page out again and drops the event.
 - `Process` can kill a tool but not suspend it. A kill reads as signal 9.
 - `bsqlite`'s writer takes the whole file for itself until it closes, with no `-shm` beside the log. One
   commit is one write there.

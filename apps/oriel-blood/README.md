@@ -152,5 +152,5 @@ Sync:
 - HTTPS works with TLS 1.3 servers only.
 - Tokens are not kept in the Keychain; see "Where data goes".
 
-Never tried: Tidy with the system Trash (only used when `ORIEL_DATA_DIR` is unset), a real Pane View
-server, VoiceOver, and a power cut during a change.
+Never tried: a real Pane View server, VoiceOver, and a power cut during a change. Tidy uses the system
+Trash only when `ORIEL_DATA_DIR` is unset; otherwise `<data>/sandbox-trash` stands in for it.
