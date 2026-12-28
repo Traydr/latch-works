@@ -15,6 +15,18 @@ priv const BUSY_TIMEOUT_MS: i64 = 5000
 /// Opens the catalog at `path`, creating it and its folder if absent, and brings it up to the
 /// latest version.
 pub fn open_catalog(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_prepared(path)?
+    let keyed = try key_details_by_file(mut db)
+    let .Err(why) = keyed else { return db }
+    // The catalog opens without it: on a full disk the owner needs Tidy to make room. A database that
+    // failed halfway may answer nothing more, so it is opened again.
+    bsqlite.Database.close(move db)
+    let again = open_prepared(path)?
+    let _ = after_failed_copy(mut again, why)
+    again
+}
+
+priv fn open_prepared(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     // Tidy's own file, so opening trusts it instead of reading every page of it first.
     let db = bsqlite.Database.open_rw_trusted(path)?
     errdefer bsqlite.Database.close(move db)
@@ -28,6 +40,7 @@ pub fn open_memory_catalog() -> bsqlite.Database needs { std.sys.Fs } fails { bs
     let db = bsqlite.Database.open_memory_rw()?
     errdefer bsqlite.Database.close(move db)
     prepare_catalog(mut db)?
+    key_details_by_file(mut db)?
     db
 }
 
