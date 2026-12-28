@@ -215,8 +215,8 @@ priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> Step
     match step.spec {
         .Hold { reason, keepers, .. } => {
             check_keepers(keepers)?
-            let _ = hold_file(core.catalog, run.places, hold_request(run, step, step.from_rel, reason))?
-            core.catalog.ask { mut db => try forget_file(mut db, step.root_id, step.from_rel) }?
+            let id = hold_file(core.catalog, run.places, hold_request(run, step, step.from_rel, reason))?
+            row_follows_to_holding(core.catalog, id)?
             done_with(0)
         }
         .Move | .Rename => {

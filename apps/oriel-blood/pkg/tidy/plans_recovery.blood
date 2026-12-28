@@ -94,7 +94,11 @@ priv fn settle_holding_row(catalog: Catalog, places: HoldingPlaces, record: Hold
         state = if going { "" } else { "restored" }
     }
     // The empty state is a file that never left, whose row goes.
-    if state.is_empty() { forget_hold(catalog, record.id)? } else { catalog.ask { mut db => try set_holding_state(mut db, record.id, state) }? }
+    if state.is_empty() { forget_hold(catalog, record.id)? } else if state == "restored" {
+        note_restored(catalog, record, .None)?
+        // Similar clusters may be kept from while it was away.
+        catalog.ask { mut db => try prints_changed(mut db) }?
+    } else { catalog.ask { mut db => try set_holding_state(mut db, record.id, state) }? }
 }
 
 /// Finishes or takes back a step that had begun.

@@ -1,0 +1,115 @@
+/// What the catalog keeps of a file in holding, for when it comes back: its row, its print
+/// (`held_files`) and its closer looks (`held_comparisons`). They leave the library's own tables with the
+/// file, and go in again under its old id, so an undo or a restore finds it as it was and reads nothing.
+///
+/// They hang off the file's holding row. A trigger drops them once that says the file is back or was
+/// emptied, and they go with it when its root is forgotten, so there are never more of them than files
+/// in holding, whichever build empties it.
+namespace oriel.tidy
+
+/// The columns of `files` kept as they are, by the same names. The others say where the file is, and
+/// come from its holding row.
+priv fn held_columns() -> Vec<str> {
+    let columns: Vec<str> = ["size", "mtime_ms", "ctime_ms", "dev", "ino", "kind"]
+    for entry in derived_column_resets() { columns.push(entry.0.clone()) }
+    columns
+}
+
+/// Takes the row of a file out of `files` once it is in holding, and keeps it there if it is of that
+/// very file: a copy on another disk is not. A hard link is not kept either: moving it dates the
+/// file's other names too, which only a scan sees.
+fn hold_file_row(mut db: bsqlite.Database, record: HoldingRecord, now: Option<oriel.runtime.Facts>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        if now is .Some(facts) && facts.links == 1 { keep_file_row(mut db, record, facts)? }
+        forget_file(mut db, record.root_id, record.original_rel)?
+    }?
+}
+
+priv fn keep_file_row(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.runtime.Facts) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM files f WHERE f.root_id = :root AND f.rel_path = :rel AND f.is_junk = 0 AND $SAME_FILE_SQL", identity_params(record, now))?)?
+    if ids.is_empty() { return }
+    // By its id alone: with the rest of the conditions beside a join, `bsqlite` reads every file of its size.
+    let columns = held_columns()
+    let _ = db.exec_params("INSERT INTO held_files (holding_id, file_id, held_ctime_ms, print_version, print, print_error, ${std.text.join(columns, ", ")})
+      SELECT ?1, f.id, ?2, d.version, d.print, d.error, ${std.text.join([("f.$column") for column in columns], ", ")}
+        FROM files f LEFT JOIN file_details d ON d.file_id = f.id AND d.size = f.size AND d.mtime_ms = f.mtime_ms
+        WHERE f.id = ?3", [.Int(record.id), .Real(whole_ms(now.ctime_ns).to_f64()), .Int(ids[0])])?
+    // From either side apart, so each is looked up.
+    for (own, other) in [("left_id", "right_id"), ("right_id", "left_id")] {
+        let _ = db.exec_params("INSERT INTO held_comparisons (holding_id, other_id, $COMPARISON_COLUMNS)
+          SELECT ?1, $other, $COMPARISON_COLUMNS FROM file_comparisons WHERE $own = ?2", [.Int(record.id), .Int(ids[0])])?
+    }
+}
+
+priv const COMPARISON_COLUMNS: str = "left_id, right_id, version, left_size, left_mtime_ms, right_size, right_mtime_ms, variant"
+
+/// Whether a row `f` is of the file `now` tells of, whenever its name or attributes last changed.
+priv const SAME_FILE_SQL: str = "f.size = :size AND CAST(f.mtime_ms AS INTEGER) = :mtime AND f.dev = :dev AND f.ino = :ino"
+
+priv fn identity_params(record: HoldingRecord, now: oriel.runtime.Facts) -> SqlParams {
+    let params = SqlParams.new()
+    params.int("root", record.root_id)
+    params.text("rel", record.original_rel)
+    params.int("size", now.size.to_i64())
+    params.int("mtime", whole_ms(now.mtime_ns))
+    params.text("dev", "${now.dev}")
+    params.text("ino", "${now.ino}")
+    params
+}
+
+/// Puts the kept row of a file that is back in its place into `files` again, unless it is another file
+/// now or the catalog has one there. It takes the file's new change time only when `held_ctime_ms`, its
+/// change time just before it left holding, is what it had when it got there. Otherwise something
+/// touched it meanwhile, or a crash left nobody to say, and the old one has the next scan read it again.
+fn return_file_row(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.runtime.Facts, held_ctime_ms: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = held_columns()
+    let name = name_of(record.original_rel)
+    let params = identity_params(record, now)
+    params.int("holding", record.id)
+    params.text("dir", dir_of(record.original_rel))
+    params.text("name", name)
+    params.text("ext", extension_of(name))
+    params.opt_int("held", held_ctime_ms)
+    params.int("ctime", whole_ms(now.ctime_ns))
+    let kept: Vec<str> = [if column == "ctime_ms" { "CASE WHEN CAST(f.held_ctime_ms AS INTEGER) = :held THEN CAST(:ctime AS REAL) ELSE f.ctime_ms END" } else { "f.$column" } for column in columns]
+    // No scan has seen it there since.
+    let back = execute_named(mut db, "INSERT OR IGNORE INTO files (id, root_id, rel_path, dir, name, ext, is_junk, last_seen_scan, ${std.text.join(columns, ", ")})
+      SELECT f.file_id, :root, :rel, :dir, :name, :ext, 0, 0, ${std.text.join(kept, ", ")}
+        FROM held_files f WHERE f.holding_id = :holding AND $SAME_FILE_SQL", params)?
+    if back == 0 { return }
+    let _ = db.exec_params("INSERT INTO file_details (file_id, version, size, mtime_ms, print, error)
+      SELECT file_id, print_version, size, mtime_ms, print, print_error FROM held_files WHERE holding_id = ?1 AND print_version IS NOT NULL", [.Int(record.id)])?
+    // Only with files that are still here.
+    let _ = db.exec_params("INSERT INTO file_comparisons ($COMPARISON_COLUMNS)
+      SELECT $COMPARISON_COLUMNS FROM held_comparisons c JOIN files o ON o.id = c.other_id WHERE c.holding_id = ?1", [.Int(record.id)])?
+    // A scan meanwhile may have found the folders above it empty.
+    let folder = dir_of(record.original_rel)
+    while !folder.is_empty() {
+        forget_empty_folder(mut db, record.root_id, folder)?
+        folder = dir_of(folder)
+    }
+}
+
+/// Whether the catalog has a file that came back as a scan would leave it, so none is needed for it.
+fn is_row_current(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.runtime.Facts) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = identity_params(record, now)
+    params.int("ctime", whole_ms(now.ctime_ns))
+    params.int("version", PROBE_VERSION)
+    !query_named(mut db, "SELECT 1 FROM files f WHERE f.root_id = :root AND f.rel_path = :rel AND $SAME_FILE_SQL
+      AND CAST(f.ctime_ms AS INTEGER) = :ctime AND f.format IS NOT NULL AND NOT ($UNPROBED_SQL)", params)?.is_empty()
+}
+
+/// Whether the hash pass would read a file of this size under a root: a file that came back can be a
+/// possible copy of one found meanwhile, or of one it had no reason to be compared with before.
+fn is_hash_due(mut db: bsqlite.Database, root_id: i64, size: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if size <= 0 { return false }
+    let edges = db.query_params("SELECT COUNT(*), SUM(head_hash IS NULL AND root_id = ?2) FROM files WHERE size = ?1 AND is_junk = 0", [.Int(size), .Int(root_id)])?
+    if cell_int(edges.rows[0], 0)? > 1 && cell_sum(edges.rows[0], 1)? > 0 { return true }
+    !db.query_params("SELECT head_hash FROM files WHERE size = ?1 AND head_hash IS NOT NULL
+      GROUP BY head_hash HAVING COUNT(*) > 1 AND SUM(sha256 IS NULL AND root_id = ?2) > 0 LIMIT 1", [.Int(size), .Int(root_id)])?.is_empty()
+}
+
+/// The newest holding row there is, or 0.
+fn newest_holding(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_sum(db.query("SELECT MAX(id) FROM holding")?.rows[0], 0)?
+}
