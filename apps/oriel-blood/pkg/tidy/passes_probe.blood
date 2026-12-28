@@ -6,6 +6,11 @@ namespace oriel.tidy
 /// Formats libvips cannot decode, so they are reported rather than probed.
 priv const UNDECODABLE_IMAGE_FORMATS: str = "'heic', 'psd', 'svg'"
 
+/// A media file `f` not probed yet, or by an older pass. Binds `:version`.
+const UNPROBED_SQL: str = "f.probe_version < :version AND f.is_junk = 0 AND f.size > 0
+        AND (f.kind = 'image' AND COALESCE(f.format, '') NOT IN ($UNDECODABLE_IMAGE_FORMATS)
+          OR f.kind = 'video')"
+
 /// Files probed at once. libvips reads headers no faster past about 3 at once (its loader search
 /// takes shared locks): 18 at once took 2.4 times the CPU of 6, in the same time.
 priv const PROBES_AT_ONCE: u64 = 6
@@ -37,9 +42,7 @@ priv fn unprobed_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Un
     let within = root_clause(mut params, root_id)
     let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.kind
       FROM files f JOIN roots r ON r.id = f.root_id
-      WHERE f.probe_version < :version AND f.is_junk = 0 AND f.size > 0
-        AND (f.kind = 'image' AND COALESCE(f.format, '') NOT IN ($UNDECODABLE_IMAGE_FORMATS)
-          OR f.kind = 'video')
+      WHERE $UNPROBED_SQL
         $within", params)?
     let pending: Vec<Unprobed> = Vec.with_capacity(rows.len())
     for row in rows.rows {

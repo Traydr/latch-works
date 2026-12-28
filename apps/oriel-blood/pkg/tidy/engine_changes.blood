@@ -1,10 +1,10 @@
 /// The engine's changes to the archive, with the turn held: drafting and applying plans, undoing
 /// them, Tidy up, and holding.
 ///
-/// What a change leaves to do (a scan when files changed under a plan or came back with an undo,
-/// the analysis new files need) comes back as a `FollowUp` for the caller to ask for, so the change
-/// ends when the change does. A sandboxed run holds here too: a plan with a step in a root outside
-/// the sandbox is refused before anything is touched.
+/// What a change leaves to do (a scan when files changed under a plan, or came back with an undo and
+/// their rows did not, and the analysis new files need) comes back as a `FollowUp` for the caller to
+/// ask for, so the change ends when the change does. A sandboxed run holds here too: a plan with a step
+/// in a root outside the sandbox is refused before anything is touched.
 namespace oriel.tidy
 
 /// Drafts a request, so it sees what the changes before it did, and applies it at once. Its
@@ -59,9 +59,10 @@ priv fn apply_locked(core: EngineCore, plan_id: i64) -> Applied needs {
 
 /// Undoes plans newest (last) first, stopping at the first that does not finish.
 priv fn undo_locked(core: EngineCore, plan_ids: [i64]) -> Undone needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.domain.Unicode
 } fails { TidyError } {
     let undone = Undone {}
+    let back: Vec<i64> = []
     let left = plan_ids.len()
     while left > 0 {
         left -= 1
@@ -71,8 +72,12 @@ priv fn undo_locked(core: EngineCore, plan_ids: [i64]) -> Undone needs {
         Progress.phase(undo_label(about), 0)
         let root_ids = check_plan_roots(core, plan_id)?
         let outcome = try undo_plan(core, plan_id)
+        let held: Option<Vec<i64>> = if outcome is .Ok(_) { core.catalog.ask { mut db => try only_held(mut db, plan_id) }? } else { .None }
         // Rescanned even when a file in use stopped part of it, for the steps that came back.
-        undone.follow_up.merge(FollowUp { rescan: root_ids.clone() })
+        if held is .Some(ids) {
+            forget_sets_without(core, ids)
+            back.append_copy(ids)
+        } else { undone.follow_up.merge(FollowUp { rescan: root_ids.clone() }) }
         undone.plans.push(core.plan_summary(plan_id)?)
         if outcome is .Err(error) {
             undone.complete = false
@@ -81,6 +86,7 @@ priv fn undo_locked(core: EngineCore, plan_ids: [i64]) -> Undone needs {
             break
         }
     }
+    follow_return(core, back, mut undone.follow_up)?
     undone
 }
 
@@ -177,16 +183,17 @@ priv fn step_request(core: EngineCore, step: TidyStep) -> Option<PlanRequest> ne
 /// Moves held files back where they came from. One that cannot come back (something sits at its
 /// place) is reported and stays held.
 priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+    std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.domain.Unicode
 } fails { TidyError } {
     let places = HoldingPlaces { data: core.data.clone() }
     let restored = Restored {}
+    let back: Vec<i64> = []
     Progress.phase("Restoring held files", ids.len())
     for index in 0..ids.len() {
         Progress.done(index)
         // Stopped, what came back stays back.
         if (try progress_checkpoint()).is_err() { break }
-        let came_back = try {
+        let _ = try {
             let held = core.catalog.ask { mut db => try holding_record_by_id(mut db, ids[index]) }?
             if held is .Some(record) { check_root(core.catalog, core.data, record.root_id)? }
             restore_held(core.catalog, places, ids[index])?.root_id
@@ -201,9 +208,60 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
             }
         }
         restored.restored += 1
-        restored.follow_up.merge(FollowUp { rescan: [came_back] })
+        back.push(ids[index])
     }
+    forget_sets_without(core, back)
+    follow_return(core, back, mut restored.follow_up)?
     restored
+}
+
+/// The holding rows of the files an undone plan had held, or `.None` when it changed anything else.
+priv fn only_held(mut db: bsqlite.Database, plan_id: i64) -> Option<Vec<i64>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<i64> = []
+    for step in load_steps(mut db, plan_id, .Undone, false)? {
+        let .Some(id) = step.holding_id else { return .None }
+        if step.action != .Hold { return .None }
+        ids.push(id)
+    }
+    .Some(ids)
+}
+
+/// Forgets the clusters made while these files were held, which lack them, and all that is worked out
+/// from clusters: a page read just now, with the files back already, may have used the old ones.
+priv fn forget_sets_without(core: EngineCore, ids: [i64]) {
+    let first: i64 = std.i64.MAX
+    for id in ids { first = std.num.min(first, id) }
+    core.caches.with_mutex { mut caches =>
+        caches.clusters.retain { kept => kept.holding < first }
+        caches.sets_of = .None
+        caches.overviews = Map.new()
+    }
+}
+
+/// Adds what files that came back from holding leave to do. When every one has its row back as a scan
+/// would leave it, that is only the analysis one of them may still need; otherwise its root is
+/// scanned. What else has changed in the folder is left to the next scan, as it is after a hold.
+priv fn follow_return(core: EngineCore, ids: [i64], mut follow_up: FollowUp) needs { std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
+    let sizes: Map<(i64, i64), bool> = Map.new()
+    for id in ids {
+        let found = core.catalog.ask { mut db => try holding_record_by_id(mut db, id) }?
+        let .Some(record) = found else { continue }
+        if follow_up.rescan.contains(record.root_id) { continue }
+        let now = try oriel.runtime.facts(record.original_path())
+        if now is .Ok(facts) && core.catalog.ask({ mut db => try is_row_current(mut db, record, facts) })? {
+            sizes.insert((record.root_id, record.size), true)
+        } else { follow_up.merge(FollowUp { rescan: [record.root_id] }) }
+    }
+    let settled: Vec<i64> = []
+    for (root_id, size) in sizes.keys() {
+        if follow_up.rescan.contains(root_id) { continue }
+        if core.catalog.ask({ mut db => try is_hash_due(mut db, root_id, size) })? { follow_up.merge(FollowUp { rescan: [root_id] }) } else { push_unique(mut settled, [root_id]) }
+    }
+    for root_id in settled {
+        if follow_up.rescan.contains(root_id) { continue }
+        let due = core.read { mut db, mut caches => try { read_settings(mut db)?.auto_analyze && analysis_left(mut db, mut caches, core.media, root_id)? } }?
+        if due { follow_up.merge(FollowUp { analyze: [root_id] }) }
+    }
 }
 
 /// Empties a root's holding, batch by batch: into the Trash, or with `delete` by deleting the files, which

@@ -164,7 +164,7 @@ test "prints given their new key stay as they were, and a file deleted takes its
         let _ = db.exec("CREATE TRIGGER root_scanned AFTER UPDATE OF last_scan_at ON roots BEGIN UPDATE roots SET added_at = 7 WHERE id = NEW.id; END")?
         let every_trigger = "SELECT name || ' ' || sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name"
         let triggers = texts(mut db, every_trigger)?
-        assert triggers.len() == 2
+        assert triggers.len() == 3
         // A print whose file is gone, which only a damaged catalog has, does not stop it.
         let _ = db.exec("PRAGMA foreign_keys = OFF")?
         let _ = db.exec("INSERT INTO file_details VALUES (99, 2, 1, 0.0, NULL, NULL)")?

@@ -5,7 +5,7 @@ namespace oriel.tidy
 /// walk's upsert resets them all whenever size, mtime or ctime moved, a conversion's result
 /// starts from them, and an undone conversion's original returns to them, so nothing stale (a
 /// hash, a probe, a fingerprint) outlives the content it describes. The walk is more lenient with
-/// Tidy's marks, below.
+/// Tidy's marks, below. `held_files` has each of them too, for a file in holding.
 priv fn derived_column_resets() -> Vec<(str, str)> {
     [
         ("format", "NULL"), ("ext_mismatch", "0"), ("probe_version", "0"), ("probe_error", "NULL"),

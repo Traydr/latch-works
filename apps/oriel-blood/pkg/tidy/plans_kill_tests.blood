@@ -102,6 +102,7 @@ priv fn was_the_child() -> bool needs { Killing } fails { TidyError, std.sys.IoE
         "move" => .Run { operation: .Perform { request: .Move { file_ids: ids, target_dir: parts[4].clone() } } }
         "remux" => .Run { operation: .Perform { request: .Optimize { root_id: ids[0], categories: [.VideoRemux], file_ids: .None } } }
         "strip" => .Run { operation: .Perform { request: .StripAudio { file_ids: ids } } }
+        "hold" => .Run { operation: .Perform { request: .Hold { file_ids: ids } } }
         "undo" => .Run { operation: .Undo { plan_ids: ids } }
         "restore" => .Run { operation: .RestoreHolding { ids } }
         "empty" => .Run { operation: .EmptyHolding { root_id: ids[0] } }
@@ -123,6 +124,7 @@ priv fn ChildWork.words(work: ChildWork) -> str {
                 .Move { file_ids, target_dir } => "move|${listed(file_ids)}|$target_dir"
                 .Optimize { root_id, .. } => "remux|$root_id"
                 .StripAudio { file_ids } => "strip|${listed(file_ids)}"
+                .Hold { file_ids } => "hold|${listed(file_ids)}"
                 _ => "unknown|0"
             }
             .Undo { plan_ids } => "undo|${listed(plan_ids)}"
