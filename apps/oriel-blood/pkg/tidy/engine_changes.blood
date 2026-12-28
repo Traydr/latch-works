@@ -32,7 +32,7 @@ priv fn perform_locked(core: EngineCore, request: PlanRequest) -> Performed need
 /// The roots a plan has steps in, each of which this run may work in.
 priv fn check_plan_roots(core: EngineCore, plan_id: i64) -> Vec<i64> needs { std.sys.Env, std.sys.Fs } fails { TidyError } {
     let root_ids = core.catalog.ask { mut db => try plan_root_ids(mut db, plan_id) }?
-    for root_id in root_ids { let _ = admit_root(core.catalog, core.data, root_id)? }
+    for root_id in root_ids { check_root(core.catalog, core.data, root_id)? }
     root_ids
 }
 
@@ -188,7 +188,7 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
         if (try progress_checkpoint()).is_err() { break }
         let came_back = try {
             let held = core.catalog.ask { mut db => try holding_record_by_id(mut db, ids[index]) }?
-            if held is .Some(record) { let _ = admit_root(core.catalog, core.data, record.root_id)? }
+            if held is .Some(record) { check_root(core.catalog, core.data, record.root_id)? }
             restore_held(core.catalog, places, ids[index])?.root_id
         } catch {
             std.sys.IoError { kind, path } => {
@@ -212,7 +212,7 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
 priv fn empty_locked(core: EngineCore, root_id: i64, delete: Option<Agreed>) -> EmptyHoldingResult needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
 } fails { TidyError } {
-    let _ = admit_root(core.catalog, core.data, root_id)?
+    check_root(core.catalog, core.data, root_id)?
     if delete is .Some(agreed) {
         // No change can add to holding from here on: this is one.
         let now = core.catalog.ask { mut db => try list_holding(mut db, HoldingRequest { root_id, offset: 0, limit: 1 }) }?
