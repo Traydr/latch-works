@@ -117,8 +117,9 @@ priv fn convert_step(core: EngineCore, run: ChangeRun, step: StepRecord, source:
     // the start and says which part it is on.
     if job.stages { Progress.item(.Some(ProgressPart { name: step.from_rel.clone(), share: if (job.expected.duration_ms ?? 0.0) > 0.0 { .Some(0.0) } else { .None } })) }
     if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
-    let temp = make_temp(core.catalog, target)?
-    defer drop_temp(core.catalog, temp)
+    let made_temp = make_temp(core.catalog, target)?
+    defer drop_temp(core.catalog, made_temp)
+    let temp = made_temp.path.clone()
     let made = make_result(core, run, step, job, source, temp)?
 
     // A source another program changed meanwhile: the result is not of the bytes that were read, so
@@ -168,6 +169,12 @@ priv fn make_result(core: EngineCore, run: ChangeRun, step: StepRecord, job: Con
             }
         }
         let results = core.catalog.ask { mut db => try earlier_results(mut db, sha256, spec) }?
+        // Of a hard link's own file first, so that copies converted between do not part the two.
+        if source.links > 1 {
+            let own = results.filter({ earlier => earlier.is_linked_to(source) })
+            own.append_move(results)
+            results = own
+        }
         for earlier in results {
             if take_earlier_result(core, job, source, earlier, temp)? is .Some(facts) {
                 return MadeResult { facts: facts.clone(), note: .Some(SAME_RESULT), sha256: .Some(earlier.sha256.clone()) }
@@ -222,7 +229,9 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
     core.catalog.ask { mut db => try note_output(mut db, step.id, output, made.sha256) }?
 
     let same_path = resolved_by_name(target) == resolved_by_name(step.source_path())
+    // The flush above can take a while, and only the file converted may make way for its result.
     let request = hold_request(run, step, step.from_rel, "Replaced by ${name_of(target)}")
+    request.before = .Some(source)
     if same_path {
         let held = hold_file(core.catalog, run.places, request)?
         try {
@@ -243,17 +252,18 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
         oriel.runtime.rename_new(temp, target)?
         // The original could not be held: take the new file back out, which nothing was at before,
         // so the step leaves things as it found them.
-        errdefer if path_exists(step.source_path()) && is_output(target, output) { discard(target) }
+        errdefer if path_exists(step.source_path()) && output_at(target, output).is_some() { discard(target) }
         let _ = hold_file(core.catalog, run.places, request)?
     }
-    let placed = oriel.runtime.facts(target) ?? output
+    // Should another file have the target's name by now, the row stays the result's, and a scan reads that one.
+    let placed = output_at(target, output) ?? output
     core.catalog.ask { mut db => try replace_row(mut db, run, step, job, target, placed, head_hash, made) }?
 }
 
-/// Whether the file at `path` is the one a conversion wrote.
-priv fn is_output(path: str, output: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+/// The file at `path`, if it is the one a conversion wrote.
+priv fn output_at(path: str, output: oriel.runtime.Facts) -> Option<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } {
     let found = try oriel.runtime.facts(path)
-    found is .Ok(now) && now.same_file(output) && now.size == output.size && now.mtime_ns == output.mtime_ns
+    if found is .Ok(now) && now.same_file(output) && now.size == output.size && now.mtime_ns == output.mtime_ns { .Some(now) } else { .None }
 }
 
 /// Records which file a conversion is about to put in place.
@@ -352,13 +362,17 @@ priv fn take_earlier_result(core: EngineCore, job: ConvertJob, source: oriel.run
     .None
 }
 
+/// Whether the original of an earlier result is a hard link of this source.
+fn EarlierResult.is_linked_to(earlier: EarlierResult, source: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let .Some(held) = earlier.held else { return false }
+    let original = try oriel.runtime.facts(held)
+    original is .Ok(facts) && facts.same_file(source)
+}
+
 priv fn copy_result(earlier: EarlierResult, source: oriel.runtime.Facts, temp: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
-    if earlier.held is .Some(held) {
-        let original = try oriel.runtime.facts(held)
-        if original is .Ok(facts) && facts.same_file(source) {
-            let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(earlier.output), std.path.OsPath.from_str(temp))
-            if linked.is_ok() { return true }
-        }
+    if earlier.is_linked_to(source) {
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(earlier.output), std.path.OsPath.from_str(temp))
+        if linked.is_ok() { return true }
     }
     (try oriel.runtime.copy_new(earlier.output, temp)).is_ok()
 }

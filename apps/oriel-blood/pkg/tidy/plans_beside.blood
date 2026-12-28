@@ -1,14 +1,15 @@
-/// Conversions that run beside one another. An ffmpeg that copies a video's picture to an MP4, or
-/// makes one of an animation, keeps one or two cores busy, so several run at once. One that encodes a
-/// video uses many cores by itself, so those stay one at a time, in the order planned.
+/// Conversions that run beside one another. A still's encode runs on one thread, so most cores get one.
+/// An ffmpeg that copies a video's picture to an MP4, or makes one of an animation, keeps one or two
+/// cores busy, so several run at once. One that encodes a video uses many cores by itself, so those
+/// stay one at a time, in the order planned.
 ///
 /// - Steps that share a file or its bytes are one chain, run by one lane in the order planned. So a
 ///   set of copies is converted together, and a stop leaves few sets half done; hard links of one file,
-///   which move each other's change time, never meet; and one step never meets the moment another,
-///   whose target is its original's own path, has that path empty.
+///   which move each other's change time and so spoil each other's reads, never meet; and one step never
+///   meets the moment another, whose target is its original's own path, has that path empty.
 /// - Large files are read and written few at a time (`MOST_SOURCE_BYTES`), so they do not pull a slow
 ///   disk to and fro, and a disk that is nearly full holds few unfinished results beside the finished.
-/// - Animations are bounded by the memory their ffmpegs hold.
+/// - Stills and animations are bounded by the memory they hold (`plans_encode_budget.blood`).
 /// - The progress names one of them, the one that began first, until it ends.
 namespace oriel.tidy
 
@@ -22,13 +23,13 @@ priv const ANIMATION_BYTES_PER_PIXEL: u64 = 500
 /// Whether a step leaves most of the machine idle, so others may run beside it.
 priv fn runs_beside_others(spec: StepSpec) -> bool {
     match spec {
-        .ConvertAnimation { .. } => true
+        .ConvertAvif | .ConvertAnimation { .. } => true
         .ConvertVideo { video, .. } => video == .Copy
         _ => false
     }
 }
 
-/// How many of them run at once: half the cores, as each keeps up to two busy.
+/// How many ffmpegs run at once: half the cores, as each keeps up to two busy.
 priv fn beside_concurrency() -> u64 needs { std.tasks.Tasks } { std.num.max(std.tasks.Tasks.width() / 2, 1) }
 
 /// The file and the bytes a step reads, and where its result goes, as steps are compared: paths as
@@ -75,34 +76,36 @@ priv fn split_chains(steps: [StepRecord], among: [u64]) -> (Vec<Vec<u64>>, Vec<u
     (chains, left)
 }
 
-/// Runs the chains, those of one action at once, the plan's first `done` steps being finished, and
-/// answers how many are finished then.
-priv fn run_chains(core: EngineCore, run: ChangeRun, steps: [StepRecord], chains: [Vec<u64>], mut label: str, done: u64, stale: std.sync.Atomic<u64>) -> u64 needs {
+/// Runs the chains, those of one action at once, and answers how many steps are finished then.
+priv fn run_chains(core: EngineCore, run: ChangeRun, steps: [StepRecord], chains: [Vec<u64>], mut label: str, stale: std.sync.Atomic<u64>) -> u64 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
 } fails { TidyError } {
-    let beside = std.sync.Shared.new_mutex(Beside { done })
+    let beside = std.sync.Shared.new_mutex(Beside {})
     defer std.sync.Shared.release_mutex(move beside)
-    for action in [PlanStepAction.ConvertAnimation, .ConvertVideo] {
+    for action in [PlanStepAction.ConvertAvif, .ConvertAnimation, .ConvertVideo] {
         let now = [chain.clone() for chain in chains if steps[chain[0]].action == action]
         if now.is_empty() { continue }
         let finished = beside.with_mutex { mut all => all.done }
         say_phase(mut label, describe_action(action, run.kind), finished, steps.len())
-        // The change's own, not the one estimates share: a paused change keeps what it has taken.
-        let limit = if action == .ConvertVideo { MOST_SOURCE_BYTES } else { core.encoding.with_mutex { mut memory => memory.limit } }
-        let room = std.sync.Shared.new_mutex(EncodeMemory { limit })
+        let animation = action == .ConvertAnimation
+        let room = if animation { core.encoding.share() } else { std.sync.Shared.new_mutex(EncodeMemory { limit: MOST_SOURCE_BYTES }) }
         defer std.sync.Shared.release_mutex(move room)
+        let lanes = if action == .ConvertAvif { still_concurrency() } else { beside_concurrency() }
         // A lane looks at the others' failures only between chains, and a chain can be long.
         let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-        run_concurrently(now.len(), beside_concurrency(), 1) { index, _ => try {
+        run_concurrently(now.len(), lanes, 1) { index, _ => try {
             errdefer failed.store(true, .Release)
             for at in now[index] {
                 let step = steps[at].clone()
                 let bytes = held_bytes(core, step)?
-                take_room(room, bytes)?
-                defer room.with_mutex { mut held => held.give(bytes) }
+                take_room(room, bytes, animation)?
+                defer room.with_mutex { mut held => held.give(bytes, animation) }
                 // Between two steps of a chain no checkpoint comes, so a pause is waited out here.
                 Progress.pause_token().wait() catch { _ => fail TidyError.Cancelled }
                 if failed.load(.Acquire) { break }
+                // A still's encode runs in this process, and a pause lets it finish.
+                if action == .ConvertAvif { Progress.runs_through_pause(true) }
+                defer if action == .ConvertAvif { Progress.runs_through_pause(false) }
                 let was_stale = provide { Progress.Beside(beside, step.id) } { run_step(core, run, step)? }
                 if was_stale { let _ = stale.fetch_add(1, .AcqRel) }
                 beside.with_mutex { mut all => all.end(step.id) }
@@ -113,8 +116,9 @@ priv fn run_chains(core: EngineCore, run: ChangeRun, steps: [StepRecord], chains
 }
 
 /// What bounds how many conversions run at once: the bytes a video's reads, or the memory an
-/// animation's holds.
+/// animation's holds. A still takes its room when it encodes (`EngineCore.convert`).
 priv fn held_bytes(core: EngineCore, step: StepRecord) -> u64 needs { std.sys.Fs } fails { TidyError } {
+    if step.action == .ConvertAvif { return 0 }
     if step.action == .ConvertVideo { return std.num.max(step.expected_size, 0).to_u64() }
     let record = catalogued_record(core, step)?
     let pixels = if record is .Some(known) { pixels_of(known.width, known.height) } else { UNKNOWN_PIXELS }
@@ -125,7 +129,7 @@ priv fn held_bytes(core: EngineCore, step: StepRecord) -> u64 needs { std.sys.Fs
 struct UnderWay { step_id: i64, item: ProgressPart, stage: Option<ProgressPart> = .None }
 
 /// The conversions under way, in the order they began, and how many steps of the plan are done.
-struct Beside { steps: Vec<UnderWay> = [], done: u64 }
+struct Beside { steps: Vec<UnderWay> = [], done: u64 = 0 }
 
 fn Beside.position(beside: Beside, step_id: i64) -> Option<u64> {
     for at in 0..beside.steps.len() { if beside.steps[at].step_id == step_id { return .Some(at) } }

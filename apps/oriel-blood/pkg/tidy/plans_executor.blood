@@ -218,7 +218,10 @@ priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> Step
     match step.spec {
         .Hold { reason, keepers, .. } => {
             check_keepers(keepers)?
-            let id = hold_file(core.catalog, run.places, hold_request(run, step, step.from_rel, reason))?
+            // Reading what is kept can take minutes.
+            let request = hold_request(run, step, step.from_rel, reason)
+            request.before = .Some(source)
+            let id = hold_file(core.catalog, run.places, request)?
             row_follows_to_holding(core.catalog, id)?
             done_with(0)
         }
@@ -227,7 +230,7 @@ priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> Step
             if resolved_by_name(target) == resolved_by_name(step.source_path()) { return done_with(source.size.to_i64()) }
             if path_exists(target) { fail StepSkip { message: "${name_of(target)} already exists there." } }
             if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
-            move_file(core.catalog, spot(step.source_path()), spot(target))?
+            move_known_file(core.catalog, spot(step.source_path()), spot(target), source)?
             relocate_row(core.catalog, run.roots, step.root_id, step.from_rel, target)?
             done_with(source.size.to_i64())
         }
@@ -343,7 +346,7 @@ pub fn describe_action(action: PlanStepAction, kind: Option<PlanKind>) -> str {
     }
 }
 
-/// How many AVIF encodes run at once: the cores but two, at least one; `encode_memory` bounds what
+/// How many AVIF encodes run at once: the cores but two, at least one; `EncodeMemory` bounds what
 /// they hold.
 priv fn still_concurrency() -> u64 needs { std.tasks.Tasks } {
     let cores = std.tasks.Tasks.width()
@@ -371,7 +374,7 @@ priv fn run_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> bool nee
 }
 
 /// Applies a reviewed plan and answers how many steps found their file changed since the scan. AVIF
-/// encodes run several at once, and so do the conversions that leave most cores idle
+/// encodes run several at once, and so do the other conversions that leave most cores idle
 /// (`plans_beside.blood`); every other step runs in order, so a folder's junk leaves before the folder
 /// does. Each step settles on its own, and a stopped run leaves the remaining steps pending and the
 /// plan `cancelled`.
@@ -397,36 +400,16 @@ priv fn run_steps(core: EngineCore, run: ChangeRun, steps: [StepRecord]) -> u64 
     oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     let stale: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let total = steps.len()
-    // The first still of each set of copies encodes; the rest then take its result.
-    let seen: Map<str, bool> = Map.new()
-    let firsts: Vec<u64> = []
-    let copies: Vec<u64> = []
-    let others: Vec<u64> = []
-    for at in 0..total {
-        if steps[at].action != .ConvertAvif { others.push(at); continue }
-        if steps[at].source_sha256 is .Some(sha256) {
-            if seen.contains(sha256) { copies.push(at); continue }
-            seen.insert(sha256.clone(), true)
-        }
-        firsts.push(at)
-    }
+    let stills = [at for at in 0..total if steps[at].action == .ConvertAvif]
+    let others = [at for at in 0..total if steps[at].action != .ConvertAvif]
     let label = if total == 0 { "Changing files" } else { describe_action(steps[0].action, run.kind) }
     Progress.phase(label, total)
-    for stills in [firsts, copies] {
-        if stills.is_empty() { continue }
-        say_phase(mut label, describe_action(.ConvertAvif, run.kind), done.load(.Acquire), total)
-        run_concurrently(stills.len(), still_concurrency(), 1) { index, _ => try {
-            // A still's encode runs in this process, and a pause lets it finish.
-            Progress.runs_through_pause(true)
-            defer Progress.runs_through_pause(false)
-            if run_step(core, run, steps[stills[index]])? { let _ = stale.fetch_add(1, .AcqRel) }
-            Progress.done(done.fetch_add(1, .AcqRel) + 1)
-        } }?
-    }
-    let (chains, in_order) = split_chains(steps, others)
-    let finished = run_chains(core, run, steps, chains, mut label, done.load(.Acquire), stale)?
+    // Stills go first, whatever else shares their files.
+    let (chains, _) = split_chains(steps, stills)
+    let (videos, in_order) = split_chains(steps, others)
+    chains.append_move(videos)
+    let finished = run_chains(core, run, steps, chains, mut label, stale)?
     for at in in_order {
         progress_checkpoint()?
         say_phase(mut label, describe_action(steps[at].action, run.kind), finished, total)

@@ -103,13 +103,13 @@ test "a file moves by a rename or a checked copy and never over another" {
         assert !path_exists(source)
         assert state_at(target)? == before
         // Across volumes, as it would be: a copy, checked, whose source goes last.
-        move_across(catalog, spot(target), spot(source))?
+        move_across(catalog, spot(target), spot(source), oriel.runtime.facts(target)?)?
         assert !path_exists(target)
         assert state_at(source)? == before
 
         std.sys.Fs.write(target, std.bytes.of_str("someone else's"))?
         let by_rename: Option<()> = try move_file(catalog, spot(source), spot(target))
-        let by_copy: Option<()> = try move_across(catalog, spot(source), spot(target))
+        let by_copy: Option<()> = try move_across(catalog, spot(source), spot(target), oriel.runtime.facts(source)?)
         assert by_rename.is_none() && by_copy.is_none()
         assert state_at(source)? == before
         assert std.sys.Fs.read_text(target)? == "someone else's"
