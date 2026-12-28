@@ -241,8 +241,11 @@ priv fn hold(r: ToolRun, pid: u32) -> u64 needs { std.sys.Process, oriel.runtime
     let watcher = try std.sys.spawn_io(command, options)
     kill(pid, SIGSTOP)
     token.wait_while_held()
-    // The watcher goes first, so that it can't take its own end for the app's.
-    if move watcher is .Ok(watching) { std.sys.IoChild.abort(move watching) }
+    // The watcher goes first, killed before its pipe closes, so that it can't take that for the app's end.
+    if move watcher is .Ok(watching) {
+        kill(watching.pid(), SIGKILL.to_i32())
+        std.sys.IoChild.abort(move watching)
+    }
     kill(pid, SIGCONT)
     oriel.runtime.uptime_ns() - since
 }

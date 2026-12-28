@@ -139,7 +139,7 @@ priv fn digest_file(path: str, holds: bool, on_read: (u64) -> () from { on_read 
     let read: u64 = 0
     loop {
         progress_check()?
-        // One read at a time, so it can say it is at rest wherever tools cannot be held.
+        // It rests between pieces wherever tools cannot be held.
         if holds && Progress.pause_token().holds_tools() { progress_checkpoint()? }
         bytes.clear()
         let count = std.sys.Fs.read_at(fd, read, READ_BYTES, mut bytes)?
