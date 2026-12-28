@@ -1,4 +1,4 @@
-/// Which thumbnails a pruning leaves.
+/// The cache of thumbnails: which files are whole, and which a pruning leaves.
 namespace oriel.view
 
 test "pruning leaves the newest thumbnails, and nothing goes once it is cancelled" {
@@ -23,4 +23,37 @@ test "pruning leaves the newest thumbnails, and nothing goes once it is cancelle
             assert trim_cache(temp.path(), 0, .None) == (0, 5)
         }
     }
+}
+
+/// A file of `n` bytes as a WebP of a kind begins, with no zeros after that.
+priv fn webp(kind: str, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 7u8)
+    for i in 0..4 { out[i] = b"RIFF"[i]; out[8 + i] = b"WEBP"[i]; out[12 + i] = kind.byte(i) }
+    for i in 0..4 { out[4 + i] = ((n - 8) >> (i * 8) & 255).to_u8() }
+    out
+}
+
+test "a thumbnail that a power loss cut short or left zeros in is not taken for whole" {
+    let whole = webp("VP8 ", 20_000)
+    assert is_whole(whole) && is_whole(webp("VP8 ", 300))
+    assert !is_whole([]) && !is_whole(whole[0..8]) && !is_whole(whole[0..19_999]) && !is_whole(whole[0..4096])
+    assert !is_whole(Vec.filled(20_000, 0u8))
+    for (from, to) in [(0u64, 4096u64), (4096, 8192), (8192, 20_000), (16_384, 20_000)] {
+        let holed = webp("VP8 ", 20_000)
+        for i in from..to { holed[i] = 0 }
+        assert !is_whole(holed)
+    }
+    // A packed picture may hold some zeros, and end in them.
+    let some = webp("VP8 ", 20_000)
+    for i in 5000..7000 { some[i] = 0 }
+    for i in 19_730..20_000 { some[i] = 0 }
+    assert is_whole(some)
+    // Even when that is all there is past the last whole block.
+    let ends = webp("VP8 ", 4096 + 270)
+    for i in 4096..4096 + 270 { ends[i] = 0 }
+    assert is_whole(ends)
+    // A lossless one holds many for a plain area, and is flushed.
+    let plain = webp("VP8L", 20_000)
+    for i in 4000..20_000 { plain[i] = 0 }
+    assert is_whole(plain) && !is_whole(plain[0..12_000])
 }

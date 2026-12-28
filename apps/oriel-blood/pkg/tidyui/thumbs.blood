@@ -3,7 +3,7 @@
 /// `textures.blood`.
 ///
 /// A picture's key holds all its worker needs: `t|<pixels>|<i or v>|<mtime>|<path>`. The time makes a
-/// changed file a new picture.
+/// changed file a new picture. An `i` may be followed by the still's own megapixels.
 namespace oriel.tidyui
 
 /// The sizes pictures are asked for at, twice what they are drawn at.
@@ -18,7 +18,11 @@ pub const LOOK_THUMB: u32 = 2048
 /// The key of a file's picture; none for one that has no picture to show.
 pub fn thumb_key(row: oriel.tidy.FileRow, pixels: u32) -> Option<str> {
     if row.probe_error is .Some(_) || row.size == 0 { return .None }
-    let kind = match row.kind { .Image => "i", .Video => "v", _ => return .None }
+    let kind = match row.kind {
+        .Image => if row.width is .Some(w) && row.height is .Some(h) { "i${w * h / 1_000_000}" } else { "i" }
+        .Video => "v"
+        _ => return .None
+    }
     let at = row.mtime_ms.to_i64()
     .Some(std.text.join(["t|$pixels|$kind|$at|", row.abs_path.clone()], ""))
 }
@@ -31,6 +35,15 @@ pub fn parse_thumb_key(key: str) -> Option<(u32, bool, str)> {
     if cuts.len() < 4 { return .None }
     let pixels = std.text.parse_u64(key[cuts[0] + 1..cuts[1]]) catch { _ => return .None }
     .Some((pixels.to_u32(), key.byte(cuts[1] + 1) == 'v', key[cuts[3] + 1..key.len()].clone()))
+}
+
+/// How making the picture of a key shares the decoders. A still of a size not known counts as large.
+pub fn share_of(key: str) -> oriel.kit.Share {
+    let .Some((_, video, path)) = parse_thumb_key(key) else { return .Full }
+    if video { return .Heavy { pixels: 0 } }
+    let kind = key.split("|")[2]
+    let megapixels = std.text.parse_u64(kind[1..kind.len()]) catch { std.Malformed { .. } => 25, std.Overflow { .. } => 25 }
+    oriel.kit.share_of_still(path, megapixels * 1_000_000)
 }
 
 pub fn kind_icon(row: oriel.tidy.FileRow) -> oriel.kit.Icon {

@@ -72,12 +72,12 @@ priv fn start(move launch: Launch) -> u8 needs {
     let from_sync = std.sync.Channel.unbounded<oriel.syncui.Event>()
     let ended = std.sync.Channel.unbounded<u64>()
     let host = sh.host_handle()
+    let decoders = decoders_for(std.tasks.Tasks.width())
     scope {
         // A fork that borrows a channel has to be joined by name, so each worker has one.
-        let decoder_1 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
-        let decoder_2 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
-        let decoder_3 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
-        let decoder_4 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoders_1 = fork { decode_four(0, decoders, decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoders_2 = fork { decode_four(4, decoders, decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoders_3 = fork { decode_four(8, decoders, decode, from_view, from_tidy, from_sync, ended, host) }
         let tidier = fork { work(tidy, from_view, from_tidy, from_sync, ended, host) }
         let syncer = fork { work(sync, from_view, from_tidy, from_sync, ended, host) }
         let other = fork { work(general, from_view, from_tidy, from_sync, ended, host) }
@@ -87,7 +87,7 @@ priv fn start(move launch: Launch) -> u8 needs {
         let player = fork { work(play, from_view, from_tidy, from_sync, ended, host) }
         let tidy_player = fork { work(tidy_play, from_view, from_tidy, from_sync, ended, host) }
         let lanes = Lanes.into(decode, tidy, sync, general, open, upkeep, scan, play, tidy_play)
-        run_loop(mut sh, mut a, lanes, from_view, from_tidy, from_sync, ended)
+        run_loop(mut sh, mut a, lanes, decoders, from_view, from_tidy, from_sync, ended)
         lanes.release()
         // Each worker ends after the job it is on, which the loop has cancelled.
         std.sync.Channel.close(decode)
@@ -99,10 +99,9 @@ priv fn start(move launch: Launch) -> u8 needs {
         std.sync.Channel.close(scan)
         std.sync.Channel.close(play)
         std.sync.Channel.close(tidy_play)
-        decoder_1.join_ok()
-        decoder_2.join_ok()
-        decoder_3.join_ok()
-        decoder_4.join_ok()
+        decoders_1.join_ok()
+        decoders_2.join_ok()
+        decoders_3.join_ok()
         tidier.join_ok()
         syncer.join_ok()
         other.join_ok()
@@ -131,6 +130,36 @@ priv fn start(move launch: Launch) -> u8 needs {
     sh.close()
     oriel.kit.close_book(book)
     0
+}
+
+/// Runs up to four decoders on the lane, this thread being one, as many as `count` has left after `before`.
+/// A fork that borrows a channel can't be one of a list, so `main` starts three of these for its twelve.
+priv fn decode_four(
+    before: u64, count: u64, lane: std.sync.Channel<Task>, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>, host: u64
+) needs {
+    oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, oriel.domain.Unicode, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    oriel.syncui.Needs
+} {
+    scope {
+        let second = fork { work_if(before + 1 < count, lane, from_view, from_tidy, from_sync, ended, host) }
+        let third = fork { work_if(before + 2 < count, lane, from_view, from_tidy, from_sync, ended, host) }
+        let fourth = fork { work_if(before + 3 < count, lane, from_view, from_tidy, from_sync, ended, host) }
+        work_if(before < count, lane, from_view, from_tidy, from_sync, ended, host)
+        second.join_ok()
+        third.join_ok()
+        fourth.join_ok()
+    }
+}
+
+priv fn work_if(
+    needed: bool, lane: std.sync.Channel<Task>, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>, host: u64
+) needs {
+    oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, oriel.domain.Unicode, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    oriel.syncui.Needs
+} {
+    if needed { work(lane, from_view, from_tidy, from_sync, ended, host) }
 }
 
 /// Makes an installed app one with the shortcuts its installer made, before it has a window.

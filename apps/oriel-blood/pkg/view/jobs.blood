@@ -6,6 +6,9 @@ pub const SCAN: str = "scan"
 /// And the pruning of the thumbnails.
 pub const PRUNE: str = "prune"
 
+/// The key under which new thumbnails wait to be stored.
+pub const KEEP: str = "keep"
+
 /// Work for a worker. It owns everything it needs: a worker sees no state.
 pub enum Job {
     /// Reads the settings file.
@@ -22,7 +25,10 @@ pub enum Job {
     Arrange { round: u32, items: Vec<MediaEntry>, root: str, comic: bool, sort: oriel.domain.GallerySortMode, seed: i64 }
     /// The folders in `path`, for the browser.
     List { path: str }
-    Picture { key: str, video: bool, thumbnails: str, kit: Kit }
+    /// A heavy one is made; any other is looked for in the cache first.
+    Picture { key: str, video: bool, share: oriel.kit.Share, thumbnails: str, kit: Kit }
+    /// Encodes a picture that is on screen already and stores it in the cache.
+    Store { keep: Keep, still: oriel.media.Still, kit: Kit }
     /// Reads a file's size in pixels and, for a video, its length and codec.
     Facts { id: str, video: bool, ffprobe: str }
     Play { mpv: oriel.media.Libmpv, path: str, options: PlayOptions, link: u64 }
@@ -50,8 +56,11 @@ pub enum Event {
     ScanProblem { round: u32, message: str }
     Scanned { round: u32, listed: Listed }
     Listing { path: str, folders: Option<Vec<oriel.domain.FolderNode>> }
-    Made { key: str, cached: bool, w: u32, h: u32, rgba: Vec<u8> }
+    /// `keep` comes with a new thumbnail, to be stored.
+    Made { key: str, cached: bool, still: oriel.media.Still, keep: Option<Keep> }
     NotMade { key: str, why: str }
+    /// The cache does not have it, and making it is heavy.
+    NotKept { key: str, video: bool, share: oriel.kit.Share }
     Learned { id: str, facts: Facts }
     /// A player's newest frame is waiting in its link.
     Frame { link: u64 }
@@ -62,7 +71,8 @@ pub enum Event {
 /// Where a job runs, and what it is called there.
 pub fn spec(j: Job) -> oriel.kit.JobSpec {
     match j {
-        .Picture { key, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+        .Picture { key, share, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone(), share }
+        .Store { still, .. } => oriel.kit.JobSpec { lane: .Decode, key: KEEP, share: .Later { bytes: still.rgba.len() } }
         .List { .. } | .Facts { .. } | .Arrange { .. } | .Nudge { .. } => oriel.kit.JobSpec { lane: .Decode }
         .Scan(ask) => oriel.kit.JobSpec { lane: .Scan, key: scan_key(ask.round) }
         .Play { .. } => oriel.kit.JobSpec { lane: .Play }
@@ -101,7 +111,8 @@ pub fn run(
             let folders: Option<Vec<oriel.domain.FolderNode>> = try { Option.Some(list_children(path)?) } catch { _ => Option.None }
             let _ = post.send(.Listing { path, folders })
         }
-        .Picture { key, video, thumbnails, kit } => make_picture(key, video, thumbnails, kit, post, cancel)
+        .Picture { key, video, share, thumbnails, kit } => make_picture(key, video, share is .Heavy { .. }, thumbnails, kit, post, cancel)
+        .Store { keep, still, kit } => store(keep, still, kit, cancel)
         .Facts { id, video, ffprobe } => { let _ = post.send(.Learned { facts: learn(path_of_id(id), video, ffprobe, cancel), id }) }
         .Play { mpv, path, options, link } => play(mpv, path, options, link, post, cancel)
         .Nudge { link } => nudge(link)

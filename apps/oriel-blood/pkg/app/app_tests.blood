@@ -63,3 +63,49 @@ test "the activity indicator is drawn when its delay is over, and once" {
     a.dirty = false
     assert a.due() is .None && !a.dirty
 }
+
+priv fn waiting(move path: str, share: oriel.kit.Share) -> Waiting {
+    Waiting { mode: .View, spec: oriel.kit.JobSpec { lane: .Decode, share }, job: .View { job: .List { path } } }
+}
+
+/// How many of a kind of heavy job, one after another, find room among `decoders`.
+priv fn heavy_at_once(decoders: u64, pixels: u64) -> u64 {
+    let c = Crew { decoders }
+    let n: u64 = 0
+    while n < 100 && c.has_room(n, (n + 1) * pixels) { n += 1 }
+    n
+}
+
+test "the newest picture is next, and heavy ones let others pass when there is no room for them" {
+    let c = Crew { decoders: 12 }
+    for share in [oriel.kit.Share.Full, .Heavy { pixels: 50_000_000 }, .Full, .Heavy { pixels: 50_000_000 }] { c.waiting.push(waiting("/a", share)) }
+    provide { oriel.runtime.Sys } {
+        for i in 0..4 {
+            assert c.next_picture() == .Some(3u64)
+            let cancel = oriel.runtime.CancelToken.new()
+            c.active.push(Active { id: i, mode: .View, key: "", cancel, pause: oriel.runtime.PauseToken.new(cancel), lane: .Decode, share: .Heavy { pixels: 50_000_000 } })
+        }
+    }
+    assert c.next_picture() == .Some(2u64)
+}
+
+test "heavy jobs run four at once at least, and more by their number and their pixels" {
+    assert heavy_at_once(12, 0) == 7 && heavy_at_once(12, 12_000_000) == 7 && heavy_at_once(12, 20_000_000) == 5
+    assert heavy_at_once(12, 50_000_000) == 4 && heavy_at_once(5, 0) == 4 && heavy_at_once(4, 50_000_000) == 100
+}
+
+test "a machine of any size has at least the four decoders of before" {
+    assert decoders_for(1) == 4 && decoders_for(4) == 4 && decoders_for(8) == 5 && decoders_for(18) == 12 && decoders_for(64) == 12
+}
+
+test "the jobs put off run oldest first, and the oldest are dropped once they hold too much" {
+    let c = Crew {}
+    let third = MOST_LATER_BYTES / 3
+    for path in ["/1", "/2", "/3", "/4"] { c.put_off(waiting(path.clone(), .Later { bytes: third }), third) }
+    let left: Vec<str> = []
+    loop {
+        let .Some(w) = c.take_later() else { break }
+        if w.job is .View { job: .List { path } } { left.push(path.clone()) }
+    }
+    assert left == ["/2", "/3", "/4"] && c.later_bytes == 0
+}
