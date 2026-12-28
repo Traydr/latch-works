@@ -1,0 +1,115 @@
+/// Files the walk met at another path than before, usually because a folder above them was renamed or
+/// moved outside Tidy. Their rows go along, so they keep their ids and all that was read and said of them.
+namespace oriel.tidy
+
+/// A row that may be one end of a move: one the walk did not see again (`gone`), or one it has just
+/// made or reset, of which nothing is read yet.
+priv struct MoveEnd {
+    id: i64
+    gone: bool
+    rel_path: str
+    name: str
+    dev: str
+    ino: str
+    size: i64
+    mtime_ms: i64
+    ctime_ms: i64
+}
+
+/// A row that goes to the path of the row made there, which goes.
+priv struct Move { id: i64, made_id: i64, rel_path: str }
+
+/// Rows are read this many at a time: `bsqlite` refuses an answer over 128 MB. The `+` in the query
+/// has it go on from the last id, where an index of the root's would be gone through for each page.
+priv const MOVE_PAGE: u64 = 50_000
+
+/// Ends a walk: a row the walk did not see goes to where the walk met its file, and is dropped when
+/// it met it nowhere. Says how many were dropped. With every file where it was, it only reads the
+/// rows once.
+pub fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ends = move_ends(mut db, root_id, scan_id, true)?
+    if ends.is_empty() { return 0 }
+    let inodes: Set<str> = Set.with_capacity(ends.len())
+    for end in ends { inodes.insert(end.ino.clone()) }
+    std.Vec.drain_with(move_ends(mut db, root_id, scan_id, false)?) { move end => if inodes.contains(end.ino) { ends.push(move end) } }
+    let moves = moves_among(mut db, root_id, scan_id, mut ends)?
+    db.transaction_immediate { mut db =>
+        // The made row first: it has the path the old one takes.
+        run_each(mut db, "DELETE FROM files WHERE id = ?1", moves.len()) { index => [.Int(moves[index].made_id)] }?
+        run_each(mut db, "UPDATE files SET rel_path = ?1, dir = ?2, last_seen_scan = ?3 WHERE id = ?4", moves.len()) { index =>
+            [bsqlite.OwnedVal.text(moves[index].rel_path), bsqlite.OwnedVal.text(dir_of(moves[index].rel_path)), .Int(scan_id), .Int(moves[index].id)]
+        }?
+        delete_unseen_files(mut db, root_id, scan_id)?
+    }?
+}
+
+priv fn move_ends(mut db: bsqlite.Database, root_id: i64, scan_id: i64, gone: bool) -> Vec<MoveEnd> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which = if gone { "last_seen_scan != ?2" } else {
+        "last_seen_scan = ?2 AND format IS NULL AND probe_version = 0 AND fingerprint_version = 0 AND head_hash IS NULL"
+    }
+    let ends: Vec<MoveEnd> = []
+    loop {
+        let after = if ends.is_empty() { 0 } else { ends[ends.len() - 1].id }
+        let page = db.query_params("SELECT id, rel_path, name, dev, ino, size, CAST(mtime_ms AS INTEGER), CAST(ctime_ms AS INTEGER)
+          FROM files WHERE +root_id = ?1 AND $which AND id > ?3 ORDER BY id LIMIT $MOVE_PAGE", [.Int(root_id), .Int(scan_id), .Int(after)])?
+        for row in page.rows {
+            ends.push(MoveEnd {
+                id: cell_int(row, 0)?, gone, rel_path: cell_text(row, 1)?, name: cell_text(row, 2)?, dev: cell_text(row, 3)?
+                ino: cell_text(row, 4)?, size: cell_int(row, 5)?, mtime_ms: cell_int(row, 6)?, ctime_ms: cell_int(row, 7)?
+            })
+        }
+        if page.len() < MOVE_PAGE { return ends }
+    }
+}
+
+/// The moves: a gone row and a row just made are one file when they have the same name and the same
+/// inode, unchanged (size, mtime and ctime). APFS gives a file renamed or moved by itself a new
+/// ctime, so it is read again; one in a renamed folder keeps its own.
+///
+/// Hard links of one name share all that. They are paired in the order of their paths, which a
+/// renamed folder keeps, and left when some of them went elsewhere, as nothing then says which.
+priv fn moves_among(mut db: bsqlite.Database, root_id: i64, scan_id: i64, mut ends: Vec<MoveEnd>) -> Vec<Move> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ends.sort_by({ a, b =>
+        let by_file = file_order(a, b)
+        if by_file != .Equal { by_file } else { a.rel_path.cmp(b.rel_path) }
+    })
+    let telling: Map<str, bool> = Map.new()
+    let moves: Vec<Move> = []
+    let from: u64 = 0
+    while from < ends.len() {
+        let old: Vec<u64> = []
+        let made: Vec<u64> = []
+        let at = from
+        while at < ends.len() && file_order(ends[from], ends[at]) == .Equal {
+            if ends[at].gone { old.push(at) } else { made.push(at) }
+            at += 1
+        }
+        let dev = ends[from].dev.clone()
+        // A volume that gives no inode gives 0.
+        let known = old.len() == made.len() && ends[from].ino != "0"
+        from = at
+        if !known { continue }
+        if !telling.contains(dev) { telling.insert(dev.clone(), tells_changes(mut db, root_id, scan_id, dev)?) }
+        if telling.get_cloned(dev) != .Some(true) { continue }
+        for index in 0..old.len() { moves.push(Move { id: ends[old[index]].id, made_id: ends[made[index]].id, rel_path: ends[made[index]].rel_path.clone() }) }
+    }
+    moves
+}
+
+priv fn file_order(a: MoveEnd, b: MoveEnd) -> std.Ordering {
+    let order = a.ino.cmp(b.ino)
+    if order == .Equal { order = a.dev.cmp(b.dev) }
+    if order == .Equal { order = a.name.cmp(b.name) }
+    if order == .Equal { order = a.size.cmp(b.size) }
+    if order == .Equal { order = a.mtime_ms.cmp(b.mtime_ms) }
+    if order == .Equal { order = a.ctime_ms.cmp(b.ctime_ms) }
+    order
+}
+
+/// Whether a volume's change times say that a file changed. exFAT and FAT have none: a Mac gives the
+/// mtime, which a copy can bring along, and Windows gives 0. Their inodes are places on the disk,
+/// which another file takes over. So a volume is believed once a file on it changed after its mtime.
+priv fn tells_changes(mut db: bsqlite.Database, root_id: i64, scan_id: i64, dev: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM files WHERE root_id = ?1 AND last_seen_scan = ?2 AND dev = ?3
+      AND CAST(ctime_ms AS INTEGER) > CAST(mtime_ms AS INTEGER) LIMIT 1", [.Int(root_id), .Int(scan_id), bsqlite.OwnedVal.text(dev)])?.is_empty()
+}

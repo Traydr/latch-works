@@ -77,3 +77,46 @@ test "a scan reads what is new, keeps what stands and drops what is gone" {
         }
     } }
 }
+
+/// Every column that says what is read or known of a file, without its id and the walk's own.
+priv fn readings(catalog: Catalog) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.rel_path", SqlParams.new()) }?
+        .map({ file => "${FileRecord { id: 0, root_id: 0, reencoded: false, ..file.clone() }}" })
+}
+
+/// Each file's id, name and mark.
+priv fn marks(catalog: Catalog) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.id", SqlParams.new()) }?
+        .map({ file => "${file.id} ${file.name} ${file.reencoded}" })
+}
+
+test "after a folder is renamed the catalog is as a first scan makes it, with its ids and marks kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, std.Unsafe } { provide { oriel.media.Native } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-renamed")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        for file in ["trip/a.pdf", "trip/day/b.pdf", "trip/day/c.txt", "home/d.pdf"] { write_file("$root/archive/$file", "%PDF-${name_of(file).len()}")? }
+        // A rename of its own gives it a ctime after its mtime, as a downloaded or copied file has.
+        std.sys.Fs.rename("$root/archive/home/d.pdf", "$root/archive/home/e.pdf")?
+        let data = oriel.paths.DataRoot.at("$root/data")?
+        std.sys.Fs.make_dir_all(data.tidy())?
+        let catalog = Catalog.open(data.tidy_catalog())?
+        defer Catalog.close(move catalog)
+        let id = add_root_folder(catalog, data, "$root/archive")?.id
+        let pause = oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())
+        provide { Progress.Quiet(pause) } {
+            assert scan_root(catalog, Media {}, data, id)?.files == 4
+            let _ = catalog.ask { mut db => try db.exec("UPDATE files SET reencoded = 1 WHERE name != 'e.pdf'") }?
+            let before = marks(catalog)?
+
+            std.sys.Fs.rename("$root/archive/trip", "$root/archive/home/Trip 2026")?
+            assert scan_root(catalog, Media {}, data, id)? == ScanReport { files: 4 }
+
+            let again = Catalog.open("$root/again.db")?
+            defer Catalog.close(move again)
+            let _ = scan_root(again, Media {}, data, add_root_folder(again, data, "$root/archive")?.id)?
+            assert readings(catalog)? == readings(again)?
+            assert marks(catalog)? == before
+        }
+    } }
+}

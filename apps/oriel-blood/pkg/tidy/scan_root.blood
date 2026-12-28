@@ -9,7 +9,7 @@ pub struct ScanReport {
     empty_folders: u64 = 0
     /// Symlinks and other non-regular entries, never followed.
     skipped_entries: u64 = 0
-    /// Files the catalog had that the walk did not see again.
+    /// Files the catalog had that the walk did not see again, at their path or at another.
     removed: u64 = 0
     /// Background analysis is due after the scan, for the caller to run as `Operation.Analyze` with
     /// `AnalysisKind.CatchingUp`. Set by `TidyEngine.run`.
@@ -71,7 +71,7 @@ priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { st
         Progress.done(files)
         progress_checkpoint()?
     })?
-    let removed = catalog.ask { mut db => try delete_unseen_files(mut db, root_id, scan_id) }?
+    let removed = catalog.ask { mut db => try settle_unseen_files(mut db, root_id, scan_id) }?
     catalog.ask { mut db => try replace_empty_folders(mut db, root_id, summary.empty_folders) }?
     ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: removed.to_u64() }
 }
