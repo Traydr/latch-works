@@ -300,9 +300,15 @@ fn Bench.empty_holding(bench: Bench) -> EmptyHoldingResult needs { Works } fails
     emptied.clone()
 }
 
+/// All that is held now, for the owner to agree to.
+fn Bench.agreed(bench: Bench) -> Agreed needs { Works } fails { TidyError } {
+    let now = bench.engine.list_holding(HoldingRequest { root_id: bench.root.id, offset: 0, limit: 1 })?
+    Agreed { files: now.total, last_id: now.last_id }
+}
+
 /// Empties holding by deleting what is in it.
 fn Bench.delete_held(bench: Bench) -> EmptyHoldingResult needs { Works } fails { TidyError } {
-    let .Emptied(emptied) = bench.run(.EmptyHolding { root_id: bench.root.id, for_good: true })? else { fail TidyError.Refused { reason: "not emptied" } }
+    let .Emptied(emptied) = bench.run(.EmptyHolding { root_id: bench.root.id, delete: .Some(bench.agreed()?) })? else { fail TidyError.Refused { reason: "not emptied" } }
     emptied.clone()
 }
 

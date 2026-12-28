@@ -49,15 +49,17 @@ pub struct Overview {
     scanned: str = ""
     held_files: i64 = 0
     held_bytes: i64 = 0
+    held_last: i64 = 0
     /// A few of the files similar sets would keep, for the card that points at them.
     keepers: Vec<oriel.tidy.FileRow> = []
 }
 
 /// What is asked over the page before something is done.
 pub enum Question {
-    Forget { root: i64, name: str }
+    /// `delete` is what goes for good with it, of `bytes`; without it what is held goes to the Trash.
+    Forget { root: i64, name: str, delete: Option<oriel.tidy.Agreed>, bytes: i64 }
     /// Deleting what is held for good.
-    DeleteHeld { root: i64, files: i64, bytes: i64 }
+    DeleteHeld { root: i64, agreed: oriel.tidy.Agreed, bytes: i64 }
     /// Whether to take on a folder. `why` says why it is asked.
     Take { path: str, why: str }
 }

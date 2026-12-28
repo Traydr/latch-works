@@ -105,7 +105,7 @@ priv fn was_the_child() -> bool needs { Killing } fails { TidyError, std.sys.IoE
         "undo" => .Run { operation: .Undo { plan_ids: ids } }
         "restore" => .Run { operation: .RestoreHolding { ids } }
         "empty" => .Run { operation: .EmptyHolding { root_id: ids[0] } }
-        "delete" => .Run { operation: .EmptyHolding { root_id: ids[0], for_good: true } }
+        "delete" => .Run { operation: .EmptyHolding { root_id: ids[0], delete: .Some(Agreed { files: ids[1], last_id: ids[2] }) } }
         _ => fail TidyError.Refused { reason: "a child cannot do that: $asked" }
     }
     if std.sys.Fs.exists("${parts[1]}/disk")? { set_apart("${parts[1]}/disk")? }
@@ -127,7 +127,7 @@ priv fn ChildWork.words(work: ChildWork) -> str {
             }
             .Undo { plan_ids } => "undo|${listed(plan_ids)}"
             .RestoreHolding { ids } => "restore|${listed(ids)}"
-            .EmptyHolding { root_id, for_good } => if for_good { "delete|$root_id" } else { "empty|$root_id" }
+            .EmptyHolding { root_id, delete } => match delete { .Some(agreed) => "delete|${listed([root_id, agreed.files, agreed.last_id])}", .None => "empty|$root_id" }
             _ => "unknown|0"
         }
     }
@@ -398,8 +398,9 @@ test "a deletion of what is held killed at any point takes only that, and is fin
         let bench = small_bench(temp.path())?
         let at: u64 = 1
         loop {
-            let _ = hold_two(mut bench)?
-            let end = in_a_child(bench.folder, .Run { operation: .EmptyHolding { root_id: bench.root.id, for_good: true } }, at)
+            let ids = hold_two(mut bench)?
+            let agreed = Agreed { files: ids.len().to_i64(), last_id: std.num.max<i64>(ids[0], ids[1]) }
+            let end = in_a_child(bench.folder, .Run { operation: .EmptyHolding { root_id: bench.root.id, delete: .Some(agreed) } }, at)
             std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
             bench.engine = open_engine(bench.folder, bench.media)?
             // What is still there is whole, and nothing in the archive went with it.

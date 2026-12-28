@@ -20,12 +20,12 @@ pub enum What {
     /// ⌘Z behind other changes: it takes back what they have landed, chosen when its turn comes.
     UndoLast { pushed: u64, returned: u64, behind_a_change: bool }
     /// Forgetting a folder begins by emptying what is held for it.
-    Forget { root: i64, name: str }
+    Forget { root: i64, name: str, delete: Option<oriel.tidy.Agreed> }
     Scan { root: i64 }
     Analyse { root: i64, kind: oriel.tidy.AnalysisKind }
     /// History's and Holding's own work on held files.
     Restore { items: Vec<i64> }
-    Empty { root: i64, for_good: bool }
+    Empty { root: i64, delete: Option<oriel.tidy.Agreed> }
 }
 
 /// How a change is reported.

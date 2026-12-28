@@ -260,7 +260,7 @@ priv fn holding_record_by_id(mut db: bsqlite.Database, id: i64) -> Option<Holdin
 
 /// A root's held files, newest first, with their count and bytes.
 pub fn list_holding(mut db: bsqlite.Database, request: HoldingRequest) -> HoldingList needs { std.sys.Fs } fails { bsqlite.Error } {
-    let totals = db.query_params("SELECT COUNT(*), SUM(size) FROM holding WHERE root_id = ?1 AND state = 'held'", [.Int(request.root_id)])?
+    let totals = db.query_params("SELECT COUNT(*), SUM(size), MAX(id) FROM holding WHERE root_id = ?1 AND state = 'held'", [.Int(request.root_id)])?
     let records = holding_records(mut db, "h.root_id = ?1 AND h.state = 'held' ORDER BY h.held_at DESC, h.id DESC LIMIT ?2 OFFSET ?3",
         [.Int(request.root_id), .Int(request.limit), .Int(request.offset)])?
     let items: Vec<HoldingItem> = []
@@ -270,7 +270,7 @@ pub fn list_holding(mut db: bsqlite.Database, request: HoldingRequest) -> Holdin
             size: record.size, held_at: record.held_at, plan_id: record.plan_id, reason: record.reason.clone()
         })
     }
-    HoldingList { total_bytes: cell_sum(totals.rows[0], 1)?, total: cell_int(totals.rows[0], 0)?, items }
+    HoldingList { total_bytes: cell_sum(totals.rows[0], 1)?, total: cell_int(totals.rows[0], 0)?, last_id: cell_opt_int(totals.rows[0], 2)? ?? 0, items }
 }
 
 /// Moves a held file back to where it came from. Refuses when something now sits at the original

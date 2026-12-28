@@ -147,7 +147,7 @@ pub fn describe_plan(plan: oriel.tidy.PlanSummary) -> str {
 /// Says how a piece of work went.
 pub fn State.report(mut s: State, move item: Item, move outcome: Outcome, mut out: Out) {
     if item.what is .Undo { entry } { s.report_undo(entry.clone(), move outcome, mut out); return }
-    if item.what is .Forget { root: _, name } { s.report_forget(name, move outcome, mut out); return }
+    if item.what is .Forget { name, .. } { s.report_forget(name, move outcome, mut out); return }
     if item.what is .Restore { .. } | .Empty { .. } { holding_reported(mut s, item, move outcome, mut out); return }
     if outcome is .Stopped | .Failed { .. } { s.not_resolved(item.options, mut out) }
     match move outcome {
@@ -324,10 +324,22 @@ pub fn State.undo_from_journal(mut s: State, plan: Option<oriel.tidy.PlanSummary
 
 // Folders and settings.
 
+/// Asks before a folder is forgotten, with what that does to the files held for it as the setting is now.
+pub fn State.ask_forget(mut s: State, mut out: Out) {
+    let .Some(root) = s.root else { return }
+    if !s.deletes_held() { s.question = .Some(.Forget { root, name: s.root_name(), delete: .None, bytes: 0 }); return }
+    let .Some(o) = s.overview.data else {
+        out.shell.push(.Toast(oriel.kit.Toast.info("Tidy is still reading this folder. Try again in a moment.")))
+        return
+    }
+    s.question = .Some(.Forget { root, name: s.root_name(), delete: .Some(oriel.tidy.Agreed { files: o.held_files, last_id: o.held_last }), bytes: o.held_bytes })
+}
+
 /// Forgets a folder: what is held for it is emptied first, in its turn behind the changes
-/// asked for before, and the folder stays with Tidy if any of it can't.
-pub fn State.forget_root(mut s: State, root: i64, name: str, mut out: Out) {
-    s.enqueue(.Change, "Forget “$name”", root, .Forget { root, name: name.clone() }, Options {}, false, mut out)
+/// asked for before, and the folder stays with Tidy if any of it can't. What goes for good is only
+/// what the owner was asked about.
+pub fn State.forget_root(mut s: State, root: i64, name: str, delete: Option<oriel.tidy.Agreed>, mut out: Out) {
+    s.enqueue(.Change, "Forget “$name”", root, .Forget { root, name: name.clone(), delete }, Options {}, false, mut out)
 }
 
 priv fn State.report_forget(mut s: State, name: str, move outcome: Outcome, mut out: Out) {
@@ -336,6 +348,8 @@ priv fn State.report_forget(mut s: State, name: str, move outcome: Outcome, mut 
             out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not be emptied.", "In Holding they can be deleted for good, and then the folder can be forgotten.")))
         }
         .Failed { why, refused, .. } => {
+            // What is held may be more than was last read.
+            s.read_overview(mut out)
             if refused { out.shell.push(.Toast(oriel.kit.Toast.fault("Couldn't forget the folder", why))) }
             else { out.shell.push(.Toast(oriel.kit.Toast.fault("Kept “$name”: some held files could not be emptied.", why))) }
         }

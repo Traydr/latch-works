@@ -94,7 +94,7 @@ priv fn read_overview(e: oriel.tidy.TidyEngine, root: i64) -> Overview needs { s
         for set in page.sets { if keeper_of(set) is .Some(row) { keepers.push(row) } }
     }
     let scanned = if tidy.last_scan_at is .Some(at) { oriel.domain.format.relative(.Some(at.to_f64()), oriel.domain.format.now_ms()) } else { "" }
-    Overview { tidy, scanned, held_files: held.total, held_bytes: held.total_bytes, keepers }
+    Overview { tidy, scanned, held_files: held.total, held_bytes: held.total_bytes, held_last: held.last_id, keepers }
 }
 
 priv fn keeper_of(set: oriel.tidy.DuplicateSet) -> Option<oriel.tidy.FileRow> {
@@ -223,11 +223,11 @@ priv fn operate(e: oriel.tidy.TidyEngine, move what: What) -> Outcome needs {
         .Undo { entry } => .Undo { plan_ids: plan_ids(entry) }
         // The queue has put an Undo in its place by now.
         .UndoLast { .. } => return .Stopped
-        .Forget { root, .. } => return forget_folder(e, root)?
+        .Forget { root, delete, .. } => return forget_folder(e, root, delete)?
         .Scan { root } => .Scan { root_id: root }
         .Analyse { root, kind } => .Analyze { root_id: root, kind }
         .Restore { items } => .RestoreHolding { ids: items }
-        .Empty { root, for_good } => .EmptyHolding { root_id: root, for_good }
+        .Empty { root, delete } => .EmptyHolding { root_id: root, delete }
     }
     outcome_of(e.run(e.ask(operation))?)
 }
@@ -244,13 +244,13 @@ priv fn outcome_of(move o: oriel.tidy.Outcome) -> Outcome {
     }
 }
 
-/// What is held for a folder is emptied first, as the owner's setting says, and the folder stays with Tidy if any of it
+/// What is held for a folder is emptied first, as the owner agreed, and the folder stays with Tidy if any of it
 /// can't, or if the owner stops it. The engine refuses to remove a folder with files in holding.
-priv fn forget_folder(e: oriel.tidy.TidyEngine, root: i64) -> Outcome needs {
+priv fn forget_folder(e: oriel.tidy.TidyEngine, root: i64, delete: Option<oriel.tidy.Agreed>) -> Outcome needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.tidy.Progress, oriel.domain.Unicode, oriel.media.Native, oriel.runtime.Sys
 } fails { oriel.tidy.TidyError } {
     e.check_root_removable(root)?
-    if e.run(e.ask(.EmptyHolding { root_id: root, for_good: e.settings()?.delete_held }))? is .Emptied(x) && !x.failed.is_empty() { return .Forgot { refused: x.failed.clone() } }
+    if e.run(e.ask(.EmptyHolding { root_id: root, delete }))? is .Emptied(x) && !x.failed.is_empty() { return .Forgot { refused: x.failed.clone() } }
     let _ = e.remove_root(root)?
     .Forgot { refused: [] }
 }

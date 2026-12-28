@@ -206,12 +206,20 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
     restored
 }
 
-/// Empties a root's holding, batch by batch: into the Trash, or with `for_good` by deleting the files.
+/// Empties a root's holding, batch by batch: into the Trash, or with `delete` by deleting the files, which
+/// is refused when holding has more than the owner agreed to.
 /// What cannot go stays held and is reported. Only what is inside Tidy's own holding is ever touched.
-priv fn empty_locked(core: EngineCore, root_id: i64, for_good: bool) -> EmptyHoldingResult needs {
+priv fn empty_locked(core: EngineCore, root_id: i64, delete: Option<Agreed>) -> EmptyHoldingResult needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
 } fails { TidyError } {
     let _ = admit_root(core.catalog, core.data, root_id)?
+    if delete is .Some(agreed) {
+        // No change can add to holding from here on: this is one.
+        let now = core.catalog.ask { mut db => try list_holding(mut db, HoldingRequest { root_id, offset: 0, limit: 1 }) }?
+        if now.total > agreed.files || now.last_id > agreed.last_id {
+            fail TidyError.Refused { reason: "Holding has more in it than the ${oriel.domain.format.plural(agreed.files, "file")} you were asked about, so nothing was deleted." }
+        }
+    }
     let places = HoldingPlaces { data: core.data.clone() }
     let batches = core.catalog.ask { mut db => try held_batch_paths(mut db, root_id) }?
     let result = EmptyHoldingResult {}
@@ -234,7 +242,7 @@ priv fn empty_locked(core: EngineCore, root_id: i64, for_good: bool) -> EmptyHol
             result.failed.push("$batch: a file was left halfway into it or out of it, so it stays")
             continue
         }
-        if for_good { result.emptied += delete_batch(core.catalog, places, root_id, batch, mut result.failed)?; continue }
+        if delete is .Some(_) { result.emptied += delete_batch(core.catalog, places, root_id, batch, mut result.failed)?; continue }
         // A batch whose folder is gone from its holding place (held files taken out by hand) has
         // nothing to trash; it empties all the same, rather than staying in holding for good.
         if path_exists(batch) {

@@ -19,7 +19,8 @@ Windows x64 works from a terminal, with the gaps `README.md` lists.
   second one's crash recovery would undo the first one's running change. Keep both locks.
 - Temporary files are noted in the catalog before they are made, and only noted ones are deleted.
 - Only `plans_delete.blood` deletes the owner's files for good, and only ones the catalog has as held,
-  inside Tidy's own holding, after the owner confirmed. Nothing else may. (A move to another disk removes
+  inside Tidy's own holding, after the owner confirmed and never more than they were asked about
+  (`Agreed`). Nothing else may. (A move to another disk removes
   the source once its copy is checked.)
 
 ## Packages (`pkg/<dir>`, package and namespace `oriel.<dir>`)
@@ -88,6 +89,7 @@ blood --db .blood/<your-name> check && blood --db .blood/<your-name> lint
 blood --db .blood/app build oriel.app.main -o build/oriel
 ```
 
+- `blood lint` exits 1 on warnings, and there are about 110: look for new ones in what you changed.
 - `blood guide list`, `blood guide std`, `blood show --docs SYM` and `blood map --sig 'std.sys.*'`
   answer language questions.
 - The rules shared with TypeScript are pinned by `apps/oriel/conformance`; tests read those vectors

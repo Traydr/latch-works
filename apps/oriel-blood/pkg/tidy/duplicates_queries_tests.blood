@@ -93,9 +93,9 @@ test "only resolutions still in effect teach the folder priority" {
         let _ = db.exec("INSERT INTO plans (id, kind, created_at, status) VALUES (1, 'resolve-duplicates', 0, 'applied'),
             (2, 'resolve-duplicates', 0, 'undone'), (3, 'hold', 0, 'applied')")?
         let steps: Vec<(i64, str, str, str)> = [
-            (1, "nsfw/twitter/a/1.jpg", "nsfw/patreon/a/1.avif", "done")
-            (2, "nsfw/patreon/a/2.avif", "nsfw/twitter/a/2.jpg", "undone")
-            (3, "nsfw/patreon/a/3.avif", "nsfw/twitter/a/3.jpg", "done")
+            (1, "art/twitter/a/1.jpg", "art/patreon/a/1.avif", "done")
+            (2, "art/patreon/a/2.avif", "art/twitter/a/2.jpg", "undone")
+            (3, "art/patreon/a/3.avif", "art/twitter/a/3.jpg", "done")
         ]
         for step in steps {
             let reason = duplicate_hold_reason(step.2)
@@ -106,8 +106,8 @@ test "only resolutions still in effect teach the folder priority" {
             ])?
         }
         let history = load_folder_history(mut db, [])?
-        let patreon = RootFolder { root_id: 1, dir: "nsfw/patreon/a" }
-        assert history.standing_between(patreon, RootFolder { root_id: 1, dir: "nsfw/twitter/a" }) == .Some(.Record { won: 1, lost: 0 })
+        let patreon = RootFolder { root_id: 1, dir: "art/patreon/a" }
+        assert history.standing_between(patreon, RootFolder { root_id: 1, dir: "art/twitter/a" }) == .Some(.Record { won: 1, lost: 0 })
     }
 }
 

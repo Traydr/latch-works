@@ -170,7 +170,7 @@ priv fn run_change(core: EngineCore, queue: WorkQueueHandle, operation: Operatio
             .TidiedUp(perform_steps_locked(core, tidy_up_steps(root_id, tidy, choices)))
         }
         .RestoreHolding { ids } => .Restored(restore_locked(core, ids)?)
-        .EmptyHolding { root_id, for_good } => .Emptied(empty_locked(core, root_id, for_good)?)
+        .EmptyHolding { root_id, delete } => .Emptied(empty_locked(core, root_id, delete)?)
         .Scan { .. } | .Analyze { .. } | .FollowUp { .. } => .Joined
     }
 }

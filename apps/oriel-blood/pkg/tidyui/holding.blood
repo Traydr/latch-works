@@ -18,7 +18,7 @@ pub struct Held { item: oriel.tidy.HoldingItem, path: str, time: str }
 /// The files one change put aside: `count` of them from `first`.
 pub struct HeldGroup { title: str, first: u64, count: u64 }
 
-pub struct HeldList { total: i64, bytes: i64, items: Vec<Held> = [], groups: Vec<HeldGroup> = [] }
+pub struct HeldList { total: i64, bytes: i64, last: i64 = 0, items: Vec<Held> = [], groups: Vec<HeldGroup> = [] }
 
 /// What the page keeps between draws. It is `State.holding`.
 pub struct HoldingPage {
@@ -63,7 +63,7 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
             else { out.shell.push(.Toast(oriel.kit.Toast.fault("$words; ${oriel.domain.format.count(refused.len())} could not go back", refused[0]))) }
         }
         .Emptied { files, refused, by_trash, left } => {
-            let for_good = item.what is .Empty { for_good: true, .. }
+            let for_good = item.what is .Empty { delete: .Some(_), .. }
             let bytes = if s.holding.list.data is .Some(list) { list.bytes } else { 0 }
             if refused.is_empty() && for_good {
                 out.shell.push(.Toast(oriel.kit.Toast { text: "Deleted ${oriel.domain.format.plural(files, "file")}", detail: if bytes > 0 { "${size_label(bytes)} freed" } else { "" } }))
@@ -84,7 +84,11 @@ pub fn holding_reported(mut s: State, item: Item, move outcome: Outcome, mut out
                 out.shell.push(.Toast(move t))
             }
         }
-        .Failed { why, .. } => out.shell.push(.Toast(oriel.kit.Toast.fault(if item.what is .Empty { .. } { "Couldn't empty holding" } else { "Couldn't restore the files" }, why)))
+        .Failed { why, .. } => {
+            // What is held may be more than was last read.
+            holding_shown(mut s, mut out)
+            out.shell.push(.Toast(oriel.kit.Toast.fault(if item.what is .Empty { .. } { "Couldn't empty holding" } else { "Couldn't restore the files" }, why)))
+        }
         _ => {}
     }
 }
@@ -168,7 +172,7 @@ priv fn State.empty_holding(mut s: State, mut out: Out) {
     let .Some(list) = s.holding.list.data else { return }
     if list.total == 0 || s.is_moving_held() { return }
     if s.deletes_held() { s.ask_delete_held(mut out); return }
-    s.enqueue(.Change, "Empty holding", root, .Empty { root, for_good: false }, Options { source: HOLDING_SOURCE }, false, mut out)
+    s.enqueue(.Change, "Empty holding", root, .Empty { root, delete: .None }, Options { source: HOLDING_SOURCE }, false, mut out)
 }
 
 /// Asks before what is held is deleted for good.
@@ -179,12 +183,12 @@ fn State.ask_delete_held(mut s: State, mut out: Out) {
     if list.total == 0 || s.is_moving_held() { return }
     // It could put more in holding than the owner is asked about.
     if s.queue.is_changing() { out.shell.push(.Toast(oriel.kit.Toast.info("Wait until the running change is done, then delete what is held"))); return }
-    s.question = .Some(.DeleteHeld { root, files: list.total, bytes: list.bytes })
+    s.question = .Some(.DeleteHeld { root, agreed: oriel.tidy.Agreed { files: list.total, last_id: list.last }, bytes: list.bytes })
 }
 
-fn State.delete_held(mut s: State, root: i64, mut out: Out) {
+fn State.delete_held(mut s: State, root: i64, agreed: oriel.tidy.Agreed, mut out: Out) {
     if s.root != .Some(root) || s.is_moving_held() { return }
-    s.enqueue(.Change, "Delete held files", root, .Empty { root, for_good: true }, Options { source: HOLDING_SOURCE }, false, mut out)
+    s.enqueue(.Change, "Delete held files", root, .Empty { root, delete: .Some(agreed) }, Options { source: HOLDING_SOURCE }, false, mut out)
 }
 
 pub fn State.take_holding(mut s: State, move e: HoldingEvent, mut _out: Out) {
@@ -326,6 +330,7 @@ priv fn read_holding(e: oriel.tidy.TidyEngine, root: i64, folder: str, wanted: u
         let page = e.list_holding(oriel.tidy.HoldingRequest { root_id: root, offset: items.len().to_i64(), limit })?
         out.total = page.total
         out.bytes = page.total_bytes
+        out.last = page.last_id
         for item in page.items { items.push(item.clone()) }
         if page.items.len().to_i64() < limit { break }
     }

@@ -36,8 +36,8 @@ test "keeping from a folder keeps its copy of each picture and the suggestion fo
 }
 
 test "folders are named by what tells them apart" {
-    std.r#test.assert_eq("deep", folder_labels(["nsfw/patreon/croove/2024", "nsfw/twitter/croove"]), ["patreon/croove/2024", "twitter/croove"])
-    std.r#test.assert_eq("one inside the other", folder_labels(["nsfw/a", "nsfw/a/b"]), ["a", "b"])
+    std.r#test.assert_eq("deep", folder_labels(["art/patreon/someone/2024", "art/twitter/someone"]), ["patreon/someone/2024", "twitter/someone"])
+    std.r#test.assert_eq("one inside the other", folder_labels(["art/a", "art/a/b"]), ["a", "b"])
     std.r#test.assert_eq("alone", folder_labels([""]), ["The top folder"])
 }
 

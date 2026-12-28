@@ -157,6 +157,7 @@ file beside it that only you can read. That keeps it out of plain sight, not fro
 - Emptying Holding moves its files to the Trash. With Settings › Tidy › "Delete permanently" on, or after
   the Trash refused them, it deletes them for good instead, once you confirm. Undo cannot bring those back.
   Forgetting a folder empties its holding by the same setting.
+  If more is held by then than you were asked about, nothing is deleted.
 - View only reads the folders it shows.
 - Sync talks to the server you name, and pushing and pruning change what is there. Blood's TLS and
   cryptography have not been audited: use a test server.

@@ -188,8 +188,15 @@ pub struct HoldingItem {
 pub struct HoldingList {
     total_bytes: i64
     total: i64
+    /// The newest one's id, or 0.
+    last_id: i64
     items: Vec<HoldingItem>
 }
+
+/// What the owner agreed to delete for good: how many files holding had when they were asked, and the
+/// newest one's id. Nothing is deleted when holding has more than that by then.
+@derive(Copy, Eq, Show)
+pub struct Agreed { files: i64, last_id: i64 }
 
 /// A page of a root's plans or holding: the root (or every root) and where the page starts.
 @derive(Copy, Eq, Show)

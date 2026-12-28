@@ -4,7 +4,7 @@
 /// done and not undone count, so an Undo takes its decision back.
 namespace oriel.tidy
 
-/// How many path parts below the root a folder is told apart by: `nsfw/twitter/croove`.
+/// How many path parts below the root a folder is told apart by: `art/twitter/someone`.
 pub const FOLDER_DEPTH: u64 = 3
 
 /// A folder of a root, as a full path inside it.
