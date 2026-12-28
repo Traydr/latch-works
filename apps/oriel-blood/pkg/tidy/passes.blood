@@ -158,12 +158,14 @@ pub struct Media {
     vips: Option<oriel.media.Vips> = .None
     ffmpeg: Option<str> = .None
     ffprobe: Option<str> = .None
+    /// This program, when it can be started to read stills (`similarity_readers.blood`).
+    reader: Option<str> = .None
 }
 
 /// The app's own tools: libvips (8.18.x only), and the pinned ffmpeg and ffprobe. One that cannot
 /// be found is left out and the passes that need it wait. Call it once, before any worker starts.
 pub fn Media.locate() -> Media needs { oriel.media.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let media = Media {}
+    let media = Media { reader: reader_program() }
     let vips = try oriel.media.open_libvips()
     if vips is .Ok(found) { media.vips = .Some(found) }
     let tools = try oriel.tools.MediaTools.locate()
