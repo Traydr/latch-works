@@ -80,7 +80,7 @@ pub fn spec(j: Job) -> oriel.kit.JobSpec {
         .Queued { key, .. } => oriel.kit.JobSpec { lane: .Tidy, key: key.clone() }
         // Slow samples must hold neither the reads nor the changes.
         .Estimate { .. } => oriel.kit.JobSpec { lane: .Decode, key: "estimate" }
-        .Picture { key, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone() }
+        .Picture { key, .. } => oriel.kit.JobSpec { lane: .Decode, picture: key.clone(), share: share_of(key) }
         .Duplicates(.Reel { .. }) => oriel.kit.JobSpec { lane: .TidyPlay }
         _ => oriel.kit.JobSpec { lane: .General }
     }

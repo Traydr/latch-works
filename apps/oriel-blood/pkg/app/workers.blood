@@ -5,8 +5,13 @@
 /// own channel and wakes the window, which reads all of them before its next frame.
 namespace oriel.app
 
-/// How many pictures are decoded at once: the decoders `main` starts.
-pub const DECODERS: u64 = 4
+/// How many pictures are decoded at once on a machine with this many cores: two for every three cores,
+/// but no fewer than 4, and no more than the 12 `main` has threads for.
+pub fn decoders_for(cores: u64) -> u64 { std.num.clamp<u64>(cores * 2 / 3, 4, 12) }
+
+/// The most memory the jobs put off until no picture waits may hold: the new thumbnails of a screen of
+/// 200 tiles.
+priv const MOST_LATER_BYTES: u64 = 134_217_728
 
 /// A job as a worker gets it.
 pub struct Task { id: u64, job: AnyJob, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken }
@@ -90,7 +95,7 @@ pub fn work(
 }
 
 /// A job on a worker or waiting for one.
-priv struct Active { id: u64, mode: oriel.kit.ModeId, key: str, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken, lane: oriel.kit.Lane }
+priv struct Active { id: u64, mode: oriel.kit.ModeId, key: str, cancel: oriel.runtime.CancelToken, pause: oriel.runtime.PauseToken, lane: oriel.kit.Lane, share: oriel.kit.Share }
 
 priv struct Waiting {
     mode: oriel.kit.ModeId
@@ -102,12 +107,17 @@ priv struct Waiting {
 
 /// The jobs under way, as the window's thread keeps them.
 pub struct Crew {
+    /// How many decoders `main` started.
+    decoders: u64 = 4
     priv next: u64 = 1
     priv active: Vec<Active> = []
     /// Pictures to decode, the newest wanted last: they are taken from the end, since the owner
     /// looks at what came on screen last.
     priv waiting: Vec<Waiting> = []
     priv decoding: u64 = 0
+    /// Jobs of `Share.Later`, the oldest first, and the memory they hold.
+    priv later: Vec<Waiting> = []
+    priv later_bytes: u64 = 0
 }
 
 pub fn AnyJob.spec(j: AnyJob) -> (oriel.kit.ModeId, oriel.kit.JobSpec) {
@@ -121,7 +131,22 @@ pub fn AnyJob.spec(j: AnyJob) -> (oriel.kit.ModeId, oriel.kit.JobSpec) {
 /// Takes on a job: to its lane, or for a picture to the pile the decoders are fed from.
 pub fn Crew.start(mut c: Crew, l: Lanes, move job: AnyJob) needs { oriel.runtime.Sys } {
     let (mode, spec) = job.spec()
-    if spec.lane is .Decode { c.waiting.push(Waiting { mode, spec, job }) } else { c.hand(l, mode, move spec, move job, false) }
+    if !(spec.lane is .Decode) { c.hand(l, mode, move spec, move job, false); return }
+    if spec.share is .Later { bytes } { c.put_off(Waiting { mode, spec, job }, bytes) } else { c.waiting.push(Waiting { mode, spec, job }) }
+}
+
+/// Keeps a job for when no picture waits, and drops the oldest of these once they hold too much.
+fn Crew.put_off(mut c: Crew, move w: Waiting, bytes: u64) {
+    c.later.push(move w)
+    c.later_bytes += bytes
+    while c.later_bytes > MOST_LATER_BYTES { if c.take_later() is .None { break } }
+}
+
+/// The oldest of the jobs put off.
+fn Crew.take_later(mut c: Crew) -> Option<Waiting> {
+    let w = c.later.remove(0) catch { NotFound { .. } => return .None }
+    if w.spec.share is .Later { bytes } { c.later_bytes -= bytes }
+    .Some(move w)
 }
 
 priv fn Crew.hand(mut c: Crew, l: Lanes, mode: oriel.kit.ModeId, move spec: oriel.kit.JobSpec, move job: AnyJob, cancelled: bool) needs { oriel.runtime.Sys } {
@@ -131,7 +156,7 @@ priv fn Crew.hand(mut c: Crew, l: Lanes, mode: oriel.kit.ModeId, move spec: orie
     let id = c.next
     c.next += 1
     if spec.lane is .Decode { c.decoding += 1 }
-    c.active.push(Active { id, mode, key: spec.key.clone(), cancel, pause, lane: spec.lane })
+    c.active.push(Active { id, mode, key: spec.key.clone(), cancel, pause, lane: spec.lane, share: spec.share })
     let task = Task { id, job, cancel, pause }
     let _ = match spec.lane {
         .Decode => l.decode.send(move task)
@@ -145,10 +170,12 @@ priv fn Crew.hand(mut c: Crew, l: Lanes, mode: oriel.kit.ModeId, move spec: orie
 }
 
 /// Feeds the decoders the newest waiting pictures, two a thread so none runs dry between frames.
-/// A picture no longer on screen is dropped, and asked for again when it comes back.
+/// A picture no longer on screen is dropped, and asked for again when it comes back. What was put off
+/// comes last, and takes at most half the decoders, so the next picture finds one free.
 pub fn Crew.feed(mut c: Crew, l: Lanes, cx: oriel.kit.Look, mut sh: ui.Window) needs { oriel.runtime.Sys, ui.WindowHost } {
-    while c.decoding < DECODERS * 2 {
-        let w = c.waiting.pop() catch { _ => break }
+    while c.decoding < c.decoders * 2 {
+        let .Some(at) = c.next_picture() else { break }
+        let w = c.waiting.remove(at) catch { NotFound { .. } => break }
         let Waiting { mode, spec, job, cancelled } = move w
         if spec.picture != "" && !cx.still_wanted(spec.picture) {
             let t = cx.take_textures()
@@ -158,6 +185,37 @@ pub fn Crew.feed(mut c: Crew, l: Lanes, cx: oriel.kit.Look, mut sh: ui.Window) n
         }
         c.hand(l, mode, move spec, move job, cancelled)
     }
+    while c.decoding < c.decoders && c.under_way().2 < c.decoders / 2 {
+        let .Some(w) = c.take_later() else { break }
+        let Waiting { mode, spec, job, cancelled } = move w
+        c.hand(l, mode, move spec, move job, cancelled)
+    }
+}
+
+/// The place of the newest job that may start: a heavy one only if the decoders have room for it.
+fn Crew.next_picture(c: Crew) -> Option<u64> {
+    let (heavy, held, _) = c.under_way()
+    let at = c.waiting.len()
+    while at > 0 {
+        at -= 1
+        let .Heavy { pixels } = c.waiting[at].spec.share else { return .Some(at) }
+        if c.has_room(heavy, held + pixels) { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether one more heavy job may run beside `heavy` others, holding `pixels` with them. Four always may,
+/// which is all the decoders of a small machine. Past that the pixels count, and there is at most one for
+/// every two or three cores, as an ffmpeg keeps that many busy.
+fn Crew.has_room(c: Crew, heavy: u64, pixels: u64) -> bool {
+    heavy < 4 || c.decoders <= 4 || (heavy < c.decoders * 3 / 5 && pixels <= oriel.kit.MOST_HEAVY_PIXELS)
+}
+
+/// How many heavy jobs the decoders have, the pixels these hold, and how many jobs that were put off.
+priv fn Crew.under_way(c: Crew) -> (u64, u64, u64) {
+    let (heavy, held, later): (u64, u64, u64) = (0, 0, 0)
+    for each in c.active { match each.share { .Full => {}, .Heavy { pixels } => { heavy += 1; held += pixels }, .Later { .. } => { later += 1 } } }
+    (heavy, held, later)
 }
 
 pub fn Crew.ended(mut c: Crew, id: u64) {
@@ -175,6 +233,7 @@ pub fn Crew.ended(mut c: Crew, id: u64) {
 pub fn Crew.cancel(mut c: Crew, mode: oriel.kit.ModeId, key: str) needs { oriel.runtime.Sys } {
     if key == "" { return }
     for each in mut c.waiting { if each.mode == mode && each.spec.key == key { each.cancelled = true } }
+    for each in mut c.later { if each.mode == mode && each.spec.key == key { each.cancelled = true } }
     for each in c.active { if each.mode == mode && each.key == key { each.cancel.cancel() } }
 }
 
@@ -189,12 +248,14 @@ pub fn Crew.stop_paused(c: Crew) needs { oriel.runtime.Sys } {
 
 pub fn Crew.stop_all(mut c: Crew) needs { oriel.runtime.Sys } {
     c.waiting.clear()
+    c.later.clear()
+    c.later_bytes = 0
     for each in c.active { each.cancel.cancel() }
 }
 
-/// Nothing is being decoded, read or listed, or waits to be. A video may play on, and the modes say
+/// Nothing is being decoded, stored, read or listed, or waits to be. A video may play on, and the modes say
 /// themselves when their own long work is done.
 pub fn Crew.is_still(c: Crew) -> bool {
     for each in c.active { if each.lane is .Decode | .General | .Scan { return false } }
-    c.waiting.is_empty()
+    c.waiting.is_empty() && c.later.is_empty()
 }
