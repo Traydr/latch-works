@@ -28,9 +28,7 @@ pub enum HashError {
 }
 
 pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
-    let edges = catalog.ask { mut db => try hash_candidates(mut db, root_id, "f.head_hash IS NULL AND f.is_junk = 0 AND f.size > 0
-        AND f.size IN (SELECT size FROM files WHERE is_junk = 0 AND size > 0
-          GROUP BY size HAVING COUNT(*) > 1)") }?
+    let edges = catalog.ask { mut db => try files_without_edges(mut db, root_id) }?
     for_each_concurrent(edges.len(), 8, 1, "Comparing file edges") { index, _ => try {
         let file = edges[index]
         let size = std.num.max(file.expected.size, 0).to_u64()
@@ -42,9 +40,7 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
         }
     } }?
 
-    let whole = catalog.ask { mut db => try hash_candidates(mut db, root_id, "f.sha256 IS NULL AND f.head_hash IS NOT NULL
-        AND (f.size, f.head_hash) IN (SELECT size, head_hash FROM files
-          WHERE head_hash IS NOT NULL GROUP BY size, head_hash HAVING COUNT(*) > 1)") }?
+    let whole = catalog.ask { mut db => try files_without_sha256(mut db, root_id) }?
     for_each_concurrent(whole.len(), 4, 1, "Hashing possible duplicates") { index, _ => try {
         let file = whole[index]
         // A pause lets the read finish its file.
@@ -60,20 +56,46 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
     } }?
 }
 
-priv fn hash_candidates(mut db: bsqlite.Database, root_id: Option<i64>, condition: str) -> Vec<HashCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params = SqlParams.new()
-    let within = root_clause(mut params, root_id)
-    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms, f.ctime_ms
-      FROM files f JOIN roots r ON r.id = f.root_id
-      WHERE $condition $within", params)?
-    let found: Vec<HashCandidate> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
+/// The files with no edge hash yet that share their size with another, under any root.
+priv fn files_without_edges(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<HashCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<i64> = Set.new()
+    let shared: Set<i64> = Set.new()
+    let without: Vec<(i64, i64)> = []
+    each_row(mut db, "files", "SELECT id, size, root_id, head_hash IS NULL FROM files
+      WHERE is_junk = 0 AND size > 0 AND id BETWEEN :from AND :to", mut SqlParams.new()) { row =>
+        let size = cell_int(row, 1)?
+        if !seen.insert(size) { let _ = shared.insert(size) }
+        if cell_flag(row, 3)? && (root_id ?? cell_int(row, 2)?) == cell_int(row, 2)? { without.push((cell_int(row, 0)?, size)) }
+    }?
+    hash_candidates(mut db, [file.0 for file in without if shared.contains(file.1)])?
+}
+
+/// The files with no SHA-256 yet that share their size and edge hash with another, under any root.
+priv fn files_without_sha256(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<HashCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let shared: Set<str> = Set.new()
+    let without: Vec<(i64, str)> = []
+    each_row(mut db, "files", "SELECT id, size || ':' || head_hash, root_id, sha256 IS NULL FROM files
+      WHERE head_hash IS NOT NULL AND id BETWEEN :from AND :to", mut SqlParams.new()) { row =>
+        let edge = cell_text(row, 1)?
+        if cell_flag(row, 3)? && (root_id ?? cell_int(row, 2)?) == cell_int(row, 2)? { without.push((cell_int(row, 0)?, edge.clone())) }
+        if seen.contains(edge) { let _ = shared.insert(move edge) } else { let _ = seen.insert(move edge) }
+    }?
+    hash_candidates(mut db, [file.0 for file in without if shared.contains(file.1)])?
+}
+
+priv fn hash_candidates(mut db: bsqlite.Database, ids: [i64]) -> Vec<HashCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let roots = RootPaths.read(mut db)?
+    let found: Vec<HashCandidate> = Vec.with_capacity(ids.len())
+    each_row_of(mut db, ids, "SELECT f.id, f.root_id, f.rel_path, f.size, f.mtime_ms, f.ctime_ms
+      FROM files f
+      WHERE f.id BETWEEN :from AND :to AND f.id IN (SELECT value FROM json_each(:ids))", mut SqlParams.new()) { row =>
         found.push(HashCandidate {
             id: cell_int(row, 0)?
-            path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?)
+            path: roots.path_of(cell_int(row, 1)?, cell_text(row, 2)?)?
             expected: HashedState { size: cell_int(row, 3)?, mtime_ms: cell_real(row, 4)?.to_i64(), ctime_ms: cell_real(row, 5)?.to_i64() }
         })
-    }
+    }?
     found
 }
 

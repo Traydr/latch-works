@@ -116,22 +116,36 @@ pub fn query_records(mut db: bsqlite.Database, sql: str, params: SqlParams) -> V
     records
 }
 
+/// The records of a root's files that meet a condition on `files f`, in id order.
+pub fn records_of_root(mut db: bsqlite.Database, root_id: i64, condition: str) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let slices = FileSlices.of(mut db, .Some(root_id))?
+    let records: Vec<FileRecord> = []
+    slices.each(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
+      WHERE $condition ${slices.condition()} ORDER BY f.id", mut params) { row =>
+        records.push(FileRecord.from_row(row)?)
+    }?
+    records
+}
+
 /// How many records come in id order at a time, as the Rust, which asks for them in slices, has them.
 priv const RECORD_SLICE: u64 = 500
 
-/// The most files looked up one by one: a lookup takes 20 µs, and a read of 21,000 rows 7 ms.
-priv const FEW_RECORDS: u64 = 32
+/// The most files looked up one by one, a page of the Library's among them: a lookup takes 20 µs, and a
+/// read of 21,000 rows 7 ms.
+priv const FEW_RECORDS: u64 = 200
 
 /// The records of these files; missing ids are left out. Each slice of the ids comes in id order.
-/// A few are looked up one by one. More are one query, whatever their number: `bsqlite` reads the
-/// whole table for a list of ids, and holds each row against every value of a written list, but
-/// looks it up in a subquery's.
+/// A few are looked up one by one. More are read in slices (`each_row_of`): `bsqlite` reads every row
+/// of a slice, and holds each against every value of a written list, but looks it up in a subquery's.
 pub fn get_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     if file_ids.len() <= FEW_RECORDS { return few_file_records(mut db, file_ids)? }
     let params = SqlParams.new()
-    params.text("ids", ids_param(file_ids))
-    let found = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
-      WHERE f.id IN (SELECT value FROM json_each(:ids)) ORDER BY f.id", params)?
+    let found: Vec<FileRecord> = Vec.with_capacity(file_ids.len())
+    each_row_of(mut db, file_ids, "SELECT $FILE_COLUMNS FROM $FILES_FROM
+      WHERE f.id BETWEEN :from AND :to AND f.id IN (SELECT value FROM json_each(:ids)) ORDER BY f.id", mut params) { row =>
+        found.push(FileRecord.from_row(row)?)
+    }?
     if file_ids.len() <= RECORD_SLICE || is_rising(file_ids) { return found }
     let places: Map<i64, u64> = Map.with_capacity(found.len())
     for at in 0..found.len() { places.insert(found[at].id, at) }

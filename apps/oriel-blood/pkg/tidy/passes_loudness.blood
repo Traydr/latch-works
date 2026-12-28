@@ -17,19 +17,23 @@ pub fn pending_loudness(mut db: bsqlite.Database, root_id: i64) -> i64 needs { s
 /// A file a pass selected, and where it is.
 priv struct LocatedFile { file: SelectedFile, path: str }
 
-/// The files a pass's condition selects. The query's columns must be these: id, root, root path,
-/// path, size, mtime.
-priv fn located_files(mut db: bsqlite.Database, sql: str, params: SqlParams) -> Vec<LocatedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = query_named(mut db, sql, params)?
-    let files: Vec<LocatedFile> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
-        let rel_path = cell_text(row, 3)?
-        files.push(LocatedFile {
-            path: to_absolute_path(cell_text(row, 2)?, rel_path)
-            file: SelectedFile { id: cell_int(row, 0)?, root_id: cell_int(row, 1)?, rel_path, size: cell_int(row, 4)?, mtime_ms: cell_real(row, 5)? }
-        })
-    }
-    files
+/// The columns `located_file` reads, on `files f`.
+priv const LOCATED_COLUMNS: str = "f.id, f.root_id, f.rel_path, f.size, f.mtime_ms"
+
+priv fn located_file(roots: RootPaths, row: bsqlite.OutRow) -> LocatedFile fails { bsqlite.Error } {
+    let file = SelectedFile { id: cell_int(row, 0)?, root_id: cell_int(row, 1)?, rel_path: cell_text(row, 2)?, size: cell_int(row, 3)?, mtime_ms: cell_real(row, 4)? }
+    LocatedFile { path: roots.path_of(file.root_id, file.rel_path)?, file }
+}
+
+priv fn unmeasured_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<LocatedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", LOUDNESS_VERSION)
+    let slices = FileSlices.of(mut db, root_id)?
+    let roots = RootPaths.read(mut db)?
+    let pending: Vec<LocatedFile> = []
+    slices.each(mut db, "SELECT $LOCATED_COLUMNS FROM files f
+      WHERE $UNMEASURED_SQL ${slices.condition()}", mut params) { row => pending.push(located_file(roots, row)?) }?
+    pending
 }
 
 /// Whether the catalog still has the file as the pass selected it, with `column` (a pass's
@@ -42,11 +46,7 @@ priv fn still_wants(mut db: bsqlite.Database, file: SelectedFile, column: str, v
 
 pub fn run_loudness_pass(catalog: Catalog, media: Media, root_id: Option<i64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
     let .Some(ffmpeg) = media.ffmpeg else { return }
-    let params = SqlParams.new()
-    params.int("version", LOUDNESS_VERSION)
-    let within = root_clause(mut params, root_id)
-    let pending = catalog.ask { mut db => try located_files(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms
-      FROM files f JOIN roots r ON r.id = f.root_id WHERE $UNMEASURED_SQL $within", params) }?
+    let pending = catalog.ask { mut db => try unmeasured_files(mut db, root_id) }?
     let cancel = progress_cancel_token()
     // ffmpeg decodes a soundtrack on one thread.
     for_each_concurrent(pending.len(), per_core(), 1, "Listening for sound") { index, _ => try {

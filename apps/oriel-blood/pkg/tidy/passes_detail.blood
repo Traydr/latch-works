@@ -36,15 +36,7 @@ priv fn look_bytes(mut db: bsqlite.Database, id: i64) -> u64 needs { std.sys.Fs 
 
 /// Makes detail prints for those of `file_ids` that are stills without a current one.
 fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64], memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
-    let params = SqlParams.new()
-    params.text("ids", ids_param(file_ids))
-    params.int("version", DETAIL_VERSION)
-    let pending = catalog.ask { mut db => try located_files(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms
-      FROM files f JOIN roots r ON r.id = f.root_id
-      LEFT JOIN $CURRENT_DETAIL_JOIN
-      WHERE f.id IN (SELECT value FROM json_each(:ids)) AND ${still_print_sql("f.fingerprint")}
-        AND d.file_id IS NULL
-      ORDER BY f.id", params) }?
+    let pending = catalog.ask { mut db => try undetailed_files(mut db, file_ids) }?
     let vips = media.vips
     for_each_concurrent(pending.len(), per_core(), 1, "Comparing similar versions") { index, _ => try {
         let entry = pending[index]
@@ -63,6 +55,20 @@ fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64], memory: std.
             catalog.ask { mut db => try { if error.is_some() || is_its_file(mut db, entry.file.id, found)? { record_detail(mut db, entry.file, print, error)? } } }?
         }
     } }?
+}
+
+/// Those of `file_ids` that are stills without a current detail print, in id order.
+priv fn undetailed_files(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<LocatedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", DETAIL_VERSION)
+    let roots = RootPaths.read(mut db)?
+    let pending: Vec<LocatedFile> = []
+    each_row_of(mut db, file_ids, "SELECT $LOCATED_COLUMNS FROM files f
+      LEFT JOIN $CURRENT_DETAIL_JOIN AND d.file_id BETWEEN :from AND :to
+      WHERE f.id BETWEEN :from AND :to AND f.id IN (SELECT value FROM json_each(:ids)) AND ${still_print_sql("f.fingerprint")}
+        AND d.file_id IS NULL
+      ORDER BY f.id", mut params) { row => pending.push(located_file(roots, row)?) }?
+    pending
 }
 
 /// A file to look at: where it is and the state its answer depends on.

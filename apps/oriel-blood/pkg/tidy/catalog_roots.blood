@@ -41,6 +41,21 @@ fn find_root_path(mut db: bsqlite.Database, root_id: i64) -> Option<str> needs {
     paths.try_pop()
 }
 
+/// Where every root is, for the paths of files read from `files` alone.
+struct RootPaths { by_id: Map<i64, str> }
+
+fn RootPaths.read(mut db: bsqlite.Database) -> RootPaths needs { std.sys.Fs } fails { bsqlite.Error } {
+    let by_id: Map<i64, str> = Map.new()
+    for row in db.query("SELECT id, path FROM roots")?.rows { by_id.insert(cell_int(row, 0)?, cell_text(row, 1)?) }
+    RootPaths { by_id }
+}
+
+fn RootPaths.path_of(roots: RootPaths, root_id: i64, rel_path: str) -> str fails { bsqlite.Error } {
+    // Never: a file's row goes with its root's.
+    let .Some(root) = roots.by_id.get_cloned(root_id) else { fail bsqlite.Error.Mismatch }
+    to_absolute_path(root, rel_path)
+}
+
 /// A path's last name, or the path itself when it has none.
 priv fn base_name(path: str) -> str {
     let end = path.len()

@@ -210,7 +210,9 @@ fn HoldingPlaces.held_spot(places: HoldingPlaces, path: str) -> Spot {
 /// How many of a root's files are in holding, or may be. A move a crash left halfway counts unless
 /// its place in holding can be seen and is empty.
 priv fn count_in_holding(mut db: bsqlite.Database, places: HoldingPlaces, root_id: i64) -> u64 needs { std.sys.Fs, oriel.runtime.Sys } fails { bsqlite.Error } {
-    let records = holding_records(mut db, "h.root_id = ?1 AND h.state IN ('held', 'moving', 'restoring')", [.Int(root_id)])?
+    let params = SqlParams.new()
+    params.int("root", root_id)
+    let records = all_holding_records(mut db, "h.root_id = :root AND h.state IN ('held', 'moving', 'restoring')", mut params)?
     records.count { record => record.state == "held" || !places.holds(record.hold_path) || path_exists(record.hold_path) }
 }
 
@@ -255,6 +257,14 @@ priv fn holding_records(mut db: bsqlite.Database, condition: str, params: Vec<bs
     records
 }
 
+/// Every row that meets a condition, in id order.
+priv fn all_holding_records(mut db: bsqlite.Database, condition: str, mut params: SqlParams) -> Vec<HoldingRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let records: Vec<HoldingRecord> = []
+    each_row(mut db, "holding", "SELECT $HOLDING_COLUMNS FROM holding h JOIN roots r ON r.id = h.root_id
+      WHERE $condition AND h.id BETWEEN :from AND :to ORDER BY h.id", mut params) { row => records.push(holding_record(row)?) }?
+    records
+}
+
 priv fn holding_record_by_id(mut db: bsqlite.Database, id: i64) -> Option<HoldingRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     let records = holding_records(mut db, "h.id = ?1", [.Int(id)])?
     records.try_pop()
@@ -263,8 +273,10 @@ priv fn holding_record_by_id(mut db: bsqlite.Database, id: i64) -> Option<Holdin
 /// A root's held files, newest first, with their count and bytes.
 pub fn list_holding(mut db: bsqlite.Database, request: HoldingRequest) -> HoldingList needs { std.sys.Fs } fails { bsqlite.Error } {
     let totals = db.query_params("SELECT COUNT(*), SUM(size), MAX(id) FROM holding WHERE root_id = ?1 AND state = 'held'", [.Int(request.root_id)])?
-    let records = holding_records(mut db, "h.root_id = ?1 AND h.state = 'held' ORDER BY h.held_at DESC, h.id DESC LIMIT ?2 OFFSET ?3",
-        [.Int(request.root_id), .Int(request.limit), .Int(request.offset)])?
+    // Found as ids alone, since `bsqlite` keeps every row up to the page's last.
+    let ids = ids_of(db.query_params("SELECT id FROM holding WHERE root_id = ?1 AND state = 'held' ORDER BY held_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        [.Int(request.root_id), .Int(request.limit), .Int(request.offset)])?)?
+    let records = holding_records(mut db, "h.id IN (SELECT value FROM json_each(?1)) ORDER BY h.held_at DESC, h.id DESC", [bsqlite.OwnedVal.text(ids_param(ids))])?
     let items: Vec<HoldingItem> = []
     for record in records {
         items.push(HoldingItem {
