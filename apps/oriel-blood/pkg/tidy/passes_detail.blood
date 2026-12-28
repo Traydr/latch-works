@@ -22,8 +22,8 @@ fn look_memory(quarter: u64) -> EncodeMemory { EncodeMemory { limit: quarter + q
 /// Reads a still as a look once those being read leave it room. Fails once the work is stopped.
 priv fn look_in_turn(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, id: i64, path: str) -> Result<StillLook, oriel.media.Error> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let bytes = catalog.ask { mut db => try look_bytes(mut db, id) }?
-    take_room(memory, bytes)?
-    defer memory.with_mutex { mut held => held.give(bytes) }
+    take_room(memory, bytes, false)?
+    defer memory.with_mutex { mut held => held.give(bytes, false) }
     try look_at_still(vips, path)
 }
 

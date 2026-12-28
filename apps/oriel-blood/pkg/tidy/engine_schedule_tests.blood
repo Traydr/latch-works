@@ -228,14 +228,16 @@ test "a root with asked-for work is not removed and background work on it stops"
 
 test "encodes wait while those in flight fill the memory and a huge one still runs alone" {
     let memory = EncodeMemory { limit: 10 }
-    assert memory.take(4) && memory.take(4)
-    assert !memory.take(4)
-    memory.give(4)
-    assert memory.take(4)
-    memory.give(4)
-    memory.give(4)
-    assert memory.take(100)
-    assert !memory.take(1)
+    assert memory.take(4, false) && memory.take(4, false)
+    assert !memory.take(4, false)
+    memory.give(4, false)
+    assert memory.take(4, false)
+    // An animation and a still may each run beside any of the other, but no second one.
+    assert memory.take(4, true) && !memory.take(1, true)
+    memory.give(4, false)
+    memory.give(4, false)
+    assert memory.take(100, false)
+    assert !memory.take(1, false)
 }
 
 /// Runs an operation under logged progress; what it ended with, when it failed.

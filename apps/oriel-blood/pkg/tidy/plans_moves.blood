@@ -68,6 +68,12 @@ fn Spot.check(s: Spot) needs { std.sys.Fs } fails { TidyError } {
 /// checked byte for byte before the original goes. When it fails the original is where it was and
 /// nothing is left at `target`.
 priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    move_known_file(catalog, source, target, oriel.runtime.facts(source.path)?)?
+}
+
+/// `move_file` for the file that was `before` when it was checked, and no other: since then its folder
+/// may have been renamed and another have taken the name, or a program have saved a new version.
+priv fn move_known_file(catalog: Catalog, source: Spot, target: Spot, before: oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     source.check()?
     target.check()?
     let folder = std.path.parent(target.path) ?? ""
@@ -75,25 +81,43 @@ priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.
     // Making folders took a moment, and followed any link there was.
     source.check()?
     target.check()?
+    // A file whose id Windows can't say is told by its size and date alone, below.
+    if before.ino != 0 { check_unchanged(source.path, before)? }
     let refused = try {
         oriel.runtime.rename_new(source.path, target.path)?
+        // The name can have passed to another file between the look and the rename. That one goes back;
+        // if it can't, it is where the catalog says. Only what went into holding: in the owner's own
+        // folders a file saved over it since looks the same, and is where it belongs.
+        let moved = try oriel.runtime.facts(target.path)
+        if !target.base.is_empty() && moved is .Ok(now) && (now.size != before.size || now.mtime_ns != before.mtime_ns) {
+            if (try oriel.runtime.rename_new(target.path, source.path)).is_ok() { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+        }
         return
-    } catch { e => e }
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.IoError { kind, path }
+        error => fail error
+    }
     if !oriel.runtime.can_copy_instead(refused) { fail refused }
-    try { move_across(catalog, source, target)? } catch {
+    try { move_across(catalog, source, target, before)? } catch {
         // The owner knows the file by its own name, not by its copy's.
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: if is_temp(path) { source.path.clone() } else { path } }
         error => fail error
     }
 }
 
+/// Fails unless the file at `path` is the one that was `before`, as it was.
+priv fn check_unchanged(path: str, before: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let now = oriel.runtime.facts(path)?
+    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+}
+
 /// The copy half of `move_file`, and the only step that removes an original. The copy is made under
 /// a temp name, so what stands at `target` is always whole.
-priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    let before = oriel.runtime.facts(source.path)?
+priv fn move_across(catalog: Catalog, source: Spot, target: Spot, before: oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     if !before.is_file() { fail TidyError.Refused { reason: "${source.path} is not a file, so it is not copied to another disk." } }
-    let temp = make_temp(catalog, target.path)?
-    defer drop_temp(catalog, temp)
+    let made = make_temp(catalog, target.path)?
+    defer drop_temp(catalog, made)
+    let temp = made.path.clone()
     if std.os.target() is .Windows {
         // Windows' own copy keeps the dates, attributes and named streams, and makes the file itself.
         discard(temp)
@@ -103,16 +127,24 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
     let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.path.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
     if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "${source.path} could not be copied to another disk." } }
     }
-    if digest_of(temp)? != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
+    let read = oriel.runtime.facts(source.path)?
+    let copied = digest_of(temp)?
+    if copied != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
     date_and_flush(temp, before.mtime_ns)?
     // Written to while it was copied, it stays, and the copy goes.
-    let now = oriel.runtime.facts(source.path)?
-    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: "${source.path} changed while it was copied." } }
+    check_unchanged(source.path, before)?
     target.check()?
     oriel.runtime.rename_new(temp, target.path)?
     errdefer discard(target.path)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(oriel.domain.parent_folder(target.path) ?? "/"))?
     source.check()?
+    // The flush can take a while on a busy disk, and this removes for good. An edit can keep the size and
+    // the date but not the change time, which a tag moves too: only then are the bytes read again.
+    check_unchanged(source.path, before)?
+    let last = oriel.runtime.facts(source.path)?
+    if last.ctime_ns != read.ctime_ns {
+        if digest_of(source.path)? != copied || oriel.runtime.facts(source.path)?.ctime_ns != last.ctime_ns { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+    }
     std.sys.Fs.remove(source.path)?
 }
 

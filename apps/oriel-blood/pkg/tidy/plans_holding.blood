@@ -127,6 +127,8 @@ struct HoldRequest {
     plan_id: Option<i64>
     /// The step whose file this is, which is pointed at the holding row before the file moves.
     step_id: Option<i64> = .None
+    /// The file as the step checked it: another that has its place by now is not held.
+    before: Option<oriel.runtime.Facts> = .None
     reason: str
 }
 
@@ -135,12 +137,12 @@ struct HoldRequest {
 priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let source = to_absolute_path(request.root_path, request.rel_path)
     spot(source).check()?
-    let size = oriel.runtime.facts(source)?.size.to_i64()
+    let before = request.before ?? oriel.runtime.facts(source)?
     let folder = places.folder_for(request.root_id, request.root_path)?
     let batch_path = std.path.join(folder, request.batch)
     let target = free_path(to_absolute_path(batch_path, request.rel_path))
-    let id = catalog.ask { mut db => try note_hold(mut db, request, folder, batch_path, target, size) }?
-    let moved = try { move_file(catalog, spot(source), places.held_spot(target))? } catch {
+    let id = catalog.ask { mut db => try note_hold(mut db, request, folder, batch_path, target, before.size.to_i64()) }?
+    let moved = try { move_known_file(catalog, spot(source), places.held_spot(target), before)? } catch {
         std.sys.IoError { kind, path } => {
             forget_hold(catalog, id)?
             fail std.sys.IoError { kind, path }

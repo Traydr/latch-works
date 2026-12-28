@@ -166,7 +166,7 @@ priv fn undo_conversion(catalog: Catalog, run: ChangeRun, step: StepRecord) need
         let .Some(place) = located else { fail TidyError.Refused { reason: "The converted file is outside every root." } }
         held = .Some(hold_file(catalog, run.places, HoldRequest {
             root_id: place.0, root_path: root_path_of(run.roots, place.0), rel_path: place.1.clone(), batch: run.batch.clone()
-            plan_id: .Some(step.plan_id), reason: "Undone conversion"
+            plan_id: .Some(step.plan_id), before: .Some(facts), reason: "Undone conversion"
         })?)
     }
     try { let _ = restore_held(catalog, run.places, holding_id)? } catch {

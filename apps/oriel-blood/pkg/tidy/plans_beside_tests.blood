@@ -267,3 +267,84 @@ test "a disk that fills with several conversions under way loses nothing" {
         bench.check_tree(bench.before)?
     } }
 }
+
+/// Saves a newer version of every clip once, when the first result is about to be flushed: its original
+/// has been checked by then.
+priv layer SavedLate(clips: str, newer: str): std.sys.Fs needs { std.sys.Fs, oriel.runtime.Sys } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == .Read && is_temp(path) && path_exists(newer) {
+            for entry in std.sys.Fs.list(newer)? { let _ = try std.sys.Fs.rename("$newer/${entry.name}", "$clips/${entry.name}") }
+            discard(newer)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a version saved while a conversion reaches the disk is neither held nor replaced" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-saved")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let (folder, newer) = (temp.path(), temp.join("newer")?)
+        let bench = clips_bench(folder, 3)?
+        defer bench.engine.close()
+        std.sys.Fs.make_dir_all(newer)?
+        for at in 0..3 { std.sys.Fs.write("$newer/clip$at.mov", std.bytes.of_str("edited $at"))? }
+        let plan = provide { SavedLate("${bench.archive}/clips", newer) } {
+            bench.change(.Optimize { root_id: bench.root.id, categories: CLIP_ACTION.to_vec(), file_ids: .None })?
+        }.plan.clone()
+        assert plan.done == 0
+        assert bench.held()?.is_empty()
+        let now = Tree.of("${bench.archive}/clips")?
+        assert now.files.len() == 3
+        for at in 0..3 { assert std.sys.Fs.read_text("${bench.archive}/clips/clip$at.mov")? == "edited $at" }
+    } }
+}
+
+@target(os: "macos")
+test "a folder renamed with conversions under way keeps its files and none of Tidy's" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-renamed")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let folder = temp.path()
+        let bench = clips_bench(folder, 3)?
+        bench.engine.close()
+        bench.engine = open_engine(folder, waiting_ffmpeg(folder, bench.media)?)?
+        defer bench.engine.close()
+        let (before, pause) = (Tree.of("${bench.archive}/clips")?, unwatched())
+        let ended: Option<PlanSummary> = scope {
+            let running = fork { convert_clips(bench.engine, bench.root.id, pause) }
+            wait_for_begun(folder, std.num.min(beside_concurrency(), 3))
+            let _ = try std.sys.Fs.rename("${bench.archive}/clips", "${bench.archive}/renamed")
+            let _ = try std.sys.Fs.write("$folder/go", [])
+            std.tasks.Task.join_ok(move running)
+        }
+        assert ended is .Some(plan) && plan.done == 0
+        let none: Vec<str> = []
+        assert before.differences(Tree.of("${bench.archive}/renamed")?) == none
+        assert bench.held()?.is_empty()
+    } }
+}
+
+@target(os: "macos")
+test "hard links of one still stay one file through a conversion" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-stills")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let (media, full, archive) = (Media.locate(), temp.join("full")?, temp.join("archive")?)
+        put_archive(.Full, media, full)?
+        std.sys.Fs.make_dir_all(archive)?
+        run_tool("/bin/cp", ["-p", "$full/photos/forest.png", "$archive/forest.png"])?
+        std.sys.Fs.remove_tree(full)?
+        for at in 0..24 { std.sys.Fs.link_os(std.path.OsPath.from_str("$archive/forest.png"), std.path.OsPath.from_str("$archive/link$at.png"))? }
+        // Copies, whose turns come between those of the links.
+        for at in 0..3 { run_tool("/bin/cp", ["-p", "$archive/forest.png", "$archive/link${at}b.png"])? }
+        let bench = Bench.over(temp.path(), media)?
+        defer bench.engine.close()
+        let plan = bench.perform(.Optimize { root_id: bench.root.id, categories: [.StillToAvif], file_ids: .None })?
+        assert bench.steps(plan.id)?.count({ step => step.message == .Some(SAME_RESULT) }) == 27
+        assert oriel.runtime.facts("$archive/forest.avif")?.links == 25
+        bench.undo_and_check([plan.id])?
+        assert oriel.runtime.facts("$archive/forest.png")?.links == 25
+    } }
+}
