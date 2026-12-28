@@ -328,6 +328,13 @@ pub fn catalog_migrations() -> Vec<str> {
 /// 100,000 at once would be.
 priv const DETAILS_A_COMMIT: i64 = 40000
 
+/// The disk space the copy may take for each print, for a moment and with room to spare: the copy, the log
+/// it is written to first, and the old prints until they are gone.
+priv const DETAILS_COPY_BYTES: u64 = 16_384
+
+/// The disk space left over beside that, for whatever else writes meanwhile.
+priv const DETAILS_COPY_MARGIN: u64 = 33_554_432
+
 /// Names this way of making the copy. Change it with the way, or with a `bsqlite` that can do more, so that a
 /// catalog where the last one failed for good is tried again.
 priv const DETAILS_COPY_WAY: str = "1"
@@ -336,17 +343,22 @@ priv const DETAILS_COPY_WAY: str = "1"
 /// the whole of a child table keyed by its rowid, prints and all, but looks the file up in one with the
 /// same key and no rowid. This is no migration, since the catalog works either way and the copy needs
 /// room on the disk: when it fails, the old table stays and the next start tries again. So a migration may
-/// not count on it, and one that gives `file_details` a column adds it here too.
+/// not count on it, and one that gives `file_details` a column adds it here too. With less than it needs of
+/// `free`, the bytes left on the disk, it does not try, as that would fill the disk until it gave up.
 ///
 /// A failure that is not for want of room or a passing one would come again, so it is noted and not tried again.
 ///
 /// The last prints are copied and the tables swapped in one commit, so up to `DETAILS_A_COMMIT` prints a
 /// failure takes no room. Past that it can leave a part of the copy, which nothing reads.
-fn key_details_by_file(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn key_details_by_file(mut db: bsqlite.Database, free: Option<u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !db.query("SELECT 1 FROM sqlite_schema WHERE name = 'file_details' AND sql LIKE '%WITHOUT ROWID%'")?.is_empty() { return }
     if !db.query_params("SELECT 1 FROM settings WHERE key = 'details_copy_failed' AND value = ?1", [bsqlite.OwnedVal.text(DETAILS_COPY_WAY)])?.is_empty() { return }
     // An older version may have used the catalog since a copy was begun, so it is made anew.
     drop_details_copy(mut db)?
+    if free is .Some(bytes) {
+        let prints = cell_int(db.query("SELECT COUNT(*) FROM file_details")?.rows[0], 0)?.to_u64()
+        if bytes < prints * DETAILS_COPY_BYTES + DETAILS_COPY_MARGIN { return }
+    }
     let done = false
     while !done {
         done = db.transaction_immediate { mut db =>
@@ -367,11 +379,13 @@ fn key_details_by_file(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
             let last = copied < DETAILS_A_COMMIT
             if last {
                 // `bsqlite` renames no table while there is any trigger, so they all go and come back as
-                // they were, whichever migration wrote them.
+                // they were, whichever migration wrote them. An index of the table goes with it.
                 let triggers = db.query("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY rowid")?
+                let indexes = db.query("SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'file_details' AND sql IS NOT NULL ORDER BY rowid")?
                 for row in triggers.rows { let _ = db.exec("DROP TRIGGER \"${cell_text(row, 0)?}\"")? }
                 let _ = db.exec("DROP TABLE file_details")?
                 let _ = db.exec("ALTER TABLE file_details_copy RENAME TO file_details")?
+                for row in indexes.rows { let _ = db.exec(cell_text(row, 0)?)? }
                 for row in triggers.rows { let _ = db.exec(cell_text(row, 1)?)? }
             }
             last

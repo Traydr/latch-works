@@ -180,6 +180,17 @@ uint32_t oriel_win_in_use(const uint8_t *path, size_t length) {
     return in_use;
 }
 
+// The bytes this user may still write to the disk a folder is on. Answers 0 or Windows' error.
+uint32_t oriel_win_free_space(const uint8_t *folder, size_t length, uint64_t *free_bytes) {
+    wchar_t *whole = wide_path(folder, length);
+    if (!whole) return GetLastError();
+    ULARGE_INTEGER open = {0};
+    uint32_t error = GetDiskFreeSpaceExW(whole, &open, NULL, NULL) ? 0 : GetLastError();
+    *free_bytes = open.QuadPart;
+    free(whole);
+    return error;
+}
+
 // The Recycle Bin, through the shell's IFileOperation, which has no answer for "this would be deleted
 // for good" but its progress sink. The sink lets one item through, the folder itself, and only while
 // the shell means to recycle it. A folder the bin cannot take comes back file by file, to be deleted;
