@@ -67,7 +67,7 @@ pub fn prune_deleted(plan: LockstepPlan, max_changes: Option<u64>, client: PaneV
         status("Applying ${total} remote delete(s).")
     }
     Observer.emit(.ItemsQueued { action: .Prune, total, total_bytes: 0 })
-    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+    provide { RootsOnce, http.DnsLookup, http.ClientFetch(TRANSPORT), NewConnection.Outer } {
         let run = open_run(.Prune, plan, client, cancel)?
         let outcome = prune_items(plan, to_prune, identity, run.id, client, cancel)
         let summary = finish_run(run, plan, client, outcome)?
@@ -90,12 +90,14 @@ priv fn prune_items(plan: LockstepPlan, to_prune: Vec<u64>, identity: RootIdenti
     defer PruneContext.finish(move context)
     let queue = WorkQueue.new(total, PRUNE_CONCURRENCY)
     defer WorkQueue.finish(move queue)
-    let _ = try guarded(cancel) { =>
-        queue.start(cancel)
-        let _ = std.tasks.run_workers(std.num.min(PRUNE_CONCURRENCY, total)) { _ =>
-            queue.work(cancel) { at => prune_item(context, queue, plan.source_root, plan.items[to_prune[at]].path, at + 1, client, cancel) }
+    provide { http.Client.Reactor(KEPT) } {
+        let _ = try guarded(cancel) { =>
+            queue.start(cancel)
+            let _ = std.tasks.run_workers(std.num.min(PRUNE_CONCURRENCY, total)) { _ =>
+                queue.work(cancel) { at => prune_item(context, queue, plan.source_root, plan.items[to_prune[at]].path, at + 1, client, cancel) }
+            }
+            .Ok(())
         }
-        .Ok(())
     }
     let outcome = context.tally.with { mut tally => tally.clone() }
     if cancel.is_cancelled() { outcome.interruption = .Some(.Cancelled) }
