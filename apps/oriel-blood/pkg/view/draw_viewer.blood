@@ -99,8 +99,8 @@ pub fn facts_line(s: State, item: MediaEntry) -> str {
     out
 }
 
-/// How high the line at the top of a stage is: a Mac's window buttons stand in its middle.
-priv const HEADING: f32 = 40.0
+/// How high the line at the top of a stage is: the window's own buttons stand in its middle.
+priv const HEADING: f32 = oriel.kit.TOP_BAR - 1.0
 
 /// The shade at the top of a stage with a name, its details after it and buttons. Black is held behind
 /// the words, so they read over a white picture, and only then fades.

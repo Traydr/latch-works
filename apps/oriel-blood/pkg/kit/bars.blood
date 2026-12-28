@@ -2,9 +2,9 @@
 namespace oriel.kit
 
 /// The Mac centres the window's buttons 20 down, in its compact title bar (`use_compact_title_bar`), and
-/// nothing holds them elsewhere. The line below takes the last point, so this centres the bar's own
-/// contents there too.
-pub const TOP_BAR: f32 = 41.0
+/// Windows' are 32 high from the top. Nothing moves either. The line below takes the last point, so this
+/// centres the bar's own contents with them.
+pub const TOP_BAR: f32 = if std.os.target() is .Windows { 33.0 } else { 41.0 }
 
 /// The names of the header's toggle and of the empty part a window is dragged by, for `Look.anchor`.
 pub const HEAD_TOGGLE: str = "head-toggle"
