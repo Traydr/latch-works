@@ -29,9 +29,11 @@ priv fn analyze_admitted(core: EngineCore, root_id: i64) -> AnalysisReport needs
     // Spot variants compares the stills of the sets those fingerprints made.
     let has_vips = core.media.vips.is_some()
     let stills = core.read { mut db, mut caches => try stills_due_a_print(mut db, mut caches, has_vips, root_id) }?
-    if !stills.is_empty() { run_detail_pass(core.catalog, core.media, stills)? }
+    let memory = std.sync.Shared.new_mutex(look_memory(core.encoding.with_mutex { mut encodes => encodes.limit }))
+    defer std.sync.Shared.release_mutex(move memory)
+    if !stills.is_empty() { run_detail_pass(core.catalog, core.media, stills, memory)? }
     report.detail_candidates = stills.len()
-    compare_closer(core, root_id)?
+    compare_closer(core, root_id, memory)?
     run_loudness_pass(core.catalog, core.media, .Some(root_id))?
     report
 }
@@ -61,13 +63,13 @@ priv fn sets_waiting(mut db: bsqlite.Database, mut caches: EngineCaches, root_id
 /// is given, so more than one turn is needed only when the catalog changed meanwhile. Every read
 /// stores an answer, even one that fails, so the same pairs asked twice can only mean their files
 /// keep changing, and those wait for the analysis the change calls for.
-priv fn compare_closer(core: EngineCore, root_id: i64) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+priv fn compare_closer(core: EngineCore, root_id: i64, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let asked: Vec<(i64, i64)> = []
     loop {
         let sets = core.read { mut db, mut caches => try sets_waiting(mut db, mut caches, root_id) }?
         let pairs = pairs_to_compare(sets)
         if pairs.is_empty() || pairs == asked { return }
-        run_comparison_pass(core.catalog, core.media, sets)?
+        run_comparison_pass(core.catalog, core.media, sets, memory)?
         asked = move pairs
     }
 }

@@ -91,25 +91,29 @@ test "closer looks answer alike whatever is kept, stopped or changed on the way"
         settle_afresh(core, vips, root.id)?
         let expected = answers_and_sets(core, root.id)?
         assert expected.0.len() > 20
+        // Nor does it show when the pictures are read one at a time, each larger than all the memory for them.
+        let little = std.sync.Shared.new_mutex(EncodeMemory { limit: 1 })
+        let memory = std.sync.Shared.new_mutex(look_memory(encode_memory_limit()))
+        defer { std.sync.Shared.release_mutex(move little); std.sync.Shared.release_mutex(move memory) }
         for room in [1u64, 3, 256] {
             forget_answers(core)?
             let sets = core.read { mut db, mut caches => try sets_waiting(mut db, mut caches, root.id) }?
-            settle_sets(core.catalog, vips, sets, room)?
+            if room == 3 { settle_sets(core.catalog, vips, sets, room, little)? } else { settle_sets(core.catalog, vips, sets, room, memory)? }
             assert answers_and_sets(core, root.id)? == expected
         }
 
         // Stopped part way, the next analysis goes on from there.
         forget_answers(core)?
-        let stopped = provide { Interrupted(9, engine, ("", ""), unwatched()) } { try compare_closer(core, root.id) }
+        let stopped = provide { Interrupted(9, engine, ("", ""), unwatched()) } { try compare_closer(core, root.id, memory) }
         assert stopped.err() == .Some(.Cancelled)
-        compare_closer(core, root.id)?
+        compare_closer(core, root.id, memory)?
         assert answers_and_sets(core, root.id)? == expected
 
         // A file that turns into a copy of another once its look is kept is looked at again.
         forget_answers(core)?
         let copy = temp.join("copy.jpg")?
         draw_picture(media, "testsrc2", 0, copy)?
-        provide { Interrupted(10, engine, ("$folder/scene-4.png", copy), unwatched()) } { compare_closer(core, root.id)? }
+        provide { Interrupted(10, engine, ("$folder/scene-4.png", copy), unwatched()) } { compare_closer(core, root.id, memory)? }
         let changed = answers_and_sets(core, root.id)?
         assert changed != expected
         forget_answers(core)?

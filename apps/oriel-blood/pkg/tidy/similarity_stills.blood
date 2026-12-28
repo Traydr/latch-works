@@ -62,8 +62,3 @@ pub fn look_at_still(vips: oriel.media.Vips, path: str) -> StillLook needs { ori
 }
 
 priv fn drop_pixels(move _still: oriel.media.Still) {}
-
-/// The detail print of a still file.
-pub fn detail_of_still(vips: oriel.media.Vips, path: str) -> Vec<u8> needs { oriel.media.Native } fails { oriel.media.Error } {
-    look_at_still(vips, path)?.print()
-}
