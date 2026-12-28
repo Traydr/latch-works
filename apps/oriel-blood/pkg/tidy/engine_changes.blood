@@ -74,7 +74,10 @@ priv fn undo_locked(core: EngineCore, plan_ids: [i64]) -> Undone needs {
         let outcome = try undo_plan(core, plan_id)
         let held: Option<Vec<i64>> = if outcome is .Ok(_) { core.catalog.ask { mut db => try only_held(mut db, plan_id) }? } else { .None }
         // Rescanned even when a file in use stopped part of it, for the steps that came back.
-        if held is .Some(ids) { back.append_copy(ids) } else { undone.follow_up.merge(FollowUp { rescan: root_ids.clone() }) }
+        if held is .Some(ids) {
+            forget_sets_without(core, ids)
+            back.append_copy(ids)
+        } else { undone.follow_up.merge(FollowUp { rescan: root_ids.clone() }) }
         undone.plans.push(core.plan_summary(plan_id)?)
         if outcome is .Err(error) {
             undone.complete = false
@@ -207,6 +210,7 @@ priv fn restore_locked(core: EngineCore, ids: [i64]) -> Restored needs {
         restored.restored += 1
         back.push(ids[index])
     }
+    forget_sets_without(core, back)
     follow_return(core, back, mut restored.follow_up)?
     restored
 }
@@ -222,14 +226,24 @@ priv fn only_held(mut db: bsqlite.Database, plan_id: i64) -> Option<Vec<i64>> ne
     .Some(ids)
 }
 
+/// Forgets the clusters made while these files were held, which lack them, and all that is worked out
+/// from clusters: a page read just now, with the files back already, may have used the old ones.
+priv fn forget_sets_without(core: EngineCore, ids: [i64]) {
+    let first: i64 = std.i64.MAX
+    for id in ids { first = std.num.min(first, id) }
+    core.caches.with_mutex { mut caches =>
+        caches.clusters.retain { kept => kept.holding < first }
+        caches.sets_of = .None
+        caches.overviews = Map.new()
+    }
+}
+
 /// Adds what files that came back from holding leave to do. When every one has its row back as a scan
 /// would leave it, that is only the analysis one of them may still need; otherwise its root is
 /// scanned. What else has changed in the folder is left to the next scan, as it is after a hold.
 priv fn follow_return(core: EngineCore, ids: [i64], mut follow_up: FollowUp) needs { std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } fails { TidyError } {
     let sizes: Map<(i64, i64), bool> = Map.new()
     for id in ids {
-        // Clusters made while it was held lack it.
-        core.caches.with_mutex { mut caches => caches.clusters.retain { kept => kept.holding < id } }
         let found = core.catalog.ask { mut db => try holding_record_by_id(mut db, id) }?
         let .Some(record) = found else { continue }
         if follow_up.rescan.contains(record.root_id) { continue }
