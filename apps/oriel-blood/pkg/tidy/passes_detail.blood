@@ -6,8 +6,36 @@
 /// each pair's answer, since the looks themselves are too large to keep for every still.
 namespace oriel.tidy
 
+/// Bytes a still holds for each pixel at its peak while it is read as a look: the RGBA twice, and once
+/// more when its EXIF turns it.
+priv const LOOK_BYTES_PER_PIXEL: u64 = 12
+
+/// The same for an AVIF or a HEIC, whose decoder also holds the whole picture in planes of its own.
+priv const PLANES_BYTES_PER_PIXEL: u64 = 32
+
+/// The memory the stills an analysis reads as looks may hold together, a third of the machine's, given a
+/// quarter of it, which is what encodes may (`plans_encode_budget.blood`). In 8 GB that is 7 AVIFs of 12
+/// megapixels at once, or 19 JPEGs, and of larger pictures only as many as fit. One is always read,
+/// however large.
+fn look_memory(quarter: u64) -> EncodeMemory { EncodeMemory { limit: quarter + quarter / 3 } }
+
+/// Reads a still as a look once those being read leave it room. Fails once the work is stopped.
+priv fn look_in_turn(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, id: i64, path: str) -> Result<StillLook, oriel.media.Error> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let bytes = catalog.ask { mut db => try look_bytes(mut db, id) }?
+    take_room(memory, bytes, false)?
+    defer memory.with_mutex { mut held => held.give(bytes, false) }
+    try look_at_still(vips, path)
+}
+
+priv fn look_bytes(mut db: bsqlite.Database, id: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT width, height, format IN ('avif', 'heic') FROM files WHERE id = ?1", [.Int(id)])?
+    if rows.is_empty() { return 0 }
+    let row = rows.rows[0]
+    pixels_of(cell_opt_int(row, 0)?, cell_opt_int(row, 1)?) * (if cell_opt_int(row, 2)? == .Some(1) { PLANES_BYTES_PER_PIXEL } else { LOOK_BYTES_PER_PIXEL })
+}
+
 /// Makes detail prints for those of `file_ids` that are stills without a current one.
-pub fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64], memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let params = SqlParams.new()
     params.text("ids", ids_param(file_ids))
     params.int("version", DETAIL_VERSION)
@@ -26,8 +54,8 @@ pub fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64]) needs { 
             let print: Option<Vec<u8>> = .None
             let error: Option<str> = .Some(NO_DECODER)
             if vips is .Some(decoder) {
-                match try detail_of_still(decoder, entry.path) {
-                    .Ok(bytes) => { print = .Some(bytes.clone()); error = .None }
+                match look_in_turn(catalog, decoder, memory, entry.file.id, entry.path)? {
+                    .Ok(look) => { print = .Some(look.print()); error = .None }
                     .Err(why) => { error = .Some(why.message.clone()) }
                 }
             }
@@ -57,13 +85,13 @@ priv const STORED_TOGETHER: u64 = 32
 /// versions after it meet, so this goes round by round. Decoding is nearly all the cost, so a look
 /// is kept for the rounds after it, and sets are taken so many at a time that theirs fit. Without
 /// libvips it stores nothing, and the sets wait for it.
-pub fn run_comparison_pass(catalog: Catalog, media: Media, sets: [WaitingSet]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+fn run_comparison_pass(catalog: Catalog, media: Media, sets: [WaitingSet], memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let .Some(vips) = media.vips else { return }
-    settle_sets(catalog, vips, sets, LOOKS_KEPT)?
+    settle_sets(catalog, vips, sets, LOOKS_KEPT, memory)?
 }
 
 /// `run_comparison_pass`, keeping at most `room` looks.
-fn settle_sets(catalog: Catalog, vips: oriel.media.Vips, sets: [WaitingSet], room: u64) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+fn settle_sets(catalog: Catalog, vips: oriel.media.Vips, sets: [WaitingSet], room: u64, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     Progress.phase("Looking closer at similar versions", files_waiting(sets))
     let looked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let next: u64 = 0
@@ -81,7 +109,7 @@ fn settle_sets(catalog: Catalog, vips: oriel.media.Vips, sets: [WaitingSet], roo
             next += 1
         }
         let files = files_waiting(sets[from..next])
-        settle_batch(catalog, vips, move batch, room, looked, ended, files)?
+        settle_batch(catalog, vips, memory, move batch, room, looked, ended, files)?
         ended += files
         looked.store(ended, .Release)
         Progress.done(ended)
@@ -92,7 +120,7 @@ fn settle_sets(catalog: Catalog, vips: oriel.media.Vips, sets: [WaitingSet], roo
 /// `ended + files`: a file is done once its look is kept, its set's only pair is answered, or its set
 /// waits for it no more.
 priv fn settle_batch(
-    catalog: Catalog, vips: oriel.media.Vips, move linked: Vec<LinkedSet>, room: u64,
+    catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, move linked: Vec<LinkedSet>, room: u64,
     looked: std.sync.Atomic<u64>, ended: u64, files: u64,
 ) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let kept: Map<i64, KeptLook> = Map.new()
@@ -116,7 +144,7 @@ priv fn settle_batch(
         let taken: std.sync.Mutex<Vec<KeptLook>> = std.sync.Mutex.new([])
         let taking = try run_concurrently(missing.len(), per_core(), 1, { index, _ => try {
             if states.get_cloned(missing[index]) is .Some(file) {
-                if look_at_file(catalog, vips, file)? is .Some(look) {
+                if look_at_file(catalog, vips, memory, file)? is .Some(look) {
                     taken.with { mut looks => looks.push(KeptLook { file, look }) }
                 }
             }
@@ -132,7 +160,7 @@ priv fn settle_batch(
         let groups = pairs_by_look(pairs, kept)
         let pending: std.sync.Mutex<Vec<Compared>> = std.sync.Mutex.new([])
         let comparing = try run_concurrently(groups.len(), per_core(), 1, { index, _ => try {
-            let answers = compare_group(catalog, vips, groups[index], states, kept)?
+            let answers = compare_group(catalog, vips, memory, groups[index], states, kept)?
             let full = pending.with { mut held =>
                 held.append_copy(answers)
                 if held.len() < STORED_TOGETHER { [] } else { std.mem.take(mut held) }
@@ -241,17 +269,17 @@ priv fn pairs_by_look(pairs: [(i64, i64)], kept: Map<i64, KeptLook>) -> Vec<Pair
 
 /// Compares a group's pairs, reading here whatever look is not kept. A pair that cannot be read
 /// keeps both files, until the next analysis asks again.
-priv fn compare_group(catalog: Catalog, vips: oriel.media.Vips, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { std.sys.Fs, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
-    if kept.get_view(group.still) is .Some(held) { return compare_with(catalog, vips, held.look, group, files, kept)? }
+priv fn compare_group(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    if kept.get_view(group.still) is .Some(held) { return compare_with(catalog, vips, memory, held.look, group, files, kept)? }
     let .Some(file) = files.get_view(group.still) else { return [] }
-    if look_at_file(catalog, vips, file)? is .Some(look) { return compare_with(catalog, vips, look, group, files, kept)? }
+    if look_at_file(catalog, vips, memory, file)? is .Some(look) { return compare_with(catalog, vips, memory, look, group, files, kept)? }
     let answers: Vec<Compared> = []
     for pair in group.pairs { if answered(pair, files, .Unreadable) is .Some(answer) { answers.push(answer) } }
     answers
 }
 
 /// Compares a look with those of the files its group pairs it with.
-priv fn compare_with(catalog: Catalog, vips: oriel.media.Vips, look: StillLook, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { std.sys.Fs, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+priv fn compare_with(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, look: StillLook, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let answers: Vec<Compared> = []
     for pair in group.pairs {
         let id = if pair.0 == group.still { pair.1 } else { pair.0 }
@@ -259,7 +287,7 @@ priv fn compare_with(catalog: Catalog, vips: oriel.media.Vips, look: StillLook, 
         if kept.get_view(id) is .Some(held) {
             found = closer_look(look, held.look)
         } else if files.get_view(id) is .Some(file) {
-            if look_at_file(catalog, vips, file)? is .Some(other) { found = closer_look(look, other) }
+            if look_at_file(catalog, vips, memory, file)? is .Some(other) { found = closer_look(look, other) }
         }
         if answered(pair, files, found) is .Some(answer) { answers.push(answer) }
     }
@@ -267,8 +295,8 @@ priv fn compare_with(catalog: Catalog, vips: oriel.media.Vips, look: StillLook, 
 }
 
 /// A look at a file, or `.None` when it cannot be read or is no longer at its path.
-priv fn look_at_file(catalog: Catalog, vips: oriel.media.Vips, file: LookedAt) -> Option<StillLook> needs { std.sys.Fs, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
-    let looked = try look_at_still(vips, file.path)
+priv fn look_at_file(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, file: LookedAt) -> Option<StillLook> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let looked = look_in_turn(catalog, vips, memory, file.state.id, file.path)?
     let found = found_at(file.path)
     if looked is .Ok(look) { if catalog.ask({ mut db => try is_its_file(mut db, file.state.id, found) })? { return .Some(look) } }
     .None

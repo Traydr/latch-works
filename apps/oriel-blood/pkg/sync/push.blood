@@ -12,7 +12,9 @@
 /// lockstep-core does not do. The plan's snapshot only says which files to try this on: Pane View
 /// looks at the stored object before it records anything, and one that is missing or differs is
 /// uploaded. No cleanup deletes originals while a run is open, so what it saw is still there after.
-/// Recording lends its upload slot to another item, since it takes no share of the link.
+/// An original from before Pane View signed checksums has only its size and type to look at, and no
+/// answer says which those are. Recording lends its upload slot to another item, since it takes no
+/// share of the link.
 ///
 /// A video is probed for audio before it is registered, and once a run completes, even one with
 /// nothing to send, the kept videos whose audio Pane View does not know are probed and reported

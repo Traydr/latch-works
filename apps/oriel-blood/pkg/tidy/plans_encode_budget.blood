@@ -23,7 +23,8 @@ priv const FALLBACK_MEMORY: u64 = 8_589_934_592
 priv const MEMORY_WAIT_NS: u64 = 20_000_000
 
 /// What the encodes in flight hold, stills and animations apart, and the most they may together.
-/// `plans_beside.blood` counts the bytes its videos read the same way.
+/// `plans_beside.blood` counts the bytes its videos read the same way, and `passes_detail.blood` the
+/// stills it reads, each within a limit of its own.
 struct EncodeMemory { stills: u64 = 0, animations: u64 = 0, limit: u64 }
 
 /// Takes `bytes` when they fit, or when nothing else of its kind runs.
