@@ -80,7 +80,11 @@ priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.
         return
     } catch { e => e }
     if !oriel.runtime.can_copy_instead(refused) { fail refused }
-    move_across(catalog, source, target)?
+    try { move_across(catalog, source, target)? } catch {
+        // The owner knows the file by its own name, not by its copy's.
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: if is_temp(path) { source.path.clone() } else { path } }
+        error => fail error
+    }
 }
 
 /// The copy half of `move_file`, and the only step that removes an original. The copy is made under
@@ -100,8 +104,7 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
     if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "${source.path} could not be copied to another disk." } }
     }
     if digest_of(temp)? != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
-    oriel.runtime.set_modified(temp, before.mtime_ns)?
-    flush_file(temp)?
+    date_and_flush(temp, before.mtime_ns)?
     // Written to while it was copied, it stays, and the copy goes.
     let now = oriel.runtime.facts(source.path)?
     if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: "${source.path} changed while it was copied." } }
@@ -113,8 +116,17 @@ priv fn move_across(catalog: Catalog, source: Spot, target: Spot) needs { std.sy
     std.sys.Fs.remove(source.path)?
 }
 
-/// Puts a file's bytes on the disk itself, so a power cut cannot lose them after what they replace
-/// has gone.
+/// Dates a file Tidy wrote and puts its bytes on the disk itself, so a power cut cannot lose them after
+/// what they replace has gone. Windows' copy of a read-only file is read-only too, and flushes only
+/// without the flag, so it goes for the while. When this fails the file is not to be used.
+priv fn date_and_flush(path: str, mtime_ns: i64) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    let read_only = oriel.runtime.is_read_only(path)
+    if read_only { oriel.runtime.set_read_only(path, false)? }
+    oriel.runtime.set_modified(path, mtime_ns)?
+    flush_file(path)?
+    if read_only { oriel.runtime.set_read_only(path, true)? }
+}
+
 priv fn flush_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     // Windows flushes only through a handle that may write.
     let fd = std.sys.Fs.open(path, if std.os.target() is .Windows { .ReadWrite } else { .Read })?

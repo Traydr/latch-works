@@ -138,6 +138,32 @@ uint32_t oriel_win_copy_new(const uint8_t *from, size_t from_length, const uint8
     return error;
 }
 
+// 1 when the file has the read-only flag.
+uint32_t oriel_win_is_read_only(const uint8_t *path, size_t length) {
+    wchar_t *whole = wide_path(path, length);
+    DWORD attributes = whole ? GetFileAttributesW(whole) : INVALID_FILE_ATTRIBUTES;
+    free(whole);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+}
+
+// Sets or clears the read-only flag and leaves the other attributes. 0, or Windows' error.
+uint32_t oriel_win_set_read_only(const uint8_t *path, size_t length, uint32_t on) {
+    wchar_t *whole = wide_path(path, length);
+    DWORD attributes = whole ? GetFileAttributesW(whole) : INVALID_FILE_ATTRIBUTES;
+    uint32_t error = 0;
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        error = GetLastError();
+    } else {
+        DWORD wanted = on ? attributes | FILE_ATTRIBUTE_READONLY : attributes & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+        oriel_win_test_point();
+        // No attribute at all has a name of its own.
+        error = SetFileAttributesW(whole, wanted ? wanted : FILE_ATTRIBUTE_NORMAL) ? 0 : GetLastError();
+        oriel_win_test_point();
+    }
+    free(whole);
+    return error;
+}
+
 // 1 when another program has the file open, or runs it, in a way that keeps it from being deleted. It
 // opens the file as a deletion and as a change would, and does neither.
 uint32_t oriel_win_in_use(const uint8_t *path, size_t length) {

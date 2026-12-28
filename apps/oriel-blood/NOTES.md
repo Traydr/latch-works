@@ -93,7 +93,7 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   own.
 - `Fs.resolve` keeps the letter case it was given, not the disk's, so compare folders with
   `oriel.paths.is_same_folder` and `is_inside_folder`, which go by file identity.
-- `Fs.sync` needs a handle open for writing.
+- `Fs.sync` needs a handle open for writing, which a read-only file does not give: take the flag off first.
 - An `@c_fn` callback of another system is linked even when nothing reaches it. Return early in its body
   under `std.os.target()`.
 - Every C function called must be in `ffi.symbols` of `package.blood`, or only linking says so.

@@ -91,8 +91,8 @@ Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
   bin, has a path over 260 characters, or its drive has no bin or has it off: Windows would delete it
   for good. Such a batch can be deleted permanently from the message, or taken out by hand. A batch with a
   file open in another program stays too; deleted permanently, only the open file stays.
-- Tidy refuses volumes that give no file identity, and has not been tried between two
-  real disks: its tests make a folder stand in for the second one.
+- Tidy refuses volumes that give no file identity. Its tests make a folder stand in for a second disk;
+  between two real ones it has only been tried by hand, before read-only files could move across.
 - No network folders (`\\server\share`), and a running ffmpeg cannot be paused.
 - No hardware AVIF decoding, and no HEIC or BMP pictures.
 - Number keys follow the character typed, so a French keyboard needs Shift.

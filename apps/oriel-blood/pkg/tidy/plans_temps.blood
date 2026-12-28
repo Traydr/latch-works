@@ -10,6 +10,8 @@ priv const TEMP_FILES_TABLE: str = "CREATE TABLE IF NOT EXISTS temp_files (path 
 
 priv const TEMP_EXTENSION: str = ".glazier-tmp"
 
+priv fn is_temp(path: str) -> bool { path.ends_with(TEMP_EXTENSION) }
+
 fn prepare_temp_journal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = db.exec(TEMP_FILES_TABLE)? }
 
 /// Makes an empty temp file beside `target` and answers its path. `drop_temp` must follow.

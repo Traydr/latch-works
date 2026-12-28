@@ -90,6 +90,16 @@ pub fn copy_new(from: str, to: str) needs { Sys, std.sys.Fs } fails { std.sys.Io
     set_modified(to, before.mtime_ns)?
 }
 
+/// Whether the file has Windows' read-only flag, which keeps even its flush from being asked for.
+pub fn is_read_only(path: str) -> bool needs { Sys } {
+    if std.os.target() is .Windows { Sys.win_is_read_only(path) != 0 } else { false }
+}
+
+/// Sets or clears that flag. A Mac has none.
+pub fn set_read_only(path: str, on: bool) needs { Sys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { settle(errno_of(Sys.win_set_read_only(path, if on { 1 } else { 0 })), path, path)? }
+}
+
 /// Whether another program keeps the file from being deleted. Windows alone does that, and `std` calls
 /// it `Denied`, as if it were about permissions.
 pub fn is_open_elsewhere(path: str) -> bool needs { Sys } {
