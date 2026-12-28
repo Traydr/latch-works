@@ -260,7 +260,7 @@ pub fn TidyEngine.overview(engine: TidyEngine, root_id: i64) -> Tidy needs { std
 pub fn TidyEngine.list_files(engine: TidyEngine, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { TidyError } {
     engine.read { mut db, mut caches => try {
         if query.filter.flags.contains(.Convertible) { prepare_convertible(mut db, mut caches, query.filter.root_id)? }
-        list_files(mut db, query)?
+        library_page(mut db, mut caches, query)?
     } }?
 }
 
@@ -275,8 +275,7 @@ pub fn TidyEngine.list_file_ids(engine: TidyEngine, filter: FileFilter) -> FileI
 /// The filter menu's counts, the convertible files' included.
 pub fn TidyEngine.file_facets(engine: TidyEngine, filter: FileFilter) -> FileFacets needs { std.sys.Fs } fails { TidyError } {
     engine.read { mut db, mut caches => try {
-        prepare_convertible(mut db, mut caches, filter.root_id)?
-        file_facets(mut db, filter)?
+        library_facets(mut db, mut caches, filter)?
     } }?
 }
 

@@ -7,20 +7,25 @@ pub struct RootError { reason: str }
 
 /// Every root, in path order without regard to case, with its file count and bytes.
 pub fn list_roots(mut db: bsqlite.Database) -> Vec<Root> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT r.id, r.path, r.added_at, r.last_scan_at, COUNT(f.id), SUM(f.size)
-        FROM roots r LEFT JOIN files f ON f.root_id = r.id
-        GROUP BY r.id ORDER BY r.path COLLATE NOCASE")?
+    // Counted apart: `bsqlite` takes about ten times as long over a join.
+    let counted: Map<i64, (i64, i64)> = Map.new()
+    for row in db.query("SELECT root_id, COUNT(*), SUM(size) FROM files GROUP BY root_id")?.rows {
+        counted.insert(cell_int(row, 0)?, (cell_int(row, 1)?, cell_sum(row, 2)?))
+    }
+    let rows = db.query("SELECT id, path, added_at, last_scan_at FROM roots ORDER BY path COLLATE NOCASE")?
     let roots: Vec<Root> = []
     for row in rows.rows {
         let path = cell_text(row, 1)?
+        let id = cell_int(row, 0)?
+        let files = counted.get_cloned(id) ?? (0, 0)
         roots.push(Root {
-            id: cell_int(row, 0)?
+            id
             name: base_name(path)
             path: move path
             added_at: cell_int(row, 2)?
             last_scan_at: cell_opt_int(row, 3)?
-            file_count: cell_int(row, 4)?
-            total_bytes: cell_sum(row, 5)?
+            file_count: files.0
+            total_bytes: files.1
         })
     }
     roots

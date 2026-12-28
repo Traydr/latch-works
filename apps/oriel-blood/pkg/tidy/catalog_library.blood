@@ -29,10 +29,16 @@ pub fn flag_sql(flag: FileFlag) -> str {
         // asks per root with a correlated subquery, which `bsqlite` does not run. Root and hash are
         // one text, since `bsqlite` looks a single value up in a subquery's but holds a pair against
         // each of them.
-        .Duplicate => "f.is_junk = 0 AND f.size > 0 AND f.root_id || ':' || f.sha256 IN (SELECT root_id || ':' || sha256 FROM files
-    WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0
+        .Duplicate => {
+            // By the hash's first digit, since `bsqlite` fails past some 90,000 groups in one SELECT, and by the
+            // index it would not take, since few files have a hash.
+            let quarters: [str; 4] = ["sha256 < '4'", "sha256 >= '4' AND sha256 < '8'", "sha256 >= '8' AND sha256 < 'c'", "sha256 >= 'c'"]
+            let copies = [("SELECT root_id || ':' || sha256 FROM files INDEXED BY files_sha256
+    WHERE $quarter AND is_junk = 0 AND size > 0
     GROUP BY root_id, sha256
-    HAVING COUNT(DISTINCT dev || ':' || ino) > 1)"
+    HAVING COUNT(DISTINCT dev || ':' || ino) > 1") for quarter in quarters]
+            "f.is_junk = 0 AND f.size > 0 AND f.root_id || ':' || f.sha256 IN (${std.text.join(copies, " UNION ALL ")})"
+        }
         .Unsupported => "f.is_junk = 0 AND f.ext NOT IN (${supported_extensions_sql()})"
         // Filled per root from the engine's Convert candidates; see `record_convertible`.
         .Convertible => "f.id IN (SELECT id FROM convertible_files)"
@@ -109,11 +115,37 @@ pub fn list_files(mut db: bsqlite.Database, query: FileQuery) -> FilePage needs 
       ORDER BY ${order_sql(query.sort, query.descending, backwards)}
       LIMIT :limit OFFSET :offset", params)?)?
     if backwards { ids.reverse() }
+    FilePage { total, total_bytes: cell_sum(totals.rows[0], 1)?, rows: rows_in_order(mut db, ids)? }
+}
+
+/// The ids of every matching file in one order, and their bytes: what each page scrolled to asks for again.
+struct LibraryOrder { filter: FileFilter, sort: FileSortColumn, descending: bool, ids: Vec<i64>, bytes: i64 }
+
+fn library_order(mut db: bsqlite.Database, query: FileQuery) -> LibraryOrder needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let clause = build_file_filter(query.filter, mut params)
+    let bytes = cell_sum(query_named(mut db, "SELECT SUM(f.size) FROM files f $clause", params)?.rows[0], 0)?
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM files f $clause ORDER BY ${order_sql(query.sort, query.descending, false)}", params)?)?
+    LibraryOrder { filter: query.filter.clone(), sort: query.sort, descending: query.descending, ids, bytes }
+}
+
+fn LibraryOrder.answers(order: LibraryOrder, query: FileQuery) -> bool {
+    order.filter == query.filter && order.sort == query.sort && order.descending == query.descending
+}
+
+fn LibraryOrder.page(order: LibraryOrder, mut db: bsqlite.Database, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from = std.num.min(query.offset, order.ids.len())
+    let ids = order.ids[from..std.num.min(from + std.num.clamp(query.limit, 1, MAX_PAGE_ROWS), order.ids.len())].to_vec()
+    FilePage { total: order.ids.len().to_i64(), total_bytes: order.bytes, rows: rows_in_order(mut db, ids)? }
+}
+
+/// These files as the Library shows them, in this order.
+priv fn rows_in_order(mut db: bsqlite.Database, ids: [i64]) -> Vec<FileRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let records = get_file_records(mut db, ids)?
     let places = positions(records)
     let rows: Vec<FileRow> = Vec.with_capacity(ids.len())
     for id in ids { if places.get_cloned(id) is .Some(at) { rows.push(records[at].to_file_row()) } }
-    FilePage { total, total_bytes: cell_sum(totals.rows[0], 1)?, rows }
+    rows
 }
 
 /// Every matching file's id in path order, up to `MAX_BULK_FILES`.

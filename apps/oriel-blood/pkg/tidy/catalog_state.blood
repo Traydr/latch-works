@@ -2,7 +2,8 @@
 ///
 /// Every write goes through the catalog's one connection, which counts the rows it changes. (The
 /// Rust also asks SQLite whether another connection wrote; `bsqlite` has no `data_version`, and
-/// this catalog has no other writer.) `convertible_files` and the estimates kept in `settings` are
+/// this catalog has no other writer.) The count never goes back, not even with a transaction, so no write
+/// leaves the catalog standing where it did. `convertible_files` and the estimates kept in `settings` are
 /// no change to the catalog, so their writes are counted apart and left out. Fingerprints have a
 /// generation of their own, moved only by the writes that make or drop prints for good: a scan, the
 /// fingerprint pass once it ends, and a root leaving. A change rewriting a set's files leaves it, so
@@ -27,10 +28,22 @@ pub fn catalog_state(db: bsqlite.Database, scratch: ScratchWrites) -> CatalogSta
 /// filter by. The rows it changes are counted as no change to the catalog.
 pub fn record_convertible(mut db: bsqlite.Database, mut scratch: ScratchWrites, root_id: i64, files: [(i64, OptimizeCategory)]) needs { std.sys.Fs } fails { bsqlite.Error } {
     let before = db.total_changes()
+    // Only what differs is written, since a change leaves nearly all of them as they were.
+    let there: Map<i64, str> = Map.new()
+    let params = SqlParams.new()
+    params.int("root", root_id)
+    each_row(mut db, "convertible_files WHERE root_id = :root", "SELECT id, category FROM convertible_files WHERE +root_id = :root AND id BETWEEN :from AND :to", mut params) { row =>
+        there.insert(cell_int(row, 0)?, cell_text(row, 1)?)
+    }?
+    let made: Vec<(i64, OptimizeCategory)> = []
+    for file in files {
+        if there.remove(file.0) != .Some(file.1.as_str().clone()) { made.push(file) }
+    }
+    let gone = there.keys()
     db.transaction_immediate { mut db =>
-        let _ = db.exec_params("DELETE FROM convertible_files WHERE root_id = ?1", [.Int(root_id)])?
-        run_each(mut db, "INSERT OR IGNORE INTO convertible_files (id, root_id, category) VALUES (?1, ?2, ?3)", files.len()) { index =>
-            [.Int(files[index].0), .Int(root_id), bsqlite.OwnedVal.text(files[index].1.as_str())]
+        run_each(mut db, "DELETE FROM convertible_files WHERE id = ?1", gone.len()) { index => [.Int(gone[index])] }?
+        run_each(mut db, "INSERT OR REPLACE INTO convertible_files (id, root_id, category) VALUES (?1, ?2, ?3)", made.len()) { index =>
+            [.Int(made[index].0), .Int(root_id), bsqlite.OwnedVal.text(made[index].1.as_str())]
         }?
     }?
     scratch.rows += db.total_changes() - before
