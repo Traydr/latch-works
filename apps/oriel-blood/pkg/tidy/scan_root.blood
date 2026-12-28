@@ -75,15 +75,23 @@ priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.
 priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
     let scan_id = catalog.ask { mut db => try next_scan_id(mut db) }?
     let root_id = root.id
+    let walked_before = catalog.ask { mut db => try { !db.query_params("SELECT 1 FROM files WHERE root_id = ?1 LIMIT 1", [.Int(root_id)])?.is_empty() } }?
     let summary = walk_root(root.path, { files =>
-        catalog.ask { mut db => try upsert_walked_files(mut db, root_id, scan_id, files) }?
+        catalog.ask { mut db => try {
+            if walked_before { forget_swapped_files(mut db, root_id, files)? }
+            upsert_walked_files(mut db, root_id, scan_id, files)?
+        } }?
     }, { files, _ =>
         Progress.done(files)
         progress_checkpoint()?
     })?
-    let removed = catalog.ask { mut db => try settle_unseen_files(mut db, root_id, scan_id) }?
+    let unseen = catalog.ask { mut db => try unseen_files(mut db, root_id, scan_id) }?
+    for part in 0..unseen.parts() {
+        progress_checkpoint()?
+        catalog.ask { mut db => try unseen.settle(mut db, part) }?
+    }
     catalog.ask { mut db => try replace_empty_folders(mut db, root_id, summary.empty_folders) }?
-    ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: removed.to_u64() }
+    ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: unseen.dropped.len() }
 }
 
 /// The time, or more than every scan before it when the clock has gone back, so no row from an

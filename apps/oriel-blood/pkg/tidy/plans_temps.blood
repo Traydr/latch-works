@@ -14,29 +14,32 @@ priv fn is_temp(path: str) -> bool { path.ends_with(TEMP_EXTENSION) }
 
 fn prepare_temp_journal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = db.exec(TEMP_FILES_TABLE)? }
 
-/// A temp file: its path, and on a Mac the same by its folder's id, which holds wherever the folder is
-/// renamed to. The name is only ever this file's.
-struct TempFile { path: str, by_id: str = "" }
+/// A temp file: its path, and the same as `by_folder` has it, which holds wherever the folder is renamed
+/// to. The name is only ever this file's.
+struct TempFile { path: str, by_id: str }
 
 /// Makes an empty temp file beside `target`. `drop_temp` must follow.
 priv fn make_temp(catalog: Catalog, target: str) -> TempFile needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let folder = oriel.paths.real_path(oriel.domain.parent_folder(target) ?? "/")?
-    let held = oriel.runtime.facts(folder)?
     let (pid, seed) = std.sys.Fs.temp_seed(name_of(target))
     let attempt: u64 = 0
     loop {
-        let name = ".oriel-$pid-$seed-$attempt$TEMP_EXTENSION"
-        let temp = std.path.join(folder, name)
+        let temp = std.path.join(folder, ".oriel-$pid-$seed-$attempt$TEMP_EXTENSION")
         attempt += 1
-        if path_exists(temp) { continue }
+        let by_id = by_folder(temp)
+        if path_exists(by_id) { continue }
         catalog.ask { mut db => try db.exec_params("INSERT OR REPLACE INTO temp_files (path) VALUES (?1)", [bsqlite.OwnedVal.text(temp)]) }?
-        let made = try create_empty(temp)
+        let made = try create_empty(by_id)
+        if made is .Err(error) && is_refusal(error.kind) && by_id != temp {
+            by_id = temp.clone()
+            made = try create_empty(by_id)
+        }
         if made is .Err(error) {
             forget_temp(catalog, temp)?
             if error.kind is .Exists { continue }
             fail error.clone()
         }
-        let file = TempFile { path: temp.clone(), by_id: if std.os.target() is .MacOs { "/.vol/${held.dev}/${held.ino}/$name" } else { "" } }
+        let file = TempFile { path: temp.clone(), by_id }
         errdefer drop_temp(catalog, file)
         catalog.ask { mut db => try db.exec_params("UPDATE temp_files SET made = 1 WHERE path = ?1", [bsqlite.OwnedVal.text(temp)]) }?
         return file
@@ -53,9 +56,15 @@ priv fn create_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// folder that was renamed meanwhile, where nothing would find it later. With the folder not where it was
 /// the note stays for `sweep_temps`: on a drive that was unplugged the file may still be there.
 priv fn drop_temp(catalog: Catalog, temp: TempFile) needs { std.sys.Fs, oriel.runtime.Sys } {
-    discard(temp.path)
-    if !temp.by_id.is_empty() { discard(temp.by_id) }
-    if path_exists(temp.path) || !is_folder_at(std.path.parent(temp.path) ?? "") { return }
+    // Again when a rename in that very instant had both lead elsewhere. Then the note stays too.
+    let there = true
+    for _ in 0..3 {
+        discard(temp.path)
+        discard(temp.by_id)
+        there = path_exists(temp.path) || path_exists(temp.by_id)
+        if !there { break }
+    }
+    if there || !is_folder_at(std.path.parent(temp.path) ?? "") { return }
     let _ = try forget_temp(catalog, temp.path)
 }
 

@@ -86,11 +86,12 @@ priv fn wants_print(catalog: Catalog, file: SelectedFile) -> bool needs { std.sy
 /// Prints a still or an animation.
 priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     if !wants_print(catalog, pending.file)? { return }
+    let before = seen_at(pending.path)
     // A libvips decode runs in this process, and a pause lets it finish.
     Progress.runs_through_pause(true)
     let made = if pending.frames > 1 { try print_of_animation(vips, pending.path) } else { try fingerprint_still(vips, pending.path) }
     Progress.runs_through_pause(false)
-    record_print(catalog, pending.file, pending.path, made, printed)?
+    record_print(catalog, pending.file, found_after(pending.path, before), made, printed)?
 }
 
 priv fn print_of_animation(vips: oriel.media.Vips, path: str) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
@@ -98,8 +99,9 @@ priv fn print_of_animation(vips: oriel.media.Vips, path: str) -> Fingerprint nee
     fingerprint_animation(vips, path, animation_frame_times(probe.frame_delays_ms, probe.frames.to_u64()))?
 }
 
-/// One ffmpeg run of one video: `video` is its place in the pass's list.
-priv struct VideoRun { video: u64, run: FrameRun, cost: f64 }
+/// One ffmpeg run of one video: `video` is its place in the pass's list, and `before` what was at its
+/// path when its runs were planned.
+priv struct VideoRun { video: u64, run: FrameRun, cost: f64, before: Option<Seen> }
 
 /// A video's frames as its runs bring them in, and how many runs are left.
 priv struct VideoFrames { frames: Vec<Option<Result<Hash64, FingerprintError>>> = [], left: u64 = 0 }
@@ -122,9 +124,10 @@ priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], 
     let ffprobe = media.ffprobe
     let planning = try run_concurrently(videos.len(), per_core(), 1, { index, _ => try {
         let video = videos[index]
+        let before = seen_at(video.path)
         let runs = if wants_print(catalog, video.file)? { runs_of(ffprobe, video, cancel)? } else { [] }
         if runs.is_empty() { Progress.done(finished.fetch_add(1, .AcqRel) + 1) }
-        keep_runs(planned, index, video.pixels, runs)
+        keep_runs(planned, index, video.pixels, before, runs)
     } })
     let runs = std.sync.Mutex.into_inner(move planned)
     if planning is .Err(error) { fail error.clone() }
@@ -138,7 +141,7 @@ priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], 
         let last = decode_run(ffmpeg, video.path, entry, frames, cancel)?
         if last is .Some(state) {
             let made = try print_of_frames(state, video.duration_ms ?? 0.0)
-            record_print(catalog, video.file, video.path, made, printed)?
+            record_print(catalog, video.file, found_after(video.path, entry.before), made, printed)?
             Progress.done(finished.fetch_add(1, .AcqRel) + 1)
         }
     } })
@@ -148,16 +151,18 @@ priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], 
 
 /// Adds a video's runs to those planned so far, each with what it costs to decode, roughly: its
 /// seconds of video at the video's size.
-priv fn keep_runs(planned: std.sync.Mutex<Vec<VideoRun>>, video: u64, pixels: f64, runs: [FrameRun]) {
+priv fn keep_runs(planned: std.sync.Mutex<Vec<VideoRun>>, video: u64, pixels: f64, before: Option<Seen>, runs: [FrameRun]) {
     planned.with { mut all =>
-        for run in runs { all.push(VideoRun { video, cost: run.decoded_seconds() * std.num.max(pixels, 1.0), run: run.clone() }) }
+        for run in runs { all.push(VideoRun { video, cost: run.decoded_seconds() * std.num.max(pixels, 1.0), run: run.clone(), before: before.clone() }) }
     }
 }
 
 /// Decodes one run into its video's frames, and gives them all back after the video's last run.
-priv fn decode_run(ffmpeg: str, path: str, entry: VideoRun, frames: std.sync.Mutex<Vec<VideoFrames>>, cancel: oriel.runtime.CancelToken) -> Option<VideoFrames> from {} needs { std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+priv fn decode_run(ffmpeg: str, path: str, entry: VideoRun, frames: std.sync.Mutex<Vec<VideoFrames>>, cancel: oriel.runtime.CancelToken) -> Option<VideoFrames> from {} needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
     let made = frame_run_hashes(ffmpeg, path, entry.run, .Some(cancel))
     for frame in made { if frame is .Err(.Cancelled) { fail TidyError.Cancelled } }
+    // Between two runs another file can come and go; the video then waits for a later analysis.
+    if found_after(path, entry.before).is_none() { made = [Result<Hash64, FingerprintError>.Err(.Interrupted) for _ in made] }
     let positions = entry.run.positions()
     let last: Option<VideoFrames> = .None
     frames.with { mut all =>
@@ -189,8 +194,9 @@ priv fn print_of_frames(state: VideoFrames, duration_ms: f64) -> Fingerprint fai
     .Motion { duration_ms, frames: hashes }
 }
 
-/// Records a file's print, or why there is none, on the row the pass selected.
-priv fn record_print(catalog: Catalog, file: SelectedFile, path: str, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+/// Records a file's print, or why there is none, on the row the pass selected, when what it was made
+/// of (`found`) is that row's file.
+priv fn record_print(catalog: Catalog, file: SelectedFile, found: Option<oriel.runtime.Facts>, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { TidyError } {
     let print: Option<str> = .None
     let error: Option<str> = .None
     match made {
@@ -200,9 +206,8 @@ priv fn record_print(catalog: Catalog, file: SelectedFile, path: str, made: Resu
         .Err(.Interrupted) => return
         .Err(why) => { error = .Some("$why") }
     }
-    let found = found_at(path)
     let written = catalog.ask { mut db => try {
-        (error.is_some() || is_its_file(mut db, file.id, found)?) && record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error)?
+        is_its_file(mut db, file.id, found)? && record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error)?
     } }?
     if written { printed.store(true, .Release) }
 }
