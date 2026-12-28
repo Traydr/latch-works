@@ -16,6 +16,17 @@ priv struct AttrList {
     priv forkattr: u32,
 }
 
+/// The start of macOS's `struct statfs`, and room for the rest of its 2,168 bytes.
+@repr(C)
+priv struct VolumeFacts {
+    priv block_bytes: u32 = 0,
+    priv transfer_bytes: i32 = 0,
+    priv blocks: u64 = 0,
+    priv free_blocks: u64 = 0,
+    priv open_blocks: u64 = 0,
+    priv rest: [u64; 267] = [0; 267],
+}
+
 pub shareable extern service Sys {
     // `words.blood`: the addresses are `calloc`'s own, so no caller can name another.
     priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
@@ -30,6 +41,7 @@ pub shareable extern service Sys {
     priv fn getattrlistbulk(dir: i32, mut attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
     priv fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
     priv fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    priv fn statfs(path: std.ffi.CStr, mut out: VolumeFacts) -> i32 fails { std.os.Errno } = "statfs";
 
     // Windows' own of the above, from `win/runtime_win.c`. The file calls answer 0 or Windows' error.
     priv fn win_or(mask: u32, at: u64) -> u32 = "oriel_win_or";
@@ -44,6 +56,7 @@ pub shareable extern service Sys {
     priv fn win_is_read_only(path: [u8]) -> u32 = "oriel_win_is_read_only";
     priv fn win_set_read_only(path: [u8], on: u32) -> u32 = "oriel_win_set_read_only";
     priv fn win_in_use(path: [u8]) -> u32 = "oriel_win_in_use";
+    priv fn win_free_space(folder: [u8], mut free: u64) -> u32 = "oriel_win_free_space";
     /// Answers 0 or an `HRESULT`.
     priv fn win_recycle(path: [u8]) -> u32 = "oriel_win_recycle";
     /// Windows' words for an `HRESULT`, and how many bytes of `out` they take.

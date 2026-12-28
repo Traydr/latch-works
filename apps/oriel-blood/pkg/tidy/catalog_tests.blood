@@ -170,13 +170,25 @@ test "prints given their new key stay as they were, and a file deleted takes its
         let _ = db.exec("INSERT INTO file_details VALUES (99, 2, 1, 0.0, NULL, NULL)")?
         let _ = db.exec("PRAGMA foreign_keys = ON")?
 
-        key_details_by_file(mut db)?
+        // An index a later version may add comes along too.
+        let _ = db.exec("CREATE INDEX file_details_size ON file_details (size, version) WHERE error IS NULL")?
+        let every_index = "SELECT name || ' ' || sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'file_details' AND sql IS NOT NULL"
+        let indexes = texts(mut db, every_index)?
+        assert indexes.len() == 1
+
+        // Without the room for it the prints stay as they are, and nothing is written.
+        let writes = db.total_changes()
+        key_details_by_file(mut db, .Some(DETAILS_COPY_MARGIN))?
+        assert !texts(mut db, "SELECT sql FROM sqlite_schema WHERE name = 'file_details'")?[0].contains("WITHOUT ROWID")
+        assert db.total_changes() == writes && texts(mut db, "SELECT value FROM settings WHERE key = 'details_copy_failed'")?.is_empty()
+
+        key_details_by_file(mut db, .Some(DETAILS_COPY_MARGIN + 4 * DETAILS_COPY_BYTES))?
         assert texts(mut db, "SELECT sql FROM sqlite_schema WHERE name = 'file_details'")?[0].contains("WITHOUT ROWID")
-        assert texts(mut db, every_trigger)? == triggers
+        assert texts(mut db, every_trigger)? == triggers && texts(mut db, every_index)? == indexes
         let _ = db.exec("UPDATE roots SET last_scan_at = 1")?
         assert ids_of(db.query("SELECT added_at FROM roots")?)? == [7]
         assert texts(mut db, every)? == before
-        assert texts(mut db, "SELECT name FROM sqlite_schema WHERE name LIKE 'file_details%'")? == ["file_details"]
+        assert texts(mut db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'file_details%'")? == ["file_details"]
 
         forget_file(mut db, 1, "3")?
         assert ids_of(db.query("SELECT file_id FROM file_details ORDER BY file_id")?)? == [1, 4]
