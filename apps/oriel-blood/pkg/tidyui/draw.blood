@@ -57,7 +57,7 @@ pub fn draw_overlay(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
             let name = oriel.kit.file_name(path)
             oriel.kit.confirm(mut v, cx, "take", oriel.kit.Question {
                 title: "Tidy “$name”?", act: "Tidy it"
-                words: "${why}Tidy adds $path and scans it; nothing in it changes until you ask."
+                words: "${why}Tidy adds ${oriel.domain.shown_path(path)} and scans it; nothing in it changes until you ask."
             }, .Tidy(.TakeFolder { yes: true }), .Tidy(.TakeFolder { yes: false }))
         }
         .None => {}

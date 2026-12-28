@@ -24,7 +24,7 @@ pub fn on(mut s: State, move m: oriel.msg.SyncMsg, mut out: Out) {
         .Check => { s.menu = .None; let _ = s.start(.Doctor, .None, mut out) }
         .OpenIn { mode } => {
             s.menu = .None
-            if s.active() is .Some(p) { out.shell.push(.HandOff { to: oriel.kit.ModeId.at(mode), what: .Folder { path: p.source_root } }) }
+            if s.active() is .Some(p) { out.shell.push(.HandOff { to: oriel.kit.ModeId.at(mode), what: .Folder { path: oriel.domain.full_path(p.source_root) } }) }
         }
         .Plan => { let _ = s.start(.Plan, .None, mut out) }
         .Push => { let _ = s.start(.Push, .None, mut out) }
@@ -59,7 +59,7 @@ pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
             if name == "sync::ToggleRunLog" { s.log_open = !s.log_open }
             if name == "sync::FilterPlan" { out.shell.push(.Focus { name: FILTER_FIELD }) }
         }
-        .Picked { paths, ask: _ } => if !paths.is_empty() { s.form.source_root = paths[0].clone() }
+        .Picked { paths, ask: _ } => if !paths.is_empty() { s.form.source_root = oriel.domain.shown_path(paths[0]) }
         .Job { id, ask } => if id == RUN_JOB && ask is .Stop { out.shell.push(.Cancel { key: RUN_JOB }) }
         .HandOff(what) => s.take_hand_off(what, mut out)
         // A profile for the folder, named after it, when the welcome was given a server.
@@ -77,7 +77,7 @@ pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
 fn State.take_hand_off(mut s: State, move what: oriel.kit.HandOff, mut out: Out) {
     if s.busy() { s.pending = .Some(what); return }
     let folder = what.folder()
-    let roots = [p.source_root.clone() for p in s.known.profiles]
+    let roots = [oriel.domain.full_path(p.source_root) for p in s.known.profiles]
     match oriel.kit.closest_folder(roots, folder) {
         .Some(at) => { let id = s.known.profiles[at].id.clone(); s.choose(id, mut out) }
         .None => s.new_profile_for(folder, mut out)
@@ -110,7 +110,7 @@ fn State.new_profile(mut s: State, mut out: Out) {
 
 fn State.new_profile_for(mut s: State, folder: str, mut out: Out) {
     s.new_profile(mut out)
-    s.form.source_root = folder.clone()
+    s.form.source_root = oriel.domain.shown_path(folder)
     s.form.name = oriel.kit.file_name(folder)
 }
 

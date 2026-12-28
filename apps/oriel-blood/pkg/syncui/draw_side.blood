@@ -7,7 +7,7 @@ pub fn draw_sidebar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     if !s.loaded { return }
     let open = s.menu is .Profiles
     match s.active() {
-        .Some(p) => switcher(mut v, cx, p.name, place_words(p), "${p.source_root} → ${p.api_url}", open)
+        .Some(p) => switcher(mut v, cx, p.name, place_words(p), "${oriel.domain.shown_path(p.source_root)} → ${p.api_url}", open)
         .None => switcher(mut v, cx, "No profile yet", "", "", open)
     }
 }
@@ -17,7 +17,7 @@ fn place_words(p: Profile) -> str {
     let scheme = std.text.find(p.api_url, "://") catch { std.NotFound {} => 0 }
     let server = if scheme > 0 { p.api_url[scheme + 3..p.api_url.len()].clone() } else { p.api_url.clone() }
     while server.ends_with("/") { server = server[0..server.len() - 1].clone() }
-    "${oriel.kit.file_name(p.source_root)} → $server"
+    "${oriel.kit.file_name(oriel.domain.full_path(p.source_root))} → $server"
 }
 
 /// As `oriel.kit.location_switcher`, but a profile has a name of its own beside its folder's.

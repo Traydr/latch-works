@@ -53,7 +53,7 @@ pub fn scan(ask: ScanAsk, post: oriel.kit.Post<Event>, cancel: oriel.runtime.Can
         let folder = std.mem.take(mut folders[at])
         at += 1
         let listing = oriel.runtime.read_folder(folder) catch { e => {
-            let _ = post.send(.ScanProblem { round, message: "Unable to access directory: $folder" })
+            let _ = post.send(.ScanProblem { round, message: "Unable to access directory: ${oriel.domain.shown_path(folder)}" })
             let _ = e
             continue
         } }
@@ -71,7 +71,7 @@ pub fn scan(ask: ScanAsk, post: oriel.kit.Post<Event>, cancel: oriel.runtime.Can
                 if found.len() - sent >= BATCH { send_from(found, mut sent, round, post) }
             }
         }
-        if listing.skipped > 0 { let _ = post.send(.ScanProblem { round, message: "${listing.skipped} names in $folder could not be read" }) }
+        if listing.skipped > 0 { let _ = post.send(.ScanProblem { round, message: "${listing.skipped} names in ${oriel.domain.shown_path(folder)} could not be read" }) }
         let now = oriel.runtime.uptime_ns()
         if now - told >= REPORT_NS {
             told = now
@@ -120,7 +120,7 @@ pub fn list_children(path: str) -> Vec<oriel.domain.FolderNode> needs { oriel.ru
 
 pub fn look_around(path: str) -> Around needs { oriel.runtime.Sys, std.sys.Fs, oriel.domain.Unicode } {
     let problem = ""
-    let children: Vec<oriel.domain.FolderNode> = list_children(path) catch { _ => { problem = "Unable to list subfolders: $path"; [] } }
+    let children: Vec<oriel.domain.FolderNode> = list_children(path) catch { _ => { problem = "Unable to list subfolders: ${oriel.domain.shown_path(path)}"; [] } }
     let siblings: Vec<oriel.domain.FolderNode> = []
     let above = oriel.domain.parent_folder(path) catch { _ => "" }
     if above != "" { siblings = list_children(above) ?? [] }

@@ -20,8 +20,8 @@ pub fn State.resolved(mut s: State, move folder: str, move file: str, path: str,
     if folder == "" {
         // A last folder that is gone leaves View empty, without a word.
         if top is .Some(_) { return }
-        s.problem = "Invalid folder path: $path"
-        if s.folder != "" { out.shell.push(.Toast(oriel.kit.Toast.fault("Invalid folder path", path))) }
+        s.problem = "Invalid folder path: ${oriel.domain.shown_path(path)}"
+        if s.folder != "" { out.shell.push(.Toast(oriel.kit.Toast.fault("Invalid folder path", oriel.domain.shown_path(path)))) }
         return
     }
     s.close_all(mut out)

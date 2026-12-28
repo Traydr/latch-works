@@ -28,7 +28,7 @@ pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>
             oriel.kit.button(mut v, cx, "clear", oriel.kit.Button { label: "Clear", size: .Row }, .View(.ClearThumbnails))
         }
         let found = s.kit.ffmpeg != ""
-        oriel.kit.settings_row(mut v, cx, "tools", "ffmpeg and ffprobe", if found { s.kit.ffmpeg } else if s.equipped { "They were not found, so videos have no thumbnails." } else { "" }, true) { mut v =>
+        oriel.kit.settings_row(mut v, cx, "tools", "ffmpeg and ffprobe", if found { oriel.domain.shown_path(s.kit.ffmpeg) } else if s.equipped { "They were not found, so videos have no thumbnails." } else { "" }, true) { mut v =>
             oriel.kit.text(mut v, "state", if found { "Available" } else if s.equipped { "Missing" } else { "Looking…" }, oriel.kit.regular(oriel.kit.SMALL), if found { cx.p.success } else { cx.p.muted })
         }
     }

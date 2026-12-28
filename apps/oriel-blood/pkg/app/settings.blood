@@ -46,7 +46,7 @@ priv fn draw_general(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) 
         }
     }
     oriel.kit.settings_group(mut v, cx, "data", "Data") { mut v =>
-        let root = a.launch.data.root()
+        let root = oriel.domain.shown_path(a.launch.data.root().to_owned())
         oriel.kit.settings_row(mut v, cx, "folder", "Data folder", root, true) { mut v =>
             oriel.kit.button(mut v, cx, "show", oriel.kit.Button { label: oriel.kit.reveal_label(), icon: .Some(.FolderOpen) }, .Shell(.RevealData))
         }
