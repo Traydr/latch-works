@@ -28,6 +28,9 @@ pub struct WalkSummary {
     empty_folders: Vec<str> = []
     /// Symlinks and other non-regular entries, which Tidy never follows or touches.
     skipped_entries: u64 = 0
+    /// What the walk could not see into, relative to the root: folders it could not list, and entries
+    /// that may be files or folders. Nothing is known of what is there now.
+    unlisted: Vec<str> = []
 }
 
 /// Files go to the catalog in batches of about this many.
@@ -60,11 +63,15 @@ pub fn walk_root(
         on_folder(summary.files, rel_dir)?
         // A folder that vanished or cannot be read is skipped; the rest of the root still scans.
         let read = try oriel.runtime.read_folder(to_absolute_path(root, rel_dir))
-        let .Ok(listing) = move read else { continue }
+        let .Ok(listing) = move read else {
+            summary.unlisted.push(move rel_dir)
+            continue
+        }
         summary.skipped_entries += listing.skipped
+        for name in listing.unknown { summary.unlisted.push(if name.is_empty() { rel_dir.clone() } else { join_rel(rel_dir, name) }) }
         listing.entries.sort_by({ a, b => a.name.cmp(b.name) })
 
-        let content: u64 = 0
+        let content = listing.unknown.len()
         for entry in listing.entries {
             if entry.facts.is_folder() {
                 if !oriel.domain.is_system_junk_directory(entry.name) {

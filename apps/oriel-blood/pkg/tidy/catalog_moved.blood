@@ -39,11 +39,12 @@ const SETTLED_TOGETHER: u64 = 500
 /// when it met it nowhere.
 struct Unseen { scan_id: i64, moves: Vec<Move>, dropped: Vec<i64> }
 
-/// The rows a walk that has ended did not see. With every file where it was, it only reads the rows once.
-fn unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> Unseen needs { std.sys.Fs } fails { bsqlite.Error } {
+/// The rows a walk that has ended did not see. One in or below what is `unlisted` stays: its file may well
+/// be there. With every file where it was, it only reads the rows once.
+fn unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64, unlisted: [str]) -> Unseen needs { std.sys.Fs } fails { bsqlite.Error } {
     let ends = move_ends(mut db, root_id, scan_id, true)?
     if ends.is_empty() { return Unseen { scan_id, moves: [], dropped: [] } }
-    let dropped = [end.id for end in ends]
+    let dropped = rows_gone(ends, unlisted)
     let inodes: Set<str> = Set.with_capacity(ends.len())
     for end in ends { inodes.insert(end.ino.clone()) }
     std.Vec.drain_with(move_ends(mut db, root_id, scan_id, false)?) { move end => if inodes.contains(end.ino) { ends.push(move end) } }
@@ -78,6 +79,24 @@ priv fn settle_moves(mut db: bsqlite.Database, scan_id: i64, moves: [Move]) need
         run_each(mut db, "UPDATE files SET ${derived_resets(tidy_marks())} WHERE id = ?1", unread.len()) { index => [.Int(unread[index])] }?
         run_each(mut db, "DELETE FROM file_details WHERE file_id = ?1", unread.len()) { index => [.Int(unread[index])] }?
     }?
+}
+
+/// The unseen rows whose files are gone, unless they moved: those not in or below what is unlisted. A
+/// folder renamed only by case is the same one on most disks, so case is not looked at.
+priv fn rows_gone(ends: [MoveEnd], unlisted: [str]) -> Vec<i64> {
+    let unknown: Set<str> = Set.with_capacity(unlisted.len())
+    for path in unlisted { unknown.insert(std.text.lower(path)) }
+    [end.id for end in ends if !is_unlisted(unknown, end.rel_path)]
+}
+
+priv fn is_unlisted(unlisted: Set<str>, rel_path: str) -> bool {
+    if unlisted.is_empty() { return false }
+    let at = std.text.lower(rel_path)
+    while !at.is_empty() {
+        if unlisted.contains(at) { return true }
+        at = dir_of(at)
+    }
+    unlisted.contains("")
 }
 
 priv fn move_ends(mut db: bsqlite.Database, root_id: i64, scan_id: i64, gone: bool) -> Vec<MoveEnd> needs { std.sys.Fs } fails { bsqlite.Error } {
