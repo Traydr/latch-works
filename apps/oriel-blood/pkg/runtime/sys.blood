@@ -41,6 +41,8 @@ pub shareable extern service Sys {
     fn win_private_bytes() -> u64 = "oriel_win_private_bytes";
     priv fn win_rename_new(from: [u8], to: [u8]) -> u32 = "oriel_win_rename_new";
     priv fn win_copy_new(from: [u8], to: [u8]) -> u32 = "oriel_win_copy_new";
+    priv fn win_is_read_only(path: [u8]) -> u32 = "oriel_win_is_read_only";
+    priv fn win_set_read_only(path: [u8], on: u32) -> u32 = "oriel_win_set_read_only";
     priv fn win_in_use(path: [u8]) -> u32 = "oriel_win_in_use";
     /// Answers 0 or an `HRESULT`.
     priv fn win_recycle(path: [u8]) -> u32 = "oriel_win_recycle";

@@ -16,6 +16,8 @@ const COUNT_LANE: f32 = 80.0
 const CHIP: f32 = 64.0
 /// The most a file's failure takes of its row.
 const NOTE: f32 = 260.0
+/// The narrowest a row's cells get to make way for the run panel.
+const LEAST_ROW: f32 = 480.0
 
 fn draw_workspace(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, profile: Profile) {
     let title = if cx.tight_bar() { oriel.kit.fit(mut v, profile.name, oriel.kit.semibold(oriel.kit.TITLE), std.num.max<f32>(cx.bar_w() - 365.0, 60.0), .End) } else { profile.name.clone() }
@@ -81,11 +83,15 @@ fn plan_buttons(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, pla
 fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, room: f32) {
     let p = cx.p
     let skipped = plan.skipped_entries.len()
-    let foot: f32 = if skipped > 0 { 40.0 } else { 34.0 }
-    // The run log lies over the plan's end, where it would cut these words in half.
+    // The run log lies over the plan's end, where it would cut a row and these words in half: the list
+    // stops above it, and nothing is said under it.
     let covered = s.log_open
+    let foot: f32 = if covered { ui.nonneg_f32(LOG_HEIGHT + MARGIN - s.band_height(cx)) } else if skipped > 0 { 40.0 } else { 34.0 }
     let shown_skips: f32 = if s.show_skipped && !covered { std.num.min<f32>(160.0, skipped.to_f32() * SKIP_LINE + 16.0) } else { 0.0 }
     let w = cx.page_w()
+    // A push's or prune's panel stands over the right of the lower rows, so every row's lanes end beside
+    // where it is or will be.
+    let beside: f32 = if (s.floats_run_panel() || s.shows_run_state()) && w - PANEL_WIDTH - MARGIN >= LEAST_ROW { PANEL_WIDTH + MARGIN } else { 0.0 }
     filters(mut v, s, cx, plan.counts, w)
     let height = ui.nonneg_f32(room - FILTERS - foot - shown_skips)
     if s.rows.is_empty() {
@@ -94,7 +100,7 @@ fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: 
         }
     } else {
         let with_state = s.shows_run_state()
-        oriel.kit.long_list(mut v, cx, "sync-plan", s.places, w, height, 0.0, 0.0) { mut v, move at => draw_row(mut v, s, cx, plan, s.rows[at.first.to_u64()], w, with_state) }
+        oriel.kit.long_list(mut v, cx, "sync-plan", s.places, w, height, 0.0, 0.0) { mut v, move at => draw_row(mut v, s, cx, plan, s.rows[at.first.to_u64()], w - beside, beside, with_state) }
     }
     v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 12.0, align: .Center, pad: ui.Insets { left: oriel.kit.BAR_LEFT, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
         if covered { return }
@@ -188,7 +194,8 @@ fn action_filter(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at
 
 fn size_words(bytes: u64) -> str { if bytes == 0 { "—" } else { oriel.domain.format.bytes(bytes) } }
 
-fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, row: PlanRow, w: f32, with_state: bool) {
+/// A row whose cells take `w`, with `beside` left free at its right.
+fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, row: PlanRow, w: f32, beside: f32, with_state: bool) {
     let p = cx.p
     let depth = match row { .Folder { depth, .. } => depth, .File { depth, .. } => depth, .More { depth, .. } => depth }
     let left = oriel.kit.BAR_LEFT + depth.to_f32() * 16.0
@@ -201,7 +208,7 @@ fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: o
         _ => ui.Color.clear()
     }
     let st = v.style(ui.Style { bg: .Some(ground), hover_bg: .Some(if row is .File { .. } { ground } else { p.hover }) })
-    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW_HEIGHT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW_HEIGHT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: oriel.kit.BAR_LEFT + beside, bottom: 0.0 } }) { mut v =>
         match row {
             .Folder { folder, open, .. } => {
                 let f = s.tree.folders[folder]

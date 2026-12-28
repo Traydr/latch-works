@@ -94,22 +94,28 @@ priv fn entry_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.L
     }
 }
 
-/// A file under an entry: what was done, its path inside the folder, and where it went.
+/// A file under an entry: what was done, its path inside the folder, and where it went or why it did not.
 priv fn listed_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, act: str, path: str, target: str, status: str, why: str, warn: bool, width: f32) {
     let p = cx.p
     let small = oriel.kit.regular(oriel.kit.CAPTION)
     v.row("row", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
         v.row("act", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v => caption(mut v, cx, "words", act) }
         let room = width - UNDER - 12.0 - 84.0 - 12.0
-        let status_w = if status == "" { 0.0 } else { v.measure_text(status, small) + 12.0 }
-        let to = if target == "" { "" } else { oriel.kit.fit(mut v, "→ ${oriel.kit.file_name(target)}", small, room * 0.35, .End) }
+        // What failed or was skipped went nowhere, so it says why in the target's place, without the name
+        // the row already has. The tip has it whole.
+        let tells = warn && why != ""
+        let name = "${oriel.kit.file_name(path)} "
+        let reason = if why.starts_with(name) { why[name.len()..].clone() } else { why.clone() }
+        let said = if !tells { status.clone() } else { oriel.kit.fit(mut v, "$status · $reason", small, room * 0.5, .End) }
+        let status_w = if said == "" { 0.0 } else { v.measure_text(said, small) + 12.0 }
+        let to = if target == "" || tells { "" } else { oriel.kit.fit(mut v, "→ ${oriel.kit.file_name(target)}", small, room * 0.35, .End) }
         let to_w = if to == "" { 0.0 } else { v.measure_text(to, small) + 12.0 }
         let font = oriel.kit.regular(oriel.kit.SMALL)
         oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, path, font, room - status_w - to_w - 4.0, .Start), font, p.foreground)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if to != "" { caption(mut v, cx, "to", to); cx.tip(v.scope_id().child("to"), target) }
         if status != "" {
-            oriel.kit.text(mut v, "status", status, small, if warn { p.warning } else { p.muted })
+            oriel.kit.text(mut v, "status", said, small, if warn { p.warning } else { p.muted })
             cx.tip(v.scope_id().child("status"), why)
         }
     }

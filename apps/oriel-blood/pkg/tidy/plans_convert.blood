@@ -215,9 +215,8 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
     // Across volumes the move is a copy, which runs on through a pause.
     if job.stages { Progress.runs_through_pause(true) }
     defer if job.stages { Progress.runs_through_pause(false) }
-    oriel.runtime.set_modified(temp, source.mtime_ns)?
     // On the disk itself before the original leaves, so a power cut cannot take both.
-    flush_file(temp)?
+    date_and_flush(temp, source.mtime_ns)?
     let head_hash: Option<str> = if made.sha256.is_some() { .Some(hash_edges(temp, oriel.runtime.facts(temp)?.size)?) } else { .None }
     let output = oriel.runtime.facts(temp)?
     core.catalog.ask { mut db => try note_output(mut db, step.id, output, made.sha256) }?
