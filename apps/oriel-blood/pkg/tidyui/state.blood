@@ -68,7 +68,7 @@ pub struct Checks { root: str = "", page: Option<Page> = .None, similar: Option<
 /// Where the last draw put things, which moving the cursor by key needs and no message brings.
 /// A draw only ever writes what it is drawing, so running it twice changes nothing.
 @derive(Copy)
-pub struct Layout { across: u64 = 1, line: f32 = 56.0, top: f32 = 0.0, inspector: bool = false, grid: GridSeen = GridSeen {} }
+pub struct Layout { across: u64 = 1, line: f32 = 38.0, top: f32 = 0.0, inspector: bool = false, grid: GridSeen = GridSeen {} }
 
 pub struct State {
     data: oriel.paths.DataRoot

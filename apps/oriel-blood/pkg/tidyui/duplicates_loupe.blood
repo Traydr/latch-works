@@ -8,7 +8,7 @@ const LOUPE_TEXT: u32 = 0xf4f4f5
 const LOUPE_LOSS: u32 = 0xfcd34d
 /// The longest side a picture is decoded at for its actual size: Metal holds no larger texture.
 const MOST_PIXELS: f32 = 16384.0
-const LOUPE_HEAD: f32 = 64.0
+const LOUPE_HEAD: f32 = 48.0
 
 fn draw_loupe(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, kept: [i64], stage: Stage) {
     let d = s.duplicates
@@ -29,7 +29,7 @@ fn draw_loupe(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view:
         v.row("fitted", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h - LOUPE_HEAD }, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 20.0 } }) { mut v =>
             v.stack("place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
                 let clip: Option<ClipView> = if video { d.videos.of(file.id) } else { .None }
-                set_picture(mut v, cx, "picture", file, clip, LOOK_THUMB, w, h)
+                set_picture(mut v, cx, "picture", file, clip, LOOK_THUMB, w, h, oriel.kit.RADIUS)
                 if video { video_controls(mut v, s, cx, at, clip, w, h, "Play  Space") }
             }
             if !video { loupe_presses(mut v, s, fitted(w, h, shape_of(file) ?? w / h)) }
@@ -96,20 +96,20 @@ priv fn loupe_head(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, 
     let strong = oriel.kit.medium(oriel.kit.CAPTION)
     let place = "${at + 1} of ${view.rows.len()}"
     let badge_font = oriel.kit.medium(oriel.kit.SMALL)
-    let place_w = std.num.max<f32>(48.0, v.measure_text(place, badge_font) + 16.0)
+    let place_w = std.num.max<f32>(40.0, v.measure_text(place, badge_font) + 14.0)
     let badge_w: f32 = if !is_kept { 0.0 } else if close_call { v.measure_text("Suggested", badge_font) + 28.0 } else { v.measure_text("Keep", badge_font) + 48.0 }
-    let room = w - 20.0 - place_w - 12.0 - badge_w - 144.0
-    v.row("head", ui.Box { h: .Fixed { pt: LOUPE_HEAD }, gap: 12.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+    let room = w - 20.0 - place_w - 10.0 - badge_w - 116.0
+    v.row("head", ui.Box { h: .Fixed { pt: LOUPE_HEAD }, gap: 10.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
         let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(chip) })
-        v.row("place", ui.Box { style: st, w: .Fixed { pt: place_w }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", place, badge_font, text) }
+        v.row("place", ui.Box { style: st, w: .Fixed { pt: place_w }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.text(mut v, "words", place, badge_font, text) }
         if is_kept {
             let ground = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(if close_call { chip } else { cx.p.button }) })
-            v.row("badge", ui.Box { style: ground, w: .Hug, h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
-                if !close_call { oriel.kit.icon(mut v, "tick", .Check, 16.0, oriel.kit.white()) }
+            v.row("badge", ui.Box { style: ground, w: .Hug, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
+                if !close_call { oriel.kit.icon(mut v, "tick", .Check, 13.0, oriel.kit.white()) }
                 oriel.kit.text(mut v, "words", if close_call { "Suggested" } else { "Keep" }, badge_font, if close_call { text } else { oriel.kit.white() })
             }
         }
-        v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 0.0 }) { mut v =>
             oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, file.rel_path, font, room, .Start), font, text)
             let dim = text.with_alpha(0.7)
             let left = room
@@ -155,7 +155,7 @@ fn video_controls(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, a
     if c.failed != "" {
         v.row("failed", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
             let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(oriel.kit.shade(0.65)) })
-            v.row("card", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, pad: insets(12.0, 0.0) }) { mut v => oriel.kit.text(mut v, "words", "This video can't be played", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white()) }
+            v.row("card", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, pad: insets(11.0, 0.0) }) { mut v => oriel.kit.text(mut v, "words", "This video can't be played", oriel.kit.regular(oriel.kit.BODY), oriel.kit.white()) }
         }
         return
     }
@@ -164,13 +164,13 @@ fn video_controls(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, a
     let bar_w = std.num.min<f32>(std.num.max<f32>(shown_w - 16.0, 240.0), w)
     v.col("bar-place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: foot + 8.0 } }) { mut v =>
         let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(oriel.kit.shade(0.65)) })
-        v.row("bar", ui.Box { style: st, w: .Fixed { pt: bar_w }, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
+        v.row("bar", ui.Box { style: st, w: .Fixed { pt: bar_w }, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
             oriel.kit.button(mut v, cx, "toggle", oriel.kit.Button { icon: .Some(if c.playing { .Pause } else { .Play }), kind: .Stage, tip: if c.playing { "Pause" } else { "Play" } }, duplicates_msg(.Play { at }))
             let words = "${clock(c.position)} / ${clock(c.duration)}"
             let font = oriel.kit.regular(oriel.kit.CAPTION)
             let words_w = v.measure_text(clock(c.duration), font) * 2.0 + 16.0
             v.row("time", ui.Box { w: .Fixed { pt: words_w } }) { mut v => oriel.kit.text(mut v, "words", words, font, oriel.kit.white()) }
-            seek_line(mut v, c, ui.nonneg_f32(bar_w - 8.0 - 80.0 - words_w - 24.0))
+            seek_line(mut v, c, ui.nonneg_f32(bar_w - 8.0 - 56.0 - words_w - 24.0))
             oriel.kit.button(mut v, cx, "sound", oriel.kit.Button { icon: .Some(if c.muted { .VolumeX } else { .Volume2 }), kind: .Stage, tip: if c.muted { "Sound on  M" } else { "Sound off  M" } }, duplicates_msg(.Mute))
         }
     }

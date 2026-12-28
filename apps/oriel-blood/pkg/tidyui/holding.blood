@@ -7,10 +7,10 @@ pub const HOLDING_LIST: str = "tidy-holding"
 const HOLDING_PAGE: u64 = 300
 const HOLDING_SOURCE: str = "holding"
 
-const HELD_LEAST: f32 = 216.0
-const HELD_GAP: f32 = 12.0
-const HELD_PAD: f32 = 20.0
-const HELD_PICTURE: f32 = 168.0
+const HELD_LEAST: f32 = 186.0
+const HELD_GAP: f32 = 8.0
+const HELD_PAD: f32 = 12.0
+const HELD_PICTURE: f32 = 140.0
 
 /// A file in holding, with its path inside the folder and the hour it was put there.
 pub struct Held { item: oriel.tidy.HoldingItem, path: str, time: str }
@@ -291,18 +291,18 @@ const HELD_HEADING: u32 = 1
 const HELD_LINE_KIND: u32 = 0
 const HELD_MORE: u32 = 2
 /// A tile: its frame, the picture and two lines of words.
-const HELD_TILE: f32 = 232.0
+const HELD_TILE: f32 = 192.0
 
 /// A heading and lines of tiles for each change. `first` of a heading is its group.
 fn held_rows(groups: [HeldGroup], per: u64) -> oriel.kit.Rows {
     let rows = oriel.kit.Rows {}
     for g in 0..groups.len {
-        rows.push(44.0, 4.0, groups[g].first, 0, HELD_HEADING + (g.to_u32() * 4))
+        rows.push(38.0, 0.0, groups[g].first, 0, HELD_HEADING + (g.to_u32() * 4))
         let at: u64 = 0
         while at < groups[g].count {
             let n = std.num.min<u64>(per, groups[g].count - at)
             let end = at + n >= groups[g].count
-            rows.push(HELD_TILE, if end { 24.0 } else { 16.0 }, groups[g].first + at, n, HELD_LINE_KIND)
+            rows.push(HELD_TILE, if end { 14.0 } else { 8.0 }, groups[g].first + at, n, HELD_LINE_KIND)
             at += n
         }
     }

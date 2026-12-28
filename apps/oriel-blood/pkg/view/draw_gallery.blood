@@ -2,6 +2,8 @@
 /// them are drawn. Rows are worked out from their number, so 20,000 files cost what 60 do.
 namespace oriel.view
 
+priv const TILE_RADIUS: f32 = 4.0
+
 /// Draws the grid, or says why there is none.
 pub fn draw_gallery(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let width = cx.page_w()
@@ -80,7 +82,7 @@ priv fn draw_tile(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, a
     let size = ui.Size { w: g.card_w, h: g.card_h }
     let folder = tile is .Folder { .. }
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS_LG, bg: .Some(if folder { p.background } else { p.well }), clip_children: true })
+        radius: TILE_RADIUS, bg: .Some(if folder { p.sidebar } else { p.well }), clip_children: true })
     let name = match tile { .Folder { at } => s.children[at].name.clone(), .Media { at } => s.items[at].name().to_owned(), .Comic { at } => s.comics[at].name.clone() }
     let over = s.hovered == .Some(at)
     v.stack_ix(at, ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
@@ -103,7 +105,7 @@ priv fn draw_tile(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, a
         // Over what the tile shows, not on the tile, whose content it would push in.
         if s.selected == at || folder {
             let on = s.selected == at
-            let ring = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.ring } else { p.border }), blocks_input: false })
+            let ring = v.style(ui.Style { radius: TILE_RADIUS, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.ring } else { p.border }), blocks_input: false })
             v.rect("ring", ui.Box { style: ring, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
         }
     }
@@ -134,7 +136,7 @@ priv fn draw_thumbnail(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Ms
 priv fn draw_covering(mut v: ui.View<oriel.msg.Msg>, key: str, id: ui.ImageId, w: u32, h: u32, size: ui.Size, fades: bool) {
     if w == 0 || h == 0 { return }
     let k = std.num.max<f32>(size.w / w.to_f32(), size.h / h.to_f32())
-    let clip = v.style(ui.Style { clip_children: true, radius: oriel.kit.RADIUS_LG, blocks_input: false })
+    let clip = v.style(ui.Style { clip_children: true, radius: TILE_RADIUS, blocks_input: false })
     v.row(key, ui.Box { style: clip, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v =>
         let st = v.style(ui.Style { fade_enter: fades, blocks_input: false })
         v.image_styled("picture", ui.Size { w: w.to_f32() * k, h: h.to_f32() * k }, id, st)
@@ -147,9 +149,9 @@ priv fn draw_caption(mut v: ui.View<oriel.msg.Msg>, name: str, detail: str, size
     v.col("caption", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, justify: .End }) { mut v =>
         let deep = size.h * 0.6
         let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: oriel.kit.shade(0.0), to: oriel.kit.shade(0.75), vertical: true }), blocks_input: false })
-        v.col("shade", ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: deep }, gap: 2.0, justify: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        v.col("shade", ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: deep }, gap: 0.0, justify: .End, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 8.0 } }) { mut v =>
             let font = oriel.kit.semibold(oriel.kit.SMALL)
-            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, size.w - 26.0, .Middle), font, white)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, size.w - 20.0, .Middle), font, white)
             oriel.kit.text(mut v, "detail", detail, oriel.kit.regular(oriel.kit.CAPTION), pale(0.9))
         }
     }
@@ -157,10 +159,10 @@ priv fn draw_caption(mut v: ui.View<oriel.msg.Msg>, name: str, detail: str, size
 }
 
 priv fn draw_badge(mut v: ui.View<oriel.msg.Msg>, size: ui.Size) {
-    v.row("badge", ui.Box { w: .Fixed { pt: size.w }, justify: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+    v.row("badge", ui.Box { w: .Fixed { pt: size.w }, justify: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 6.0, bottom: 0.0 } }) { mut v =>
         let st = v.style(ui.Style { corners: .Capsule, bg: .Some(oriel.kit.shade(0.5)), blocks_input: false })
-        v.row("pill", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: across(8.0) }) { mut v =>
-            oriel.kit.text(mut v, "words", "VIDEO", oriel.kit.medium(oriel.kit.CAPTION), oriel.kit.white())
+        v.row("pill", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, pad: across(6.0) }) { mut v =>
+            oriel.kit.text(mut v, "words", "VIDEO", oriel.kit.medium(10.0), oriel.kit.white())
         }
     }
     v.decorative()
@@ -168,15 +170,11 @@ priv fn draw_badge(mut v: ui.View<oriel.msg.Msg>, size: ui.Size) {
 
 priv fn draw_folder_tile(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, name: str, size: ui.Size) {
     let p = cx.p
-    v.col("folder", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, pad: ui.Insets.all(16.0) }) { mut v =>
-        v.row("head", ui.Box {}) { mut v =>
-            oriel.kit.icon(mut v, "icon", .Folder, 36.0, ui.Color.from_rgb(FOLDER_INK, 1.0))
-            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            draw_pill(mut v, cx, "kind", "Folder")
-        }
+    v.col("folder", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, pad: ui.Insets.all(12.0) }) { mut v =>
+        oriel.kit.icon(mut v, "icon", .Folder, 26.0, ui.Color.from_rgb(FOLDER_INK, 1.0))
         v.spacer("air", .Fixed { pt: 1.0 }, .Fill)
         let font = oriel.kit.semibold(oriel.kit.BODY)
-        let room = size.w - 34.0
+        let room = size.w - 26.0
         // Two lines at most: a name longer than that is cut.
         let shown = if v.measure_text(name, font) > room * 1.8 { oriel.kit.fit(mut v, name, font, room * 1.7, .End) } else { name.clone() }
         oriel.kit.paragraph(mut v, "name", shown, font, p.foreground, room)
@@ -186,7 +184,7 @@ priv fn draw_folder_tile(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, name
 /// A quiet word or count in a capsule.
 pub fn draw_pill(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str) {
     let st = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.well) })
-    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 25.0 }, align: .Center, pad: across(8.0) }) { mut v =>
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, pad: across(7.0) }) { mut v =>
         oriel.kit.text(mut v, "words", words, oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
     }
 }

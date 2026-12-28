@@ -10,7 +10,7 @@ pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>
         oriel.kit.settings_row(mut v, cx, "size", "Thumbnail size", "", false) { mut v =>
             v.row("control", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
                 oriel.kit.text(mut v, "value", "${t.thumbnail_size} px wide", oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
-                oriel.kit.slider(mut v, cx, "size", "Thumbnail size", (t.thumbnail_size.to_f32() - 140.0) / 200.0, 180.0, 0.05) { ratio => .View(.ThumbnailSize { ratio }) }
+                oriel.kit.slider(mut v, cx, "size", "Thumbnail size", (t.thumbnail_size.to_f32() - 140.0) / 200.0, 160.0, 0.05) { ratio => .View(.ThumbnailSize { ratio }) }
             }
         }
         toggle(mut v, cx, "images", "Show images", "", t.filters.show_images, .Images)
@@ -48,8 +48,8 @@ pub fn draw_settings(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>
             }
         }
         if s.diagnostics {
-            v.col("details", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
-                oriel.kit.paragraph(mut v, "report", s.report, oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground, cx.settings_width() - 34.0)
+            v.col("details", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+                oriel.kit.paragraph(mut v, "report", s.report, oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground, cx.settings_width() - 26.0)
             }
         }
     }

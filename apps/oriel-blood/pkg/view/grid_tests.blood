@@ -1,25 +1,25 @@
 namespace oriel.view
 
-test "the grid at known widths, from the Rust app's own test" {
+test "the grid at known widths, with as many columns as bring a tile closest to the size asked for" {
     let grid = Grid.new(1080.0, 220.0, false)
-    assert grid == Grid { columns: 4, width: 1056.0, card_w: 256.0, card_h: 144.0 }
-    assert grid.stride() == 154.0
-    assert Grid.new(1040.0, 220.0, false) == Grid { columns: 4, width: 1016.0, card_w: 246.0, card_h: 138.0 }
+    assert grid == Grid { columns: 5, width: 1062.0, card_w: 208.0, card_h: 117.0 }
+    assert grid.stride() == 122.0
+    assert Grid.new(1040.0, 220.0, false) == Grid { columns: 5, width: 1022.0, card_w: 200.0, card_h: 112.0 }
     let narrow = Grid.new(300.0, 220.0, false)
-    assert (narrow.columns, narrow.card_w, narrow.card_h) == (2, 133.0, 110.0)
-    assert Grid.new(4000.0, 220.0, false).columns == 6
-    assert Grid.new(1080.0, 220.0, true).card_h == 455.0
+    assert (narrow.columns, narrow.card_w, narrow.card_h) == (2, 138.0, 77.0)
+    assert Grid.new(4000.0, 220.0, false).columns == 12
+    assert Grid.new(1080.0, 220.0, true).card_h == 369.0
 }
 
 test "the rows in view, and those beside them" {
     let grid = Grid.new(1080.0, 220.0, false)
-    assert grid.rows(10) == 3
-    // Scrolled 1000 into the grid, below its top inset: rows of 154, a list 600 high.
-    assert grid.in_view(1016.0, 600.0, 100) == (6, 11)
+    assert grid.rows(11) == 3
+    // Scrolled 1000 into the grid, below its top inset: rows of 122, a list 600 high.
+    assert grid.in_view(1009.0, 600.0, 100) == (8, 14)
     assert widened((6, 11), 4, 100) == (2, 15)
     assert widened((0, 3), 4, 3) == (0, 3)
     assert grid.in_view(0.0, 600.0, 0) == (0, 0)
-    assert grid.y_of(9) == 16.0 + 2.0 * 154.0
+    assert grid.y_of(11) == 9.0 + 2.0 * 122.0
 }
 
 test "the selection goes around the ends" {

@@ -3,24 +3,24 @@
 namespace oriel.view
 
 /// The gap between tiles, across and down.
-pub const GRID_GAP: f32 = 10.0
+pub const GRID_GAP: f32 = 5.0
 /// The gallery's inset at each side, within the width it is given.
-pub const GRID_INSET: f32 = 12.0
-pub const GRID_TOP: f32 = 16.0
-/// The room under the last row for the floating bar, which rows scroll through.
-pub const GRID_BOTTOM: f32 = 112.0
+pub const GRID_INSET: f32 = 9.0
+pub const GRID_TOP: f32 = 9.0
+/// The room under the last row, so that it ends above the floating bar, which rows scroll through.
+pub const GRID_BOTTOM: f32 = 59.0
 /// Rows drawn past the window's edges, above and below.
 pub const OVERSCAN_ROWS: u64 = 4
 
 @derive(Copy, Eq, Show)
 pub struct Grid { columns: u64, width: f32, card_w: f32, card_h: f32 }
 
-/// The grid in `room` points for tiles of about `size`: 16:9, or `tall` at 9:16 for comics.
+/// The grid in `room` points, with the number of columns that makes tiles closest to `size` wide: 16:9, or `tall` at 9:16 for comics.
 pub fn Grid.new(room: f32, size: f32, tall: bool) -> Grid {
-    let columns = std.num.clamp(std.f32.floor((room - 40.0) / (size + 20.0)), 2.0, 6.0)
     let width = std.num.max<f32>(room - 2.0 * GRID_INSET, 240.0)
+    let columns = std.num.clamp(std.f32.round((width + GRID_GAP) / (size + GRID_GAP)), 2.0, 12.0)
     let card_w = std.num.max<f32>(std.f32.floor((width - GRID_GAP * (columns - 1.0)) / columns), 120.0)
-    let card_h = if tall { std.num.max<f32>(std.f32.floor(card_w * 16.0 / 9.0), 180.0) } else { std.num.max<f32>(std.f32.floor(card_w * 9.0 / 16.0), 110.0) }
+    let card_h = if tall { std.num.max<f32>(std.f32.floor(card_w * 16.0 / 9.0), 180.0) } else { std.num.max<f32>(std.f32.floor(card_w * 9.0 / 16.0), 72.0) }
     Grid { columns: columns.to_u64(), width, card_w, card_h }
 }
 

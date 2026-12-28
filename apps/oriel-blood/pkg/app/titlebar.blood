@@ -47,7 +47,9 @@ priv fn header_controls(a: App) -> Vec<f32> {
     if a.settings is .Some(_) { return [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR] }
     let .Some(gap) = cx.anchor(oriel.kit.HEAD_GAP) else { return all }
     let after = gap.x + gap.w
-    [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR, after, 0.0, ui.nonneg_f32(end - after), oriel.kit.TOP_BAR]
+    let taken: Vec<f32> = [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR, after, 0.0, ui.nonneg_f32(end - after), oriel.kit.TOP_BAR]
+    if a.mode is .View && cx.anchor(oriel.kit.HEAD_LEAD) is .Some(lead) { for each in [lead.x, 0.0, lead.w, oriel.kit.TOP_BAR] { taken.push(each) } }
+    taken
 }
 
 /// How long apart and how far two presses may be to count as one double click.

@@ -62,6 +62,12 @@ priv fn mac_window() -> u64 needs { ObjC } {
     ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
 }
 
+/// `NSWindowToolbarStyleUnifiedCompact`.
+const COMPACT: u64 = 4
+
+/// Gives a Mac's window the lower title bar, 40 high, which `ui` does not offer.
+fn use_compact_title_bar() needs { ObjC } { let _ = ObjC.tell(mac_window(), ObjC.selector(c"setToolbarStyle:"), COMPACT) }
+
 /// What two clicks on a Mac's title bar do, by the owner's choice in System Settings: fill the screen or
 /// go back, minimize, or nothing.
 fn double_click_title_bar() needs { ObjC, std.sys.Process } {

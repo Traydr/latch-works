@@ -15,6 +15,8 @@ pub enum TidyDuplicatesMsg {
     Over { at: u64, on: bool, picture: bool }
     /// Keeps the copies of one folder, by its place in the folders list.
     Folder { at: u64 }
+    /// The menu of the set's folders.
+    Folders { open: bool }
     /// Keeps what is chosen, and goes on to the next set.
     Keep
     KeepAll

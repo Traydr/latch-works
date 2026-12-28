@@ -18,14 +18,14 @@ pub fn draw_holding(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
     let (per, tile) = oriel.kit.columns(w - HELD_PAD * 2.0, HELD_LEAST, HELD_GAP)
     std.hot.with_box_mut<Layout, ()>(s.layout) { mut at => at.across = per }
     let rows = held_rows(list.groups, per)
-    if list.items.len().to_i64() < total { rows.push(48.0, 0.0, 0, 0, HELD_MORE) }
+    if list.items.len().to_i64() < total { rows.push(42.0, 0.0, 0, 0, HELD_MORE) }
     // The selection's bar never covers the last line.
-    if !h.selection.is_empty() { rows.height += 64.0 }
+    if !h.selection.is_empty() { rows.height += 60.0 }
     oriel.kit.long_list(mut v, cx, HOLDING_LIST, rows, w, cx.h - oriel.kit.TOP_BAR, HELD_PAD, 0.0) { mut v, move row =>
         match row.kind & 3 {
-            HELD_HEADING => v.row("heading", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+            HELD_HEADING => v.row("heading", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
                 let g = (row.kind / 4).to_u64()
-                let font = oriel.kit.medium(oriel.kit.CAPTION)
+                let font = oriel.kit.regular(oriel.kit.SMALL)
                 oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, list.groups[g].title, font, w - HELD_PAD * 2.0, .End), font, cx.p.muted)
             }
             HELD_MORE => v.row("more-place", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
@@ -47,10 +47,10 @@ priv fn empty_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, busy: bo
         radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(ui.Color.over_srgb(ground, p.danger, 0.6)), bg: .Some(ground), hover_bg: .Some(if busy { ground } else { over })
         pressed_bg: .Some(ui.Color.over_srgb(ground, p.danger, 0.18)), opacity: if busy { p.unusable() } else { 1.0 }
     })
-    v.row("empty", ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, pad: insets(12.0, 0.0) }) { mut v =>
+    v.row("empty", ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
         if !busy { v.on_click(holding_msg(.Empty)) }
         v.describe(if busy { ui.DISABLED } else { 0u8 }, label)
-        oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.LABEL), p.danger)
+        oriel.kit.text(mut v, "label", label, oriel.kit.medium(oriel.kit.LABEL), p.danger)
     }
     cx.tip(v.scope_id().child("empty"), oriel.kit.labelled(label, "cmd-shift-backspace"))
 }
@@ -64,22 +64,20 @@ priv fn held_tile(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, h
         radius: oriel.kit.RADIUS_LG, hover_bg: .Some(p.hover), border_w: 2.0, border: .Some(edge)
     })
     let name = oriel.kit.file_name(held.path)
-    let inner = wide - 12.0
-    v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: wide }, h: .Fixed { pt: HELD_TILE }, pad: ui.Insets.all(6.0) }) { mut v =>
+    let inner = wide - 8.0
+    v.col_ix(at, ui.Box { style: st, w: .Fixed { pt: wide }, h: .Fixed { pt: HELD_TILE }, pad: ui.Insets.all(4.0) }) { mut v =>
         v.describe(if picked { ui.SELECTED } else { 0u8 }, name)
-        v.stack("top", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: HELD_PICTURE } }) { mut v =>
-            path_thumb(mut v, cx, "picture", held.item.hold_path, HELD_THUMB, inner, HELD_PICTURE, oriel.kit.RADIUS)
-            if !busy {
-                let shade = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
-                v.row("restore-place", ui.Box { style: shade, w: .Fixed { pt: inner }, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
-                    oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore", size: .Row, on_picture: true }, holding_msg(.Restore { at }))
-                }
+        path_thumb(mut v, cx, "picture", held.item.hold_path, HELD_THUMB, inner, HELD_PICTURE, 5.0)
+        v.row("under", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let font = oriel.kit.regular(oriel.kit.SMALL)
+            let restore = if busy { 0.0 } else { v.measure_text("Restore", oriel.kit.medium(oriel.kit.SMALL)) + 24.0 }
+            v.col("words", ui.Box { w: .Fill }) { mut v =>
+                oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, inner - 6.0 - restore, .Middle), font, p.foreground)
+                let small = oriel.kit.regular(oriel.kit.CAPTION)
+                caption(mut v, cx, "facts", oriel.kit.fit(mut v, "${size_label(held.item.size)} · ${held.time}", small, inner - 6.0 - restore, .End))
             }
-        }
-        v.col("words", ui.Box { gap: 1.0, pad: ui.Insets { left: 4.0, top: 6.0, right: 4.0, bottom: 0.0 } }) { mut v =>
-            let font = oriel.kit.regular(oriel.kit.BODY)
-            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, name, font, inner - 8.0, .Middle), font, p.foreground)
-            caption(mut v, cx, "facts", "${size_label(held.item.size)} · ${held.time}")
+            // Always there: getting a file back should be the easy thing to do here.
+            if !busy { oriel.kit.button(mut v, cx, "restore", oriel.kit.Button { label: "Restore", size: .Row }, holding_msg(.Restore { at })) }
         }
     }
     v.on_input { move e => match e.kind {

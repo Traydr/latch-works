@@ -76,7 +76,7 @@ fn danger_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, la
     })
     v.row(key, ui.Box {
         style: st, w: if fill { .Fill } else { .Hug }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center
-        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
     }) { mut v =>
         if !disabled { v.on_click(.Sync(move msg)) }
         v.describe(if disabled { ui.DISABLED } else { 0u8 }, label)

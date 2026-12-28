@@ -200,7 +200,7 @@ priv fn library_command(name: str, keys: str, sheet: str) -> oriel.kit.Command {
 /// Something floats over the page and has the keys.
 priv fn State.is_covered(s: State) -> bool {
     s.question is .Some(_) || s.locations || s.library.filter_open || s.library.more_open
-        || s.duplicates.matching || s.duplicates.menu is .Some(_)
+        || s.duplicates.matching || s.duplicates.folders || s.duplicates.menu is .Some(_)
 }
 
 pub fn enabled(s: State, name: str) -> bool {

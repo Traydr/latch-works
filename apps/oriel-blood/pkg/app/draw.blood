@@ -24,7 +24,7 @@ pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
         }
         draw_name(mut v, cx)
         // Asked for here so that the frame settles with them: see `titlebar.blood`.
-        if std.os.target() is .Windows { for name in [oriel.kit.HEAD_TOGGLE, oriel.kit.HEAD_GAP] { let _ = cx.anchor(name) } }
+        if std.os.target() is .Windows { for name in [oriel.kit.HEAD_TOGGLE, oriel.kit.HEAD_GAP, oriel.kit.HEAD_LEAD] { let _ = cx.anchor(name) } }
         oriel.kit.scroll_bars(mut v, cx, false)
         if a.settings is .None {
             match a.mode {
@@ -63,7 +63,7 @@ priv fn bind(mut v: ui.View<oriel.msg.Msg>, a: App, c: oriel.kit.Command) {
 /// The app's name and the sidebar's toggle, in the header beside the window's own buttons, whatever the
 /// sidebar's width.
 priv fn draw_name(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look) {
-    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), cx.p.foreground)
         oriel.kit.button(mut v, cx, "toggle-sidebar", oriel.kit.Button {
             icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
@@ -101,7 +101,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
         v.col("modes", ui.Box { gap: 4.0, align: .Center }) { mut v =>
             for m in oriel.kit.ModeId.all() { rail_mode(mut v, a, cx, m) }
         }
-        v.col("rule", ui.Box { align: .Center }) { mut v => oriel.kit.line(mut v, "rule", 32.0, cx.p.sidebar_border, 12.0) }
+        v.col("rule", ui.Box { align: .Center }) { mut v => oriel.kit.line(mut v, "rule", 24.0, cx.p.sidebar_border, 6.0) }
     } else {
         v.col("switcher", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
             let items: Vec<oriel.kit.Segment> = []
@@ -123,8 +123,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
             }
         }
     }
-    let tight = cx.rail && cx.short_rail()
-    v.col("foot", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: if tight { 4.0 } else { 12.0 } } }) { mut v =>
+    v.col("foot", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 8.0 } }) { mut v =>
         oriel.kit.nav_item(mut v, cx, "settings", oriel.kit.NavItem {
             label: "Settings", icon: .Settings, tip: oriel.kit.labelled("Settings", oriel.kit.SETTINGS_KEYS)
         }, .Shell(.OpenSettings { section: a.mode.index() + 1 }))
@@ -133,7 +132,7 @@ priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look
 
 /// What the strip, the switcher and Settings leave of the sidebar's height.
 priv fn nav_room(cx: oriel.kit.Look) -> f32 {
-    let taken: f32 = oriel.kit.TOP_BAR + 8.0 + (if !cx.rail { 48.0 + 14.0 + (if cx.short() { 36.0 } else { 44.0 }) } else if cx.short_rail() { 153.0 + 6.0 + 36.0 } else { 201.0 + 14.0 + 48.0 })
+    let taken: f32 = oriel.kit.TOP_BAR + 8.0 + (if !cx.rail { 36.0 + 10.0 + oriel.kit.NAV_ITEM } else { oriel.kit.RAIL_ITEM * 3.0 + 8.0 + 13.0 + 10.0 + oriel.kit.RAIL_ITEM })
     ui.nonneg_f32(cx.h - taken)
 }
 
@@ -150,15 +149,14 @@ priv fn mode_tip(a: App, m: oriel.kit.ModeId) -> str {
 priv fn rail_mode(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, m: oriel.kit.ModeId) {
     let p = cx.p
     let on = a.mode == m
-    let h: f32 = if cx.short_rail() { 40.0 } else { 56.0 }
     let st = v.style(ui.Style {
-        radius: oriel.kit.RADIUS_LG, bg: .Some(if on { p.sidebar_active } else { ui.Color.clear() })
+        radius: oriel.kit.RADIUS, bg: .Some(if on { p.sidebar_active } else { ui.Color.clear() })
         hover_bg: .Some(if on { p.sidebar_active } else { p.sidebar_hover })
     })
-    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: oriel.kit.RAIL_ITEM }, h: .Fixed { pt: oriel.kit.RAIL_ITEM }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(.Shell(.Go { mode: m.index() }))
         v.describe(if on { ui.SELECTED } else { 0u8 }, m.label())
-        oriel.kit.icon(mut v, "icon", m.icon(), 26.0, if on { p.primary } else { p.muted })
+        oriel.kit.icon(mut v, "icon", m.icon(), 18.0, if on { p.primary } else { p.muted })
     }
     cx.tip(v.scope_id().child(m.key()), mode_tip(a, m))
 }

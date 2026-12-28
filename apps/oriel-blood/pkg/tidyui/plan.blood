@@ -205,20 +205,6 @@ pub fn video_split(input: PlanInput) -> VideoSplit {
     }
 }
 
-/// Of the saving on the rows switched on, what is on copies the open duplicate sets would remove,
-/// whose whole size Duplicates' own totals count: reading the two together counts nothing twice.
-pub fn on_copies(input: PlanInput, rows: [RowWork]) -> f64 {
-    let sum: f64 = 0.0
-    for work in rows {
-        if !work.on || !work.todo() || !work.row.shrinks() { continue }
-        if work.row is .Videos && input.switches.av1 { sum += input.tidy.shrink.duplicate_saving.to_f64(); continue }
-        let all = estimate(input, work.row.categories(), false)
-        let beside = estimate(input, work.row.categories(), true)
-        if all is .Known { before, after } && beside is .Known { before: b, after: a } { sum += std.num.max<f64>((before - after) - (b - a), 0.0) }
-    }
-    sum
-}
-
 @derive(Copy, Eq, Show)
 pub struct PlanTotals { changes: i64 = 0, saved: f64 = 0.0, pending: bool = false }
 

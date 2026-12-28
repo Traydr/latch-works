@@ -185,15 +185,15 @@ fn HistoryPage.lay_out(mut h: HistoryPage) {
     if h.log.data is .Some(log) {
         for i in 0..log.entries.len() {
             let e = log.entries[i]
-            if e.heading != "" { rows.push(44.0, 0.0, i, 0, ROW_DAY) }
+            if e.heading != "" { rows.push(36.0, 0.0, i, 0, ROW_DAY) }
             let open = h.open.contains(e.key.clone())
             let end: u32 = if e.last { ROW_LAST } else { 0 }
-            rows.push(61.0, if e.last && !open { 9.0 } else { 0.0 }, i, 0, ROW_ENTRY + (if open { 0u32 } else { end }))
+            rows.push(49.0, if e.last && !open { 9.0 } else { 0.0 }, i, 0, ROW_ENTRY + (if open { 0u32 } else { end }))
             if !open { continue }
             let (kind, count, high) = under(h, e)
             for j in 0..count { rows.push(high, if e.last && j + 1 == count { 9.0 } else { 0.0 }, i, j, (if j + 1 == count { row_after(h, e, kind) + end } else { kind })) }
         }
-        if log.more { rows.push(48.0, 0.0, log.entries.len(), 0, ROW_EARLIER) }
+        if log.more { rows.push(42.0, 0.0, log.entries.len(), 0, ROW_EARLIER) }
     }
     h.rows = move rows
 }
@@ -201,13 +201,13 @@ fn HistoryPage.lay_out(mut h: HistoryPage) {
 /// What an open entry lists: the kind of its rows, how many, and how high each is. The button for
 /// more steps is the last.
 priv fn under(h: HistoryPage, e: HistoryEntry) -> (u32, u64, f32) {
-    if e.is_run() { return (ROW_SET, e.decisions.len(), 57.0) }
-    if e.only_dismissal() is .Some(d) { return (ROW_KEPT, d.files.len(), 45.0) }
+    if e.is_run() { return (ROW_SET, e.decisions.len(), 47.0) }
+    if e.only_dismissal() is .Some(d) { return (ROW_KEPT, d.files.len(), 33.0) }
     if e.only_plan() is .Some(p) && h.steps.get_view(p.id) is .Some(list) {
         let more: u64 = if list.total > list.steps.len().to_i64() { 1 } else { 0 }
-        return (ROW_STEP, list.steps.len() + more, 45.0)
+        return (ROW_STEP, list.steps.len() + more, 33.0)
     }
-    (ROW_WAIT, 1, 45.0)
+    (ROW_WAIT, 1, 33.0)
 }
 
 priv fn row_after(h: HistoryPage, e: HistoryEntry, kind: u32) -> u32 {

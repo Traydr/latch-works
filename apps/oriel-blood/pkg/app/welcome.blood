@@ -29,12 +29,12 @@ pub fn draw_welcome(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
             v.row("tiles", ui.Box { gap: 12.0, justify: .Center }) { mut v =>
                 for m in oriel.kit.ModeId.all() {
                     let st = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.well) })
-                    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", m.icon(), 24.0, p.primary) }
+                    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", m.icon(), 20.0, p.primary) }
                 }
             }
-            line_of(mut v, "title", "Welcome to Oriel", oriel.kit.semibold(24.0), p.foreground, 22.0, 36.0, true)
-            line_of(mut v, "words", "View, tidy and sync your archive, in one window.", oriel.kit.regular(oriel.kit.BODY), p.muted, 10.0, 24.0, true)
-            line_of(mut v, "ask", "Choose your archive folder", oriel.kit.semibold(oriel.kit.HEADING), p.foreground, 24.0, 28.0, false)
+            line_of(mut v, "title", "Welcome to Oriel", oriel.kit.semibold(20.0), p.foreground, 18.0, 28.0, true)
+            line_of(mut v, "words", "View, tidy and sync your archive, in one window.", oriel.kit.regular(oriel.kit.BODY), p.muted, 4.0, 22.0, true)
+            line_of(mut v, "ask", "Choose your archive folder", oriel.kit.semibold(oriel.kit.HEADING), p.foreground, 20.0, 24.0, false)
             line_of(mut v, "promise", "Nothing in it changes until you ask.", oriel.kit.regular(oriel.kit.CAPTION), p.muted, 2.0, 20.0, false)
             v.spacer("over-card", .Fill, .Fixed { pt: 14.0 })
             draw_choice(mut v, a, cx)
@@ -66,7 +66,7 @@ priv fn draw_choice(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
     let room = oriel.kit.READ_WIDTH - 64.0 - 32.0 - 32.0 - 24.0 - 140.0
     let card = v.style(ui.Style { radius: oriel.kit.RADIUS_LG, bg: .Some(p.card), border_w: 1.0, border: .Some(p.card_border), clip_children: true })
     v.col("card", ui.Box { style: card }) { mut v =>
-        v.row("folder", ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        v.row("folder", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
             oriel.kit.icon(mut v, "icon", .FolderOpen, 20.0, p.muted)
             v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                 let (font, small) = (oriel.kit.medium(oriel.kit.BODY), oriel.kit.regular(oriel.kit.CAPTION))

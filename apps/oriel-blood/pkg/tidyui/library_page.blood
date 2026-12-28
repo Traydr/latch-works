@@ -7,8 +7,8 @@ pub const RENAME_FIELD: str = "tidy-rename"
 const FILTER_BUTTON: str = "tidy-filter"
 const MORE_BUTTON: str = "tidy-more"
 
-const INSPECTOR_WIDTH: f32 = 384.0
-const CHIPS_HEIGHT: f32 = 48.0
+const INSPECTOR_WIDTH: f32 = 308.0
+const CHIPS_HEIGHT: f32 = 38.0
 
 fn draw_library(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let l = s.library
@@ -43,7 +43,7 @@ priv fn files_or_why(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
 }
 
 /// Room under the last file, so the selection bar never covers it.
-fn library_clear(s: State, cx: oriel.kit.Look) -> f32 { if s.shows_bar(cx) { 80.0 } else { 16.0 } }
+fn library_clear(s: State, cx: oriel.kit.Look) -> f32 { if s.shows_bar(cx) { 66.0 } else { 12.0 } }
 
 /// The bar stands in for the inspector, which has the same commands.
 fn State.shows_bar(s: State, cx: oriel.kit.Look) -> bool { !s.library.selection.is_empty() && !s.library.shows_inspector(cx) }
@@ -59,14 +59,15 @@ priv fn library_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look)
         if l.is_filtered() && s.root_at() is .Some(i) { note = "$shown of ${oriel.domain.format.plural(s.roots[i].file_count, "file")} · ${size_label(l.bytes)}" }
     }
     // The field and the buttons leave room for the count alone.
-    if l.total is .Some(total) && cx.bar_w() < 900.0 { note = oriel.domain.format.plural(total, "file") }
+    if l.total is .Some(total) && cx.bar_w() < 720.0 { note = oriel.domain.format.plural(total, "file") }
     // What the count and the buttons leave of a tight bar, without the filter's word.
-    let room = if cx.tight_bar() { std.num.min<f32>(cx.bar_w() - 335.0, 240.0) } else if cx.narrow_bar() { 240.0 } else { 320.0 }
+    let room = if cx.tight_bar() { std.num.min<f32>(cx.bar_w() - 250.0, 220.0) } else if cx.narrow_bar() { 200.0 } else { 268.0 }
     let active = l.filters.active()
     let p = cx.p
     oriel.kit.top_bar(mut v, cx, "", note) { mut v =>
-        v.col("search-place", ui.Box { w: .Fixed { pt: room } }) { mut v =>
-            oriel.kit.field(mut v, cx, "search", "Search", l.search, if room < 200.0 { "Search" } else { "Search names and folders" }) { move text => library_msg(.Search { text }) }
+        v.stack("search-place", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: oriel.kit.BAR_BUTTON } }) { mut v =>
+            oriel.kit.bar_field(mut v, cx, "search", "Search", l.search, if room < 200.0 { "Search" } else { "Search names and folders" }, 30.0) { move text => library_msg(.Search { text }) }
+            v.row("glass", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => oriel.kit.icon(mut v, "icon", .Search, 14.0, p.muted) }
             cx.mark(SEARCH_FIELD, v.scope_id().child("search"))
         }
         oriel.kit.button(mut v, cx, "filter", oriel.kit.Button {
@@ -75,7 +76,7 @@ priv fn library_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look)
         }, library_msg(.Filter { open: !l.filter_open }))
         cx.mark(FILTER_BUTTON, v.scope_id().child("filter"))
         let track = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.track) })
-        v.row("mode", ui.Box { style: track, w: .Hug, h: .Fixed { pt: 40.0 }, gap: 2.0, align: .Center, pad: insets(4.0, 0.0) }) { mut v =>
+        v.row("mode", ui.Box { style: track, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, gap: 2.0, align: .Center, pad: insets(1.0, 0.0) }) { mut v =>
             oriel.kit.button(mut v, cx, "list", oriel.kit.Button { icon: .Some(.List), kind: .Ghost, size: .Row, selected: !l.grid, tip: "List" }, library_msg(.Grid { on: false }))
             oriel.kit.button(mut v, cx, "grid", oriel.kit.Button { icon: .Some(.LayoutGrid), kind: .Ghost, size: .Row, selected: l.grid, tip: "Grid" }, library_msg(.Grid { on: true }))
         }
@@ -107,11 +108,11 @@ priv fn filter_chips(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
     }
     let p = cx.p
     v.col("chips", ui.Box { h: .Fixed { pt: CHIPS_HEIGHT } }) { mut v =>
-        v.row("row", ui.Box { h: .Fixed { pt: CHIPS_HEIGHT - 1.0 }, gap: 6.0, align: .Center, pad: insets(20.0, 0.0) }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: CHIPS_HEIGHT - 1.0 }, gap: 6.0, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
             for i in 0..chips.len() {
                 let st = v.style(ui.Style { corners: .Capsule, bg: .Some(p.well) })
                 let words = chips[i].0
-                v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+                v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 26.0 }, gap: 2.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                     let font = oriel.kit.regular(oriel.kit.CAPTION)
                     oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, words, font, 280.0, .End), font, p.foreground)
                     oriel.kit.button(mut v, cx, "remove", oriel.kit.Button { icon: .Some(.Close), kind: .Ghost, size: .Row, tip: "Remove $words" }, library_msg(chips[i].1.clone()))
@@ -147,7 +148,7 @@ priv fn library_selection(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit
             if t.summary.files == n.to_i64() { words = "$words · ${size_label(t.summary.bytes)}" }
             convertible = t.summary.convertible.files
         }
-        v.row("words", ui.Box { w: .Hug, align: .Center, pad: insets(10.0, 0.0) }) { mut v => oriel.kit.text(mut v, "count", words, oriel.kit.medium(oriel.kit.BODY), cx.p.foreground) }
+        v.row("words", ui.Box { w: .Hug, align: .Center, pad: insets(8.0, 0.0) }) { mut v => oriel.kit.text(mut v, "count", words, oriel.kit.medium(oriel.kit.SMALL), cx.p.foreground) }
         divider(mut v, cx, "divider")
         if convertible > 0 { oriel.kit.button(mut v, cx, "convert", oriel.kit.Button { label: convert_label(convertible, n.to_i64()), kind: .Primary }, act_msg(.Convert)) }
         oriel.kit.button(mut v, cx, "hold", oriel.kit.Button { label: "Move to holding", kind: .Ghost, tip: oriel.kit.labelled("Move to holding", "cmd-backspace") }, act_msg(.Hold))

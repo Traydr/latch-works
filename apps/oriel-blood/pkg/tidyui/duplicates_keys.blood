@@ -27,7 +27,8 @@ pub fn State.on_duplicates(mut s: State, move m: oriel.msg.TidyDuplicatesMsg, mu
             else if s.duplicates.hover == .Some(at) { s.duplicates.hover = .None }
             s.duplicates.on_picture = on && picture
         }
-        .Folder { at } => s.pick_folder(at)
+        .Folder { at } => { s.duplicates.folders = false; s.pick_folder(at) }
+        .Folders { open } => { s.duplicates.folders = open }
         .Keep => s.decide(mut out)
         .KeepAll => s.dismiss(mut out)
         .Skip => s.skip_set(mut out)

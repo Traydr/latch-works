@@ -28,35 +28,29 @@ fn switcher(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, name: str, captio
         radius: oriel.kit.RADIUS, bg: .Some(if open { p.sidebar_active } else { ui.Color.clear() }), hover_bg: .Some(if open { p.sidebar_active } else { p.sidebar_hover })
     })
     if cx.rail {
-        let tight = cx.short_rail()
-        v.row(SWITCHER, ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: if tight { 40.0 } else { 56.0 } }, align: .Center, justify: .Center }) { mut v =>
+        v.row(SWITCHER, ui.Box { style: st, w: .Fixed { pt: oriel.kit.RAIL_ITEM }, h: .Fixed { pt: oriel.kit.RAIL_ITEM }, align: .Center, justify: .Center }) { mut v =>
             v.on_click(msg)
             v.describe(0u8, name)
-            tile(mut v, cx, if tight { 32.0 } else { 40.0 }, if tight { 18.0 } else { 20.0 })
+            oriel.kit.icon(mut v, "icon", .FolderOpen, 18.0, p.foreground)
         }
         cx.tip(v.scope_id().child(SWITCHER), if tip == "" { name } else { tip })
     } else {
-        v.row(SWITCHER, ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.row(SWITCHER, ui.Box { style: st, h: .Fixed { pt: 44.0 }, gap: 9.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
             v.on_click(msg)
             v.describe(0u8, name)
-            tile(mut v, cx, 40.0, 20.0)
-            let room = oriel.kit.SIDEBAR_WIDTH - 16.0 - 18.0 - 40.0 - 20.0 - 18.0
-            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            oriel.kit.icon(mut v, "icon", .FolderOpen, 16.0, p.sidebar_ink)
+            let room = oriel.kit.SIDEBAR_WIDTH - 16.0 - 18.0 - 16.0 - 18.0 - 14.0 - 4.0
+            v.col("words", ui.Box { gap: 0.0 }) { mut v =>
                 let shown = oriel.kit.fit(mut v, name, oriel.kit.semibold(oriel.kit.BODY), room, .End)
                 oriel.kit.text(mut v, "name", shown, oriel.kit.semibold(oriel.kit.BODY), p.foreground)
                 let at = oriel.kit.fit(mut v, caption, oriel.kit.regular(oriel.kit.CAPTION), room, .End)
                 if at != "" { oriel.kit.text(mut v, "place", at, oriel.kit.regular(oriel.kit.CAPTION), p.muted) }
             }
-            oriel.kit.icon(mut v, "open", .ChevronsUpDown, 16.0, p.muted)
+            oriel.kit.icon(mut v, "open", .ChevronsUpDown, 14.0, p.muted)
         }
         cx.tip(v.scope_id().child(SWITCHER), tip)
     }
     cx.mark(SWITCHER, v.scope_id().child(SWITCHER))
-}
-
-fn tile(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, size: f32, mark: f32) {
-    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(cx.p.background), border_w: 1.0, border: .Some(cx.p.border) })
-    v.row("tile", ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v => oriel.kit.icon(mut v, "icon", .FolderOpen, mark, cx.p.foreground) }
 }
 
 fn describe_pending(c: oriel.sync.PlanCounts) -> (str, Tone) {
@@ -95,7 +89,7 @@ fn State.offered(s: State) -> Vec<oriel.kit.KnownFolder> { [f.clone() for f in s
 fn draw_profiles_menu(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let busy = s.holds()
     let offered = s.offered()
-    oriel.kit.hanging(mut v, cx, "profiles-menu", SWITCHER, 232.0, false, 4.0, .Sync(.Menu { which: 0 })) { mut v =>
+    oriel.kit.hanging(mut v, cx, "profiles-menu", SWITCHER, oriel.kit.LOCATION_MENU_WIDTH, false, 4.0, .Sync(.Menu { which: 0 })) { mut v =>
         v.scroll("rows", ui.Box { max_h: std.num.max<f32>(120.0, cx.h - 240.0) }) { mut v =>
             for i in 0..s.known.profiles.len() { profile_row(mut v, s, cx, i, busy) }
             if !offered.is_empty() {
@@ -122,19 +116,19 @@ fn profile_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at: 
     let modes: Vec<oriel.kit.ModeId> = [.Sync]
     for f in s.folders { if f.path == oriel.domain.normal_path(each.source_root) { modes = f.modes.clone(); if !modes.contains(oriel.kit.ModeId.Sync) { modes.push(.Sync) } } }
     let st = v.style(ui.Style {
-        radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if off { ui.Color.clear() } else { p.popover_hover }), pressed_bg: .Some(p.active), opacity: if off { 0.5 } else { 1.0 }
+        radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if off { ui.Color.clear() } else { p.popover_hover }), pressed_bg: .Some(p.active), opacity: if off { 0.5 } else { 1.0 }
     })
     let key = "profile-$at"
-    v.row(key, ui.Box { style: st, h: .Fixed { pt: oriel.kit.MENU_ROW }, gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: oriel.kit.MENU_ROW }, gap: 8.0, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } }) { mut v =>
         if !off { v.on_click(.Sync(.Choose { id: each.id.clone() })) }
         v.describe(if current { ui.CHECKED } else { 0u8 }, "${each.name}, $status")
         dot(mut v, "dot", tone.ink(p), 1.0)
         let font = if current { oriel.kit.medium(oriel.kit.BODY) } else { oriel.kit.regular(oriel.kit.BODY) }
-        let name = oriel.kit.fit(mut v, each.name, font, 272.0 - 20.0 - 16.0 - 22.0 * modes.len().to_f32() - 26.0, .End)
+        let name = oriel.kit.fit(mut v, each.name, font, oriel.kit.LOCATION_MENU_WIDTH - 8.0 - 20.0 - 16.0 - 22.0 * modes.len().to_f32() - 26.0, .End)
         oriel.kit.text(mut v, "name", name, font, p.foreground)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         for m in modes { oriel.kit.icon(mut v, m.key(), m.icon(), 14.0, p.muted) }
-        if current { oriel.kit.icon(mut v, "tick", .Check, 16.0, p.primary) }
+        if current { oriel.kit.icon(mut v, "tick", .Check, 14.0, p.primary) }
     }
     cx.tip(v.scope_id().child(key), status)
 }

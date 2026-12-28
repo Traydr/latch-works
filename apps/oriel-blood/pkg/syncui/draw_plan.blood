@@ -5,15 +5,15 @@
 /// only what fits.
 namespace oriel.syncui
 
-pub const ROW_HEIGHT: f32 = 40.0
+pub const ROW_HEIGHT: f32 = 34.0
 pub const FILTER_FIELD: str = "sync-filter"
 const PROFILE_MENU: str = "sync-profile-menu"
 /// The row of filters with its line.
-const FILTERS: f32 = 61.0
+const FILTERS: f32 = 45.0
 /// The lanes at the end of each row: its bytes, and its state or how many items a folder has.
-const SIZE_LANE: f32 = 104.0
-const COUNT_LANE: f32 = 88.0
-const CHIP: f32 = 76.0
+const SIZE_LANE: f32 = 92.0
+const COUNT_LANE: f32 = 80.0
+const CHIP: f32 = 64.0
 /// The most a file's failure takes of its row.
 const NOTE: f32 = 260.0
 
@@ -81,7 +81,7 @@ fn plan_buttons(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, pla
 fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, room: f32) {
     let p = cx.p
     let skipped = plan.skipped_entries.len()
-    let foot: f32 = if skipped > 0 { 56.0 } else { 40.0 }
+    let foot: f32 = if skipped > 0 { 40.0 } else { 34.0 }
     let shown_skips: f32 = if s.show_skipped { std.num.min<f32>(160.0, skipped.to_f32() * SKIP_LINE + 16.0) } else { 0.0 }
     let w = cx.page_w()
     filters(mut v, s, cx, plan.counts, w)
@@ -94,7 +94,7 @@ fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: 
         let with_state = s.shows_run_state()
         oriel.kit.long_list(mut v, cx, "sync-plan", s.places, w, height, 0.0, 0.0) { mut v, move at => draw_row(mut v, s, cx, plan, s.rows[at.first.to_u64()], w, with_state) }
     }
-    v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 12.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+    v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 12.0, align: .Center, pad: ui.Insets { left: oriel.kit.BAR_LEFT, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
         let kept = oriel.domain.format.count(plan.counts.keep)
         oriel.kit.text(mut v, "kept", "$kept unchanged", oriel.kit.regular(oriel.kit.CAPTION), p.muted)
         if skipped > 0 {
@@ -126,7 +126,7 @@ fn draw_skipped(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, entries: Vec<
 
 fn filters(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, c: oriel.sync.PlanCounts, w: f32) {
     v.col("filters", ui.Box { h: .Fixed { pt: FILTERS } }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: FILTERS - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: FILTERS - 1.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: oriel.kit.BAR_LEFT, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
             if s.shows_run_state() {
                 let (settled, failed) = s.run.tally()
                 let all = s.facts.changes.len()
@@ -144,8 +144,8 @@ fn filters(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, c: oriel
                 action_filter(mut v, s, cx, 2, .Delete, c)
             }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            v.col("search", ui.Box { w: .Fixed { pt: std.num.min<f32>(280.0, (w - 40.0) * 0.4) } }) { mut v =>
-                oriel.kit.field(mut v, cx, "field", "Filter plan paths", s.filter, "Filter paths") { move text => .Sync(.Filter { text }) }
+            v.col("search", ui.Box { w: .Fixed { pt: std.num.min<f32>(240.0, (w - 32.0) * 0.4) } }) { mut v =>
+                oriel.kit.bar_field(mut v, cx, "field", "Filter plan paths", s.filter, "Filter paths", 10.0) { move text => .Sync(.Filter { text }) }
                 cx.mark(FILTER_FIELD, v.scope_id().child("field"))
             }
         }
@@ -171,7 +171,7 @@ fn action_filter(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, at
         radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.border), bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.secondary_hover }), pressed_bg: .Some(p.secondary_active)
     })
     let font = oriel.kit.regular(oriel.kit.LABEL)
-    v.row(verb, ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+    v.row(verb, ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, gap: 7.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
         v.on_click(.Sync(.OnlyAction { which: at.to_u8() }))
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$n to $verb")
         dot(mut v, "dot", action_ink(p, action), if dimmed { 0.5 } else { 1.0 })
@@ -188,7 +188,7 @@ fn size_words(bytes: u64) -> str { if bytes == 0 { "—" } else { oriel.domain.f
 fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: oriel.sync.LockstepPlan, row: PlanRow, w: f32, with_state: bool) {
     let p = cx.p
     let depth = match row { .Folder { depth, .. } => depth, .File { depth, .. } => depth, .More { depth, .. } => depth }
-    let left = 20.0 + depth.to_f32() * 16.0
+    let left = oriel.kit.BAR_LEFT + depth.to_f32() * 16.0
     let state: ItemState = match row { .File { item, .. } => if with_state { s.run.items[item].clone() } else { .Waiting }, _ => .Waiting }
     // Cut short by a cancel: nothing works on the item any more.
     if state is .Active && !s.run.running { state = .Waiting }
@@ -198,7 +198,7 @@ fn draw_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: o
         _ => ui.Color.clear()
     }
     let st = v.style(ui.Style { bg: .Some(ground), hover_bg: .Some(if row is .File { .. } { ground } else { p.hover }) })
-    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW_HEIGHT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: ROW_HEIGHT - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
         match row {
             .Folder { folder, open, .. } => {
                 let f = s.tree.folders[folder]
@@ -254,7 +254,7 @@ fn file_cells(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, item: oriel.syn
     let faded = state.code() is .Settled
     let ink = if faded { p.muted } else { action_ink(p, item.action) }
     let chip = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(if faded { p.well } else { ui.Color.over_srgb(p.background, ink, 0.12) }) })
-    v.row("chip", ui.Box { style: chip, w: .Fixed { pt: CHIP }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+    v.row("chip", ui.Box { style: chip, w: .Fixed { pt: CHIP }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
         oriel.kit.text(mut v, "words", match item.action { .Upload => "Upload", .Update => "Update", .Delete => "Delete", .Keep => "Keep" }, oriel.kit.medium(oriel.kit.CAPTION), ink)
     }
     let (words, note_ink): (str, ui.Color) = match state {
@@ -279,12 +279,12 @@ fn file_cells(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, item: oriel.syn
 
 // The band at the foot of the page
 
-const CHECK_ROW: f32 = 56.0
+const CHECK_ROW: f32 = 46.0
 
 /// How high the band is: the token when it must be typed, and what a connection check found.
 pub fn State.band_height(s: State, _cx: oriel.kit.Look) -> f32 {
     let .Some(profile) = s.active() else { return 0.0 }
-    let typed: f32 = if profile.token is .Saved { 0.0 } else if token_hint(profile.token) == "" { 64.0 } else { 86.0 }
+    let typed: f32 = if profile.token is .Saved { 0.0 } else if token_hint(profile.token) == "" { 56.0 } else { 78.0 }
     let found: f32 = match s.doctor { .Some(d) => 32.0 + 8.0 + d.checks.len().to_f32() * CHECK_ROW + 2.0, .None => 0.0 }
     if typed == 0.0 && found == 0.0 { return 0.0 }
     33.0 + typed + found + (if typed > 0.0 && found > 0.0 { 16.0 } else { 0.0 })
@@ -297,7 +297,7 @@ fn draw_band(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, profil
         v.col("parts", ui.Box { gap: 16.0, pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 16.0 } }) { mut v =>
             if !(profile.token is .Saved) {
                 let hint = token_hint(profile.token)
-                v.col("token", ui.Box { h: .Fixed { pt: if hint == "" { 64.0 } else { 86.0 } }, gap: 6.0 }) { mut v =>
+                v.col("token", ui.Box { h: .Fixed { pt: if hint == "" { 56.0 } else { 78.0 } }, gap: 6.0 }) { mut v =>
                     v.row("label", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "words", "Sync API token", oriel.kit.medium(oriel.kit.BODY), p.foreground) }
                     v.col("wide", ui.Box { w: .Fixed { pt: 448.0 } }) { mut v =>
                         oriel.kit.secret_field(mut v, cx, "field", "Sync API token", s.session_token, TOKEN_PROMPT) { move change => .Sync(.SessionToken(token_edit(move change))) }
@@ -331,7 +331,7 @@ fn draw_doctor(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, d: oriel.sync.
                 let detail = if check.ok { said } else if said == "" { "Failed" } else { "Failed · $said" }
                 if i > 0 { oriel.kit.line(mut v, "line-$i", 0.0, p.card_border, 0.0) }
                 v.row_ix(i, ui.Box { h: .Fixed { pt: if i > 0 { CHECK_ROW - 1.0 } else { CHECK_ROW } }, gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
-                    oriel.kit.icon(mut v, "mark", if check.ok { .CircleCheck } else { .CircleX }, 20.0, if check.ok { p.success } else { p.danger })
+                    oriel.kit.icon(mut v, "mark", if check.ok { .CircleCheck } else { .CircleX }, 16.0, if check.ok { p.success } else { p.danger })
                     v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                         oriel.kit.text(mut v, "label", check.label, oriel.kit.medium(oriel.kit.BODY), p.foreground)
                         if detail != "" {

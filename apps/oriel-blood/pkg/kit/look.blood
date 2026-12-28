@@ -7,17 +7,17 @@
 /// a borrow in a draw can't be written through.
 namespace oriel.kit
 
-pub const SIDEBAR_WIDTH: f32 = 248.0
-pub const RAIL_WIDTH: f32 = 72.0
+pub const SIDEBAR_WIDTH: f32 = 204.0
+pub const RAIL_WIDTH: f32 = 52.0
 /// Where the app's name starts in the header: past a Mac's window buttons, and at the edge on Windows,
 /// whose own are at the other end.
-pub const NAME_LEFT: f32 = if std.os.target() is .Windows { 16.0 } else { 90.0 }
+pub const NAME_LEFT: f32 = if std.os.target() is .Windows { 14.0 } else { 84.0 }
 /// The name, the sidebar's toggle after it, and what stands clear of them.
-priv const NAME_ROOM: f32 = 100.0
+priv const NAME_ROOM: f32 = 80.0
 /// Windows' minimize, maximize and close, which `ui` draws over the end of the header.
 pub const CAPTIONS_WIDTH: f32 = 138.0
 /// Below this width the sidebar is a rail unless the owner opens it.
-pub const NARROW_WINDOW: f32 = 1120.0
+pub const NARROW_WINDOW: f32 = 1000.0
 
 /// A long list's drawn part: it holds while the scroll is from `lo` to `hi`.
 @derive(Copy)
@@ -70,15 +70,12 @@ pub fn Look.head_inset(cx: Look) -> f32 { ui.nonneg_f32(NAME_LEFT + NAME_ROOM - 
 /// The part of the header a page may fill.
 pub fn Look.bar_w(cx: Look) -> f32 { ui.nonneg_f32(cx.page_w() - cx.head_inset() - cx.captions) }
 
-/// Too low a window for the sidebar's full-height items.
-pub fn Look.short(cx: Look) -> bool { cx.h < 760.0 }
-pub fn Look.short_rail(cx: Look) -> bool { cx.h < 860.0 }
 
 /// Too narrow a page for the top bar's quiet items.
-pub fn Look.narrow_bar(cx: Look) -> bool { cx.bar_w() < 780.0 }
+pub fn Look.narrow_bar(cx: Look) -> bool { cx.bar_w() < 700.0 }
 
 /// Windows' buttons leave the top bar too little for its buttons' words.
-pub fn Look.tight_bar(cx: Look) -> bool { cx.captions > 0.0 && cx.bar_w() < 680.0 }
+pub fn Look.tight_bar(cx: Look) -> bool { cx.captions > 0.0 && cx.bar_w() < 600.0 }
 
 /// Opens a book, to be closed with `close_book` once the window is.
 pub fn open_book(budget: u64) -> u64 { std.hot.box_new<Book>(Book { textures: Textures.new(budget) }) }

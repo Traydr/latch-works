@@ -4,7 +4,7 @@
 namespace oriel.kit
 
 /// The height a menu row has, for working out how high a menu gets.
-pub const MENU_ROW: f32 = 40.0
+pub const MENU_ROW: f32 = 30.0
 
 priv fn floating(cx: Look, radius: f32) -> ui.Style {
     let p = cx.p
@@ -66,17 +66,17 @@ pub struct MenuItem {
 pub fn menu_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: MenuItem, move msg: Msg) {
     let p = cx.p
     let st = v.style(ui.Style {
-        radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if item.disabled { ui.Color.clear() } else { p.popover_hover })
+        radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if item.disabled { ui.Color.clear() } else { p.popover_hover })
         pressed_bg: .Some(p.active), opacity: if item.disabled { p.unusable() } else { 1.0 }
     })
     let ink = if item.danger { p.danger } else { p.foreground }
-    v.row(key, ui.Box { style: st, h: .Fixed { pt: MENU_ROW }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: MENU_ROW }, gap: 8.0, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } }) { mut v =>
         if !item.disabled { v.on_click(move msg) }
         v.describe(if item.checked == .Some(true) { ui.CHECKED } else { 0u8 }, item.label)
         if item.checked is .Some(on) {
-            if on { icon(mut v, "tick", .Check, 16.0, p.primary) } else { v.spacer("tick", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }) }
+            if on { icon(mut v, "tick", .Check, 14.0, p.primary) } else { v.spacer("tick", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }) }
         }
-        if item.icon is .Some(i) { icon(mut v, "icon", i, 18.0, if item.danger { p.danger } else { p.muted }) }
+        if item.icon is .Some(i) { icon(mut v, "icon", i, 15.0, if item.danger { p.danger } else { p.muted }) }
         text(mut v, "label", item.label, regular(BODY), ink)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if item.note != "" { text(mut v, "note", item.note, regular(CAPTION), p.muted) }
@@ -84,15 +84,15 @@ pub fn menu_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: MenuItem, m
 }
 
 pub fn menu_heading<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, words: str) {
-    v.row(key, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
         text(mut v, "words", words, medium(CAPTION), cx.p.muted)
     }
 }
 
 /// How wide a dialog is: a question, a text to read, or a task with its own list.
-pub const ASK_WIDTH: f32 = 600.0
-pub const READ_WIDTH: f32 = 680.0
-pub fn Look.task_width(cx: Look) -> f32 { std.num.max<f32>(720.0, std.num.min<f32>(cx.w * 0.8, 1180.0)) }
+pub const ASK_WIDTH: f32 = 460.0
+pub const READ_WIDTH: f32 = 600.0
+pub fn Look.task_width(cx: Look) -> f32 { std.num.max<f32>(720.0, std.num.min<f32>(cx.w * 0.75, 1040.0)) }
 
 /// How high the scrolling part of a dialog may get.
 pub fn Look.dialog_room(cx: Look) -> f32 { std.num.max<f32>(320.0, std.num.min<f32>(cx.h - 240.0, 820.0)) }
@@ -107,10 +107,10 @@ pub fn dialog<Msg: std.Clone>(mut v: ui.View<Msg>, cx: Look, key: str, title: st
         backdrop(mut v, cx, cx.p.scrim, close)
         v.col("place", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, align: .Center, justify: .Center }) { mut v =>
             let card = v.style(floating(cx, RADIUS_LG))
-            v.col("card", ui.Box { style: card, w: .Fixed { pt: w }, pad: ui.Insets.all(24.0), gap: 16.0 }) { mut v =>
+            v.col("card", ui.Box { style: card, w: .Fixed { pt: w }, pad: ui.Insets.all(20.0), gap: 12.0 }) { mut v =>
                 v.describe_dialog()
                 if title != "" {
-                    v.row("head", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+                    v.row("head", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
                         text(mut v, "title", title, semibold(HEADING), cx.p.foreground)
                         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                         if close is .Some(msg) {
@@ -142,10 +142,10 @@ pub struct Question {
 pub fn confirm<Msg: std.Clone>(mut v: ui.View<Msg>, cx: Look, key: str, q: Question, move yes: Msg, move no: Msg) {
     let back = no.clone()
     dialog(mut v, cx, key, q.title, ASK_WIDTH, .Some(move no)) { mut v =>
-        paragraph(mut v, "words", q.words, regular(BODY), cx.p.muted, ASK_WIDTH - 48.0)
+        paragraph(mut v, "words", q.words, regular(BODY), cx.p.muted, ASK_WIDTH - 40.0)
         dialog_foot(mut v) { mut v =>
-            button(mut v, cx, "no", Button { label: "Cancel", min_w: 120.0 }, back.clone())
-            button(mut v, cx, "yes", Button { label: q.act.clone(), kind: if q.danger { .Danger } else { .Primary }, min_w: 120.0 }, yes.clone())
+            button(mut v, cx, "no", Button { label: "Cancel", min_w: 84.0 }, back.clone())
+            button(mut v, cx, "yes", Button { label: q.act.clone(), kind: if q.danger { .Danger } else { .Primary }, min_w: 84.0 }, yes.clone())
         }
     }
 }
@@ -153,18 +153,18 @@ pub fn confirm<Msg: std.Clone>(mut v: ui.View<Msg>, cx: Look, key: str, q: Quest
 /// The tooltip that is due, by its control. `app` draws it last.
 pub fn tooltip<Msg>(mut v: ui.View<Msg>, cx: Look, rect: ui.Rect, words: str) {
     let p = cx.p
-    let font = regular(SMALL)
-    let w = v.measure_text(words, font) + 18.0
+    let font = regular(CAPTION)
+    let w = v.measure_text(words, font) + 16.0
     let x = std.num.max<f32>(6.0, std.num.min<f32>(rect.x + rect.w / 2.0 - w / 2.0, cx.w - w - 6.0))
     let below = rect.y + rect.h + 6.0 + 28.0 < cx.h
     // Beside the rail, where a tooltip under an item would cover the next one.
     let beside = cx.rail && rect.x + rect.w <= RAIL_WIDTH
     let px = if beside { rect.x + rect.w + 8.0 } else { x }
-    let py = if beside { rect.y + rect.h / 2.0 - 14.0 } else if below { rect.y + rect.h + 6.0 } else { rect.y - 34.0 }
+    let py = if beside { rect.y + rect.h / 2.0 - 13.0 } else if below { rect.y + rect.h + 6.0 } else { rect.y - 34.0 }
     let frame = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("tooltip", ui.Box { style: frame, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h }, pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 } }) { mut v =>
         let card = v.style(ui.Style { shadow_blur: 8.0, shadow_dy: 3.0, blocks_input: false, ..floating(cx, RADIUS) })
-        v.row("card", ui.Box { style: card, w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row("card", ui.Box { style: card, w: .Fixed { pt: w }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
             text(mut v, "words", words, font, p.foreground)
         }
     }

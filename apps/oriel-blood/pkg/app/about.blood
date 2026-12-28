@@ -18,7 +18,7 @@ pub fn draw_about(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
         let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(p.popover_border) })
         v.col("parts", ui.Box { style: st, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 } }) { mut v =>
             for i in 0..PARTS.len {
-                v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center }) { mut v =>
                     oriel.kit.text(mut v, "name", PARTS[i].0, oriel.kit.regular(oriel.kit.SMALL), p.foreground)
                     v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                     oriel.kit.text(mut v, "licence", PARTS[i].1, oriel.kit.regular(oriel.kit.CAPTION), p.muted)
@@ -26,7 +26,7 @@ pub fn draw_about(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
             }
         }
         oriel.kit.dialog_foot(mut v) { mut v =>
-            oriel.kit.button(mut v, cx, "ok", oriel.kit.Button { label: "OK", kind: .Primary, min_w: 120.0 }, .Shell(.DialogClose))
+            oriel.kit.button(mut v, cx, "ok", oriel.kit.Button { label: "OK", kind: .Primary }, .Shell(.DialogClose))
         }
     }
 }

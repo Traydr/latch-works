@@ -34,7 +34,7 @@ pub fn draw_sidebar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
         place(mut v, cx, "child-$i", s.children[i].name, .Folder, depth + 1.0, false, .View(.Browse { path: s.children[i].path.clone() }))
     }
     if s.children.is_empty() {
-        v.row("none", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets { left: (depth + 1.0) * 14.0 + 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("none", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets { left: (depth + 1.0) * 14.0 + 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             oriel.kit.text(mut v, "words", if s.looked { "No subfolders" } else { "Looking for subfolders…" }, oriel.kit.regular(oriel.kit.CAPTION), cx.p.muted)
         }
     }
@@ -45,7 +45,7 @@ priv fn place(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, name:
     let inset = depth * 14.0
     let font = if current { oriel.kit.medium(oriel.kit.BODY) } else { oriel.kit.regular(oriel.kit.BODY) }
     // The kit's own fit does not know of the inset.
-    let label = oriel.kit.fit(mut v, name, font, oriel.kit.SIDEBAR_WIDTH - 72.0 - inset, .End)
+    let label = oriel.kit.fit(mut v, name, font, oriel.kit.SIDEBAR_WIDTH - 62.0 - inset, .End)
     v.row(key, ui.Box { pad: ui.Insets { left: inset, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.nav_item(mut v, cx, "item", oriel.kit.NavItem { label, icon, current }, move msg)
     }
@@ -64,7 +64,7 @@ pub fn draw_page(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
 priv fn draw_welcome(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let p = cx.p
     v.col("empty", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
-        oriel.kit.icon(mut v, "icon", .Images, 48.0, p.primary)
+        oriel.kit.icon(mut v, "icon", .Images, 32.0, p.primary)
         v.spacer("air", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
         oriel.kit.text(mut v, "title", "Open a folder to view", oriel.kit.semibold(oriel.kit.TITLE), p.foreground)
         if s.problem != "" { oriel.kit.text(mut v, "problem", s.problem, oriel.kit.regular(oriel.kit.BODY), p.muted) }

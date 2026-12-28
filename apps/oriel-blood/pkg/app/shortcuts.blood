@@ -104,7 +104,7 @@ priv fn draw_group(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, g
 }
 
 priv fn key_cap(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, at: u64, keys: str) {
-    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(cx.p.popover_border) })
+    let st = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(cx.p.popover_border) })
     v.row_ix(at, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 19.0 }, min_w: 20.0, align: .Center, justify: .Center, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.text(mut v, "key", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), cx.p.foreground)
     }

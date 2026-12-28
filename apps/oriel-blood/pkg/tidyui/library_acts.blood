@@ -86,13 +86,13 @@ priv fn flip<T: std.Eq>(mut values: Vec<T>, move value: T) {
 
 /// The columns' sorts, in the header's order: name, format, dimensions, size, modified.
 pub fn column_sort(column: u8) -> oriel.tidy.FileSortColumn {
-    match column { 0 => .Name, 1 => .Kind, 2 => .Duration, 3 => .Size, _ => .Mtime }
+    match column { 0 => .Name, 1 => .Kind, 2 => .Duration, 3 => .Size, 5 => .Path, _ => .Mtime }
 }
 
 /// The biggest and the newest are what one looks for, so those come first.
 priv fn State.sort_by(mut s: State, column: u8, mut out: Out) {
     let sort = column_sort(column)
-    s.library.descending = if s.library.sort == sort { !s.library.descending } else { column >= 2 }
+    s.library.descending = if s.library.sort == sort { !s.library.descending } else { column >= 2 && column <= 4 }
     s.library.sort = sort
     s.read_library(true, mut out)
 }

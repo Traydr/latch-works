@@ -42,17 +42,17 @@ fn plan_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: 
             radius: oriel.kit.RADIUS, bg: .Some(if focused { p.hover } else { ui.Color.clear() })
             border_w: if focused { 1.0 } else { 0.0 }, border: if focused { .Some(p.ring) } else { .None }
         })
-        v.row("row", ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.row("row", ui.Box { style: st, h: .Fixed { pt: PLAN_ROW }, gap: 10.0, align: .Center }) { mut v =>
             let faded = v.style(ui.Style { opacity: if busy { 0.5 } else { 1.0 } })
             v.row("switch-place", ui.Box { style: faded, w: .Hug }) { mut v => oriel.kit.switch(mut v, cx, "switch", title, work.on, plan_msg(.Switch { row: row.index(), on: !work.on })) }
             let opener = v.style(ui.Style { opacity: dim })
-            v.row("open", ui.Box { style: opener, w: .Fill, h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center }) { mut v =>
+            v.row("open", ui.Box { style: opener, w: .Fill, h: .Fixed { pt: PLAN_ROW - 2.0 }, gap: 10.0, align: .Center }) { mut v =>
                 v.on_click(plan_msg(toggle))
                 v.describe(0u8, title)
-                row_tile(mut v, cx, "tile", if done { .Check } else { row.icon() }, if done { p.success } else { p.foreground })
-                v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    let taken = if row is .Videos { 420.0 } else { 260.0 }
-                    let room = std.num.max<f32>(w - 108.0 - taken, 80.0)
+                row_tile(mut v, cx, "tile", if done { .Check } else { row.icon() }, if done { p.success } else { p.muted })
+                v.col("words", ui.Box { w: .Fill }) { mut v =>
+                    let taken = if row is .Videos { 320.0 } else { 200.0 }
+                    let room = std.num.max<f32>(w - 72.0 - taken, 80.0)
                     oriel.kit.text(mut v, "title", oriel.kit.fit(mut v, title, oriel.kit.medium(oriel.kit.BODY), room, .End), oriel.kit.medium(oriel.kit.BODY), if done { p.muted } else { p.foreground })
                     caption(mut v, cx, "note", oriel.kit.fit(mut v, note, oriel.kit.regular(oriel.kit.CAPTION), room, .End))
                 }
@@ -66,7 +66,7 @@ fn plan_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: 
             }
             if !done && work.saving != .None { row_saving(mut v, cx, work.saving, dim) }
             if state is .Running {
-                v.row("running", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 16.0, p.muted) }
+                v.row("running", ui.Box { w: .Fixed { pt: oriel.kit.BAR_BUTTON }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 14.0, p.muted) }
             } else {
                 oriel.kit.button(mut v, cx, "more", oriel.kit.Button { icon: .Some(if open { .ChevronDown } else { .ChevronRight }), kind: .Ghost, tip: if open { "Less" } else { "More" } }, plan_msg(.Expand { row: row.index(), open: !open }))
             }
@@ -77,13 +77,13 @@ fn plan_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: 
 
 priv fn row_saving(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, saving: Saving, dim: f32) {
     let st = v.style(ui.Style { opacity: dim })
-    v.col("saving", ui.Box { style: st, w: .Hug, gap: 3.0, align: .End }) { mut v =>
+    v.col("saving", ui.Box { style: st, w: .Hug, align: .End }) { mut v =>
         match saving {
             .None => {}
-            .Pending => oriel.kit.spinner(mut v, "pending", 16.0, cx.p.muted)
+            .Pending => oriel.kit.spinner(mut v, "pending", 14.0, cx.p.muted)
             .Unknown => caption(mut v, cx, "unknown", "Saving unknown")
             .Known { before, after } => if before > after {
-                oriel.kit.text(mut v, "saved", "−${oriel.domain.format.bytes(before - after)}", oriel.kit.semibold(oriel.kit.BODY), cx.p.success)
+                oriel.kit.text(mut v, "saved", "−${oriel.domain.format.bytes(before - after)}", oriel.kit.medium(oriel.kit.BODY), cx.p.success)
                 caption(mut v, cx, "sizes", "${oriel.domain.format.bytes(before)} → ${oriel.domain.format.bytes(after)}")
             } else { caption(mut v, cx, "same", "No smaller") }
         }
@@ -131,8 +131,8 @@ priv fn row_details(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look,
     let font = oriel.kit.regular(oriel.kit.CAPTION)
     let lines = detail_lines(input, row)
     // Under the row's name: past the switch and the icon.
-    v.col("details", ui.Box { gap: 4.0, pad: ui.Insets { left: 108.0, top: 0.0, right: 8.0, bottom: 12.0 } }) { mut v =>
-        for i in 0..lines.len() { oriel.kit.paragraph(mut v, "line-$i", lines[i], font, cx.p.muted, w - 116.0) }
+    v.col("details", ui.Box { gap: 4.0, pad: ui.Insets { left: 72.0, top: 0.0, right: 8.0, bottom: 10.0 } }) { mut v =>
+        for i in 0..lines.len() { oriel.kit.paragraph(mut v, "line-$i", lines[i], font, cx.p.muted, w - 80.0) }
         // Oriel encodes video only through ffmpeg.
         if row is .Videos && s.capabilities is .Some(found) && !found.video.avc && !found.ffmpeg {
             oriel.kit.text(mut v, "warning", "No H.264 encoder on this machine", font, cx.p.warning)

@@ -2,7 +2,7 @@
 namespace oriel.tidyui
 
 /// Where the words of a row under an entry start.
-const UNDER: f32 = 60.0
+const UNDER: f32 = 40.0
 
 pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     let h = s.history
@@ -32,8 +32,8 @@ pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
         let j = row.count.to_u64()
         let quiet = ui.Color.over_srgb(cx.p.card, cx.p.well, 0.3)
         match kind {
-            ROW_DAY => v.row("day", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
-                oriel.kit.text(mut v, "words", e.heading, oriel.kit.medium(oriel.kit.CAPTION), cx.p.muted)
+            ROW_DAY => v.row("day", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                oriel.kit.text(mut v, "words", e.heading, oriel.kit.regular(oriel.kit.SMALL), cx.p.muted)
             }
             ROW_ENTRY => card_piece(mut v, cx, "entry", row.h, e.heading != "", last, cx.p.card) { mut v => entry_row(mut v, h, cx, log, i, column - 2.0) }
             _ => card_piece(mut v, cx, "under", row.h, false, last, quiet) { mut v =>
@@ -44,7 +44,7 @@ pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
                     }
                     ROW_STEP => step_row(mut v, h, cx, e, j, root, column - 2.0)
                     ROW_MORE_STEPS => more_steps(mut v, h, cx, e, i)
-                    _ => v.row("wait", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER, 0.0) }) { mut v => oriel.kit.spinner(mut v, "reading", 16.0, cx.p.muted) }
+                    _ => v.row("wait", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER, 0.0) }) { mut v => oriel.kit.spinner(mut v, "reading", 14.0, cx.p.muted) }
                 }
             }
         }
@@ -65,20 +65,19 @@ priv fn entry_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.L
     let small = oriel.kit.regular(oriel.kit.CAPTION)
     let title = e.title()
     let when_w = v.measure_text(e.when, small)
-    let undo_w = if undoable > 0 { v.measure_text(label, oriel.kit.medium(oriel.kit.SMALL)) + 22.0 + 12.0 } else { 0.0 }
-    let room = width - 32.0 - 16.0 - 32.0 - 36.0 - when_w - undo_w - 4.0
-    v.row("row", ui.Box { style: st, h: .Fill, gap: 12.0, align: .Center, pad: insets(16.0, 0.0) }) { mut v =>
+    let undo_w = if undoable > 0 { v.measure_text(label, oriel.kit.medium(oriel.kit.SMALL)) + 18.0 + 10.0 } else { 0.0 }
+    let room = width - 24.0 - 14.0 - 24.0 - 30.0 - when_w - undo_w - 4.0
+    v.row("row", ui.Box { style: st, h: .Fill, gap: 10.0, align: .Center, pad: insets(12.0, 0.0) }) { mut v =>
         v.on_click(history_msg(.Open { at }))
         v.describe(if open { ui.CHECKED } else { 0u8 }, title)
-        oriel.kit.icon(mut v, "arrow", if open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted)
-        if e.only_dismissal() is .Some(d) && !d.files.is_empty() { thumb(mut v, cx, "picture", d.files[0], STACK_THUMB, 32.0, 32.0, oriel.kit.RADIUS) }
+        oriel.kit.icon(mut v, "arrow", if open { .ChevronDown } else { .ChevronRight }, 14.0, p.muted)
+        if e.only_dismissal() is .Some(d) && !d.files.is_empty() { thumb(mut v, cx, "picture", d.files[0], STACK_THUMB, 24.0, 24.0, 4.0) }
         else {
-            let tile = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(p.well) })
-            v.row("tile", ui.Box { style: tile, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
-                oriel.kit.icon(mut v, "icon", plan_icon(if e.decisions[0] is .Plan(p) { p.kind } else { .ResolveDuplicates }), 20.0, p.muted)
+            v.row("tile", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                oriel.kit.icon(mut v, "icon", plan_icon(if e.decisions[0] is .Plan(p) { p.kind } else { .ResolveDuplicates }), 16.0, p.muted)
             }
         }
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
             let font = oriel.kit.medium(oriel.kit.BODY)
             oriel.kit.text(mut v, "title", oriel.kit.fit(mut v, title, font, room, .End), font, p.foreground)
             let parts: Vec<str> = []
@@ -99,13 +98,13 @@ priv fn entry_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.L
 priv fn listed_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, act: str, path: str, target: str, status: str, why: str, warn: bool, width: f32) {
     let p = cx.p
     let small = oriel.kit.regular(oriel.kit.CAPTION)
-    v.row("row", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
-        v.row("act", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v => caption(mut v, cx, "words", act) }
-        let room = width - UNDER - 16.0 - 96.0 - 12.0
+    v.row("row", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.row("act", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v => caption(mut v, cx, "words", act) }
+        let room = width - UNDER - 12.0 - 84.0 - 12.0
         let status_w = if status == "" { 0.0 } else { v.measure_text(status, small) + 12.0 }
         let to = if target == "" { "" } else { oriel.kit.fit(mut v, "→ ${oriel.kit.file_name(target)}", small, room * 0.35, .End) }
         let to_w = if to == "" { 0.0 } else { v.measure_text(to, small) + 12.0 }
-        let font = oriel.kit.regular(oriel.kit.BODY)
+        let font = oriel.kit.regular(oriel.kit.SMALL)
         oriel.kit.text(mut v, "path", oriel.kit.fit(mut v, path, font, room - status_w - to_w - 4.0, .Start), font, p.foreground)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if to != "" { caption(mut v, cx, "to", to); cx.tip(v.scope_id().child("to"), target) }
@@ -178,11 +177,11 @@ priv fn set_row(mut v: ui.View<oriel.msg.Msg>, h: HistoryPage, cx: oriel.kit.Loo
     let line = set_line(h, d, root, root_name)
     let busy = h.is_undoing(d.key())
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
-    v.row("row", ui.Box { style: st, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
-        path_thumb(mut v, cx, "picture", line.picture, STACK_THUMB, 32.0, 32.0, 6.0)
-        let room = width - UNDER - 16.0 - 32.0 - 24.0 - 64.0
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-            let font = oriel.kit.regular(oriel.kit.BODY)
+    v.row("row", ui.Box { style: st, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: UNDER, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        path_thumb(mut v, cx, "picture", line.picture, STACK_THUMB, 28.0, 28.0, 4.0)
+        let room = width - UNDER - 12.0 - 28.0 - 24.0 - 56.0
+        v.col("words", ui.Box {}) { mut v =>
+            let font = oriel.kit.regular(oriel.kit.SMALL)
             oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, line.name, font, room, .Middle), font, if line.undone { cx.p.muted } else { cx.p.foreground })
             cx.tip(v.scope_id().child("name"), line.full)
             caption(mut v, cx, "detail", oriel.kit.fit(mut v, line.detail, oriel.kit.regular(oriel.kit.CAPTION), room, .End))

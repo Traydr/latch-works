@@ -3,7 +3,7 @@
 namespace oriel.syncui
 
 pub const LOG_HEIGHT: f32 = 260.0
-const PANEL_WIDTH: f32 = 400.0
+const PANEL_WIDTH: f32 = 360.0
 const MARGIN: f32 = 16.0
 /// Points along the throughput chart, and its height.
 const CHART_BUCKETS: u64 = 48
@@ -24,8 +24,8 @@ fn State.offers_push(s: State) -> bool { s.run.progress.kind is .Some(.Push) && 
 pub fn State.panel_height(s: State) -> f32 {
     let p = s.run.progress
     let body = if s.item_run() { HEAD + STATS + (if p.bytes_total > 0 { CHART } else { 0.0 }) } else { 73.0 + (if p.scan_files_found > 0 { 58.0 } else { 0.0 }) }
-    let more = (if s.offers_prune() { 48.0f32 } else { 0.0f32 }) + (if s.offers_push() { 48.0f32 } else { 0.0f32 })
-    body + 72.0 + more + 2.0
+    let more = (if s.offers_prune() { 36.0f32 } else { 0.0f32 }) + (if s.offers_push() { 36.0f32 } else { 0.0f32 })
+    body + 60.0 + more + 2.0
 }
 
 fn floating(cx: oriel.kit.Look) -> ui.Style {
@@ -113,7 +113,7 @@ fn draw_preparing(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, e
     let p = cx.p
     let r = s.run.progress
     let caption = oriel.kit.regular(oriel.kit.CAPTION)
-    part(mut v, cx, "preparing", s.panel_height() - 74.0, 12.0) { mut v =>
+    part(mut v, cx, "preparing", s.panel_height() - 62.0, 12.0) { mut v =>
         ends(mut v, "head", 20.0, s.run.label, oriel.kit.semibold(oriel.kit.LABEL), p.foreground, oriel.domain.format.duration(.Some(elapsed)), caption, p.muted)
         bar(mut v, cx, 1.0, p.primary)
         if r.scan_files_found > 0 {
@@ -215,14 +215,14 @@ fn draw_log(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, width: 
     let st = v.style(floating(cx))
     v.col("run-log", ui.Box { style: st, w: .Fixed { pt: width }, h: .Fixed { pt: LOG_HEIGHT } }) { mut v =>
         v.describe(0u8, "Run log")
-        v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 39.0 }, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
             oriel.kit.text(mut v, "title", "Run log", oriel.kit.semibold(oriel.kit.BODY), p.foreground)
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             oriel.kit.button(mut v, cx, "close", oriel.kit.Button { label: "Close", kind: .Ghost, size: .Row, tip: oriel.kit.display(RUN_LOG_KEYS) }, .Sync(.Log { open: false }))
         }
         oriel.kit.line(mut v, "line", 0.0, p.popover_border, 0.0)
         let font = ui.Font.sized(oriel.kit.CAPTION, ui.FACE_MONO)
-        v.scroll("lines", ui.Box { h: .Fixed { pt: LOG_HEIGHT - 50.0 } }) { mut v =>
+        v.scroll("lines", ui.Box { h: .Fixed { pt: LOG_HEIGHT - 42.0 } }) { mut v =>
             v.col("all", ui.Box { pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 } }) { mut v =>
                 if s.run.logs.is_empty() { oriel.kit.text(mut v, "none", "Nothing logged yet", font, p.muted) }
                 for i in 0..s.run.logs.len() {

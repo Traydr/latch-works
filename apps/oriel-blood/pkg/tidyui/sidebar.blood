@@ -5,10 +5,10 @@ const SWITCHER: str = "tidy-folder"
 
 pub fn draw_sidebar(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
     switcher(mut v, s, cx)
-    v.spacer("under", .Fixed { pt: 1.0 }, .Fixed { pt: if cx.rail && cx.short_rail() { 4.0 } else { 6.0 } })
+    v.spacer("under", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
     for page in Page.all() {
         // The archive's pages stand apart from what there is to do.
-        if page is .Library && !cx.rail { v.spacer("before-archive", .Fixed { pt: 1.0 }, .Fixed { pt: 5.0 }) }
+        if page is .Library && !cx.rail { v.spacer("before-archive", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 }) }
         if page is .Library { oriel.kit.nav_heading(mut v, cx, "archive", "Archive") }
         // What is kept to be restored or emptied stands by itself at the foot.
         if page is .Holding { v.spacer("before-holding", .Fixed { pt: 1.0 }, .Fill) }
@@ -54,35 +54,27 @@ priv fn switcher(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
         radius: oriel.kit.RADIUS, bg: .Some(if s.locations { p.sidebar_active } else { ui.Color.clear() }), hover_bg: .Some(if s.locations { p.sidebar_active } else { p.sidebar_hover })
     })
     if cx.rail {
-        let tight = cx.short_rail()
-        v.row(SWITCHER, ui.Box { style: st, w: .Fixed { pt: 56.0 }, h: .Fixed { pt: if tight { 40.0 } else { 56.0 } }, align: .Center, justify: .Center }) { mut v =>
+        v.row(SWITCHER, ui.Box { style: st, w: .Fixed { pt: oriel.kit.RAIL_ITEM }, h: .Fixed { pt: oriel.kit.RAIL_ITEM }, align: .Center, justify: .Center }) { mut v =>
             v.on_click(msg)
             v.describe(0u8, name)
-            switcher_tile(mut v, cx, if tight { 32.0 } else { 40.0 }, if tight { 18.0 } else { 20.0 })
+            oriel.kit.icon(mut v, "icon", .FolderOpen, 18.0, p.foreground)
         }
     } else {
-        v.row(SWITCHER, ui.Box { style: st, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.row(SWITCHER, ui.Box { style: st, h: .Fixed { pt: 44.0 }, gap: 9.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
             v.on_click(msg)
             v.describe(0u8, name)
-            switcher_tile(mut v, cx, 40.0, 20.0)
-            let room = oriel.kit.SIDEBAR_WIDTH - 16.0 - 18.0 - 40.0 - 20.0 - 18.0
-            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            oriel.kit.icon(mut v, "icon", .FolderOpen, 16.0, p.sidebar_ink)
+            let room = oriel.kit.SIDEBAR_WIDTH - 16.0 - 18.0 - 16.0 - 18.0 - 14.0 - 4.0
+            v.col("words", ui.Box { gap: 0.0 }) { mut v =>
                 let shown = oriel.kit.fit(mut v, name, oriel.kit.semibold(oriel.kit.BODY), room, .End)
                 oriel.kit.text(mut v, "name", shown, oriel.kit.semibold(oriel.kit.BODY), p.foreground)
                 if caption != "" { oriel.kit.text(mut v, "caption", caption, oriel.kit.regular(oriel.kit.CAPTION), p.muted) }
             }
-            oriel.kit.icon(mut v, "open", .ChevronsUpDown, 16.0, p.muted)
+            oriel.kit.icon(mut v, "open", .ChevronsUpDown, 14.0, p.muted)
         }
     }
     cx.tip(v.scope_id().child(SWITCHER), tip)
     cx.mark(SWITCHER, v.scope_id().child(SWITCHER))
-}
-
-priv fn switcher_tile(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, size: f32, mark: f32) {
-    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(cx.p.background), border_w: 1.0, border: .Some(cx.p.border) })
-    v.row("tile", ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
-        oriel.kit.icon(mut v, "icon", .FolderOpen, mark, cx.p.foreground)
-    }
 }
 
 /// The switcher's menu: Tidy's folders, those the other modes use, then what can be done with the
@@ -110,7 +102,7 @@ priv fn draw_locations(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Ms
         }
         oriel.kit.menu_item(mut v, cx, "add", oriel.kit.MenuItem { label: "Add folder…", note: oriel.kit.display("cmd-o") }, .Tidy(.AddFolder))
         if s.root is .Some(_) {
-            let name = oriel.kit.fit(mut v, s.root_name(), oriel.kit.regular(oriel.kit.BODY), 170.0, .End)
+            let name = oriel.kit.fit(mut v, s.root_name(), oriel.kit.regular(oriel.kit.BODY), 120.0, .End)
             oriel.kit.menu_item(mut v, cx, "rescan", oriel.kit.MenuItem { label: "Rescan", note: oriel.kit.display("cmd-r") }, .Tidy(.Rescan))
             oriel.kit.menu_item(mut v, cx, "reveal", oriel.kit.MenuItem { label: oriel.kit.reveal_label() }, .Tidy(.RevealRoot))
             oriel.kit.line(mut v, "line-forget", 0.0, cx.p.popover_border, 4.0)
