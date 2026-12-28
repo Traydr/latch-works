@@ -47,13 +47,13 @@ priv fn base_name(path: str) -> str {
 /// sandboxed run one outside the sandbox and the temp folder. The resolved path is what is checked,
 /// so a symlink in the sandbox pointing elsewhere is refused too.
 pub fn resolve_root_folder(data: oriel.paths.DataRoot, folder: str) -> str needs { std.sys.Env, std.sys.Fs, oriel.runtime.Sys } fails { RootError } {
-    if !oriel.domain.is_full_path(oriel.domain.full_path(folder)) { fail RootError { reason: "$folder is not a full path." } }
-    let resolved = oriel.paths.true_path(folder) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
-    let facts = oriel.runtime.facts(resolved) catch { std.sys.IoError { .. } => fail RootError { reason: "$folder does not exist." } }
-    if !facts.is_folder() { fail RootError { reason: "$resolved is not a folder." } }
+    if !oriel.domain.is_full_path(oriel.domain.full_path(folder)) { fail RootError { reason: "${oriel.domain.shown_path(folder)} is not a full path." } }
+    let resolved = oriel.paths.true_path(folder) catch { std.sys.IoError { .. } => fail RootError { reason: "${oriel.domain.shown_path(folder)} does not exist." } }
+    let facts = oriel.runtime.facts(resolved) catch { std.sys.IoError { .. } => fail RootError { reason: "${oriel.domain.shown_path(folder)} does not exist." } }
+    if !facts.is_folder() { fail RootError { reason: "${oriel.domain.shown_path(resolved)} is not a folder." } }
     // Without its folders' and files' ids Tidy cannot tell two names from two files (ReFS).
-    if std.os.target() is .Windows { if facts.ino == 0 { fail RootError { reason: "$resolved is on a kind of disk Tidy cannot work on safely yet." } } }
-    if !data.admits_tidy_root(resolved) { fail RootError { reason: if data.is_sandboxed() { "$resolved is outside Tidy's sandbox. ${sandbox_rule(data)}" } else { "$resolved holds Oriel's own data, which Tidy does not touch." } } }
+    if std.os.target() is .Windows { if facts.ino == 0 { fail RootError { reason: "${oriel.domain.shown_path(resolved)} is on a kind of disk Tidy cannot work on safely yet." } } }
+    if !data.admits_tidy_root(resolved) { fail RootError { reason: if data.is_sandboxed() { "${oriel.domain.shown_path(resolved)} is outside Tidy's sandbox. ${sandbox_rule(data)}" } else { "${oriel.domain.shown_path(resolved)} holds Oriel's own data, which Tidy does not touch." } } }
     resolved
 }
 
@@ -64,7 +64,7 @@ pub fn add_root(mut db: bsqlite.Database, resolved: str) -> Root needs { std.sys
     for existing in list_roots(mut db)? {
         if roots_overlap(resolved, existing.path) || oriel.paths.folders_overlap(resolved, existing.path) {
             let how = if oriel.paths.is_inside_folder(resolved, existing.path) { "is inside" } else { "holds" }
-            fail RootError { reason: "This folder $how ${existing.path}, which Tidy already looks after." }
+            fail RootError { reason: "This folder $how ${oriel.domain.shown_path(existing.path)}, which Tidy already looks after." }
         }
     }
     let _ = db.exec_params("INSERT INTO roots (path, added_at) VALUES (?1, ?2)", [bsqlite.OwnedVal.text(resolved), .Int(catalog_now_ms())])?

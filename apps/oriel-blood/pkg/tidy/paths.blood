@@ -56,7 +56,7 @@ pub fn roots_overlap(left: str, right: str) -> bool {
 /// Where a sandboxed run lets Tidy work, in one sentence, for wherever a folder or a move is
 /// refused by `DataRoot.admits_tidy_root`.
 pub fn sandbox_rule(data: oriel.paths.DataRoot) -> str {
-    "Tidy works only on folders inside ${data.sandbox()} or the temp folder."
+    "Tidy works only on folders inside ${oriel.domain.shown_path(data.sandbox())} or the temp folder."
 }
 
 /// An absolute path with its `.` and `..` resolved by name, as Node's `path.resolve`.
