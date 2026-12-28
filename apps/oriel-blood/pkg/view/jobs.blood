@@ -91,6 +91,7 @@ pub fn run(
     move j: Job, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken, _pause: oriel.runtime.PauseToken
 ) needs {
     oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, oriel.domain.Unicode, std.sys.Env, std.sys.Fs, std.sys.Process
+    std.tasks.Tasks
 } {
     match move j {
         .Load { file } => { let _ = post.send(load(file)) }

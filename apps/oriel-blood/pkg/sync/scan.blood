@@ -6,8 +6,9 @@
 /// - folders `media-domain` calls system folders (`.latch-works`, `__MACOSX`, `.Trashes`, …) are
 ///   not entered, and its junk files (`.DS_Store`, `._*`, `Thumbs.db`, …) are skipped;
 /// - a symlink is neither a file nor a folder, so it is skipped and never followed;
-/// - folders are read, and files hashed, a bounded number at once (plan 035). A folder's read gives
-///   each file's size and times, so its files need no `stat` of their own;
+/// - folders are read, and files hashed, a bounded number at once (plan 035), more folders where the
+///   disk keeps them waiting. A folder's read gives each file's size and times, so its files need no
+///   `stat` of their own;
 /// - items and skipped entries come out sorted by path in `localeCompare`'s order, whatever order
 ///   the reads finished in, so a scan gives the same result at any width.
 namespace oriel.sync
@@ -67,10 +68,11 @@ struct ScanResult {
 struct Candidate { path: str, name: str, fingerprint: Fingerprint }
 
 /// What reading one folder found.
-struct FolderRead { folders: Vec<str>, files: Vec<Candidate>, skipped: Vec<SkippedArchiveEntry> }
+struct FolderRead { folders: Vec<str>, files: Vec<Candidate>, skipped: Vec<SkippedArchiveEntry>, slow: bool }
 
-/// `scanArchive`, `width` folders at a time. A folder that cannot be read fails the whole scan, as
-/// it does in the TypeScript: a scan that missed files would plan their deletion.
+/// `scanArchive`, `width` folders at a time, or as many as it may while most reads wait, as on a
+/// network share. A folder that cannot be read fails the whole scan, as it does in the TypeScript: a
+/// scan that missed files would plan their deletion.
 priv fn scan_archive(source_root: str, width: u64, progress: ProgressThrottle, cancel: oriel.runtime.CancelToken) -> ScanResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.domain.Unicode, Observer } fails { SyncError } {
     check_scan_concurrency(width)?
     let root = resolve(source_root)
@@ -78,15 +80,25 @@ priv fn scan_archive(source_root: str, width: u64, progress: ProgressThrottle, c
     let skipped: Vec<SkippedArchiveEntry> = []
     // Level by level: each folder's archive path, "" for the root itself.
     let level: Vec<str> = [""]
+    let at_once = width
     while !level.is_empty() {
         check(cancel)?
-        let reads = std.tasks.all_n(level.len(), width) { i => try read_archive_folder(root, level[i], cancel) }?
         let next: Vec<str> = []
-        for read in move reads {
-            let FolderRead { folders, files, skipped: left_out } = move read
-            next.append_move(move folders)
-            candidates.append_move(move files)
-            skipped.append_move(move left_out)
+        let from: u64 = 0
+        while from < level.len() {
+            let part = std.num.min(level.len() - from, at_once * 4)
+            let reads = std.tasks.all_n(part, at_once) { i => try read_archive_folder(root, level[from + i], cancel) }?
+            from += part
+            let waited: u64 = 0
+            for read in move reads {
+                let FolderRead { folders, files, skipped: left_out, slow } = move read
+                next.append_move(move folders)
+                candidates.append_move(move files)
+                skipped.append_move(move left_out)
+                if slow { waited += 1 }
+            }
+            // A few reads say little.
+            if part > DEFAULT_SCAN_CONCURRENCY { at_once = if waited * 2 > part { MAX_SCAN_CONCURRENCY } else { width } }
         }
         progress.report(.Scanning { files_found: candidates.len(), path: .None, skipped: skipped.len() })
         level = move next
@@ -111,9 +123,10 @@ priv fn scan_archive(source_root: str, width: u64, progress: ProgressThrottle, c
 priv fn read_archive_folder(root: str, folder: str, cancel: oriel.runtime.CancelToken) -> FolderRead needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
     check(cancel)?
     let on_disk = if folder.is_empty() { root.clone() } else { "${root}/${folder}" }
+    let from = oriel.runtime.uptime_ns()
     let listing = try { oriel.runtime.read_folder(on_disk)? } catch { std.sys.IoError { kind, .. } => fail cannot("read", on_disk, kind) }
     if listing.skipped > 0 { fail failed("cannot read ${on_disk}: ${listing.skipped} of its entries could not be read") }
-    let read = FolderRead { folders: [], files: [], skipped: [] }
+    let read = FolderRead { folders: [], files: [], skipped: [], slow: listing.was_slow(from) }
     for entry in listing.entries {
         let path = if folder.is_empty() { entry.name.clone() } else { "${folder}/${entry.name}" }
         // An entry's kind is its own, so a link is neither a file nor a folder.

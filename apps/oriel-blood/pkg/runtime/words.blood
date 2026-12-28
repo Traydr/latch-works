@@ -9,9 +9,17 @@ priv const WAIT_CLOCK: u32 = 32
 /// `CLOCK_UPTIME_RAW`, the same clock in nanoseconds.
 priv const UPTIME_CLOCK: u32 = 8
 
+/// `CLOCK_MONOTONIC_RAW`, which goes on through sleep.
+priv const SLEEP_TOO_CLOCK: u32 = 4
+
 /// Nanoseconds the machine has been awake: for measuring how long something took, never a date.
 pub fn uptime_ns() -> u64 needs { Sys } {
     if std.os.target() is .Windows { Sys.win_uptime() } else { Sys.clock_ns(UPTIME_CLOCK) }
+}
+
+/// `uptime_ns` with the time asleep; Windows leaves that out.
+priv fn uptime_and_sleep_ns() -> u64 needs { Sys } {
+    if std.os.target() is .Windows { Sys.win_uptime() } else { Sys.clock_ns(SLEEP_TOO_CLOCK) }
 }
 
 priv fn word_new() -> u64 needs { Sys } {

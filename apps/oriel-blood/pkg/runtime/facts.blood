@@ -227,7 +227,13 @@ priv fn path_facts(path: str, follow: u32) -> Option<Facts> needs { Sys } {
 
 /// Every entry of `folder` with its facts, in the directory's own order.
 pub fn read_folder(folder: str) -> Listing needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
-    if std.os.target() is .Windows { return stat_folder(folder)? }
+    let .Some(listing) = read_folder_within(folder, 0xFFFF_FFFF_FFFF_FFFF)? else { fail std.sys.io_of(std.os.EIO, folder) }
+    listing
+}
+
+/// `read_folder`, or `None` for a folder of more than about `most` entries, once that shows.
+priv fn read_folder_within(folder: str, most: u64) -> Option<Listing> needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return stat_folder(folder, most)? }
     let fd = std.sys.Fs.open(folder, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let raw_fd = fd.borrow().raw_fd()
@@ -240,7 +246,8 @@ pub fn read_folder(folder: str) -> Listing needs { Sys, std.sys.Fs } fails { std
         } catch { std.os.Errno { code } => .Err(code) }
         match got {
             .Ok(count) => {
-                if count == 0 { return listing }
+                if count == 0 { return .Some(listing) }
+                if listing.entries.len() > most { return .None }
                 loop (left: i32 = count, at: u64 = 0) {
                     if left == 0 { break }
                     let .Some(record) = read_record(buffer.view_of(), at) else { fail std.sys.io_of(std.os.EIO, folder) }
@@ -251,7 +258,7 @@ pub fn read_folder(folder: str) -> Listing needs { Sys, std.sys.Fs } fails { std
             },
             .Err(code) => {
                 if code == std.os.EINTR { continue }
-                if unsupported(code) && listing.entries.is_empty() { return stat_folder(folder)? }
+                if unsupported(code) && listing.entries.is_empty() { return stat_folder(folder, most)? }
                 fail std.sys.io_of(code, folder)
             },
         }
@@ -285,9 +292,10 @@ priv fn add_by_stat(folder: str, move name: str, mut listing: Listing) needs { s
     } }
 }
 
-priv fn stat_folder(folder: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn stat_folder(folder: str, most: u64) -> Option<Listing> needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = std.sys.Fs.list_lossless(folder)?
+    if found.entries.len() > most { return .None }
     let listing = Listing { entries: [], skipped: found.invalid.len() }
     for entry in found.entries { add_by_stat(folder, entry.name.clone(), mut listing) }
-    listing
+    .Some(listing)
 }

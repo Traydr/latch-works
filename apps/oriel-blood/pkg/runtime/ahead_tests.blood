@@ -1,0 +1,32 @@
+/// Folders read ahead: in the walk's order, and never less than a read on their turn would give.
+namespace oriel.runtime
+
+/// The entries of the next folder, `at` having been read.
+priv fn next_names(mut ahead: FoldersAhead, folders: [str], at: u64) -> str needs { Sys, std.sys.Fs, std.tasks.Tasks } {
+    let listing = ahead.read(folders.len() - at) { next => folders[at + next].clone() } catch { std.sys.IoError { .. } => return "failed" }
+    let names = [entry.name.clone() for entry in listing.entries]
+    names.sort()
+    std.text.join(names, ", ")
+}
+
+test "folders read ahead come in order, and one that failed or is old is read again on its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("oriel-runtime-ahead")?
+        defer std.r#test.TempDir.close(move temp)?
+        let folders = [std.path.join(temp.path(), name) for name in ["a", "late", "missing", "b", "old"]]
+        for at in [0u64, 3, 4] { std.sys.Fs.make_dir_all("${folders[at]}/first")? }
+
+        let ahead = FoldersAhead { slow_in_a_row: SLOW_IN_A_ROW }
+        assert next_names(mut ahead, folders, 0) == "first"
+        // As when a drive answers again, or a folder gets its name back.
+        std.sys.Fs.make_dir_all("${folders[1]}/found")?
+        assert next_names(mut ahead, folders, 1) == "found"
+        assert next_names(mut ahead, folders, 2) == "failed"
+        std.sys.Fs.make_dir_all("${folders[3]}/later")?
+        assert next_names(mut ahead, folders, 3) == "first"
+        // As when the work was paused.
+        std.sys.Fs.make_dir_all("${folders[4]}/later")?
+        assert !CancelToken.new().sleep(FRESH_NS)
+        assert next_names(mut ahead, folders, 4) == "first, later"
+    }
+}
