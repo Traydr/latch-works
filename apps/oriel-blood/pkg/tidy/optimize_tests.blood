@@ -69,7 +69,7 @@ test "a hard link's bytes count once and copies a suggestion removes are named" 
     }
     let summary = summarize_candidates(scan, [2, 3])
     assert summary.categories.len() == 6
-    assert summary.categories[0] == CategoryCount { category: .StillToAvif, files: 3, bytes: 1700, duplicate_bytes: 700, estimate: .None }
+    assert summary.categories[0] == CategoryCount { category: .StillToAvif, files: 3, bytes: 1700, duplicate_bytes: 700, stamp: summary.categories[0].stamp, estimate: .None }
     assert summary.categories[5].files == 0
     assert summary.skipped == scan.skipped
 }
