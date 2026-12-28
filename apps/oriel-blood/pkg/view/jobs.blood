@@ -3,13 +3,17 @@ namespace oriel.view
 
 /// The key a scan is cancelled by.
 pub const SCAN: str = "scan"
+/// And the pruning of the thumbnails.
+pub const PRUNE: str = "prune"
 
 /// Work for a worker. It owns everything it needs: a worker sees no state.
 pub enum Job {
     /// Reads the settings file.
     Load { file: str }
-    /// Finds libvips, libmpv and ffmpeg, and prunes the thumbnail folder.
+    /// Finds libvips, libmpv and ffmpeg, and makes the thumbnail folder.
     Equip { thumbnails: str }
+    /// Prunes the thumbnail folder. That may take many seconds, and nothing waits for it.
+    Prune { thumbnails: str }
     Save { file: str, text: str }
     /// Finds out what a path is before it is opened. `top` says it was chosen as the top.
     Resolve { ask: u32, path: str, top: Option<str> }
@@ -35,7 +39,9 @@ pub struct Facts { pub w: u32 = 0, pub h: u32 = 0, pub duration_ms: Option<f64> 
 pub enum Event {
     /// The settings, or none when there is no file yet. `broken` when it could not be read.
     Loaded { settings: Option<Settings>, broken: bool }
-    Equipped { kit: Kit, cached: u64 }
+    Equipped { kit: Kit }
+    /// How many thumbnails are left.
+    Pruned { cached: u64 }
     NotSaved
     /// `folder` is empty when the path is neither a folder nor a file.
     Resolved { ask: u32, path: str, folder: str, file: str, top: Option<str> }
@@ -60,7 +66,10 @@ pub fn spec(j: Job) -> oriel.kit.JobSpec {
         .List { .. } | .Facts { .. } | .Arrange { .. } | .Nudge { .. } => oriel.kit.JobSpec { lane: .Decode }
         .Scan(ask) => oriel.kit.JobSpec { lane: .Scan, key: scan_key(ask.round) }
         .Play { .. } => oriel.kit.JobSpec { lane: .Play }
-        .Load { .. } | .Equip { .. } | .Save { .. } | .Resolve { .. } | .ClearThumbnails { .. } => oriel.kit.JobSpec { lane: .General }
+        .Load { .. } | .Equip { .. } | .Save { .. } => oriel.kit.JobSpec { lane: .General }
+        .Resolve { .. } => oriel.kit.JobSpec { lane: .Open }
+        .Prune { .. } => oriel.kit.JobSpec { lane: .Upkeep, key: PRUNE }
+        .ClearThumbnails { .. } => oriel.kit.JobSpec { lane: .Upkeep }
     }
 }
 
@@ -77,9 +86,9 @@ pub fn run(
         .Load { file } => { let _ = post.send(load(file)) }
         .Equip { thumbnails } => {
             let _ = try std.sys.Fs.make_dir_all(thumbnails)
-            let (cached, _) = trim_cache(thumbnails, MAX_CACHED)
-            let _ = post.send(.Equipped { kit: find_kit(), cached })
+            let _ = post.send(.Equipped { kit: find_kit() })
         }
+        .Prune { thumbnails } => { let (cached, _) = trim_cache(thumbnails, MAX_CACHED, .Some(cancel)); let _ = post.send(.Pruned { cached }) }
         .Save { file, text } => if try { oriel.kit.write_atomically(file, text)? } is .Err(_) { let _ = post.send(.NotSaved) }
         .Resolve { ask, path, top } => { let _ = post.send(resolve(ask, move path, move top)) }
         .Scan(ask) => {
@@ -96,7 +105,7 @@ pub fn run(
         .Facts { id, video, ffprobe } => { let _ = post.send(.Learned { facts: learn(path_of_id(id), video, ffprobe, cancel), id }) }
         .Play { mpv, path, options, link } => play(mpv, path, options, link, post, cancel)
         .Nudge { link } => nudge(link)
-        .ClearThumbnails { folder } => { let (_, gone) = trim_cache(folder, 0); let _ = post.send(.Cleared { gone }) }
+        .ClearThumbnails { folder } => { let (_, gone) = trim_cache(folder, 0, .None); let _ = post.send(.Cleared { gone }) }
     }
 }
 

@@ -1,0 +1,26 @@
+/// Which thumbnails a pruning leaves.
+namespace oriel.view
+
+test "pruning leaves the newest thumbnails, and nothing goes once it is cancelled" {
+    provide { std.sys.Host } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-view-thumbs")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        for i in 0..110 {
+            let file = temp.join("$i.webp")?
+            std.sys.write_text(file, "x")?
+            oriel.runtime.set_modified(file, (1_700_000_000 + i.to_i64()) * 1_000_000_000)?
+        }
+        std.sys.write_text(temp.join("notes.txt")?, "x")?
+        provide { oriel.runtime.Sys } {
+            let stopped = oriel.runtime.CancelToken.new()
+            stopped.cancel()
+            assert trim_cache(temp.path(), 5, .Some(stopped)) == (110, 0)
+            // A hundred more than asked are let be.
+            assert trim_cache(temp.path(), 10, .None) == (110, 0)
+            assert trim_cache(temp.path(), 5, .Some(oriel.runtime.CancelToken.new())) == (5, 105)
+            for i in 105..110 { assert std.sys.Fs.exists(temp.join("$i.webp")?)? }
+            assert std.sys.Fs.exists(temp.join("notes.txt")?)?
+            assert trim_cache(temp.path(), 0, .None) == (0, 5)
+        }
+    }
+}
