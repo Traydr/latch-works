@@ -219,15 +219,14 @@ priv fn pictures_of(set: SetFiles, versions: [SetVersion], facts: SetFacts) -> O
         }
         let joined: Option<i64> = .None
         for head in heads {
-            if said_apart(set, version, versions[head.version], facts.dismissals) || is_variant(head.print, own.1) { continue }
             let pair = pair_of(own.0, head.id)
-            match facts.comparisons.get_cloned(pair) {
-                .Some(true) => { continue }
-                .Some(false) => {}
-                // One look at a time: the version counts as this picture's for now, so those after
-                // it are not compared with it too, and the set offers nothing until it is answered.
-                .None => found.awaiting.push(pair)
-            }
+            let variant = facts.comparisons.get_cloned(pair)
+            // Asked first, as an answer costs nothing to look up and comparing prints does.
+            if variant == .Some(true) { continue }
+            if said_apart(set, version, versions[head.version], facts.dismissals) || is_variant(head.print, own.1) { continue }
+            // One look at a time: the version counts as this picture's for now, so those after it are
+            // not compared with it too, and the set offers nothing until it is answered.
+            if variant.is_none() { found.awaiting.push(pair) }
             joined = .Some(head.picture)
             break
         }
