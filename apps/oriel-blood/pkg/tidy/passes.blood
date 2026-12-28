@@ -174,6 +174,22 @@ pub fn Media.locate() -> Media needs { oriel.media.Native, std.sys.Env, std.sys.
     media
 }
 
+/// What is at a path just after a pass has read it, for `is_its_file`.
+fn found_at(path: str) -> Option<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } { (try oriel.runtime.facts_followed(path)).ok() }
+
+/// Whether what a pass found where it read is still the file of the row it read for, by the walk's
+/// own test (`REPLACED`). A folder renamed meanwhile can have put another file there. What was read
+/// is then not recorded, and a later pass reads the right file: a row takes all it says along when
+/// a scan moves it (`settle_unseen_files`), so nothing would put it right.
+fn is_its_file(mut db: bsqlite.Database, id: i64, found: Option<oriel.runtime.Facts>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(facts) = found else { return false }
+    !db.query_params("SELECT 1 FROM files WHERE id = ?1 AND size = ?2 AND CAST(mtime_ms AS INTEGER) = ?3
+      AND (CAST(ctime_ms AS INTEGER) = ?4 OR (dev = ?5 AND ino = ?6))", [
+        .Int(id), .Int(facts.size.to_i64()), .Int(whole_ms(facts.mtime_ns)), .Int(whole_ms(facts.ctime_ns))
+        bsqlite.OwnedVal.text("${facts.dev}"), bsqlite.OwnedVal.text("${facts.ino}")
+    ])?.is_empty()
+}
+
 /// `AND f.root_id = :root` when a pass has a root, setting `:root`.
 priv fn root_clause(mut params: SqlParams, root_id: Option<i64>) -> str {
     let .Some(id) = root_id else { return "" }

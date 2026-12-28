@@ -58,7 +58,8 @@ pub fn run_loudness_pass(catalog: Catalog, media: Media, root_id: Option<i64>) n
             // Stopped from outside: left for a later analysis, since it says nothing about the sound.
             if !(measured is .Err(.Killed)) {
                 let peak = measured.ok()
-                catalog.ask { mut db => try record_loudness(mut db, entry.file, LOUDNESS_VERSION, peak) }?
+                let found = found_at(entry.path)
+                catalog.ask { mut db => try { if peak.is_none() || is_its_file(mut db, entry.file.id, found)? { record_loudness(mut db, entry.file, LOUDNESS_VERSION, peak)? } } }?
             }
         }
     } }?

@@ -17,9 +17,13 @@ priv struct Unidentified {
 pub fn run_sniff_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
     let pending = catalog.ask { mut db => try unidentified_files(mut db, root_id) }?
     for_each_concurrent(pending.len(), 16, SNIFF_CHUNK, "Identifying formats") { from, to => try {
-        let found: Vec<SniffedFormat> = []
-        for index in from..to { found.push(identify(pending[index])) }
-        catalog.ask { mut db => try record_formats(mut db, found) }?
+        let found: Vec<(SniffedFormat, Option<oriel.runtime.Facts>)> = []
+        for index in from..to { found.push((identify(pending[index]), found_at(pending[index].path))) }
+        catalog.ask { mut db => try {
+            let formats: Vec<SniffedFormat> = []
+            for entry in found { if is_its_file(mut db, entry.0.id, entry.1)? { formats.push(entry.0) } }
+            record_formats(mut db, formats)?
+        } }?
     } }?
 }
 

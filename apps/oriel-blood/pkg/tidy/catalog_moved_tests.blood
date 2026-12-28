@@ -1,0 +1,117 @@
+/// What a walk does with files it meets at another path: which rows go along, and which never may.
+namespace oriel.tidy
+
+/// A file of 9 bytes on a pretend disk, whose inode tells its bytes. It changed after its mtime, at a
+/// time of its own.
+priv fn on_disk(rel_path: str, ino: i64) -> WalkedFile {
+    let name = name_of(rel_path)
+    WalkedFile { rel_path: rel_path.clone(), dir: dir_of(rel_path), ext: extension_of(name), name, size: 9, mtime_ms: 5, ctime_ms: 100 + ino, dev: "1", ino: "$ino", junk: false }
+}
+
+/// Two walks of one root, with every file read after the first.
+priv fn walk_twice(first: [WalkedFile], second: [WalkedFile]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_memory_catalog()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+    upsert_walked_files(mut db, 1, 1, first)?
+    read_rows(mut db)?
+    upsert_walked_files(mut db, 1, 2, second)?
+    let _ = settle_unseen_files(mut db, 1, 2)?
+    rows_told(mut db)?
+}
+
+/// What says which bytes a row describes.
+priv const BYTES_SQL: str = "dev || '/' || ino || '/' || size || '/' || CAST(ctime_ms AS INTEGER)"
+
+/// Reads the files nothing is read of, as the passes do, and marks them as Tidy does.
+priv fn read_rows(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("UPDATE files SET format = 'png', probe_version = 1, reencoded = 1, sha256 = $BYTES_SQL WHERE format IS NULL")?
+}
+
+/// Each row as its path and id, then `new` when it is yet to be read, or `WRONG` when what is read
+/// of it is of other bytes.
+priv fn rows_told(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT rel_path || ' ' || id || CASE WHEN format IS NULL AND sha256 IS NULL THEN ' new'
+        WHEN sha256 = $BYTES_SQL AND reencoded = 1 THEN '' ELSE ' WRONG' END, dir FROM files ORDER BY rel_path")?
+    for row in rows.rows { assert cell_text(row, 0)?.starts_with(cell_text(row, 1)?) }
+    texts_of(rows)?
+}
+
+test "a renamed folder's rows go along, and no reading goes to other bytes" {
+    provide { std.sys.Host } {
+        let first = [on_disk("a/1.png", 10), on_disk("a/2.png", 11), on_disk("b/1.png", 20), on_disk("c.png", 30)]
+        let cases: Vec<(str, Vec<WalkedFile>, str)> = [
+            ("renamed, by letter case alone", [on_disk("A/1.png", 10), on_disk("A/2.png", 11), on_disk("b/1.png", 20), on_disk("c.png", 30)],
+                "A/1.png 1, A/2.png 2, b/1.png 3, c.png 4")
+            ("moved into a folder, with one file gone", [on_disk("b/1.png", 20), on_disk("b/a/2.png", 11), on_disk("c.png", 30)],
+                "b/1.png 3, b/a/2.png 2, c.png 4")
+            ("changed as it moved", [WalkedFile { ctime_ms: 999, ..on_disk("z/1.png", 10) }, WalkedFile { size: 10, ..on_disk("z/2.png", 11) }, on_disk("b/1.png", 20), on_disk("c.png", 30)],
+                "b/1.png 3, c.png 4, z/1.png 5 new, z/2.png 6 new")
+            ("another name, another volume", [on_disk("z/other.png", 10), WalkedFile { dev: "2", ..on_disk("z/2.png", 11) }, on_disk("b/1.png", 20), on_disk("c.png", 30)],
+                "b/1.png 3, c.png 4, z/2.png 6 new, z/other.png 5 new")
+            // What was at b/1.png is gone, and its row with it.
+            ("over another", [on_disk("b/1.png", 10), on_disk("b/2.png", 11), on_disk("c.png", 30)],
+                "b/1.png 1, b/2.png 2, c.png 4")
+            // The rows of two files that changed places stay at their paths, and are read again.
+            ("swapped", [on_disk("a/1.png", 20), on_disk("b/1.png", 10), on_disk("b/2.png", 11), on_disk("c.png", 30)],
+                "a/1.png 1 new, b/1.png 3 new, b/2.png 2, c.png 4")
+        ]
+        for entry in cases { std.test.assert_eq(entry.0, std.text.join(walk_twice(first, entry.1)?, ", "), entry.2) }
+    }
+}
+
+test "hard links go along in order, or not at all" {
+    provide { std.sys.Host } {
+        let first = [on_disk("a/1/x.png", 10), on_disk("a/2/x.png", 10), on_disk("a/y.png", 10), on_disk("b/x.png", 10)]
+        let moved = walk_twice(first, [on_disk("b/x.png", 10), on_disk("z/1/x.png", 10), on_disk("z/2/x.png", 10), on_disk("z/y.png", 10)])?
+        std.test.assert_eq("all", std.text.join(moved, ", "), "b/x.png 4, z/1/x.png 1, z/2/x.png 2, z/y.png 3")
+        // One of the two left the root, and nothing says which.
+        let some = walk_twice(first, [on_disk("z/x.png", 10), on_disk("b/x.png", 10)])?
+        std.test.assert_eq("some", std.text.join(some, ", "), "b/x.png 4, z/x.png 5 new")
+    }
+}
+
+test "a volume that cannot tell files apart moves no rows" {
+    provide { std.sys.Host } {
+        // exFAT gives the mtime for a ctime on a Mac and 0 on Windows, and an inode can be unknown.
+        for ctime_ms in [5i64, 0] {
+            assert walk_twice([WalkedFile { ctime_ms, ..on_disk("a/1.png", 10) }], [WalkedFile { ctime_ms, ..on_disk("b/1.png", 10) }])? == ["b/1.png 2 new"]
+        }
+        assert walk_twice([on_disk("a/1.png", 0)], [on_disk("b/1.png", 0)])? == ["b/1.png 2 new"]
+    }
+}
+
+test "a walk stopped after a rename leaves the next one to move the rows" {
+    provide { std.sys.Host } {
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0), (2, '/s', 0)")?
+        upsert_walked_files(mut db, 1, 1, [on_disk("a/1.png", 10), on_disk("a/2.png", 11)])?
+        upsert_walked_files(mut db, 2, 2, [on_disk("a/3.png", 12)])?
+        read_rows(mut db)?
+        // Stopped here, with the first file recorded at both paths.
+        upsert_walked_files(mut db, 1, 3, [on_disk("b/1.png", 10)])?
+        // Then the whole of it, with a file from the other root.
+        upsert_walked_files(mut db, 1, 4, [on_disk("b/3.png", 12), on_disk("b/2.png", 11), on_disk("b/1.png", 10)])?
+        assert settle_unseen_files(mut db, 1, 4)? == 0
+        std.test.assert_eq("rows", std.text.join(rows_told(mut db)?, ", "), "a/3.png 3, b/1.png 1, b/2.png 2, b/3.png 5 new")
+    }
+}
+
+// The read may have failed because the folder was renamed under it.
+test "a file that could not be read goes along to be read again" {
+    provide { std.sys.Host } {
+        for failure in ["probe_error = 'gone'", "fingerprint_error = 'gone'", "format = 'unknown'", "loudness_version = 1"] {
+            let db = open_memory_catalog()?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+            upsert_walked_files(mut db, 1, 1, [on_disk("a/1.png", 10), on_disk("a/2.png", 11)])?
+            read_rows(mut db)?
+            let _ = db.exec("UPDATE files SET $failure WHERE id = 2")?
+            upsert_walked_files(mut db, 1, 2, [on_disk("b/1.png", 10), on_disk("b/2.png", 11)])?
+            let _ = settle_unseen_files(mut db, 1, 2)?
+            std.test.assert_eq(failure, std.text.join(rows_told(mut db)?, ", "), "b/1.png 1, b/2.png 2 new")
+            assert cell_int(db.query("SELECT COUNT(*) FROM files WHERE reencoded = 1")?.rows[0], 0)? == 2
+        }
+    }
+}

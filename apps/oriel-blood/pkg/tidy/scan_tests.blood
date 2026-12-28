@@ -77,3 +77,92 @@ test "a scan reads what is new, keeps what stands and drops what is gone" {
         }
     } }
 }
+
+/// Every column that says what is read or known of a file, without its id and the walk's own.
+priv fn readings(catalog: Catalog) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.rel_path", SqlParams.new()) }?
+        .map({ file => "${FileRecord { id: 0, root_id: 0, reencoded: false, ..file.clone() }}" })
+}
+
+/// Each file's id, name and mark.
+priv fn marks(catalog: Catalog) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.id", SqlParams.new()) }?
+        .map({ file => "${file.id} ${file.name} ${file.reencoded}" })
+}
+
+test "after a folder is renamed the catalog is as a first scan makes it, with its ids and marks kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, std.Unsafe } { provide { oriel.media.Native } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-renamed")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let root = std.sys.Fs.resolve(temp.path())?
+        for file in ["trip/a.pdf", "trip/day/b.pdf", "trip/day/c.txt", "home/d.pdf"] { write_file("$root/archive/$file", "%PDF-${name_of(file).len()}")? }
+        // A rename of its own gives it a ctime after its mtime, as a downloaded or copied file has.
+        std.sys.Fs.rename("$root/archive/home/d.pdf", "$root/archive/home/e.pdf")?
+        let data = oriel.paths.DataRoot.at("$root/data")?
+        std.sys.Fs.make_dir_all(data.tidy())?
+        let catalog = Catalog.open(data.tidy_catalog())?
+        defer Catalog.close(move catalog)
+        let id = add_root_folder(catalog, data, "$root/archive")?.id
+        let pause = oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())
+        provide { Progress.Quiet(pause) } {
+            assert scan_root(catalog, Media {}, data, id)?.files == 4
+            let _ = catalog.ask { mut db => try db.exec("UPDATE files SET reencoded = 1 WHERE name != 'e.pdf'") }?
+            let before = marks(catalog)?
+
+            std.sys.Fs.rename("$root/archive/trip", "$root/archive/home/Trip 2026")?
+            assert scan_root(catalog, Media {}, data, id)? == ScanReport { files: 4 }
+
+            let again = Catalog.open("$root/again.db")?
+            defer Catalog.close(move again)
+            let _ = scan_root(again, Media {}, data, add_root_folder(again, data, "$root/archive")?.id)?
+            assert readings(catalog)? == readings(again)?
+            assert marks(catalog)? == before
+        }
+    } }
+}
+
+/// Quiet, and renames folders as a phase begins, once the pass has chosen its files.
+layer Progress.Renames(pause: oriel.runtime.PauseToken, at: str, moves: Vec<(str, str)>): Progress needs { std.sys.Fs } {
+    fn phase(label: str, _total: u64) { if label == at { for entry in moves { let _ = try std.sys.Fs.rename(entry.0, entry.1) } } }
+    fn done(_count: u64) {}
+    fn item(_part: Option<ProgressPart>) {}
+    fn stage(_part: Option<ProgressPart>) {}
+    fn paused_here(_here: bool) {}
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(_on: bool) {}
+    fn background(_on: bool) {}
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+// A row takes its readings along when its folder is renamed, so one of another file would stay, and
+// Tidy could hold the only copies of a file as duplicates of this one.
+test "folders renamed while a scan reads them give no file another's readings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, std.Unsafe } { provide { oriel.media.Native } {
+        for at in ["Identifying formats", "Comparing file edges"] {
+            let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-renamed-under")?
+            defer oriel.paths.TempFolder.close(move temp)?
+            let root = std.sys.Fs.resolve(temp.path())?
+            let archive = "$root/archive"
+            // Dates of their own, as the test makes them all within a millisecond.
+            for (place, text, day) in [("a/x.pdf", "plain", 1i64), ("b/x.pdf", "%PDF-", 2), ("keep/y.pdf", "%PDF-", 3)] {
+                write_file("$archive/$place", text)?
+                oriel.runtime.set_modified("$archive/$place", day * 86_400_000_000_000)?
+            }
+            let data = oriel.paths.DataRoot.at("$root/data")?
+            std.sys.Fs.make_dir_all(data.tidy())?
+            let catalog = Catalog.open(data.tidy_catalog())?
+            defer Catalog.close(move catalog)
+            let id = add_root_folder(catalog, data, archive)?.id
+            let pause = oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())
+            provide { Progress.Renames(pause, at, [("$archive/a", "$archive/c"), ("$archive/b", "$archive/a")]) } { let _ = scan_root(catalog, Media {}, data, id)? }
+            std.sys.Fs.rename("$archive/a", "$archive/d")?
+            let again = Catalog.open("$root/again.db")?
+            defer Catalog.close(move again)
+            provide { Progress.Quiet(pause) } {
+                let _ = scan_root(catalog, Media {}, data, id)?
+                let _ = scan_root(again, Media {}, data, add_root_folder(again, data, archive)?.id)?
+            }
+            std.test.assert_eq(at, std.text.join(readings(catalog)?, "\n"), std.text.join(readings(again)?, "\n"))
+        }
+    } }
+}

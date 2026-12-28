@@ -61,8 +61,8 @@ priv fn swap_picture(engine: TidyEngine, path: str, other: str) needs { std.sys.
         let facts = oriel.runtime.facts(path)?
         let id = "(SELECT id FROM files WHERE name = '${base_name(path)}')"
         engine.query { mut db => try {
-            let _ = db.exec("UPDATE file_details SET size = ${facts.size}, mtime_ms = mtime_ms + 1000 WHERE file_id = $id")?
-            let _ = db.exec("UPDATE files SET size = ${facts.size}, mtime_ms = mtime_ms + 1000 WHERE id = $id")?
+            let _ = db.exec("UPDATE file_details SET size = ${facts.size}, mtime_ms = ${whole_ms(facts.mtime_ns)} WHERE file_id = $id")?
+            let _ = db.exec("UPDATE files SET size = ${facts.size}, mtime_ms = ${whole_ms(facts.mtime_ns)}, ctime_ms = ${whole_ms(facts.ctime_ns)} WHERE id = $id")?
         } }?
     }
 }

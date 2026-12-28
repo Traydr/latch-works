@@ -30,9 +30,9 @@ priv const REPLACED: str = "(files.size != excluded.size
   OR (CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER)
     AND (files.dev != excluded.dev OR files.ino != excluded.ino)))"
 
-priv fn is_tidy_mark(column: str) -> bool {
-    column == "optimize_not_smaller" || column == "shrink_not_smaller" || column == "reencoded"
-}
+priv fn is_tidy_mark(column: str) -> bool { tidy_marks().contains(column) }
+
+priv fn tidy_marks() -> Vec<str> { ["optimize_not_smaller", "shrink_not_smaller", "reencoded"] }
 
 priv fn upsert_walked_sql() -> str {
     let resets: Vec<str> = []
@@ -93,7 +93,8 @@ pub fn upsert_walked_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64,
     }?
 }
 
-/// Drops files the latest walk of a root did not see: they were deleted or moved outside Tidy.
+/// Drops files the latest walk of a root did not see, once `settle_unseen_files` has moved those it
+/// met elsewhere: they were deleted, moved out of the root, or changed as they moved.
 pub fn delete_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     db.exec_params("DELETE FROM files WHERE root_id = ?1 AND last_seen_scan != ?2", [.Int(root_id), .Int(scan_id)])?
 }

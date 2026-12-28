@@ -32,7 +32,8 @@ pub fn run_probe_pass(catalog: Catalog, media: Media, root_id: Option<i64>) need
     let cancel = progress_cancel_token()
     for_each_concurrent(pending.len(), PROBES_AT_ONCE, 1, "Reading media details") { index, _ => try {
         let outcome = probe_file(media, pending[index], cancel)?
-        catalog.ask { mut db => try record_outcome(mut db, pending[index].id, outcome) }?
+        let found = found_at(pending[index].path)
+        catalog.ask { mut db => try { if outcome is .Failed { .. } || is_its_file(mut db, pending[index].id, found)? { record_outcome(mut db, pending[index].id, outcome)? } } }?
     } }?
 }
 
