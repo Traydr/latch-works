@@ -14,7 +14,7 @@ pub struct AnalysisReport {
 }
 
 fn analyze_root(core: EngineCore, root_id: i64) -> AnalysisReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
-    let _ = admit_root(core.catalog, core.data, root_id)?
+    check_root(core.catalog, core.data, root_id)?
     // The decodes' buffers would otherwise stay with the process, a gigabyte after a large root.
     defer oriel.media.release_free_memory()
     analyze_admitted(core, root_id)?

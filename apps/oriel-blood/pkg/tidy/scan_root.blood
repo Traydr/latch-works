@@ -28,11 +28,21 @@ pub fn add_root_folder(catalog: Catalog, data: oriel.paths.DataRoot, folder: str
     match move added { .Ok(root) => root, .Err(error) => fail error }
 }
 
+const ROOT_GONE: str = "That root is no longer configured."
+
+/// Refuses a root that is not configured any more, or that this run may not work in. It does not count
+/// the root's files, so a change can ask before every one of them.
+fn check_root(catalog: Catalog, data: oriel.paths.DataRoot, root_id: i64) needs { std.sys.Env, std.sys.Fs } fails { TidyError } {
+    let found = catalog.ask { mut db => try find_root_path(mut db, root_id) }?
+    let .Some(path) = move found else { fail TidyError.Refused { reason: ROOT_GONE } }
+    if !data.admits_tidy_root(path) { fail TidyError.Refused { reason: "$path is outside Tidy's sandbox, so Tidy leaves it alone." } }
+}
+
 /// The root with this id, while it is configured and this run may work in it.
 pub fn admit_root(catalog: Catalog, data: oriel.paths.DataRoot, root_id: i64) -> Root needs { std.sys.Env, std.sys.Fs } fails { TidyError } {
+    check_root(catalog, data, root_id)?
     let found = catalog.ask { mut db => try find_root(mut db, root_id) }?
-    let .Some(root) = move found else { fail TidyError.Refused { reason: "That root is no longer configured." } }
-    if !data.admits_tidy_root(root.path) { fail TidyError.Refused { reason: "${root.path} is outside Tidy's sandbox, so Tidy leaves it alone." } }
+    let .Some(root) = move found else { fail TidyError.Refused { reason: ROOT_GONE } }
     root.clone()
 }
 

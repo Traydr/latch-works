@@ -1,6 +1,6 @@
 /// Sending one file to the storage URL Pane View signed. Blood's `http.Client` takes a request's
 /// body as one buffer, so this writes the request itself and streams the file through
-/// `http.Socket`, hashing each chunk as it goes out.
+/// `http.Socket`, hashing each chunk as it goes out. The connection is kept for the next file.
 namespace oriel.sync
 
 /// What an upload needs of its caller.
@@ -34,6 +34,54 @@ pub fn TrustedRoots.get(r: TrustedRoots) -> tls.TrustStore needs { std.sys.TlsRo
     store
 }
 
+/// A run's way to the store: the authorities it trusts, and the connections its uploads leave open.
+linear struct StoreLink { roots: TrustedRoots, idle: std.sync.Mutex<Vec<KeptSocket>> }
+
+/// A connection with nothing left to read, and since when.
+priv linear struct KeptSocket { socket: http.Socket, origin: str, since: u64 }
+
+fn StoreLink.new() -> StoreLink { StoreLink { roots: TrustedRoots.new(), idle: std.sync.Mutex.new<Vec<KeptSocket>>(Vec.new_linear<KeptSocket>()) } }
+
+fn StoreLink.finish(move l: StoreLink) needs { Sending } {
+    let StoreLink { roots, idle } = move l
+    TrustedRoots.finish(move roots)
+    for kept in move std.sync.Mutex.into_inner(move idle) {
+        let KeptSocket { socket, .. } = move kept
+        http.Socket.close(move socket)
+    }
+}
+
+/// The connection to `origin` left open last, if it was not long ago (`KEPT_IDLE_MS`) and nothing has
+/// come in on it since. The store may be closing it all the same: `upload_file` finds out by using it.
+priv fn StoreLink.take(l: StoreLink, origin: str) -> Option<http.Socket> needs { Sending } {
+    loop {
+        let .Some(kept) = l.idle.with { mut idle => idle.try_pop() } else { return .None }
+        let KeptSocket { socket, origin: whose, since } = move kept
+        if whose == origin && std.sys.Clock.now() - since < KEPT_IDLE_MS * 1_000_000 && is_quiet(mut socket) { return .Some(socket) }
+        http.Socket.close(move socket)
+    }
+}
+
+/// How long a kept connection is listened to before it is used again.
+priv const LISTEN_NS: u64 = 50_000
+
+/// Whether neither the connection's end nor an answer nobody asked for waits to be read. Over TLS only
+/// using it tells: Blood's socket is no use after a read that ran into its deadline.
+priv fn is_quiet(mut socket: http.Socket) -> bool needs { Sending } {
+    if socket.is_tls() { return true }
+    let heard = std.bytes.Bytes.new()
+    let _ = socket.read(mut heard, 1, std.sys.Clock.now() + LISTEN_NS) catch {
+        std.sys.IoError { kind, .. } => return kind is .TimedOut,
+        tls.Error.Io { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Cert { .. } => return false,
+    }
+    false
+}
+
+priv fn StoreLink.keep(l: StoreLink, move socket: http.Socket, origin: str) needs { std.sys.Clock } {
+    let kept = KeptSocket { socket: move socket, origin: origin.clone(), since: std.sys.Clock.now() }
+    l.idle.with { mut idle => idle.push_linear(move kept) }
+}
+
 /// What goes up, and what it was promised to be.
 struct Upload {
     file_path: str
@@ -45,8 +93,9 @@ struct Upload {
 /// `uploadFile`: PUTs the file to the signed URL with the headers Pane View signed (its length and
 /// its SHA-256, plan 026), hashing the bytes as they go out. The upload fails if the file's size
 /// changed, if a different number of bytes went out, or if they hash to anything but its SHA-256.
-/// `on_progress` hears the bytes sent, at most every 100 ms, and the full size once it is done.
-priv fn upload_file(target: UploadTarget, upload: Upload, roots: TrustedRoots, on_progress: u64 -> ()) needs { Sending } fails { SyncError } {
+/// `on_progress` hears the bytes sent, at most every 100 ms, and the full size once it is done; a
+/// file sent again starts over.
+priv fn upload_file(target: UploadTarget, upload: Upload, store: StoreLink, on_progress: u64 -> ()) needs { Sending } fails { SyncError } {
     let url = try { http.parse_url(target.upload_url)? } catch { http.BadUrl { .. } => fail failed("Pane View signed an upload URL that is not a URL.") }
     let now = try { oriel.runtime.facts_followed(upload.file_path)? } catch { std.sys.IoError { kind, .. } => fail cannot("stat", upload.file_path, kind) }
     if now.size != upload.size { fail failed("File changed during sync; retry this item.") }
@@ -54,32 +103,60 @@ priv fn upload_file(target: UploadTarget, upload: Upload, roots: TrustedRoots, o
     defer std.sys.Fs.close_quiet(move file)
 
     let head = request_head(url, target, upload)?
-    let socket = try { open_socket(url, roots)? } catch { e => fail send_failure(e) }
-    defer http.Socket.close(move socket)
+    if store.take(http.origin(url)) is .Some(socket) {
+        // The store may have closed the connection since. The same bytes under the same signature
+        // can go up twice, so they go again on a new one.
+        let started = std.sys.Clock.now()
+        match try put_over(move socket, url, head, file, upload, store, on_progress) {
+            .Ok(_) => return,
+            .Err(stop) => if !stop.unanswered || std.sys.Clock.now() - started > RESEND_WITHIN_NS { fail stop.error },
+        }
+    }
+    let socket = try { open_socket(url, store.roots)? } catch { e => fail send_failure(e) }
+    try { put_over(move socket, url, head, file, upload, store, on_progress)? } catch { PutStop { error, .. } => fail error }
+}
+
+/// How soon a kept connection must fail for its file to be sent again: one the store had closed
+/// fails within a round trip, and a large file is not sent twice for one that broke later.
+priv const RESEND_WITHIN_NS: u64 = 10_000_000_000
+
+/// Why a PUT failed, and whether its connection ended without the store's answer.
+priv struct PutStop { error: SyncError, unanswered: bool = false }
+
+/// One PUT over `socket`, which is kept for the next when all went well, else closed.
+priv fn put_over(move socket: http.Socket, url: http.Url, head: str, file: std.os.Fd, upload: Upload, store: StoreLink, on_progress: u64 -> ()) needs { Sending } fails { PutStop } {
+    let ended = try exchange(mut socket, head, file, upload, on_progress)
+    if ended is .Ok(true) { store.keep(move socket, http.origin(url)) } else { http.Socket.close(move socket) }
+    let _ = ended?
+}
+
+/// Sends the file and reads the store's answer. Returns whether the connection can take another.
+priv fn exchange(mut socket: http.Socket, head: str, file: std.os.Fd, upload: Upload, on_progress: u64 -> ()) -> bool needs { Sending } fails { PutStop } {
     let digest = std.crypto.Sha256.new()
     let sent = try send_file(mut socket, head, file, upload, mut digest, on_progress)
     // A file that could not be read (a drive unplugged) is what the user sees, not the request it broke.
-    if sent is .Err(.Read { error }) { fail error.clone() }
+    if sent is .Err(.Read { error }) { fail PutStop { error: error.clone() } }
     // A store that refuses an upload may answer and hang up before it has read all of it.
     let answer = try read_answer(mut socket)
-    if std.tasks.scope_cancelled() { fail SyncError.Cancelled }
-    let (code, text) = match move answer {
+    if std.tasks.scope_cancelled() { fail PutStop { error: SyncError.Cancelled } }
+    let StoreAnswer { code, text, keeps } = match move answer {
         .Ok(answer) => move answer,
         .Err(e) => match move sent {
-            .Err(.Send { cause }) => fail send_failure(cause),
-            _ => fail send_failure(e),
+            .Err(.Send { cause }) => fail PutStop { error: send_failure(cause), unanswered: true },
+            _ => fail PutStop { error: send_failure(e), unanswered: true },
         },
     }
-    if code < 200 || code > 299 { fail status_failure(code, "Upload failed with ${code}: ${text}") }
+    if code < 200 || code > 299 { fail PutStop { error: status_failure(code, "Upload failed with ${code}: ${text}"), unanswered: may_be_unasked(code) } }
     let bytes = match move sent {
         .Ok(bytes) => bytes,
-        .Err(.Send { cause }) => fail send_failure(cause),
-        .Err(.Read { error }) => fail error,
+        .Err(.Send { cause }) => fail PutStop { error: send_failure(cause) },
+        .Err(.Read { error }) => fail PutStop { error },
     }
-    if bytes != upload.size { fail failed("Uploaded byte count does not match declared size.") }
+    if bytes != upload.size { fail PutStop { error: failed("Uploaded byte count does not match declared size.") } }
     let sum = digest.finish()
-    if std.enc.hex_str(sum) != std.text.lower(upload.sha256) { fail failed("Uploaded bytes do not match declared sha256.") }
+    if std.enc.hex_str(sum) != std.text.lower(upload.sha256) { fail PutStop { error: failed("Uploaded bytes do not match declared sha256.") } }
     on_progress(upload.size)
+    keeps
 }
 
 /// Why a connection failed, in words.
@@ -110,7 +187,7 @@ priv fn request_head(url: http.Url, target: UploadTarget, upload: Upload) -> str
         }
     }
     if !has_type { lines.push("Content-Type: ${upload.content_type}\r\n") }
-    try { http.format_request_head(.Put, url, "*/*", lines, upload.size, false)? } catch {
+    try { http.format_request_head(.Put, url, "*/*", lines, upload.size, true)? } catch {
         http.BadUrl { .. } => fail failed("Pane View signed an upload this client can't send."),
     }
 }
@@ -213,8 +290,11 @@ priv fn write(mut socket: http.Socket, bytes: [u8]) needs { Sending } fails { Se
     }
 }
 
+/// The store's answer, and whether it leaves the connection open with nothing more to read.
+priv struct StoreAnswer { code: u16, text: str, keeps: bool }
+
 /// The store's status and text, past any `100 Continue`.
-priv fn read_answer(mut socket: http.Socket) -> (u16, str) needs { Sending } fails { SendCause } {
+priv fn read_answer(mut socket: http.Socket) -> StoreAnswer needs { Sending } fails { SendCause } {
     let head = ""
     loop {
         let line = try { socket.read_line_str(http.MAX_REPLY_HEAD, std.u64.MAX)? } catch {
@@ -228,17 +308,33 @@ priv fn read_answer(mut socket: http.Socket) -> (u16, str) needs { Sending } fai
         if head.len() > http.MAX_REPLY_HEAD { fail SendCause { message: "the store's answer is not HTTP" } }
         if !line.is_empty() { continue }
         let reply = try { http.parse_reply_head(std.bytes.of_str(head), false)? } catch { _ => fail SendCause { message: "the store's answer is not HTTP" } }
-        if reply.status >= 200 { return (reply.status, read_body(mut socket, reply.framing)) }
+        if reply.status >= 200 {
+            let (text, whole) = read_body(mut socket, reply.framing)
+            return StoreAnswer { code: reply.status, text, keeps: whole && reply.minor == 1 && !hangs_up(reply.headers) && socket.buffered() == 0 }
+        }
         head = ""
     }
 }
 
-/// As much of the answer's body as arrives: it only ever words an error.
-priv fn read_body(mut socket: http.Socket, framing: http.BodyFraming) -> str needs { Sending } {
+/// Whether an answer's header lines say the store closes the connection after it.
+priv fn hangs_up(headers: str) -> bool {
+    for line in headers.split("\n") {
+        if line.split(":")[0].eq_ignore_ascii_case("connection") && std.text.lower(line).contains("close") { return true }
+    }
+    false
+}
+
+/// As much of the answer's body as arrives: it only ever words an error. Also whether that is surely
+/// all of it, which only a body with a length tells here.
+priv fn read_body(mut socket: http.Socket, framing: http.BodyFraming) -> (str, bool) needs { Sending } {
     let body = std.bytes.Bytes.new()
+    let length: Option<u64> = .None
     match framing {
-        .Empty => (),
-        .Sized { len } => read_up_to(mut socket, mut body, std.num.min(len, MAX_STORE_ANSWER)),
+        .Empty => length = .Some(0),
+        .Sized { len } => {
+            length = .Some(len)
+            read_up_to(mut socket, mut body, std.num.min(len, MAX_STORE_ANSWER))
+        },
         .UntilClose => read_up_to(mut socket, mut body, MAX_STORE_ANSWER),
         .Chunked => while body.len() < MAX_STORE_ANSWER {
             let size = chunk_size(mut socket)
@@ -247,7 +343,7 @@ priv fn read_body(mut socket: http.Socket, framing: http.BodyFraming) -> str nee
             let _ = chunk_size(mut socket)
         },
     }
-    std.text.from_utf8_lossy(body.view_of())
+    (std.text.from_utf8_lossy(body.view_of()), length == .Some(body.len()))
 }
 
 priv fn read_up_to(mut socket: http.Socket, mut body: std.bytes.Bytes, count: u64) needs { Sending } {

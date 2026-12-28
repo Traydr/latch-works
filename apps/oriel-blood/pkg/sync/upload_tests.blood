@@ -8,8 +8,8 @@ test "an upload fails on its own checks even when the store accepts it" {
         defer temp.close()?
         let path = temp.join("a.jpg")?
         std.sys.Fs.write(path, b"one")?
-        let roots = TrustedRoots.new()
-        defer TrustedRoots.finish(move roots)
+        let link = StoreLink.new()
+        defer StoreLink.finish(move link)
         for (declared, expected) in [("one", ""), ("two", "Uploaded bytes do not match declared sha256.")] {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
             let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0 }
@@ -17,7 +17,7 @@ test "an upload fails on its own checks even when the store accepts it" {
             let message = ""
             scope {
                 let store = fork { answer_doctor(listener, DoctorApi { kind: "answer", status: 200 }) }
-                let sent = try upload_file(put_to(port), promised(path, declared, 3), roots) { sent => () }
+                let sent = try upload_file(put_to(port), promised(path, declared, 3), link) { sent => () }
                 if sent is .Err(e) { message = format_push_error(e) }
                 store.join_ok()
             }
@@ -25,7 +25,7 @@ test "an upload fails on its own checks even when the store accepts it" {
             std.r#test.assert_eq(declared, message, expected)
         }
         // Another size is refused before anything is sent: nothing listens on this port.
-        let sent = try upload_file(put_to(1), promised(path, "one", 2), roots) { sent => () }
+        let sent = try upload_file(put_to(1), promised(path, "one", 2), link) { sent => () }
         let .Err(e) = sent else { assert false; return }
         std.r#test.assert_eq("size", format_push_error(e), "File changed during sync; retry this item.")
     }
