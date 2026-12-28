@@ -9,8 +9,18 @@ namespace oriel.view
 /// The longest side a picture in the viewer is decoded to.
 priv const MAX_SIDE: u32 = 4096
 
+/// The pixels that a picture in the viewer or the comic reader is counted as.
+pub const LARGE_PIXELS: u64 = 16_000_000
+
 /// The disk cache is pruned to this many files once it holds a hundred more.
 pub const MAX_CACHED: u64 = 5000
+
+/// The least that a file system writes at a time.
+priv const DISK_BLOCK: u64 = 4096
+
+/// How long a file's last part, past its whole blocks, must be to be judged by its zeros: a whole
+/// thumbnail that ends in a plain area can end in some 260 of them. Damage to a shorter part goes unseen.
+priv const LEAST_TAIL: u64 = 1024
 
 /// What the workers need beside a job: found once at start.
 pub struct Kit {
@@ -63,33 +73,70 @@ pub fn cache_name(id: str, pixels: u32) -> str {
     out
 }
 
-/// Makes the picture `key` names and hands it to the window; a new thumbnail is stored after it
-/// is on its way.
+/// What a new thumbnail's file in the cache is made from, once the picture has been shown.
+pub struct Keep { file: str, path: str, video: bool }
+
+/// Makes the picture `key` names and hands it to the window. A new thumbnail's `Keep` goes with it:
+/// the window has it stored when no picture is waiting, since encoding can take longer than decoding.
+/// One that is not in the cache and `heavy` to make is asked for again as that.
 priv fn make_picture(
-    key: str, video: bool, folder: str, kit: Kit, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
+    key: str, video: bool, heavy: bool, folder: str, kit: Kit, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
 ) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker, std.sys.Fs, std.sys.Process } {
+    if cancel.is_cancelled() { return }
     let .Some((kind, pixels, id)) = parse_picture_key(key) else { let _ = post.send(.NotMade { key: key.clone(), why: "bad name" }); return }
     let path = path_of_id(id)
     let file = if kind is .Thumbnail { std.path.join(folder, cache_name(id, pixels)) } else { "" }
-    if file != "" && (std.sys.Fs.exists(file) ?? false) {
-        let read: Option<oriel.media.Still> = try { Option.Some(oriel.media.decode(file, pixels)?) } catch { _ => Option.None }
-        if read is .Some(still) { hand_over(key, move still, true, post); return }
+    if file != "" && !heavy {
+        if read_kept(file, pixels) is .Some(still) { let _ = post.send(.Made { key: key.clone(), cached: true, still, keep: .None }); return }
+        let share = share_of(path, video)
+        if share is .Heavy { .. } { let _ = post.send(.NotKept { key: key.clone(), video, share }); return }
     }
     let made = try { decode_for(kind, path, pixels, video, kit, cancel)? }
     match move made {
         .Err(e) => { let _ = post.send(.NotMade { key: key.clone(), why: e.message.clone() }) }
         .Ok(still) => {
-            // Shown first: encoding takes longer than decoding did.
-            let kept: Option<oriel.media.Still> = if file == "" || kit.vips is .None { .None } else { .Some(still.clone()) }
-            hand_over(key, move still, false, post)
-            if kept is .Some(still) { if encode(still, path, video, kit) is .Some(bytes) { store(file, bytes) } }
+            let keep: Option<Keep> = if file == "" || kit.vips is .None { .None } else { .Some(Keep { file, path, video }) }
+            let _ = post.send(.Made { key: key.clone(), cached: false, still, keep })
         }
     }
 }
 
-priv fn hand_over(key: str, move still: oriel.media.Still, cached: bool, post: oriel.kit.Post<Event>) needs { oriel.kit.Waker } {
-    let _ = post.send(.Made { key: key.clone(), cached, w: still.width, h: still.height, rgba: std.mem.take(mut still.rgba) })
+/// How making a file's thumbnail shares the decoders. A still that can't be read is left to fail.
+priv fn share_of(path: str, video: bool) -> oriel.kit.Share needs { oriel.media.Native } {
+    if video { return .Heavy { pixels: 0 } }
+    if oriel.kit.is_jpeg(path) { return .Full }
+    let info = oriel.media.probe(path) catch { oriel.media.Error { .. } => return .Full }
+    oriel.kit.share_of_still(path, info.width.to_u64() * info.height.to_u64())
 }
+
+/// A thumbnail from the cache; none when it is not there, or not whole.
+priv fn read_kept(file: str, pixels: u32) -> Option<oriel.media.Still> needs { oriel.media.Native, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => return .None }
+    if !is_whole(bytes) { return .None }
+    try { Option.Some(oriel.media.decode_bytes(bytes, pixels)?) } catch { oriel.media.Error { .. } => Option.None }
+}
+
+/// Whether a WebP file is as it was written. After a power loss one can be short, or hold zeros where
+/// its pixels never reached the disk, which a decoder may still take for a picture. A WebP begins with
+/// its own length, and see `shows_damage` for the zeros.
+pub fn is_whole(bytes: [u8]) -> bool {
+    if bytes.len() < 16 || !std.bytes.starts_with(bytes, b"RIFF") { return false }
+    if std.bytes.load_u32_le(bytes, 4).to_u64() + 8 != bytes.len() { return false }
+    if !shows_damage(bytes) { return true }
+    let from: u64 = 0
+    while from + LEAST_TAIL <= bytes.len() {
+        let end = std.num.min<u64>(from + DISK_BLOCK, bytes.len())
+        let at = from
+        while at < end && bytes[at] == 0 { at += 1 }
+        if at == end { return false }
+        from = end
+    }
+    true
+}
+
+/// Whether zeros in place of a disk block would give a WebP's loss away. The simple lossy kind has
+/// a few hundred at most by itself. A lossless one, or one with transparency, has for a plain area.
+priv fn shows_damage(bytes: [u8]) -> bool { bytes.len() >= 16 && std.bytes.eq(bytes[12..16], b"VP8 ") }
 
 priv fn decode_for(
     kind: PictureKind, path: str, pixels: u32, video: bool, kit: Kit, cancel: oriel.runtime.CancelToken
@@ -115,14 +162,23 @@ priv fn encode(still: oriel.media.Still, path: str, video: bool, kit: Kit) -> Op
     try { Option.Some(vips.encode_webp(still, settings)?) } catch { _ => Option.None }
 }
 
-/// A thumbnail that can't be stored is made again next time.
-priv fn store(file: str, bytes: [u8]) needs { std.sys.Fs, oriel.runtime.Sys } {
-    let _ = try oriel.runtime.write_atomic(file, bytes)
+/// Stores a thumbnail in the cache. It appears there whole or not at all, and one that can't be stored,
+/// or that a power loss takes, is made again next time. So it is not flushed, which would take longer
+/// than all the rest, unless `is_whole` could not tell that a power loss took a part of it.
+priv fn store(keep: Keep, still: oriel.media.Still, kit: Kit, cancel: oriel.runtime.CancelToken) needs { oriel.media.Native, oriel.runtime.Sys, std.sys.Fs } {
+    if cancel.is_cancelled() { return }
+    let .Some(bytes) = encode(still, keep.path, keep.video, kit) else { return }
+    if cancel.is_cancelled() { return }
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(keep.file) ?? "")?
+        if shows_damage(bytes) { std.sys.Fs.write_atomic(keep.file, bytes)? } else { std.sys.Fs.write_durable(keep.file, bytes, .Ordered)? }
+    }
 }
 
 /// Deletes the cache's WebP files, all of them or all but the `keep` newest once there are a
-/// hundred more. How many are left, and how many went.
-pub fn trim_cache(folder: str, keep: u64) -> (u64, u64) needs { std.sys.Fs, oriel.runtime.Sys } {
+/// hundred more. The oldest go first, so a cancel leaves the newest. How many are left, and how
+/// many went.
+pub fn trim_cache(folder: str, keep: u64, cancel: Option<oriel.runtime.CancelToken>) -> (u64, u64) needs { std.sys.Fs, oriel.runtime.Sys } {
     let listing = oriel.runtime.read_folder(folder) catch { _ => return (0, 0) }
     let files: Vec<(f64, str)> = []
     for each in listing.entries { if each.name.ends_with(".webp") && each.facts.is_file() { files.push((each.facts.modified_ms(), each.name.clone())) } }
@@ -130,8 +186,11 @@ pub fn trim_cache(folder: str, keep: u64) -> (u64, u64) needs { std.sys.Fs, orie
     if keep > 0 && all <= keep + 100 { return (all, 0) }
     files.sort_by { a, b => b.0.cmp(a.0) }
     let gone: u64 = 0
-    for i in keep..all {
-        if try { std.sys.Fs.remove(std.path.join(folder, files[i].1))? } is .Ok(_) { gone += 1 }
+    let at = all
+    while at > keep {
+        if cancel is .Some(token) && token.is_cancelled() { break }
+        at -= 1
+        if try { std.sys.Fs.remove(std.path.join(folder, files[at].1))? } is .Ok(_) { gone += 1 }
     }
     (all - gone, gone)
 }

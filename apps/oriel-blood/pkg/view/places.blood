@@ -2,8 +2,10 @@
 namespace oriel.view
 
 /// Opens a path someone chose: a folder, or a file, whose folder opens with it in the viewer.
-/// Its answer is `Event.Resolved`.
+/// Its answer is `Event.Resolved`. Pictures and videos need the tools, so until those are found it
+/// waits, and the newest path takes the place of the one before.
 pub fn State.open_path(mut s: State, path: str, mut out: Out) {
+    if !s.equipped { s.asked = path.clone(); return }
     s.resolving = s.next_ask()
     out.jobs.push(.Resolve { ask: s.resolving, path: path.clone(), top: .None })
 }

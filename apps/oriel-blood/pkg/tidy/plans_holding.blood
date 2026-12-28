@@ -280,6 +280,7 @@ priv fn restore_held(catalog: Catalog, places: HoldingPlaces, id: i64) -> Holdin
     let record = restorable(catalog, places, id)?
     let original = record.original_path()
     if path_exists(original) { fail TidyError.Refused { reason: "Something already exists at ${record.original_rel}." } }
+    let held = try oriel.runtime.facts(record.hold_path)
     catalog.ask { mut db => try set_holding_state(mut db, id, "restoring") }?
     try { move_file(catalog, places.held_spot(record.hold_path), spot(original))? } catch {
         std.sys.IoError { kind, path } => {
@@ -291,8 +292,38 @@ priv fn restore_held(catalog: Catalog, places: HoldingPlaces, id: i64) -> Holdin
             fail error
         }
     }
-    catalog.ask { mut db => try set_holding_state(mut db, id, "restored") }?
+    note_restored(catalog, record, if held is .Ok(facts) { .Some(whole_ms(facts.ctime_ns)) } else { .None })?
     record
+}
+
+/// The row of a file that has just gone to holding leaves the library, kept for when it comes back. One
+/// that cannot be kept only leaves: the file has moved already, and a scan finds it when it is back.
+priv fn row_follows_to_holding(catalog: Catalog, id: i64) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let found = catalog.ask { mut db => try holding_record_by_id(mut db, id) }?
+    let .Some(record) = found else { return }
+    let now = (try oriel.runtime.facts(record.hold_path)).ok()
+    let kept = try catalog.ask { mut db => try hold_file_row(mut db, record, now) }
+    if kept is .Err(_) { catalog.ask { mut db => try forget_file(mut db, record.root_id, record.original_rel) }? }
+}
+
+/// Records that a held file is back in its place, and its row with it; see `return_file_row` for
+/// `held_ctime_ms`. A row that will not go back is left to the next scan, or recovery would meet it again
+/// at every start.
+priv fn note_restored(catalog: Catalog, record: HoldingRecord, held_ctime_ms: Option<i64>) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let found = try oriel.runtime.facts(record.original_path())
+    if found is .Ok(now) {
+        let noted = try catalog.ask { mut db => try return_with_row(mut db, record, now, held_ctime_ms) }
+        if noted is .Ok(_) { return }
+    }
+    catalog.ask { mut db => try set_holding_state(mut db, record.id, "restored") }?
+}
+
+priv fn return_with_row(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.runtime.Facts, held_ctime_ms: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut db =>
+        return_file_row(mut db, record, now, held_ctime_ms)?
+        // What was kept of it goes with this.
+        set_holding_state(mut db, record.id, "restored")?
+    }?
 }
 
 /// The held row `id`, when its file can come back: still held, in one of Tidy's own holding

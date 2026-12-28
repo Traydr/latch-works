@@ -1,0 +1,255 @@
+/// Files back from holding: the catalog knows them as it did, without a scan, or reads them again.
+namespace oriel.tidy
+
+/// The one text of every row a query finds.
+priv fn Bench.lines(bench: Bench, sql: str) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    bench.engine.query { mut db => try { texts_of(db.query(sql)?)? } }?
+}
+
+/// All the catalog has read of the archive, by file id. A file's change time, which each move changes, is left out.
+priv fn Bench.readings(bench: Bench) -> Vec<str> needs { std.sys.Fs } fails { TidyError } {
+    let columns: Vec<str> = ["id", "rel_path", "dir", "name", "ext", "is_junk"]
+    for column in held_columns() { if column != "ctime_ms" { columns.push(column.clone()) } }
+    let all = bench.lines("SELECT ${std.text.join([("quote($column)") for column in columns], " || ' ' || ")} FROM files ORDER BY id")?
+    for line in bench.lines("SELECT 'print ' || file_id || ' ' || version || ' ' || size || ' ' || quote(mtime_ms) || ' ' || quote(print) || ' ' || quote(error) FROM file_details ORDER BY file_id")? { all.push(line.clone()) }
+    for line in bench.lines("SELECT 'look ' || left_id || ' ' || right_id || ' ' || version || ' ' || left_size || ' ' || quote(left_mtime_ms) || ' ' || right_size || ' ' || quote(right_mtime_ms) || ' ' || variant FROM file_comparisons ORDER BY left_id, right_id")? { all.push(line.clone()) }
+    all
+}
+
+/// The catalog has the archive's files and no others, and with `dated` each one's change time, so a scan
+/// would read none of them.
+priv fn Bench.check_rows(bench: Bench, at: str, dated: bool) needs { Works } fails { TidyError, std.sys.IoError } {
+    let there = [rel.clone() for rel in Tree.of(bench.archive)?.files.keys() if !oriel.domain.is_folder_system_file(name_of(rel))]
+    there.sort()
+    std.test.assert_eq("$at, the files in the catalog", bench.lines("SELECT rel_path FROM files ORDER BY rel_path")?, there)
+    if !dated { return }
+    for rel in there {
+        let ctime_ms = whole_ms(oriel.runtime.facts("${bench.archive}/$rel")?.ctime_ns)
+        std.test.assert_eq("$at, the change time of $rel", bench.lines("SELECT 'yes' FROM files WHERE rel_path = '$rel' AND ctime_ms = $ctime_ms")?.len(), 1)
+    }
+}
+
+/// The ids of these files, their paths parted by `|`.
+priv fn Bench.ids(bench: Bench, rels: str) -> Vec<i64> needs { std.sys.Fs, std.test.Asserts } fails { TidyError } { [bench.id(rel)? for rel in rels.split("|")] }
+
+test "files back from holding are in the catalog as they were, and nothing is scanned" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        let before = bench.readings()?
+        let looks = "SELECT COUNT(*) FROM file_comparisons"
+        assert bench.number(looks)? > 0
+        let sets = bench.sets(.All)?
+        let rels = "pages/fanbox/101_jp.png|pages/fanbox/101_en.png|pages/pixiv/900_p1.png|dup/forest (1).png|clips/with-sound.mp4|notes.txt"
+        for reopened in [false, true] {
+            let plan = bench.perform(.Hold { file_ids: bench.ids(rels)? })?
+            assert bench.number("SELECT COUNT(*) FROM held_files")? == 6
+            if reopened {
+                // The sets are worked out without them before they are back.
+                bench.engine.close()
+                bench.engine = open_engine(temp.path(), bench.media)?
+                assert bench.sets(.All)?.len() < sets.len()
+            }
+            let undone = bench.undo_once([plan.id])?
+            assert undone.complete && undone.follow_up.is_empty()
+            assert bench.readings()? == before
+            bench.check_rows("undone", true)?
+            assert [set.ids() for set in bench.sets(.All)?] == [set.ids() for set in sets]
+            assert bench.number("SELECT COUNT(*) FROM held_files")? == 0
+        }
+        // Holding's own Restore does the same.
+        let _ = bench.perform(.Hold { file_ids: bench.ids("notes.txt|photos/sunset.png")? })?
+        for rel in ["notes.txt", "photos/sunset.png"] { assert bench.restore(rel)?.follow_up.is_empty() }
+        assert bench.readings()? == before
+        bench.engine.close()
+    } }
+}
+
+test "a file changed while it was held is read again" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-changed")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let rel = "dup/forest (1).png"
+        for change in ["touched", "replaced by a copy of itself", "other bytes of the same size and date"] {
+            let plan = bench.perform(.Hold { file_ids: bench.ids(rel)? })?
+            let held = bench.held()?[0].hold_path.clone()
+            match change {
+                "touched" => run_tool("/bin/chmod", ["640", held.clone()])?
+                "replaced by a copy of itself" => { copy_tree(held, "$held.new")?; std.sys.Fs.remove(held)?; std.sys.Fs.rename("$held.new", held)? }
+                _ => change_unseen(held)?
+            }
+            let undone = bench.undo_once([plan.id])?
+            std.test.assert_eq(change, (undone.complete, undone.follow_up.rescan.clone()), (true, [bench.root.id]))
+            bench.follow_up(undone.follow_up)?
+            bench.check_rows(change, true)?
+            std.test.assert_eq("$change, a copy still", bench.exact_set()?.holds(rel), change != "other bytes of the same size and date")
+        }
+        if std.os.target() is .Windows { return }
+        // Each move of a hard link dates its other names too, whose rows only a scan brings up to date.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${bench.archive}/notes.txt"), std.path.OsPath.from_str("${bench.archive}/notes too.txt"))?
+        bench.scan()?
+        let plan = bench.perform(.Hold { file_ids: bench.ids("notes.txt")? })?
+        bench.undo([plan.id])?
+        bench.check_rows("a hard link", true)?
+    } }
+}
+
+test "what a scan found while files were held is put right when they are back" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-copy")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        // Neither has been hashed, being the only file of its size whenever a scan looked.
+        let plan = bench.perform(.Hold { file_ids: bench.ids("extra/harbour.png")? })?
+        copy_tree(bench.held()?[0].hold_path, "${bench.archive}/extra/again.png")?
+        bench.scan()?
+        bench.undo([plan.id])?
+        let set = bench.set_with("extra/harbour.png")?
+        assert set.kind == .Exact && set.holds("extra/again.png")
+        // A folder a scan found empty is not once its files are back.
+        let emptied = bench.perform(.Hold { file_ids: bench.ids("alt/outfit-a.png|alt/outfit-b.png")? })?
+        bench.scan()?
+        assert bench.engine.list_empty_folders(bench.root.id)?.contains("alt")
+        let undone = bench.undo_once([emptied.id])?
+        assert undone.complete && undone.follow_up.is_empty()
+        assert !bench.engine.list_empty_folders(bench.root.id)?.contains("alt")
+    } }
+}
+
+test "a closer look kept with a held file ends when the other file changes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-look")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let (left, right) = (bench.number("SELECT MIN(left_id) FROM file_comparisons")?, bench.number("SELECT MIN(right_id) FROM file_comparisons WHERE left_id = (SELECT MIN(left_id) FROM file_comparisons)")?)
+        let other = bench.lines("SELECT rel_path FROM files WHERE id = $right")?[0].clone()
+        let plan = bench.perform(.Hold { file_ids: [left] })?
+        assert bench.number("SELECT COUNT(*) FROM held_comparisons WHERE other_id = $right")? == 1
+        change_unseen("${bench.archive}/$other")?
+        bench.scan()?
+        assert bench.undo_once([plan.id])?.complete
+        assert bench.number("SELECT COUNT(*) FROM file_comparisons WHERE left_id = $left AND right_id = $right")? == 0
+    } }
+}
+
+/// Makes a catalog where giving the prints their new key was tried and failed for good.
+priv fn make_old_keyed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_prepared(path)?
+    defer bsqlite.Database.close(move db)
+    note_copy_failed(mut db)?
+}
+
+test "files come back as they were before and after their prints are given a new key" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-keys")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let path = bench_data(temp.path())?.tidy_catalog()
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+        make_old_keyed(path)?
+        let bench = Bench.open(temp.path(), .Full)?
+        let before = bench.readings()?
+        let triggers = bench.lines("SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")?
+        let keyed = "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'file_details' AND sql LIKE '%WITHOUT ROWID%'"
+        for rebuilt in [0i64, 1] {
+            assert bench.number(keyed)? == rebuilt
+            assert bench.number("PRAGMA user_version")? == catalog_migrations().len().to_i64()
+            assert bench.lines("SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")? == triggers
+            let rels = "pages/fanbox/101_jp.png|pages/fanbox/101_en.png|clips/with-sound.mp4"
+            let first = bench.perform(.Hold { file_ids: bench.ids(rels)? })?
+            assert bench.undo_once([first.id])?.follow_up.is_empty()
+            assert bench.readings()? == before
+            let plan = bench.perform(.Hold { file_ids: bench.ids(rels)? })?
+            assert bench.number("SELECT COUNT(*) FROM held_files WHERE print IS NOT NULL")? > 0
+            // The prints are given their key with files in holding.
+            if rebuilt == 0 { bench.sql("DELETE FROM settings WHERE key = 'details_copy_failed'")? }
+            bench.engine.close()
+            bench.engine = open_engine(temp.path(), bench.media)?
+            assert bench.undo_once([plan.id])?.follow_up.is_empty()
+            assert bench.readings()? == before
+            assert bench.number("SELECT COUNT(*) FROM held_files")? == 0
+        }
+        // The triggers still work: a file's new bytes end what was kept of it with another in holding.
+        let pair = "FROM file_comparisons WHERE left_id = (SELECT MIN(left_id) FROM file_comparisons)"
+        let (left, right) = (bench.number("SELECT MIN(left_id) $pair")?, bench.number("SELECT MIN(right_id) $pair")?)
+        let _ = bench.perform(.Hold { file_ids: [left] })?
+        let looks = "SELECT COUNT(*) FROM held_comparisons WHERE other_id = $right"
+        assert bench.number(looks)? == 1
+        bench.sql("UPDATE files SET fingerprint = NULL WHERE id = $right")?
+        assert bench.number(looks)? == 0 && bench.number("SELECT COUNT(*) FROM file_details WHERE file_id = $right")? == 0
+        bench.engine.close()
+    } }
+}
+
+test "a file whose row cannot be kept is held all the same" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-refused")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        bench.sql("CREATE TRIGGER refuse BEFORE INSERT ON held_files BEGIN SELECT RAISE(ABORT, 'no'); END")?
+        let plan = bench.perform(.Hold { file_ids: bench.ids("photos/sunset.png|notes.txt")? })?
+        assert plan.held.files == 2 && bench.number("SELECT COUNT(*) FROM held_files")? == 0
+        bench.check_rows("held", true)?
+        let undone = bench.undo_once([plan.id])?
+        assert undone.complete && undone.follow_up.rescan == [bench.root.id]
+        bench.follow_up(undone.follow_up)?
+        bench.check_rows("undone", true)?
+        bench.check_tree(bench.before)?
+    } }
+}
+
+test "what is kept of held files goes when they do" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-return-gone")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let kept = "SELECT (SELECT COUNT(*) FROM held_files) + (SELECT COUNT(*) FROM held_comparisons)"
+        for rel in ["pages/fanbox/101_jp.png", "pages/fanbox/101_en.png"] {
+            let _ = bench.perform(.Hold { file_ids: bench.ids(rel)? })?
+            assert bench.number(kept)? > 1
+            assert (if rel == "pages/fanbox/101_jp.png" { bench.empty_holding()? } else { bench.delete_held()? }).failed.is_empty()
+            assert bench.number(kept)? == 0
+        }
+        // As forgetting the folder does.
+        let _ = bench.perform(.Hold { file_ids: bench.ids("photos/sunset.png|photos/forest.png")? })?
+        assert bench.number(kept)? > 1
+        bench.sql("DELETE FROM roots")?
+        assert bench.number(kept)? == 0
+    } }
+}
+
+test "a hold and its undo killed at any point leave a catalog that has the files there are" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-hold")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = small_bench(temp.path())?
+        for undoing in [false, true] {
+            let at: u64 = 1
+            loop {
+                bench.engine = open_engine(bench.folder, bench.media)?
+                let hold = PlanRequest.Hold { file_ids: bench.ids("docs/a.txt|docs/b.txt")? }
+                let operation: Operation = if undoing { .Undo { plan_ids: [bench.perform(hold)?.id] } } else { .Perform { request: hold } }
+                bench.engine.close()
+                let end = in_a_child(bench.folder, .Run { operation }, at)
+                std.test.assert_eq("at $at, the child ended as told", end == .Finished || end == .Killed, true)
+                if at % 4 == 0 { let _ = in_a_child(bench.folder, .Open, at / 4) }
+                bench.engine = open_engine(bench.folder, bench.media)?
+                check_nothing_lost(bench, at)?
+                bench.check_rows("at $at", false)?
+                check_undoes(bench, [])?
+                bench.check_rows("at $at, undone and scanned", true)?
+                bench.engine.close()
+                if end == .Finished { break }
+                at += 1
+            }
+            assert at >= least_points(8, 8)
+        }
+    } }
+}

@@ -10,10 +10,11 @@ namespace oriel.media
 /// A still as 8-bit RGB in C memory, rows packed top to bottom, which its holder frees.
 priv struct HardwareStill { width: u32, height: u32, rgb: u64 }
 
-/// The still at `path` (a C string) through the hardware decoder, or why it is left to libvips.
-fn Hardware.still(h: Hardware, path: [u8]) -> HardwareStill needs { Native } fails { Declined } {
+/// The still at `path` (a C string), which `open` is when it is not -1, through the hardware decoder,
+/// or why it is left to libvips.
+fn Hardware.still(h: Hardware, path: [u8], open: i32) -> HardwareStill needs { Native } fails { Declined } {
     if !h.present() { fail .NoDecoder }
-    let plain = read_plain_avif(path)?
+    let plain = read_plain_avif(path, open)?
     let (width, height) = (plain.item.width, plain.item.height)
     // Neither the decoder nor libvips goes past this, and a size below multiplies these.
     if width > 65_536 || height > 65_536 { fail .Decoder }

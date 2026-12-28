@@ -117,7 +117,7 @@ test "a set being checked offers nothing and waits outside every queue" {
         dismissals.add(1, 2)
         assert !checking_sets(computed, dismissals)
         assert stills_to_print(computed, dismissals).is_empty()
-        assert pairs_to_compare(computed, dismissals).is_empty()
+        assert sets_to_compare(computed, dismissals).is_empty()
     }
 }
 

@@ -93,3 +93,16 @@ test "settings that could not be read are not written over" {
     assert out.jobs.len() == 1
     assert Settings.parse("[1]") is .None && Settings.parse("{") is .None && Settings.parse("{}") is .Some(_)
 }
+
+test "a path chosen before the tools are found is kept until then, and the newest one wins" {
+    let out = Out {}
+    let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
+    let s = State.new(oriel.kit.Boot { data: oriel.paths.DataRoot.at("${oriel.paths.drive()}/tmp/oriel-view-asked")?, prefs, variables: Map.new<str, str>(), now_ms: 0 }, mut out)
+    out = Out {}
+    s.open_path("/a", mut out)
+    s.open_path("/b", mut out)
+    assert out.jobs.is_empty() && s.asked == "/b"
+    s.found_tools(Kit {}, mut out)
+    assert out.jobs.len() == 1 && s.asked == ""
+    if out.jobs[0] is .Resolve { ask, path, .. } { assert path == "/b" && ask == s.resolving } else { assert false }
+}

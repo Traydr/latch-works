@@ -45,7 +45,7 @@ pub fn on_shell(mut s: State, move n: oriel.kit.Notice, mut out: Out) {
         }
         .SetUp(f) => if f.tidy { if s.is_ready() { s.add_folder(f.folder, mut out) } else { s.waiting.push(.Folder { path: f.folder.clone() }) } }
         .Folders { folders } => { s.known = folders }
-        .Shown { on } => if !on { s.hide_clips(mut out) }
+        .Shown { on } => if on { s.seen = true; s.want_estimates(mut out) } else { s.hide_clips(mut out) }
         .Picked { paths, ask: _ } => s.folder_chosen(move paths, mut out)
     }
 }

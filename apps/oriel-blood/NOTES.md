@@ -58,6 +58,14 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
   slower for scans.
 - The system's environment may not be read from a worker: provide `std.sys.Env.Snapshot`.
 - `bsqlite` compares `IN (…)` lists one by one: use `json_each`.
+- `bsqlite` reads a whole child table for each parent row deleted when the child's foreign key is its
+  `INTEGER PRIMARY KEY`: make such a table `WITHOUT ROWID`. It also reads the whole table for
+  `a = ? OR b = ?`, whatever the indexes: use two statements.
+- `bsqlite` may look rows up by an index on one column (`files.size`) though a unique one on others fits, once
+  a query has a join and several conditions: find the row's id first, and join by that alone.
+- `bsqlite` fails a commit that brings the log over 262,144 pages (1 GB) with `ResourceLimit`: split big copies.
+- `bsqlite` renames no table (`Unsupported` or `Sql`) while the database has any trigger: drop them all, rename, and
+  make them again.
 - `std.sys.Fs.lock` is `flock`, so two opens in one process also conflict. `std.os.args()` leaves out
   the program's name.
 - macOS keeps large freed blocks: call `oriel.media.release_free_memory()` after a burst of decoding.

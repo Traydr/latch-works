@@ -1,5 +1,6 @@
 /// The one way a file is converted, for Convert's changes and for its estimates alike: a still to
-/// AVIF through libvips and libavif, or an animation or a video through ffmpeg.
+/// AVIF through libvips and libavif, or an animation or a video through ffmpeg. A change to what
+/// comes out moves `ESTIMATE_VERSION`.
 namespace oriel.tidy
 
 /// What a conversion makes of its source.

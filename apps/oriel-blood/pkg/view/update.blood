@@ -46,7 +46,12 @@ pub fn on(mut s: State, move m: oriel.msg.ViewMsg, mut out: Out) {
             let size = 140 + std.f32.round(ui.clamp01(ratio) * 20.0).to_u32() * 10
             if size != s.settings.thumbnail_size { s.settings.thumbnail_size = size; s.save(mut out) }
         }
-        .ClearThumbnails => out.jobs.push(.ClearThumbnails { folder: s.data.view_thumbnails() })
+        .ClearThumbnails => {
+            // What pruning would still delete goes with the rest, and the ones still to be stored are of the cache too.
+            out.shell.push(.Cancel { key: PRUNE })
+            out.shell.push(.Cancel { key: KEEP })
+            out.jobs.push(.ClearThumbnails { folder: s.data.view_thumbnails() })
+        }
         .Diagnostics { open } => { s.diagnostics = open; s.report = if open { write_report(s) } else { "" } }
         .DiagnosticsRefresh => { s.report = write_report(s) }
         .DiagnosticsCopy => {
@@ -219,13 +224,28 @@ priv fn on_command(mut s: State, name: str, mut out: Out) {
 
 /// Asks the decoders for pictures. A video's wait until it is known where ffmpeg is.
 priv fn want_pictures(mut s: State, keys: Vec<str>, mut out: Out) {
-    let thumbnails = s.data.view_thumbnails()
     for key in keys {
-        let .Some((_, _, id)) = parse_picture_key(key) else { continue }
+        let .Some((kind, _, id)) = parse_picture_key(key) else { continue }
         let video = s.settings.filters.video_extensions.contains(oriel.domain.get_extension(path_of_id(id)))
         if video && !s.equipped { s.waiting.push(key.clone()); continue }
-        out.jobs.push(.Picture { key: key.clone(), video, thumbnails: thumbnails.clone(), kit: s.kit.clone() })
+        // Only thumbnails are kept.
+        s.want_picture(key, video, if kind is .Thumbnail { .Full } else { .Heavy { pixels: LARGE_PIXELS } }, mut out)
     }
+}
+
+/// Goes on with what waited for the tools: the path to open, or the last folder, and the videos.
+pub fn State.found_tools(mut s: State, move kit: Kit, mut out: Out) {
+    s.kit = move kit
+    s.equipped = true
+    let asked = std.mem.take(mut s.asked)
+    if asked != "" { s.open_path(asked, mut out) } else { s.restore(mut out) }
+    let waiting = std.mem.take(mut s.waiting)
+    want_pictures(mut s, waiting, mut out)
+    if s.viewer.open && s.viewer.video.link == 0 { s.start_video(mut out) }
+}
+
+priv fn State.want_picture(s: State, key: str, video: bool, share: oriel.kit.Share, mut out: Out) {
+    out.jobs.push(.Picture { key: key.clone(), video, share, thumbnails: s.data.view_thumbnails(), kit: s.kit.clone() })
 }
 
 /// Takes a worker's answer in, on the window's thread, which alone may touch the textures.
@@ -236,16 +256,11 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
             s.loaded = !broken
             if settings is .Some(read) { s.settings = read }
             s.recursive = s.settings.recursive_default
-            let asked = std.mem.take(mut s.asked)
-            if asked != "" { s.open_path(asked, mut out) } else { s.restore(mut out) }
         }
-        .Equipped { kit, cached } => {
-            s.kit = move kit
-            s.equipped = true
-            s.cached = cached
-            let waiting = std.mem.take(mut s.waiting)
-            want_pictures(mut s, waiting, mut out)
-            if s.viewer.open && s.viewer.video.link == 0 { s.start_video(mut out) }
+        .Equipped { kit } => s.found_tools(move kit, mut out)
+        .Pruned { cached } => {
+            s.cached = .Some(cached)
+            if s.diagnostics { s.report = write_report(s) }
         }
         .NotSaved => out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be saved", s.data.view_settings())))
         .Resolved { ask, path, folder, file, top } => if ask == s.resolving { s.resolved(move folder, move file, path, top, mut out) }
@@ -254,13 +269,16 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
         .ScanProblem { round, message } => if round == s.round { s.problem = message }
         .Scanned { round, listed } => s.listed(round, move listed, mut out)
         .Listing { path, folders } => if s.browser is .Some(b) && b.path == path { s.browser = .Some(Browser { path, folders: .Some(folders ?? []) }) }
-        .Made { key, cached, w, h, rgba } => {
+        .Made { key, cached, still, keep } => {
+            let (w, h) = (still.width, still.height)
             if cached { s.stats.from_disk += 1 } else { s.stats.made += 1 }
             if key.starts_with("vp|") && w > 0 {
                 if parse_picture_key(key) is .Some((_, _, id)) { s.sized(id, h.to_f32() / w.to_f32(), false, mut out) }
             }
-            tex.put(mut sh, key, rgba, w, h)
+            tex.put(mut sh, key, still.rgba, w, h)
+            if keep is .Some(keep) { out.jobs.push(.Store { keep, still, kit: s.kit.clone() }) }
         }
+        .NotKept { key, video, share } => s.want_picture(key, video, share, mut out)
         .NotMade { key, why } => {
             s.stats.failed += 1
             if parse_picture_key(key) is .Some((kind, _, id)) {
@@ -274,7 +292,7 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
         .Frame { link } => s.show_frame(link, mut sh)
         .Playing { link, state } => s.playing(link, move state, mut out)
         .Cleared { gone } => {
-            s.cached = 0
+            s.cached = .Some(0)
             out.shell.push(.Toast(oriel.kit.Toast { detail: oriel.domain.format.plural(gone, "file"), ..oriel.kit.Toast.done("Thumbnail cache cleared") }))
         }
     }

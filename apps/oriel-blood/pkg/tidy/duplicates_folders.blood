@@ -7,6 +7,9 @@ namespace oriel.tidy
 /// How many path parts below the root a folder is told apart by: `art/twitter/someone`.
 pub const FOLDER_DEPTH: u64 = 3
 
+/// The most folders `FolderHistory.scores` compares two by two.
+const FEW_FOLDERS: u64 = 4
+
 /// A folder of a root, as a full path inside it.
 @derive(Eq, Hash, Show)
 pub struct RootFolder { pub root_id: i64, pub dir: str }
@@ -15,15 +18,21 @@ pub struct RootFolder { pub root_id: i64, pub dir: str }
 @derive(Eq, Hash)
 struct FolderWin { depth: u64, kept: RootFolder, removed: RootFolder }
 
+/// A folder of a root, cut to a depth.
+@derive(Eq, Hash)
+struct FolderAt { depth: u64, root_id: i64, dir: str }
+
 /// How often the owner kept one folder's copy over another's, at every depth up to
 /// `FOLDER_DEPTH`, and the orders they set by hand.
 pub struct FolderHistory {
     priv wins: Map<FolderWin, i64>
+    /// Each folder at a depth, with those of its root it won over or lost to there, once each.
+    priv rivals: Map<FolderAt, Vec<str>>
     priv orders: Vec<FolderOrder>
 }
 
 pub fn FolderHistory.new(orders: Vec<FolderOrder>) -> FolderHistory {
-    FolderHistory { wins: Map.new(), orders: orders.clone() }
+    FolderHistory { wins: Map.new(), rivals: Map.new(), orders: orders.clone() }
 }
 
 /// The first `depth` parts of a folder inside its root.
@@ -57,6 +66,10 @@ pub fn FolderHistory.record(mut history: FolderHistory, root_id: i64, kept: str,
         if pair.0 == pair.1 || counted.contains(pair) { continue }
         let win = folder_win(depth, root_id, pair.0, root_id, pair.1)
         let times = history.wins.get_cloned(win) ?? 0
+        if times == 0 && !history.wins.contains(folder_win(depth, root_id, pair.1, root_id, pair.0)) {
+            history.rivals.push_entry(FolderAt { depth, root_id, dir: pair.0.clone() }, pair.1.clone())
+            history.rivals.push_entry(FolderAt { depth, root_id, dir: pair.1.clone() }, pair.0.clone())
+        }
         history.wins.insert(win, times + 1)
         counted.push(pair)
     }
@@ -113,10 +126,58 @@ pub fn FolderHistory.standing_between(history: FolderHistory, left: RootFolder, 
 }
 
 /// Each folder's score among `folders`: one up for every other folder it comes before or usually
-/// wins over, one down for every one it comes after or usually loses to. Higher is the folder to
-/// keep from.
+/// wins over, one down for every one it comes after or usually loses to, as `standing_between` has
+/// it. Higher is the folder to keep from.
+///
+/// One picture can be in thousands of folders, so this does not compare every two of them: it goes
+/// from each folder to those an order or a decision sets against it. A few are quicker compared.
 pub fn FolderHistory.scores(history: FolderHistory, folders: [RootFolder]) -> Vec<i64> {
-    let scores: Vec<i64> = Vec.with_capacity(folders.len())
+    if folders.len <= FEW_FOLDERS { return history.scores_by_pair(folders) }
+    // Folders that are one at `FOLDER_DEPTH` stand alike, so they are scored once, as a kind.
+    let kinds: Map<RootFolder, u64> = Map.new()
+    let sizes: Vec<i64> = []
+    let kind_of: Vec<u64> = Vec.with_capacity(folders.len)
+    for folder in folders {
+        let kind = kinds.ensure(RootFolder { root_id: folder.root_id, dir: folder_cut(folder.dir, FOLDER_DEPTH) }, sizes.len())
+        if kind == sizes.len() { sizes.push(0) }
+        sizes[kind] += 1
+        kind_of.push(kind)
+    }
+    if sizes.len() < 2 { return Vec.filled(folders.len, 0) }
+
+    let found = ScoredPlaces.of(kinds.keys_view())
+    found.take_orders(history)
+    found.take_wins(history)
+
+    let scores: Vec<i64> = Vec.with_capacity(sizes.len())
+    // The last kind each kind was counted against, from 1. A pair counts once, by the first that
+    // says how it stands.
+    let counted: Vec<u64> = Vec.filled(sizes.len(), 0)
+    for kind in 0..sizes.len() {
+        let score: i64 = 0
+        // Orders go first, at every depth, and the deepest depth first in both.
+        for place in found.of_kind[kind] {
+            for spot in found.places[place].spots {
+                let order = found.orders[spot.order]
+                for at in 0..order.len() {
+                    if at == spot.at { continue }
+                    let others = count_kinds(found.places[order[at]].kinds, sizes, kind + 1, mut counted)
+                    score += if spot.at < at { others } else { -others }
+                }
+            }
+        }
+        for place in found.of_kind[kind] {
+            for rival in found.places[place].rivals {
+                score += rival.sign * count_kinds(found.places[rival.place].kinds, sizes, kind + 1, mut counted)
+            }
+        }
+        scores.push(score)
+    }
+    [scores[kind] for kind in kind_of]
+}
+
+priv fn FolderHistory.scores_by_pair(history: FolderHistory, folders: [RootFolder]) -> Vec<i64> {
+    let scores: Vec<i64> = Vec.with_capacity(folders.len)
     for folder in folders {
         let score: i64 = 0
         for other in folders {
@@ -129,6 +190,99 @@ pub fn FolderHistory.scores(history: FolderHistory, folders: [RootFolder]) -> Ve
         scores.push(score)
     }
     scores
+}
+
+/// How many folders the `kinds` not yet counted for `turn` hold, which then are.
+priv fn count_kinds(kinds: [u64], sizes: [i64], turn: u64, mut counted: Vec<u64>) -> i64 {
+    let held: i64 = 0
+    for kind in kinds {
+        if counted[kind] == turn { continue }
+        counted[kind] = turn
+        held += sizes[kind]
+    }
+    held
+}
+
+/// Where a folder is in one of the owner's orders.
+@derive(Copy)
+struct OrderSpot { order: u64, at: u64 }
+
+/// A folder decided against, and whether it usually lost (1), won (-1) or neither (0).
+@derive(Copy)
+struct Rival { place: u64, sign: i64 }
+
+/// A folder at a depth that some of the folders being scored are in.
+struct ScoredPlace { folder: FolderAt, kinds: Vec<u64>, spots: Vec<OrderSpot>, rivals: Vec<Rival> }
+
+/// The places of the kinds being scored, at every depth, and what the history says between them.
+struct ScoredPlaces {
+    index: Map<FolderAt, u64>
+    places: Vec<ScoredPlace>
+    /// The places each kind is in, deepest first.
+    of_kind: Vec<Vec<u64>>
+    /// The places at each depth, from 1.
+    at_depth: Vec<Vec<u64>>
+    /// The places each order holds, in its order. An order that holds none is empty.
+    orders: Vec<Vec<u64>>
+}
+
+priv fn ScoredPlaces.of(kinds: [RootFolder]) -> ScoredPlaces {
+    let found = ScoredPlaces { index: Map.new(), places: [], of_kind: [], at_depth: [[] for _ in 0..FOLDER_DEPTH], orders: [] }
+    for kind in 0..kinds.len {
+        let own: Vec<u64> = []
+        for up in 0..FOLDER_DEPTH {
+            let depth = FOLDER_DEPTH - up
+            let folder = FolderAt { depth, root_id: kinds[kind].root_id, dir: folder_cut(kinds[kind].dir, depth) }
+            let place = found.index.ensure(folder.clone(), found.places.len())
+            if place == found.places.len() {
+                found.places.push(ScoredPlace { folder, kinds: [], spots: [], rivals: [] })
+                found.at_depth[depth - 1].push(place)
+            }
+            found.places[place].kinds.push(kind)
+            own.push(place)
+        }
+        found.of_kind.push(own)
+    }
+    found
+}
+
+priv fn ScoredPlaces.take_orders(mut found: ScoredPlaces, history: FolderHistory) {
+    for order in history.orders {
+        let held: Vec<u64> = []
+        for dir in order.folders {
+            let .Some(place) = found.index.get_cloned(FolderAt { depth: order.depth, root_id: order.root_id, dir: dir.clone() }) else { continue }
+            // A folder named twice is where it is first.
+            let spots = found.places[place].spots.len()
+            if spots > 0 && found.places[place].spots[spots - 1].order == found.orders.len() { continue }
+            found.places[place].spots.push(OrderSpot { order: found.orders.len(), at: held.len() })
+            held.push(place)
+        }
+        found.orders.push(held)
+    }
+}
+
+priv fn ScoredPlaces.take_wins(mut found: ScoredPlaces, history: FolderHistory) {
+    for place in 0..found.places.len() {
+        let own = found.places[place].folder.clone()
+        let .Some(known) = history.rivals.get_view(own) else { continue }
+        // Whichever are fewer: its rivals, or the places here. A folder most others lost to has a
+        // rival for each, and most sets have few places.
+        let near = found.at_depth[own.depth - 1]
+        let against: Vec<u64> = []
+        if known.len() < near.len() {
+            for dir in known {
+                if found.index.get_cloned(FolderAt { depth: own.depth, root_id: own.root_id, dir: dir.clone() }) is .Some(other) { against.push(other) }
+            }
+        } else {
+            for other in near { if other != place && found.places[other].folder.root_id == own.root_id { against.push(other) } }
+        }
+        for other in against {
+            let dir = found.places[other].folder.dir.clone()
+            let won = history.wins.get_cloned(folder_win(own.depth, own.root_id, own.dir, own.root_id, dir)) ?? 0
+            let lost = history.wins.get_cloned(folder_win(own.depth, own.root_id, dir, own.root_id, own.dir)) ?? 0
+            if won + lost > 0 { found.places[place].rivals.push(Rival { place: other, sign: sign_of(won - lost) }) }
+        }
+    }
 }
 
 priv fn sign_of(value: i64) -> i64 {
