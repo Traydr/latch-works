@@ -61,6 +61,9 @@ priv fn identity_params(record: HoldingRecord, now: oriel.runtime.Facts) -> SqlP
 /// now or the catalog has one there. It takes the file's new change time only when `held_ctime_ms`, its
 /// change time just before it left holding, is what it had when it got there. Otherwise something
 /// touched it meanwhile, or a crash left nobody to say, and the old one has the next scan read it again.
+///
+/// Nothing comes back where a change time says nothing, since new bytes of the same size and date would then
+/// pass for the old ones: one no later than the file's own date, as in `tells_changes`.
 fn return_file_row(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.runtime.Facts, held_ctime_ms: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let columns = held_columns()
     let name = name_of(record.original_rel)
@@ -75,7 +78,7 @@ fn return_file_row(mut db: bsqlite.Database, record: HoldingRecord, now: oriel.r
     // No scan has seen it there since.
     let back = execute_named(mut db, "INSERT OR IGNORE INTO files (id, root_id, rel_path, dir, name, ext, is_junk, last_seen_scan, ${std.text.join(columns, ", ")})
       SELECT f.file_id, :root, :rel, :dir, :name, :ext, 0, 0, ${std.text.join(kept, ", ")}
-        FROM held_files f WHERE f.holding_id = :holding AND $SAME_FILE_SQL", params)?
+        FROM held_files f WHERE f.holding_id = :holding AND CAST(f.held_ctime_ms AS INTEGER) > CAST(f.mtime_ms AS INTEGER) AND $SAME_FILE_SQL", params)?
     if back == 0 { return }
     let _ = db.exec_params("INSERT INTO file_details (file_id, version, size, mtime_ms, print, error)
       SELECT file_id, print_version, size, mtime_ms, print, print_error FROM held_files WHERE holding_id = ?1 AND print_version IS NOT NULL", [.Int(record.id)])?
