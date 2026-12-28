@@ -28,7 +28,7 @@ test "narrow lists drop the folder's column, then modified, then dimensions" {
 }
 
 priv fn category(category: oriel.tidy.OptimizeCategory, files: i64, bytes: i64, duplicate_bytes: i64, ratio: f64) -> oriel.tidy.CategoryCount {
-    oriel.tidy.CategoryCount { category, files, bytes, duplicate_bytes, estimate: if ratio < 0.0 { .None } else { .Some(oriel.tidy.OptimizeEstimate { category, ratio, ratio_low: ratio, ratio_high: ratio, sampled: 4 }) } }
+    oriel.tidy.CategoryCount { category, files, bytes, duplicate_bytes, stamp: 0, estimate: if ratio < 0.0 { .None } else { .Some(oriel.tidy.OptimizeEstimate { category, ratio, ratio_low: ratio, ratio_high: ratio, sampled: 4 }) } }
 }
 
 priv fn folder(move categories: Vec<oriel.tidy.CategoryCount>, shrink: oriel.tidy.ShrinkTotals) -> oriel.tidy.Tidy {

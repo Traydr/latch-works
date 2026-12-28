@@ -21,9 +21,10 @@ priv fn recover_interrupted_plans(catalog: Catalog, data: oriel.paths.DataRoot) 
     for record in unsettled {
         if can_settle(data, record.root_path) && places.holds(record.hold_path) { settle_holding_row(catalog, places, record)? }
     }
-    let roots = catalog.ask { mut db => try list_roots(mut db) }?
     let touched: Vec<i64> = []
     let interrupted = catalog.ask { mut db => try interrupted_steps(mut db) }?
+    // Every start and every change comes through here, and listing the roots counts all their files.
+    let roots: Vec<Root> = if interrupted.is_empty() { [] } else { catalog.ask { mut db => try list_roots(mut db) }? }
     for left in interrupted {
         let step = left.step.clone()
         if !can_settle(data, step.root_path) || !step.is_in_place() || is_unsettled(catalog, step)? { continue }

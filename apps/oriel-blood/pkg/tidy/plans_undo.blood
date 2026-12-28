@@ -13,6 +13,7 @@ priv fn undo_plan(core: EngineCore, plan_id: i64) needs {
 } fails { TidyError } {
     let steps = core.catalog.ask { mut db => try load_steps(mut db, plan_id, .Done, true) }?
     let run = core.change_run(plan_id, .None, false)?
+    run.folder_files = .Some(held_by_folder(core.catalog, plan_id, steps)?)
     let in_use: Vec<str> = []
     let failed: Vec<str> = []
     Progress.phase("Undoing", steps.len())
@@ -107,7 +108,10 @@ priv fn undo_step(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { st
             spot(step.source_path()).check()?
             std.sys.Fs.make_dir_all(step.source_path())?
             // Finder or Explorer may have written fresh files into the folder already; those win.
-            bring_back(catalog, run.places, held_with_folder(catalog, step)?)
+            let held = if run.folder_files is .Some(files) {
+                files.get_cloned(RootFolder { root_id: step.root_id, dir: step.from_rel.clone() }) ?? []
+            } else { held_with_folder(catalog, step)? }
+            bring_back(catalog, run.places, held)
         }
     }
 }
@@ -121,10 +125,29 @@ priv fn row_follows_back(catalog: Catalog, run: ChangeRun, step: StepRecord, tar
 
 /// The held system files that left with a removed folder.
 priv fn held_with_folder(catalog: Catalog, step: StepRecord) -> Vec<i64> needs { std.sys.Fs } fails { TidyError } {
-    let records = catalog.ask { mut db => try holding_records(mut db, "h.plan_id = ?1 AND h.root_id = ?2 AND h.state = 'held' AND h.reason IN (?3, ?4)", [
-        .Int(step.plan_id), .Int(step.root_id), bsqlite.OwnedVal.text(FOLDER_FILES_REASON), bsqlite.OwnedVal.text(FINDER_SETTINGS_REASON),
-    ]) }?
+    let records = catalog.ask { mut db => try held_folder_files(mut db, step.plan_id, step.root_id) }?
     [record.id for record in records if dir_of(record.original_rel) == step.from_rel]
+}
+
+/// The same for every folder a plan removed, read at once: a plan can have thousands. `restore_held`
+/// asks each row again just before its file moves.
+priv fn held_by_folder(catalog: Catalog, plan_id: i64, steps: [StepRecord]) -> Map<RootFolder, Vec<i64>> needs { std.sys.Fs } fails { TidyError } {
+    let root_ids: Vec<i64> = []
+    for step in steps { if step.action == .RemoveFolder { push_unique(mut root_ids, [step.root_id]) } }
+    let files: Map<RootFolder, Vec<i64>> = Map.new()
+    for root_id in root_ids {
+        for record in catalog.ask({ mut db => try held_folder_files(mut db, plan_id, root_id) })? {
+            files.push_entry(RootFolder { root_id, dir: dir_of(record.original_rel) }, record.id)
+        }
+    }
+    files
+}
+
+/// The system files a plan's removed folders left in holding, of one root.
+priv fn held_folder_files(mut db: bsqlite.Database, plan_id: i64, root_id: i64) -> Vec<HoldingRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    holding_records(mut db, "h.plan_id = ?1 AND h.root_id = ?2 AND h.state = 'held' AND h.reason IN (?3, ?4)", [
+        .Int(plan_id), .Int(root_id), bsqlite.OwnedVal.text(FOLDER_FILES_REASON), bsqlite.OwnedVal.text(FINDER_SETTINGS_REASON),
+    ])?
 }
 
 priv fn undo_conversion(catalog: Catalog, run: ChangeRun, step: StepRecord) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {

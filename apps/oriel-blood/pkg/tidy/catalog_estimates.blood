@@ -1,0 +1,77 @@
+/// Convert's estimates between runs of the app: one settings row for each root and category, with
+/// what the estimate was made for. An estimate that no longer fits is left to be written over, and a
+/// root's go with it, so there are never more than a few rows a root.
+namespace oriel.tidy
+
+priv const ESTIMATE_KEY: str = "estimate"
+
+/// What makes the samples, by version: another encoder makes files of another size.
+priv fn sample_makers(media: Media, libavif: Option<oriel.media.Libavif>) -> str needs { oriel.media.Native } {
+    let vips = if media.vips is .Some(found) { found.version() } else { "none" }
+    let avif = if libavif is .Some(found) { (try found.version()).ok() ?? "unknown" } else { "none" }
+    let ffmpeg = if media.ffmpeg is .Some(_) { oriel.paths.MEDIA_TOOLS_VERSION } else { "none" }
+    "estimate $ESTIMATE_VERSION, libvips $vips, libavif $avif, ffmpeg $ffmpeg"
+}
+
+/// The estimates earlier runs stored that these makers would make again. A row that does not read is
+/// no estimate.
+priv fn read_estimates(mut db: bsqlite.Database, makers: str) -> Vec<KeptEstimate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<KeptEstimate> = []
+    for row in db.query("SELECT key, value FROM settings WHERE key GLOB '$ESTIMATE_KEY:*'")?.rows {
+        let (.Ok(key), .Ok(value)) = (try cell_text(row, 0), try cell_text(row, 1)) else { continue }
+        if parse_estimate(key, value, makers) is .Some(kept) { found.push(kept.clone()) }
+    }
+    found
+}
+
+priv fn parse_estimate(key: str, text: str, makers: str) -> Option<KeptEstimate> {
+    let parts = key.split(":")
+    if parts.len() != 3 { return .None }
+    let root_id = (try std.text.parse_i64(parts[1])).ok()?
+    let category = OptimizeCategory.parse(parts[2])?
+    let stored = std.json.Cursor.new(text)
+    if (try stored.raw()) is .Err(_) || json_text(stored, "makers")? != makers { return .None }
+    .Some(KeptEstimate {
+        root_id
+        files: json_int(stored, "files")?
+        bytes: json_int(stored, "bytes")?
+        stamp: json_int(stored, "stamp")?
+        quality: VideoQuality.parse(json_text(stored, "quality")?)?
+        estimate: OptimizeEstimate {
+            category
+            sampled: json_int(stored, "sampled")?
+            ratio: json_share(stored, "ratio")?
+            ratio_low: json_share(stored, "ratioLow")?
+            ratio_high: json_share(stored, "ratioHigh")?
+        }
+    })
+}
+
+/// A size as a share of another.
+priv fn json_share(object: std.json.Cursor, key: str) -> Option<f64> {
+    let value = (try json_field(object, key)?.as_f64()).ok()?
+    if value >= 0.0 && value < std.f64.INFINITY { .Some(value) } else { .None }
+}
+
+/// Stores an estimate for later runs, unless its root has gone meanwhile. It changes nothing in the
+/// catalog, so its row is counted with the scratch writes.
+priv fn store_estimate(mut db: bsqlite.Database, mut scratch: ScratchWrites, kept: KeptEstimate, makers: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let made = kept.estimate.clone()
+    let value = std.bytes.Bytes.new()
+    value.push_str("{\"files\":${kept.files},\"bytes\":${kept.bytes},\"stamp\":${kept.stamp},\"quality\":\"${kept.quality.as_str()}\",\"makers\":")
+    push_json_text(mut value, makers)
+    value.push_str(",\"sampled\":${made.sampled},\"ratio\":${made.ratio},\"ratioLow\":${made.ratio_low},\"ratioHigh\":${made.ratio_high}}")
+    let before = db.total_changes()
+    let _ = db.exec_params("INSERT INTO settings (key, value) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM roots WHERE id = ?3)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value", [
+        bsqlite.OwnedVal.text("$ESTIMATE_KEY:${kept.root_id}:${made.category.as_str()}")
+        bsqlite.OwnedVal.text(std.text.from_utf8_lossy(value))
+        .Int(kept.root_id)
+    ])?
+    scratch.rows += db.total_changes() - before
+}
+
+/// Forgets a root's estimates.
+priv fn drop_estimates(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM settings WHERE key GLOB '$ESTIMATE_KEY:$root_id:*'")?
+}

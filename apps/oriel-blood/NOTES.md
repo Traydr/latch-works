@@ -48,6 +48,10 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
 - `bsqlite` has no TEMP tables, named parameters, `PRAGMA data_version`, custom collations or
   correlated subqueries (`IN (SELECT …)` works). It is fast: 20,000 inserts in 0.14 s.
 - `http.Client` buffers request bodies, so streamed uploads are written on `http.Socket`.
+- `http.Client.Reactor` keeps connections, and never sends a POST again when the server had closed the
+  one it went out on; `post_item` in `sync/client.blood` does.
+- An `http.Socket` over TLS is no use after a read that ran into its deadline: the next request on it hangs.
+  Over plain TCP it goes on.
 - C varargs on Apple arm64: fill all eight integer registers of an `@indirect` call, and later
   arguments land where `va_arg` reads. Pass doubles with `.to_bits()`.
 - `dbg` disappears in release builds. Tests build unoptimised unless `--release`, 10 to 20 times

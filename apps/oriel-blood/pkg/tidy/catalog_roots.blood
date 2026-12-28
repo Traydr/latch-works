@@ -34,6 +34,13 @@ pub fn find_root(mut db: bsqlite.Database, root_id: i64) -> Option<Root> needs {
     .None
 }
 
+/// The folder of the root with this id, if it is still configured. `find_root` counts the root's files
+/// too, which takes longer the larger the library is.
+fn find_root_path(mut db: bsqlite.Database, root_id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let paths = texts_of(db.query_params("SELECT path FROM roots WHERE id = ?1", [.Int(root_id)])?)?
+    paths.try_pop()
+}
+
 /// A path's last name, or the path itself when it has none.
 priv fn base_name(path: str) -> str {
     let end = path.len()
@@ -86,6 +93,7 @@ fn remove_root(mut db: bsqlite.Database, places: HoldingPlaces, root_id: i64) ne
 priv fn delete_root(mut db: bsqlite.Database, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params("DELETE FROM convertible_files WHERE root_id = ?1", [.Int(root_id)])?
     let _ = db.exec_params("DELETE FROM roots WHERE id = ?1", [.Int(root_id)])?
+    drop_estimates(mut db, root_id)?
     prints_changed(mut db)?
 }
 
