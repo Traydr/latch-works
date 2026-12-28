@@ -37,7 +37,8 @@ priv fn check_plan_roots(core: EngineCore, plan_id: i64) -> Vec<i64> needs { std
 }
 
 priv fn apply_locked(core: EngineCore, plan_id: i64) -> Applied needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     let root_ids = check_plan_roots(core, plan_id)?
     // Convert's encodes hold 30 bytes a pixel each, freed but kept by the allocator.

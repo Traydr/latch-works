@@ -70,6 +70,8 @@ pub struct Item {
     /// When the file at hand, or its part, began, and how long it has been paused since: what the
     /// time left is reckoned from.
     since_ms: i64 = 0
+    /// How far it had got by then: of several files under way the one named can be half done.
+    since_share: f64 = 0.0
     held_ms: i64 = 0
     seen_ms: i64 = 0
     /// Its worker was told to stop.
@@ -200,6 +202,7 @@ pub fn State.read_progress(mut s: State, now_ms: i64, mut out: Out) {
     let was = s.queue.items[i].progress
     if s.queue.items[i].seen_ms == 0 || p.item != was.item || p.stage != was.stage {
         s.queue.items[i].since_ms = now_ms
+        s.queue.items[i].since_share = std.num.max<f64>(p.shown_share(), 0.0)
         s.queue.items[i].held_ms = 0
     } else if s.queue.items[i].paused { s.queue.items[i].held_ms += now_ms - s.queue.items[i].seen_ms }
     s.queue.items[i].seen_ms = now_ms
@@ -345,18 +348,21 @@ priv fn Item.pausing_after(i: Item) -> str {
 /// say little about its pace.
 const TIME_LEFT_AFTER_MS: i64 = 5000
 
+/// How far the part of the file at hand has got; negative when it cannot say. A named part says only
+/// its own share: the encode's last share is no measure of the check or the move that follow it.
+priv fn Progress.shown_share(p: Progress) -> f64 { if p.stage != "" { p.stage_share } else if p.item != "" { p.item_share } else { -1.0 } }
+
 /// "Encoding · 47% · about 3 min left": the part of the file at hand, and how far it has got.
 fn Item.stage_detail(i: Item) -> str {
     let p = i.progress
-    // A named part says only its own share: the encode's last share is no measure of the check or
-    // the move that follow it.
-    let share = if p.stage != "" { p.stage_share } else if p.item != "" { p.item_share } else { -1.0 }
+    let share = p.shown_share()
     let parts: Vec<str> = []
     if p.stage != "" { parts.push(p.stage.clone()) }
     if share >= 0.0 {
         parts.push("${percent(share)}%")
         let ran = i.seen_ms - i.since_ms - i.held_ms
-        if !i.paused && share >= 0.01 && share < 1.0 && ran >= TIME_LEFT_AFTER_MS { parts.push(time_left((ran.to_f64() * (1.0 - share) / share / 1000.0).to_i64())) }
+        let went = share - i.since_share
+        if !i.paused && went >= 0.01 && share < 1.0 && ran >= TIME_LEFT_AFTER_MS { parts.push(time_left((ran.to_f64() * (1.0 - share) / went / 1000.0).to_i64())) }
     }
     std.text.join(parts, " · ")
 }

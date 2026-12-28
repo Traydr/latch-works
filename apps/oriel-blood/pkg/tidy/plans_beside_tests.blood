@@ -1,0 +1,269 @@
+/// Conversions that run beside one another: what may, what the progress says of them, and that a
+/// stop, a pause, a failure or a full disk with several under way leaves every file whole.
+namespace oriel.tidy
+
+priv const CLIP_ACTION: [OptimizeCategory; 1] = [.VideoRemux]
+
+/// An archive of `count` MOVs, each its own, that Convert repackages.
+fn clips_bench(folder: str, count: u64) -> Bench needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error, oriel.paths.RootError } {
+    put_clips(folder, count)?
+    Bench.over(folder, child_media())?
+}
+
+priv fn put_clips(folder: str, count: u64) needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error } {
+    let (media, full, clips) = (Media.locate(), "$folder/full", "$folder/archive/clips")
+    put_archive(.Full, media, full)?
+    std.sys.Fs.make_dir_all(clips)?
+    let ffmpeg = media.ffmpeg.clone() ?? "ffmpeg"
+    for at in 0..count {
+        run_tool(ffmpeg, ["-y", "-loglevel", "error", "-i", "$full/clips/talk.mov", "-t", "${1 + at / 10}.${at % 10}", "-c", "copy", "$clips/clip$at.mov"])?
+        oriel.runtime.set_modified("$clips/clip$at.mov", ORIGINAL_NS + at.to_i64() * 1_000_000)?
+    }
+    std.sys.Fs.remove_tree(full)?
+}
+
+priv fn a_step(id: i64, from: str, to: str, sha256: str, spec: StepSpec) -> StepRecord {
+    StepRecord {
+        id, plan_id: 1, action: spec.action(), root_id: 1, root_path: "/r", from_rel: from.clone(), to_abs: .Some("/r/$to"), spec: spec.clone()
+        expected_size: 1, expected_mtime_ms: 0.0, expected_ctime_ms: 0.0, status: .Pending, message: .None, bytes_before: 1, bytes_after: .None
+        holding_id: .None, source_sha256: if sha256 == "" { .None } else { .Some(sha256.clone()) }, output_sha256: .None
+    }
+}
+
+test "conversions that share a file or its bytes are one chain, in the order planned" {
+    provide { std.Unsafe } { provide { oriel.domain.Unicode.Live } {
+    let gif = StepSpec.ConvertAnimation { mime_type: .Gif }
+    let copy = StepSpec.ConvertVideo { video: .Copy, audio: .Copy, quality: .High, require_smaller: false }
+    let encode = StepSpec.ConvertVideo { video: .Encode { codec: .Avc }, audio: .Copy, quality: .High, require_smaller: false }
+    let steps = [
+        a_step(0, "a.mov", "a.mp4", "one", copy), a_step(1, "copies/a.mov", "copies/a.mp4", "one", copy), a_step(2, "copies/b.mov", "copies/b.mp4", "one", copy)
+        a_step(3, "loop.gif", "loop.mp4", "", gif), a_step(4, "c.mov", "c.mp4", "", copy)
+        // Its own path is where the next would go.
+        a_step(5, "d.mp4", "d.mp4", "", copy), a_step(6, "D.mov", "D.mp4", "", copy)
+        // The encode was planned first, so the name is its.
+        a_step(7, "e.webm", "e.mp4", "", encode), a_step(8, "e.mov", "e.mp4", "", copy), a_step(9, "f.wmv", "f.mp4", "", encode)
+        // One name on a Mac's disk, with its accent composed and not.
+        a_step(10, "caf\u{e9}.mov", "caf\u{e9}.mp4", "", copy), a_step(11, "cafe\u{301}.mkv", "cafe\u{301}.mp4", "", copy)
+        // Its target is that of a copy.
+        a_step(12, "copies/c.mov", "copies/a.mp4", "", copy)
+    ]
+    let (chains, left) = split_chains(steps, [at for at in 0..13])
+    assert chains == [[0u64, 1, 2, 12], [3], [4], [5, 6], [10, 11]]
+    assert left == [7, 8, 9]
+    } }
+}
+
+test "of several conversions the progress names the first until it ends" {
+    let said = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move said)
+    provide { oriel.runtime.Sys } { provide { Told(said, unwatched()) } {
+        let beside = std.sync.Shared.new_mutex(Beside { done: 3 })
+        defer std.sync.Shared.release_mutex(move beside)
+        say(beside, 1, "a", "Repackaging")
+        say(beside, 2, "b", "Repackaging")
+        say(beside, 1, "a", "Checking")
+        say(beside, 2, "b", "Checking")
+        say(beside, 3, "c", "Repackaging")
+        for id in [3i64, 1, 2] { beside.with_mutex { mut all => all.end(id) } }
+    } }
+    assert said.with_mutex { mut lines => lines.clone() } == [
+        "a", "a: Repackaging", "a", "a: Checking", "4 done", "b", "b: Checking", "5 done", "-", "6 done"
+    ]
+}
+
+priv fn say(beside: std.sync.Shared<std.sync.Mutex<Beside>>, id: i64, name: str, stage: str) needs { Progress } {
+    provide { Progress.Beside(beside, id) } {
+        Progress.item(.Some(ProgressPart { name: name.clone() }))
+        Progress.stage(.Some(ProgressPart { name: "$name: $stage" }))
+    }
+}
+
+/// Keeps what the progress was told, in words.
+priv layer Told(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>, pause: oriel.runtime.PauseToken): Progress {
+    fn phase(label: str, _total: u64) { said.with_mutex { mut lines => lines.push(label.clone()) } }
+    fn done(count: u64) { said.with_mutex { mut lines => lines.push("$count done") } }
+    fn item(part: Option<ProgressPart>) { said.with_mutex { mut lines => lines.push(if part is .Some(named) { named.name.clone() } else { "-" }) } }
+    fn stage(part: Option<ProgressPart>) { if part is .Some(named) { said.with_mutex { mut lines => lines.push(named.name.clone()) } } }
+    fn paused_here(_here: bool) {}
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(_on: bool) {}
+    fn background(_on: bool) {}
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+@target(os: "macos")
+test "copies and hard links of one video stay so through a repackaging, with one encode" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-links")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        put_clips(temp.path(), 3)?
+        let clips = temp.join("archive/clips")?
+        for at in 0..4 { std.sys.Fs.link_os(std.path.OsPath.from_str("$clips/clip0.mov"), std.path.OsPath.from_str("$clips/link$at.mov"))? }
+        for at in 0..2 { run_tool("/bin/cp", ["-p", "$clips/clip1.mov", "$clips/copy$at.mov"])? }
+        let bench = Bench.over(temp.path(), child_media())?
+        defer bench.engine.close()
+        let plan = bench.perform(.Optimize { root_id: bench.root.id, categories: CLIP_ACTION.to_vec(), file_ids: .None })?
+        assert (plan.done, bench.steps(plan.id)?.count({ step => step.message == .Some(SAME_RESULT) })) == (9, 6)
+        assert oriel.runtime.facts("${bench.archive}/clips/clip0.mp4")?.links == 5
+        for at in 0..2 { assert state_at("${bench.archive}/clips/copy$at.mp4")? == state_at("${bench.archive}/clips/clip1.mp4")? }
+        // The catalog has each as it is, so a scan finds nothing changed.
+        let now = "${bench.archive}/clips"
+        for rel in ["clip0", "link0", "link1", "link2", "link3", "copy0", "clip1"] {
+            let there = whole_ms(oriel.runtime.facts("$now/$rel.mp4")?.ctime_ns)
+            std.test.assert_eq("$rel's change time", bench.number("SELECT CAST(ctime_ms AS INTEGER) FROM files WHERE rel_path = 'clips/$rel.mp4'")?, there)
+        }
+        bench.undo_and_check([plan.id])?
+        assert oriel.runtime.facts("$now/clip0.mov")?.links == 5
+    } }
+}
+
+test "a stop leaves no more sets of copies half converted than there are lanes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-sets")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let sets = beside_concurrency() * 2
+        put_clips(temp.path(), sets)?
+        for at in 0..sets { run_tool("/bin/cp", ["-p", temp.join("archive/clips/clip$at.mov")?, temp.join("archive/clips/copy$at.mov")?])? }
+        let bench = Bench.over(temp.path(), child_media())?
+        defer bench.engine.close()
+        // Were every first copy converted before any second, this would split them all.
+        let applied = provide { Progress.Quiet(unwatched()) } { provide { StopsAfter(sets) } {
+            bench.change(.Optimize { root_id: bench.root.id, categories: CLIP_ACTION.to_vec(), file_ids: .None })?
+        } }
+        assert applied.plan.status == .Cancelled
+        let now = Tree.of(bench.archive)?
+        let split: u64 = 0
+        for at in 0..sets { if now.has("clips/clip$at.mp4") != now.has("clips/copy$at.mp4") { split += 1 } }
+        std.test.assert_eq("$split of $sets sets split", split <= sets / 2, true)
+        bench.follow_up(applied.follow_up)?
+        bench.undo_and_check([applied.plan.id])?
+    } }
+}
+
+/// An ffmpeg that says it has begun and waits to be let go before it converts, and fails for what is
+/// named in `refused`.
+priv fn waiting_ffmpeg(folder: str, media: Media) -> Media needs { Works } fails { std.sys.IoError, oriel.tools.ToolError } {
+    let shim = "$folder/ffmpeg-that-waits"
+    std.sys.Fs.make_dir_all("$folder/begun")?
+    std.sys.Fs.write(shim, std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in *-c:v*) touch \"$folder/begun/$$$$\"; while [ ! -f '$folder/go' ]; do sleep 0.01; done;; esac\nif [ -f '$folder/refused' ]; then case \"$$*\" in *\"$$(cat '$folder/refused')\"*) echo 'no room' >&2; exit 1;; esac; fi\nexec '${media.ffmpeg.clone() ?? ""}' \"$$@\"\n"))?
+    run_tool("/bin/chmod", ["755", shim.clone()])?
+    Media { ffmpeg: .Some(shim), ffprobe: media.ffprobe.clone() }
+}
+
+/// Repackages the clips under a pause token of its own; the plan, when it ran.
+priv fn convert_clips(engine: TidyEngine, root_id: i64, pause: oriel.runtime.PauseToken) -> Option<PlanSummary> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
+} {
+    let request = PlanRequest.Optimize { root_id, categories: CLIP_ACTION.to_vec(), file_ids: .None }
+    let ended = provide { Progress.Quiet(pause) } { try engine.run(engine.ask(.Perform { request })) }
+    if ended is .Ok(.Performed(performed)) { .Some(performed.applied.plan.clone()) } else { .None }
+}
+
+/// How many conversions have begun.
+priv fn begun(folder: str) -> u64 needs { std.sys.Fs } {
+    let names: Vec<std.sys.DirEntry> = std.sys.Fs.list("$folder/begun") ?? []
+    names.len()
+}
+
+/// Waits until this many conversions have begun, a minute at most.
+priv fn wait_for_begun(folder: str, count: u64) needs { std.sys.Fs, oriel.runtime.Sys } {
+    let never = oriel.runtime.CancelToken.new()
+    let tries: u64 = 0
+    while begun(folder) < count && tries < 6000 {
+        let _ = never.sleep(10_000_000)
+        tries += 1
+    }
+}
+
+@target(os: "macos")
+test "a stop, a pause and a failure with several conversions under way leave every file whole" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, std.sys.Env.Snapshot, Progress.Quiet(unwatched()) } {
+        let lanes = beside_concurrency()
+        if lanes < 2 { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-stop")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let folder = temp.path()
+        let bench = clips_bench(folder, lanes + 3)?
+        bench.engine.close()
+        bench.engine = open_engine(folder, waiting_ffmpeg(folder, bench.media)?)?
+        defer bench.engine.close()
+
+        // Stopped with every lane at work: none has changed anything, and the plan can be asked again.
+        let stop = unwatched()
+        let (at_work, stopped): (u64, Option<PlanSummary>) = scope {
+            let running = fork { convert_clips(bench.engine, bench.root.id, stop) }
+            wait_for_begun(folder, lanes)
+            let at_work = begun(folder)
+            stop.cancel_token().cancel()
+            (at_work, std.tasks.Task.join_ok(move running))
+        }
+        assert at_work == lanes
+        assert stopped is .Some(plan) && plan.status == .Cancelled && plan.done == 0
+        assert bench.held()?.is_empty()
+        bench.check_tree(bench.before)?
+        assert bench.number("SELECT COUNT(*) FROM temp_files")? == 0
+
+        // Paused, their tools hold still and nothing else begins; let go, all of it finishes but the
+        // one refused.
+        std.sys.Fs.remove_tree("$folder/begun")?
+        std.sys.Fs.make_dir_all("$folder/begun")?
+        std.sys.Fs.write("$folder/refused", std.bytes.of_str("clip1.mov"))?
+        let pause = unwatched()
+        let (held_still, whole, resumed): (u64, bool, Option<PlanSummary>) = scope {
+            let running = fork { convert_clips(bench.engine, bench.root.id, pause) }
+            wait_for_begun(folder, lanes)
+            let _ = pause.pause()
+            wait_ms(200)
+            let _ = try std.sys.Fs.write("$folder/go", [])
+            wait_ms(400)
+            let held_still = begun(folder)
+            let now = try Tree.of(bench.archive)
+            let whole = now is .Ok(tree) && tree.files.keys().count({ rel => rel.ends_with(".mov") }) == lanes + 3
+            let _ = pause.resume()
+            (held_still, whole, std.tasks.Task.join_ok(move running))
+        }
+        assert held_still == lanes && whole
+        assert resumed is .Some(plan) && plan.status == .Partial && (plan.failed, plan.done) == (1, lanes.to_i64() + 2)
+        let plan = bench.engine.list_plans(PlanListRequest { root_id: .None, offset: 0, limit: 1 })?[0].id
+        assert bench.step_from(plan, "clips/clip1.mov")?.status == .Failed
+        assert state_at("${bench.archive}/clips/clip1.mov")? == bench.before.file("clips/clip1.mov")
+        assert bench.number("SELECT COUNT(*) FROM temp_files")? == 0
+        bench.check_holding()?
+        bench.undo_and_check([plan])?
+    } }
+}
+
+priv fn wait_ms(ms: u64) needs { oriel.runtime.Sys } { let _ = oriel.runtime.CancelToken.new().sleep(ms * 1_000_000) }
+
+@target(os: "macos")
+test "a disk that fills with several conversions under way loses nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-beside-full")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        attach_disk(temp.path(), 64)?
+        defer detach_disk(temp.path())?
+        let folder = temp.path()
+        let bench = clips_bench(folder, 8)?
+        defer bench.engine.close()
+        let filler = "$folder/disk/filler"
+        let filled: u64 = 0
+        for size in [4_000_000u64, 400_000, 100_000] {
+            loop {
+                let piece = "$filler-$filled"
+                let written: Option<()> = try std.sys.Fs.write(piece, Vec.filled(size, 1u8))
+                if written.is_none() { discard(piece); break }
+                filled += 1
+            }
+        }
+        let request = PlanRequest.Optimize { root_id: bench.root.id, categories: CLIP_ACTION.to_vec(), file_ids: .None }
+        let plan = bench.change(request)?.plan.clone()
+        std.test.assert_eq("some of it failed: $plan", plan.failed > 0 && plan.done + plan.failed == 8, true)
+        check_nothing_lost(bench, 0)?
+        for at in 0..filled { std.sys.Fs.remove("$filler-$at")? }
+        bench.scan()?
+        let rest = bench.perform(request)?
+        assert rest.done == plan.failed
+        if plan.can_undo() { bench.undo([plan.id, rest.id])? } else { bench.undo([rest.id])? }
+        bench.check_tree(bench.before)?
+    } }
+}

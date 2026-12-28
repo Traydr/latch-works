@@ -220,6 +220,8 @@ pub struct ConvertedFile {
     size: i64
     mtime_ms: i64
     identity: FileIdentity
+    /// Its names on disk: more than one for a hard link of an earlier result.
+    links: u64
     kind: FileKind
     format: FileFormat
     width: Option<i64> = .None
@@ -242,7 +244,7 @@ pub struct ConvertedFile {
 /// Rewrites a converted file's row, which keeps its id and what the owner said about it: its
 /// new place and bytes, the facts just checked, and every other derived column as for new bytes.
 /// Other rows of the same inode, which a hard link of the result has just touched, take its
-/// change time.
+/// change time; a file with one name has none, and is spared the search, which reads every row.
 pub fn replace_converted_file(mut db: bsqlite.Database, root_id: i64, from: str, file: ConvertedFile) needs { std.sys.Fs } fails { bsqlite.Error } {
     let except: Vec<str> = ["format", "probe_version", "width", "height", "frames", "duration_ms", "video_codec", "audio_codec", "audio_streams", "bitrate", "head_hash", "sha256", "reencoded"]
     let written: Vec<str> = [column.clone() for column in except]
@@ -283,6 +285,7 @@ pub fn replace_converted_file(mut db: bsqlite.Database, root_id: i64, from: str,
           size = :size, mtime_ms = :mtime_ms, ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
           kind = :kind, $resets, $assignments
           WHERE root_id = :root_id AND rel_path = :from", params)?
+    if file.links == 1 { return }
     let _ = db.exec_params("UPDATE files SET ctime_ms = ?1 WHERE dev = ?2 AND ino = ?3", [.Real(file.identity.ctime_ms.to_f64()), bsqlite.OwnedVal.text(file.identity.dev), bsqlite.OwnedVal.text(file.identity.ino)])?
 }
 

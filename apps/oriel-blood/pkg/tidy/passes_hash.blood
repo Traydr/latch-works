@@ -116,11 +116,10 @@ pub fn hash_whole_file(path: str, expected: HashedState) -> str needs { std.sys.
     hash_whole_file_reporting(path, expected, false) { _ => () }?
 }
 
-/// `hash_whole_file` for one long read at a time, such as a large video's in a change: `on_read`
-/// hears how many bytes it has read after each piece. With `holds`, paused as a tool is
-/// (asked-for work, not background) it waits between pieces rather than reading on. Reads that
-/// run several at once do not hold and finish their file, to come to rest together at a
-/// checkpoint.
+/// `hash_whole_file` for a long read, such as a large video's in a change: `on_read` hears how many
+/// bytes it has read after each piece. With `holds`, paused as a tool is (asked-for work, not
+/// background) it waits between pieces rather than reading on. The hash pass's reads do not hold and
+/// finish their file, to come to rest together at a checkpoint.
 pub fn hash_whole_file_reporting(path: str, expected: HashedState, holds: bool, on_read: (u64) -> () from { on_read }) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { HashError } {
     let digest = try { digest_file(path, holds, on_read)? } catch {
         std.sys.IoError { .. } => fail HashError.Unreadable

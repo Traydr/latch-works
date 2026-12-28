@@ -368,11 +368,13 @@ priv fn run_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> bool nee
 }
 
 /// Applies a reviewed plan and answers how many steps found their file changed since the scan. AVIF
-/// encodes run several at once; every other step runs in order, so a folder's junk leaves before the
-/// folder does. Each step settles on its own, and a stopped run leaves the remaining steps pending
-/// and the plan `cancelled`.
+/// encodes run several at once, and so do the conversions that leave most cores idle
+/// (`plans_beside.blood`); every other step runs in order, so a folder's junk leaves before the folder
+/// does. Each step settles on its own, and a stopped run leaves the remaining steps pending and the
+/// plan `cancelled`.
 priv fn apply_plan(core: EngineCore, plan_id: i64) -> u64 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     let subject = core.catalog.ask { mut db => try plan_subject(mut db, plan_id) }?
     let kind: Option<PlanKind> = if subject is .Some(about) { .Some(about.kind) } else { .None }
@@ -388,7 +390,8 @@ priv fn apply_plan(core: EngineCore, plan_id: i64) -> u64 needs {
 }
 
 priv fn run_steps(core: EngineCore, run: ChangeRun, steps: [StepRecord]) -> u64 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress,
+    oriel.runtime.Sys, oriel.media.Native, oriel.domain.Unicode
 } fails { TidyError } {
     let stale: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -406,10 +409,11 @@ priv fn run_steps(core: EngineCore, run: ChangeRun, steps: [StepRecord]) -> u64 
         }
         firsts.push(at)
     }
-    Progress.phase(if total == 0 { "Changing files" } else { describe_action(steps[0].action, run.kind) }, total)
+    let label = if total == 0 { "Changing files" } else { describe_action(steps[0].action, run.kind) }
+    Progress.phase(label, total)
     for stills in [firsts, copies] {
         if stills.is_empty() { continue }
-        Progress.phase(describe_action(.ConvertAvif, run.kind), total)
+        say_phase(mut label, describe_action(.ConvertAvif, run.kind), done.load(.Acquire), total)
         run_concurrently(stills.len(), still_concurrency(), 1) { index, _ => try {
             // A still's encode runs in this process, and a pause lets it finish.
             Progress.runs_through_pause(true)
@@ -418,17 +422,24 @@ priv fn run_steps(core: EngineCore, run: ChangeRun, steps: [StepRecord]) -> u64 
             Progress.done(done.fetch_add(1, .AcqRel) + 1)
         } }?
     }
-    let label: str = ""
-    for at in others {
+    let (chains, in_order) = split_chains(steps, others)
+    let finished = run_chains(core, run, steps, chains, mut label, done.load(.Acquire), stale)?
+    for at in in_order {
         progress_checkpoint()?
+        say_phase(mut label, describe_action(steps[at].action, run.kind), finished, total)
         if run_step(core, run, steps[at])? { let _ = stale.fetch_add(1, .AcqRel) }
         Progress.item(.None)
-        let now = describe_action(steps[at].action, run.kind)
-        if now != label {
-            Progress.phase(now, total)
-            label = now
-        }
-        Progress.done(done.fetch_add(1, .AcqRel) + 1)
+        finished += 1
+        Progress.done(finished)
     }
     stale.load(.Acquire)
+}
+
+/// Says what the steps now under way do, when that has changed. A phase starts with nothing done, so
+/// the count goes with it.
+priv fn say_phase(mut label: str, now: str, done: u64, total: u64) needs { Progress } {
+    if now == label { return }
+    label = now.clone()
+    Progress.phase(now, total)
+    Progress.done(done)
 }
