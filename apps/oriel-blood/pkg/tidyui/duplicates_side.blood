@@ -158,7 +158,8 @@ priv fn folder_words(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, view: Se
     let p = cx.p
     let (font, small) = (oriel.kit.medium(oriel.kit.SMALL), oriel.kit.regular(oriel.kit.CAPTION))
     let key = if at < 9 { oriel.kit.display("alt-${at + 1}") } else { "" }
-    let left = room - 24.0 - (if key == "" { 0.0 } else { 38.0 })
+    // Windows writes the key out, which takes more than the 38 a Mac's needs.
+    let left = room - 24.0 - (if key == "" { 0.0 } else { std.num.max<f32>(38.0, v.measure_text(key, small) + 22.0) })
     let name = oriel.kit.fit(mut v, view.folders[at], font, left * 0.55, .Start)
     let note = oriel.kit.fit(mut v, view.notes[at], small, left - v.measure_text(name, font) - 12.0, .End)
     oriel.kit.icon(mut v, "icon", .Folder, 16.0, p.muted)

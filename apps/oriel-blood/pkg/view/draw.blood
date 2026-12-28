@@ -45,7 +45,7 @@ priv fn place(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, name:
     let inset = depth * 14.0
     let font = if current { oriel.kit.medium(oriel.kit.BODY) } else { oriel.kit.regular(oriel.kit.BODY) }
     // The kit's own fit does not know of the inset.
-    let label = oriel.kit.fit(mut v, name, font, oriel.kit.SIDEBAR_WIDTH - 62.0 - inset, .End)
+    let label = oriel.kit.fit(mut v, name, font, oriel.kit.SIDEBAR_WIDTH - 70.0 - inset, .End)
     v.row(key, ui.Box { pad: ui.Insets { left: inset, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         oriel.kit.nav_item(mut v, cx, "item", oriel.kit.NavItem { label, icon, current }, move msg)
     }

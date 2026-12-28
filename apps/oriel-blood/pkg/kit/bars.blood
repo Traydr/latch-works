@@ -54,7 +54,7 @@ pub fn nav_item<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, item: NavItem, mov
     let ink = if item.current { p.foreground } else if item.quiet { p.muted } else { p.sidebar_ink }
     let font = if item.current { medium(BODY) } else { regular(BODY) }
     let note_w: f32 = if item.note == "" { 0.0 } else { v.measure_text(item.note, regular(CAPTION)) + 10.0 }
-    let name = fit(mut v, item.label, font, SIDEBAR_WIDTH - 16.0 - 20.0 - 24.0 - note_w - 2.0, .End)
+    let name = fit(mut v, item.label, font, SIDEBAR_WIDTH - 16.0 - 20.0 - 24.0 - 8.0 - note_w - 2.0, .End)
     v.row(key, ui.Box {
         style: st, h: .Fixed { pt: NAV_ITEM }, gap: 8.0, align: .Center
         pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
