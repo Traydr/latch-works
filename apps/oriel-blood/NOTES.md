@@ -101,6 +101,8 @@ Tried on Blood 0.0.25, Windows 11 x64, LLVM 21, Visual Studio 2026. The compiler
   holds the scan code. Screen positions start at the top left.
 - `ui` does not pass on whether Windows is dark, though its C has `blood_win_system_appearance`: `app`
   binds it. Emoji are drawn in one colour. `ui.desktop` has no badge or notifications.
+- `ui.desktop.open_files` gives its dialog no owner there, so the window behind still takes clicks and acts on them once
+  the dialog is gone. `oriel.runtime.pick_windows_folder` shows the same dialog over the window.
 - With `unified_toolbar` `ui` draws minimize, maximize and close itself, 46 points wide and 32 high whatever the
   header's height, dark or light by the window's theme. It gives out no window handle: `appkit.blood` finds it.
 - `Process` can kill a tool but not suspend it. A kill reads as signal 9.

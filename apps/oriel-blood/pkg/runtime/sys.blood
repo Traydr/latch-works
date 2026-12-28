@@ -46,6 +46,8 @@ pub shareable extern service Sys {
     priv fn win_recycle(path: [u8]) -> u32 = "oriel_win_recycle";
     /// Windows' words for an `HRESULT`, and how many bytes of `out` they take.
     priv fn win_words(code: u32, mut out: [u8]) -> u64 = "oriel_win_words";
+    /// Answers 0 or an `HRESULT`, and in `taken` how many bytes of `out` the folder takes.
+    priv fn win_pick_folder(owner: u64, title: [u8], button: [u8], from: [u8], mut out: [u8], mut taken: u64) -> u32 = "oriel_win_pick_folder";
     /// Answers an `HRESULT`. The window stands under the shortcut of that id on the taskbar.
     fn win_take_shortcut_id(id: [u8]) -> u32 = "oriel_win_take_shortcut_id";
 }

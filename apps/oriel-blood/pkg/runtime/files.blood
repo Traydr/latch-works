@@ -109,19 +109,39 @@ pub fn recycle_folder(path: str) needs { Sys } fails { NotRecycled } {
     if code != 0 { fail NotRecycled { words: recycle_words(code) } }
 }
 
+/// Windows did not show its folder dialog, or what was chosen is no folder on a disk.
+pub struct NoPicker { pub words: str }
+
+/// Windows' folder dialog over the window `owner`, which waits for the answer: `ui.desktop`'s names no
+/// owner, so there a click on the window meanwhile is kept, and acts once the dialog is gone. None for
+/// Cancel. `from` is where it opens, or empty for where it was last. Both paths are as Windows writes them.
+/// On the window's own thread.
+pub fn pick_windows_folder(owner: u64, title: str, button: str, from: str) -> Option<str> needs { Sys } fails { NoPicker } {
+    // As many bytes as the longest path Windows has can take.
+    let out: Vec<u8> = Vec.filled(98_304, 0)
+    let taken = 0u64
+    let code = Sys.win_pick_folder(owner, title, button, from, mut out[..], mut taken)
+    // `ERROR_CANCELLED`.
+    if code == 0x8007_04C7 { return .None }
+    if code != 0 { fail NoPicker { words: windows_words(code) } }
+    .Some(std.text.from_utf8_lossy(out[..taken]))
+}
+
 priv fn recycle_words(code: u32) -> str needs { Sys } {
     match code {
         // `COPYENGINE_E_RECYCLE_FORCE_NUKE`, for which the shell has no words of its own, nor for these.
         0x8027_0036 => "It is too large for the bin, a path in it is too long, or this drive has no bin or has it off. Windows would have deleted it for good."
         0x8027_0027 | 0x8027_0028 => "A file in it is open in another program."
         0x8027_0021 | 0x8027_0022 => "Windows does not allow it."
-        _ => {
-            let room: [u8; 1024] = [0; 1024]
-            let length = Sys.win_words(code, mut room)
-            let words = if length == 0 { "" } else { std.text.from_utf8_lossy(room[..length]) }
-            if words.is_empty() { "Windows gives the error $code." } else { words }
-        }
+        _ => windows_words(code)
     }
+}
+
+priv fn windows_words(code: u32) -> str needs { Sys } {
+    let room: [u8; 1024] = [0; 1024]
+    let length = Sys.win_words(code, mut room)
+    let words = if length == 0 { "" } else { std.text.from_utf8_lossy(room[..length]) }
+    if words.is_empty() { "Windows gives the error $code." } else { words }
 }
 
 /// Sets the modification time of `path` itself to `ns` since 1970, leaving its access time.

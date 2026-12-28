@@ -90,9 +90,15 @@ priv fn scroll_to(mut a: App, mut w: ui.Scene<oriel.msg.Msg>, id: ui.Id, y: f32)
 
 /// The system's picker. It holds the window until it is answered; none chosen gives an empty list.
 /// A script can answer it first, and a headless run has nobody else to.
-priv fn pick(mut a: App, title: str, button: str, from: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host } {
+priv fn pick(mut a: App, title: str, button: str, from: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host, oriel.runtime.Sys, ObjC } {
     if std.mem.take(mut a.picks) is .Some(path) { return [oriel.domain.full_path(path)] }
     if a.launch.headless { return [] }
+    if std.os.target() is .Windows && folders {
+        let chosen = oriel.runtime.pick_windows_folder(windows_window(), title, button, oriel.domain.shown_path(from)) catch {
+            oriel.runtime.NoPicker { words } => { a.show_toast(oriel.kit.Toast.fault("The picker could not open", words), .None); Option<str>.None }
+        }
+        return if chosen is .Some(path) { [oriel.domain.full_path(path)] } else { [] }
+    }
     let kinds: Vec<str> = []
     for each in extensions { kinds.push(each.clone()) }
     let options = ui.desktop.OpenFileOptions {

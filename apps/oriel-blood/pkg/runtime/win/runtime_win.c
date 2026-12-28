@@ -307,6 +307,50 @@ uint32_t oriel_win_recycle(const uint8_t *path, size_t length) {
     return (uint32_t)asked.result;
 }
 
+// UTF-8 as wide text, or NULL. The caller frees it.
+static wchar_t *wide_text(const uint8_t *utf8, size_t length) {
+    if (length > 32000) return NULL;
+    wchar_t *wide = calloc(length + 1, sizeof *wide);
+    if (wide && length && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)utf8, (int)length, wide, (int)length)) { free(wide); return NULL; }
+    return wide;
+}
+
+// Shows Windows' folder dialog over the window `owner`, which takes no input until it is answered; the
+// thread has to be that window's. `from` is where it opens, as Windows writes paths, or empty for where it
+// was last. The folder chosen goes to `out` as UTF-8, and its length to `taken`. 0, or an HRESULT, which is
+// that of ERROR_CANCELLED for Cancel.
+uint32_t oriel_win_pick_folder(uint64_t owner, const uint8_t *title, size_t title_length, const uint8_t *button, size_t button_length,
+                               const uint8_t *from, size_t from_length, uint8_t *out, size_t room, uint64_t *taken) {
+    *taken = 0;
+    HRESULT entered = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(entered)) return (uint32_t)entered;
+    wchar_t *words = wide_text(title, title_length), *verb = wide_text(button, button_length), *start = wide_text(from, from_length), *path = NULL;
+    IFileOpenDialog *dialog = NULL;
+    IShellItem *folder = NULL, *chosen = NULL;
+    DWORD options = 0;
+    HRESULT result = words && verb && start ? CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dialog) : E_INVALIDARG;
+    if (SUCCEEDED(result)) result = IFileOpenDialog_GetOptions(dialog, &options);
+    if (SUCCEEDED(result)) result = IFileOpenDialog_SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST);
+    if (SUCCEEDED(result)) result = IFileOpenDialog_SetTitle(dialog, words);
+    if (SUCCEEDED(result)) result = IFileOpenDialog_SetOkButtonLabel(dialog, verb);
+    // A folder that is gone or offline only leaves the dialog where it was last.
+    if (SUCCEEDED(result) && from_length && SUCCEEDED(SHCreateItemFromParsingName(start, NULL, &IID_IShellItem, (void **)&folder))) (void)IFileOpenDialog_SetFolder(dialog, folder);
+    if (SUCCEEDED(result)) result = IFileOpenDialog_Show(dialog, (HWND)(uintptr_t)owner);
+    if (SUCCEEDED(result)) result = IFileOpenDialog_GetResult(dialog, &chosen);
+    if (SUCCEEDED(result)) result = IShellItem_GetDisplayName(chosen, SIGDN_FILESYSPATH, &path);
+    if (SUCCEEDED(result)) {
+        int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, (int)wcslen(path), (char *)out, (int)room, NULL, NULL);
+        if (length > 0) *taken = (uint64_t)length; else result = HRESULT_FROM_WIN32(GetLastError());
+    }
+    CoTaskMemFree(path);
+    if (chosen) IShellItem_Release(chosen);
+    if (folder) IShellItem_Release(folder);
+    if (dialog) IFileOpenDialog_Release(dialog);
+    free(start); free(verb); free(words);
+    CoUninitialize();
+    return (uint32_t)result;
+}
+
 // Windows' words for an HRESULT, as UTF-8 without a line's end. Their length, 0 when it has none.
 uint64_t oriel_win_words(uint32_t code, uint8_t *out, size_t room) {
     wchar_t text[512];
