@@ -77,3 +77,24 @@ test "grey pixels are the ones the Rust app reads" {
         assert (read.width, read.height, read.frames, read.has_alpha) == (120, 80, 1, false)
     } }
 }
+
+@target(os: "macos")
+test "a picture reads the same through one opening of its file as by its name" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-media-once")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let (vips, libavif) = (open_libvips()?, open_libavif()?)
+        let clear = vips.encode_webp(chart(400, 300, true), WebpSettings.lossy(82, 4))?
+        let plain = libavif.encode_archive(chart(400, 300, false), 1)?
+        for (name, bytes) in [("clear.webp", clear), ("still.avif", plain.clone())] {
+            let path = temp.join(name)?
+            std.sys.Fs.write(path, bytes)?
+            assert vips.probe_through(path, true)? == vips.probe_through(path, false)?
+            assert vips.grey_through(path, 32, .None, true)? == vips.grey_through(path, 32, .None, false)?
+        }
+        // libvips takes this name for a table, and no reading of the bytes may answer for it.
+        let table = temp.join("still.csv")?
+        std.sys.Fs.write(table, plain)?
+        assert (try { let _ = vips.probe(table)?; "" } catch { Error { message } => message }).contains("unsupported image format")
+    } }
+}

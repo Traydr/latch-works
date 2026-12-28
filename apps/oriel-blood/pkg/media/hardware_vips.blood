@@ -38,7 +38,7 @@ priv fn Vips.hardware_image(v: Vips, mut refs: Refs, header: u64, file: [u8]) ->
     let e = v.enums
     if v.get("vips_image_get_bands", header)? != 3 || v.format(header)? != e.format_uchar
         || v.interpretation(header)? != e.srgb || (v.int_field(header, "n-pages")? ?? 1) != 1 { return .Err(.Format) }
-    let still = match try v.hardware.still(file) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    let still = match try v.hardware.still(file, refs.file) { .Ok(s) => s, .Err(why) => return .Err(why) }
     refs.memory.push(still.rgb)
     let (width, height) = (still.width.to_i32(), still.height.to_i32())
     if v.get("vips_image_get_width", header)? != width || v.get("vips_image_get_height", header)? != height { return .Err(.Decoder) }
