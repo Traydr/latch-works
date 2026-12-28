@@ -106,6 +106,23 @@ pub fn is_open_elsewhere(path: str) -> bool needs { Sys } {
     if std.os.target() is .Windows { Sys.win_in_use(path) != 0 } else { false }
 }
 
+/// The bytes this user's programs may still write to the disk `folder` is on, or `.None` when it does
+/// not say, as one that gives itself no size at all.
+pub fn free_space(folder: str) -> Option<u64> needs { Sys } {
+    if std.os.target() is .Windows {
+        let free: u64 = 0
+        return if Sys.win_free_space(folder, mut free) == 0 { .Some(free) } else { .None }
+    }
+    let volume = VolumeFacts {}
+    provide { std.mem.Arena } {
+        try {
+            let _ = Sys.statfs(std.ffi.CStr.from_str(folder)?, mut volume)?
+            // Some volumes give a count near the largest there is.
+            if volume.blocks == 0 { .None } else { .Some(volume.open_blocks.saturating_mul(volume.block_bytes.to_u64())) }
+        } catch { std.os.Errno { .. } => .None, std.Malformed { .. } => .None }
+    }
+}
+
 /// Why the Recycle Bin did not take a folder, as a sentence.
 @derive(std.Eq)
 pub struct NotRecycled { pub words: str }

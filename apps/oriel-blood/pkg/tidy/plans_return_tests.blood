@@ -87,6 +87,11 @@ test "a file changed while it was held is read again" {
             bench.check_rows(change, true)?
             std.test.assert_eq("$change, a copy still", bench.exact_set()?.holds(rel), change != "other bytes of the same size and date")
         }
+        // A change time no later than the file's date, as on a disk that keeps none, tells of no change.
+        oriel.runtime.set_modified("${bench.archive}/extra/harbour.png", 4_102_444_800_000_000_000)?
+        bench.scan()?
+        let dated = bench.perform(.Hold { file_ids: bench.ids("extra/harbour.png")? })?
+        assert bench.undo_once([dated.id])?.follow_up.rescan == [bench.root.id]
         if std.os.target() is .Windows { return }
         // Each move of a hard link dates its other names too, whose rows only a scan brings up to date.
         std.sys.Fs.link_os(std.path.OsPath.from_str("${bench.archive}/notes.txt"), std.path.OsPath.from_str("${bench.archive}/notes too.txt"))?

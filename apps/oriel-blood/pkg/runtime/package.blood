@@ -10,7 +10,7 @@ Package {
             "calloc", "OSAtomicOr32OrigBarrier", "OSAtomicAnd32OrigBarrier",
             "os_sync_wait_on_address_with_timeout", "os_sync_wake_by_address_all",
             "clock_gettime_nsec_np",
-            "getattrlist", "getattrlistbulk", "clonefile", "renamex_np",
+            "getattrlist", "getattrlistbulk", "clonefile", "renamex_np", "statfs",
             "oriel_win_*",
         ]
         // `synchronization` holds WaitOnAddress, `mincore` the clock that stops in sleep, and the last
