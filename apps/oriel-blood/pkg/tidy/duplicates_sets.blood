@@ -294,12 +294,24 @@ pub fn stills_to_print(computed: [ComputedSet], dismissals: Dismissals) -> Vec<i
     stills
 }
 
-/// The pairs waiting for a closer look in sets the owner has not dismissed.
-pub fn pairs_to_compare(computed: [ComputedSet], dismissals: Dismissals) -> Vec<(i64, i64)> {
-    let pairs: Vec<(i64, i64)> = []
+/// A set waiting for closer looks: its files, and the pairs it waits for now, smaller id first.
+pub struct WaitingSet { files: LinkedSet, pairs: Vec<(i64, i64)> }
+
+/// The sets waiting for a closer look that the owner has not dismissed.
+pub fn sets_to_compare(computed: [ComputedSet], dismissals: Dismissals) -> Vec<WaitingSet> {
+    let sets: Vec<WaitingSet> = []
     for entry in computed {
-        if dismissals.covering(entry.file_ids).is_none() { pairs.append_copy(entry.awaiting) }
+        if entry.awaiting.is_empty() || dismissals.covering(entry.file_ids).is_some() { continue }
+        let files = LinkedSet { distance: entry.set.distance ?? 0, ids: entry.file_ids.clone() }
+        sets.push(WaitingSet { files, pairs: entry.awaiting.clone() })
     }
+    sets
+}
+
+/// Every pair these sets wait for.
+pub fn pairs_to_compare(sets: [WaitingSet]) -> Vec<(i64, i64)> {
+    let pairs: Vec<(i64, i64)> = []
+    for set in sets { pairs.append_copy(set.pairs) }
     pairs
 }
 

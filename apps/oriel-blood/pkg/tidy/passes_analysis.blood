@@ -52,22 +52,22 @@ priv fn stills_due_a_print(mut db: bsqlite.Database, mut caches: EngineCaches, h
     stills_to_print(caches.sets, load_dismissals(mut db)?)
 }
 
-priv fn pairs_waiting(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> Vec<(i64, i64)> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+priv fn sets_waiting(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> Vec<WaitingSet> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
     keep_root_sets(mut db, mut caches, root_id)?
-    pairs_to_compare(caches.sets, load_dismissals(mut db)?)
+    sets_to_compare(caches.sets, load_dismissals(mut db)?)
 }
 
-/// Takes a closer look at the pairs that are waiting for one. Each answer can make a version join a
-/// picture rather than head one, which changes what the versions after it meet, so this goes round
-/// until nothing waits. Every read stores an answer, even one that fails, so the same pairs asked
-/// twice can only mean their files keep changing, and those wait for the analysis the change calls
-/// for.
+/// Takes the closer looks a root's sets wait for, until nothing waits. The pass settles the sets it
+/// is given, so more than one turn is needed only when the catalog changed meanwhile. Every read
+/// stores an answer, even one that fails, so the same pairs asked twice can only mean their files
+/// keep changing, and those wait for the analysis the change calls for.
 priv fn compare_closer(core: EngineCore, root_id: i64) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let asked: Vec<(i64, i64)> = []
     loop {
-        let pairs = core.read { mut db, mut caches => try pairs_waiting(mut db, mut caches, root_id) }?
+        let sets = core.read { mut db, mut caches => try sets_waiting(mut db, mut caches, root_id) }?
+        let pairs = pairs_to_compare(sets)
         if pairs.is_empty() || pairs == asked { return }
-        run_comparison_pass(core.catalog, core.media, pairs)?
+        run_comparison_pass(core.catalog, core.media, sets)?
         asked = move pairs
     }
 }
