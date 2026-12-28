@@ -61,3 +61,21 @@ test "a run's events reach the plan's changes and only its own end ends it" {
         assert run.progress.phase is .Error
     }
 }
+
+test "bytes already stored are progress but no throughput" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let facts = PlanFacts.of([])
+        let run = RunState {}
+        run.begin(.Push, "Pushing", 0)
+        run.apply(facts, .ItemsQueued { action: .Push, total: 2, total_bytes: 200 }, 0)
+        let stored = event(1, "a.jpg")
+        stored.already_stored = true
+        run.apply(facts, .ItemStart { item: event(1, "a.jpg") }, 0)
+        run.apply(facts, .ItemSuccess { item: stored }, 1000)
+        assert run.ratio() == .Some(0.5f32) && run.rate() == 0.0 && run.remaining_ms() == .Some(1000.0)
+        run.apply(facts, .ItemStart { item: event(2, "b.jpg") }, 1000)
+        run.apply(facts, .ItemSuccess { item: event(2, "b.jpg") }, 2000)
+        run.finish(.Done, .None, 2000)
+        assert run.ratio() == .Some(1.0f32) && run.rate() == 50.0
+    }
+}

@@ -7,6 +7,13 @@
 /// queue goes on; a cancel stops new items, aborts those under way, and finalizes the run as
 /// cancelled.
 ///
+/// Pane View stores an original by its hash and extension, so the bytes of a file that was moved,
+/// renamed or copied are there already. Such a file is recorded without sending them, which
+/// lockstep-core does not do. The plan's snapshot only says which files to try this on: Pane View
+/// looks at the stored object before it records anything, and one that is missing or differs is
+/// uploaded. No cleanup deletes originals while a run is open, so what it saw is still there after.
+/// Recording lends its upload slot to another item, since it takes no share of the link.
+///
 /// A video is probed for audio before it is registered, and once a run completes, even one with
 /// nothing to send, the kept videos whose audio Pane View does not know are probed and reported
 /// (`media_facts.blood`). The run's `Complete` waits for that.
@@ -78,6 +85,8 @@ linear struct PushContext {
     started: u64
     total: u64
     sync_run_id: str
+    /// The originals Pane View listed when the plan was made, as `original_name` names them.
+    stored: Set<str>
 }
 
 pub fn PushContext.finish(move c: PushContext) {
@@ -88,6 +97,21 @@ pub fn PushContext.finish(move c: PushContext) {
 }
 
 struct PushTally { pushed: u64 = 0, failed: u64 = 0, adaptive: UploadWidth, counted: u64 = 0 }
+
+/// An original as the store tells it apart: by hash and extension, here with its size.
+priv fn original_name(sha256: str, size: u64, path: str) -> str {
+    "${std.text.lower(sha256)}/${size}.${oriel.domain.get_extension(oriel.domain.get_base_name(path))}"
+}
+
+/// The originals behind the plan's remote entries, which are all live ones.
+priv fn stored_originals(items: Vec<SyncPlanItem>) -> Set<str> {
+    let stored: Set<str> = Set.new()
+    for item in items {
+        let .Some(remote) = item.remote else { continue }
+        if remote.sha256 is .Some(sha256) { stored.insert(original_name(sha256, remote.size, remote.path)) }
+    }
+    stored
+}
 
 /// One sync run over the items: opened, applied and finalized.
 priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u64>, move cache: HashCache, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> PushResult needs { Io, Calls, oriel.domain.Unicode, Observer } fails { SyncError } {
@@ -100,17 +124,19 @@ priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u6
         started: std.sys.Clock.now(),
         total: to_push.len(),
         sync_run_id: run.id.clone(),
+        stored: stored_originals(plan.items),
     }
     defer PushContext.finish(move context)
-    let queue = WorkQueue.new(to_push.len(), fixed_width ?? DEFAULT_UPLOAD_CONCURRENCY)
+    let most = fixed_width ?? MAX_ADAPTIVE_UPLOADS
+    let queue = WorkQueue.new(to_push.len(), fixed_width ?? DEFAULT_UPLOAD_CONCURRENCY, most)
     defer WorkQueue.finish(move queue)
-    let workers = std.num.min(fixed_width ?? MAX_ADAPTIVE_UPLOADS, to_push.len())
+    let workers = std.num.min(most, to_push.len())
     // What a cancel leaves is counted below, so the guard's own answer says nothing more.
     let _ = try guarded(cancel) { =>
         queue.start(cancel)
         let _ = std.tasks.run_workers(workers) { _ =>
             queue.work(cancel) { at =>
-                let outcome = push_item(context, plan, plan.items[to_push[at]], at + 1, probe, client, cancel)
+                let outcome = push_item(context, queue, plan, plan.items[to_push[at]], at + 1, probe, client, cancel)
                 settle(context, queue, outcome, fixed_width.is_none())
             }
         }
@@ -132,6 +158,8 @@ priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u6
 @derive(Copy)
 enum ItemOutcome {
     Pushed
+    /// Recorded without sending its bytes, which Pane View had. It says nothing about the link.
+    Recorded
     /// `overload` when the failure says the server or the link is overloaded.
     Failed { overload: bool }
     /// Skipped or aborted by a cancel, or with nothing to send.
@@ -156,6 +184,7 @@ priv fn settle(context: PushContext, queue: WorkQueue, outcome: ItemOutcome, ada
                     tally.counted = sent
                 }
             },
+            .Recorded => { tally.pushed += 1 },
             .Failed { overload } => {
                 tally.failed += 1
                 if informs && overload { tally.adaptive.record(.Overloaded { at }) }
@@ -169,15 +198,16 @@ priv fn settle(context: PushContext, queue: WorkQueue, outcome: ItemOutcome, ada
 
 /// One queue slot: an item from start to success or failure. A cancel before it starts skips it; one
 /// while it runs aborts it, uncounted.
-priv fn push_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> ItemOutcome needs { Sending, Probing, Calls } {
+priv fn push_item(context: PushContext, queue: WorkQueue, plan: LockstepPlan, item: SyncPlanItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> ItemOutcome needs { Sending, Probing, Calls } {
     let .Some(local) = item.local else { return .NotRun }
     if cancel.is_cancelled() { return .NotRun }
     let event = ItemEvent { action: item.action, bytes: .Some(local.size), current, path: item.path.clone(), total: context.total }
     Observer.emit(.ItemStart { item: event.clone() })
-    match try send_item(context, plan, item, local, current, probe, client, cancel) {
-        .Ok(_) => {
+    match try send_item(context, queue, plan, item, local, current, probe, client, cancel) {
+        .Ok(sent) => {
+            event.already_stored = !sent
             Observer.emit(.ItemSuccess { item: event })
-            .Pushed
+            if sent { .Pushed } else { .Recorded }
         },
         .Err(e) => {
             if cancel.is_cancelled() || e is .Cancelled { return .NotRun }
@@ -187,7 +217,8 @@ priv fn push_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, 
     }
 }
 
-priv fn send_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, local: oriel.domain.MediaItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) needs { Sending, Probing, Calls } fails { SyncError } {
+/// Sends one file and records it. Returns whether its bytes went out: not when Pane View had them.
+priv fn send_item(context: PushContext, queue: WorkQueue, plan: LockstepPlan, item: SyncPlanItem, local: oriel.domain.MediaItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> bool needs { Sending, Probing, Calls } fails { SyncError } {
     let file_path = resolve_local_file_path(plan.source_root, local.path)?
     let place = "[${current}/${context.total}]"
     let (sha256, before) = prepare_item(context, file_path, local, place, cancel)?
@@ -197,8 +228,14 @@ priv fn send_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, 
     if item.action is .Update { if item.remote is .Some(remote) { logical_path = remote.path.clone() } }
 
     let (signing, recording) = registration(local, logical_path, sha256, before.size, has_audio, context.sync_run_id)?
-    status("${place} registering ${item.path} (requesting upload URL)")
-    let target = client.upload_url(signing)?
+    let target = if context.stored.contains(original_name(sha256, before.size, logical_path)) {
+        let lost = record_stored(queue, file_path, before, "${place} registering ${item.path}", signing, recording.clone(), client, cancel)?
+        lost ?? return false
+    } else {
+        status("${place} registering ${item.path} (requesting upload URL)")
+        client.upload_url(signing)?
+    }
+    recording.object_key = target.object_key.clone()
 
     // `on_progress` hears the bytes sent so far; the width wants what was added.
     let reported: u64 = 0
@@ -210,11 +247,34 @@ priv fn send_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, 
         status("${place} uploading ${item.path} (${oriel.domain.format.bytes(sent)} / ${size})")
     }?
 
+    still_unchanged(file_path, before)?
+    status("${place} registering ${item.path} (recording ingest)")
+    client.complete_object(recording)?
+    true
+}
+
+/// Records a file whose bytes Pane View should hold. Returns where to upload it when it does not, or
+/// when the file may no longer hold those bytes.
+priv fn record_stored(queue: WorkQueue, file_path: str, before: oriel.runtime.Facts, what: str, signing: UploadUrlRequest, move recording: CompleteObjectRequest, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> Option<UploadTarget> needs { Sending, Calls, Observer } fails { SyncError } {
+    let refused = false
+    queue.lend(cancel)
+    defer queue.take_back(!refused)
+    status("${what} (already stored)")
+    let target = client.upload_url(signing)?
+    recording.object_key = target.object_key.clone()
+    still_unchanged(file_path, before)?
+    // An edit can keep the size and the modified time, but not the change time, which a new flag or
+    // mode moves too. An upload hashes what it sends, so it tells the two apart.
+    if stat_file(file_path)?.ctime_ns != before.ctime_ns { return .Some(target) }
+    status("${what} (already stored, recording ingest)")
+    refused = !client.complete_stored_object(recording)?
+    if refused { .Some(target) } else { .None }
+}
+
+/// Refuses a file that changed since `before`, its last look before it was registered.
+priv fn still_unchanged(file_path: str, before: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
     let after = stat_file(file_path)?
     if after.size != before.size || after.mtime_ns != before.mtime_ns { fail failed("File changed during sync; retry this item.") }
-    status("${place} registering ${item.path} (recording ingest)")
-    recording.object_key = target.object_key.clone()
-    client.complete_object(recording)?
 }
 
 priv fn stat_file(path: str) -> oriel.runtime.Facts needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
@@ -222,20 +282,22 @@ priv fn stat_file(path: str) -> oriel.runtime.Facts needs { std.sys.Fs, oriel.ru
 }
 
 /// `resolvePushItemHash`, then `pushMediaItem`'s first look at the file: its SHA-256, from the cache
-/// when the file is unchanged, else hashed now and added to the cache, and the file as it was just
-/// before it is registered. A file that differs from the plan, or changes while hashed, is refused.
+/// when the file is unchanged, else hashed now and added to the cache, and the file as it was when it
+/// was last seen to have that hash. A file that differs from the plan, or changes while hashed, is refused.
 priv fn prepare_item(context: PushContext, file_path: str, item: oriel.domain.MediaItem, place: str, cancel: oriel.runtime.CancelToken) -> (str, oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, Observer } fails { SyncError } {
-    let found = Fingerprint.of(stat_file(file_path)?)
+    let facts = stat_file(file_path)?
+    let found = Fingerprint.of(facts)
     let changed = failed("Local file changed after planning; rerun sync: ${item.path}")
     if found.size != item.size || found.mtime_ms != trunc(item.mtime_ms) { fail changed }
     if context.cache.with({ mut cache => cache.hash_of(item.path, found) }) is .Some(sha256) {
-        return (sha256, stat_file(file_path)?)
+        return (sha256, facts)
     }
     let sha256 = hash_reporting(file_path, item, place, cancel)?
-    if !found.matches(Fingerprint.of(stat_file(file_path)?)) { fail changed }
+    let after = stat_file(file_path)?
+    if !found.matches(Fingerprint.of(after)) { fail changed }
     let kept = context.cache.with { mut cache => try cache.set(item.path, found, sha256) }
     kept?
-    (sha256, stat_file(file_path)?)
+    (sha256, after)
 }
 
 /// `hashLocalFile`: the file's SHA-256, reporting its bytes every 100 ms.

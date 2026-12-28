@@ -1,13 +1,35 @@
 /// A run's items, handed to its workers in plan order, at most so many at once. The width can move
 /// while the queue runs, which `std.tasks.all_n` does not allow.
+///
+/// The width is there for what shares the link. An item that will send no bytes lends its slot to
+/// another while it waits for its answers, up to `most` items in all.
 namespace oriel.sync
 
 linear struct WorkQueue { state: std.sync.Mutex<QueueState>, starts: std.sync.Channel<u64> }
 
-struct QueueState { next: u64 = 0, running: u64 = 0, total: u64, width: u64, stopped: bool = false }
+struct QueueState {
+    next: u64 = 0
+    running: u64 = 0
+    /// How many of the running have lent their slot.
+    lent: u64 = 0
+    lending: bool = true
+    total: u64
+    width: u64
+    most: u64
+    stopped: bool = false
+}
 
-pub fn WorkQueue.new(total: u64, width: u64) -> WorkQueue {
-    WorkQueue { state: std.sync.Mutex.new(QueueState { total, width }), starts: std.sync.Channel.unbounded<u64>() }
+/// Whether another item may start. A width backed off below the starting one is for an overloaded
+/// server, so then every item counts.
+fn QueueState.has_room(s: QueueState) -> bool {
+    let lent = if s.lending && s.width >= DEFAULT_UPLOAD_CONCURRENCY { s.lent } else { 0 }
+    s.running < s.most && s.running - lent < s.width
+}
+
+/// A queue of `total` items, `width` at once, and `most` with those that lend their slots: as many
+/// as call `work`.
+pub fn WorkQueue.new(total: u64, width: u64, most: u64) -> WorkQueue {
+    WorkQueue { state: std.sync.Mutex.new(QueueState { total, width, most }), starts: std.sync.Channel.unbounded<u64>() }
 }
 
 pub fn WorkQueue.finish(move q: WorkQueue) {
@@ -18,6 +40,21 @@ pub fn WorkQueue.finish(move q: WorkQueue) {
 
 /// Lets `width` items run at once from here on.
 pub fn WorkQueue.set_width(q: WorkQueue, width: u64) { q.state.with { mut state => state.width = width } }
+
+/// Lets another item have the caller's slot, until `take_back`.
+pub fn WorkQueue.lend(q: WorkQueue, cancel: oriel.runtime.CancelToken) needs { oriel.runtime.Sys } {
+    q.state.with { mut state => state.lent += 1 }
+    q.start(cancel)
+}
+
+/// Ends a `lend`. Unless `again`, no slot is lent from here on: the item needs its own after all, and
+/// so may the others.
+pub fn WorkQueue.take_back(q: WorkQueue, again: bool) {
+    q.state.with { mut state =>
+        state.lent -= 1
+        if !again { state.lending = false }
+    }
+}
 
 /// Starts nothing more; what runs goes on.
 pub fn WorkQueue.stop(q: WorkQueue) { q.state.with { mut state => state.stopped = true } }
@@ -41,7 +78,7 @@ pub fn WorkQueue.start(q: WorkQueue, cancel: oriel.runtime.CancelToken) needs { 
     let cancelled = cancel.is_cancelled()
     let ended = q.state.with { mut state =>
         if cancelled { state.stopped = true }
-        while !state.stopped && state.running < state.width && state.next < state.total {
+        while !state.stopped && state.has_room() && state.next < state.total {
             // A cancelled scope closes its channels to the tasks in it.
             if q.starts.send(state.next) is .Err(_) {
                 state.stopped = true

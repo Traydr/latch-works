@@ -52,11 +52,15 @@ priv fn fetch_snapshot(c: PaneViewClient, cancel: oriel.runtime.CancelToken) -> 
 /// `postJson`: a POST of `body`, answered by a text. A status that is not 2xx fails with the
 /// server's text, as `${route} failed with ${status}: ${text}`.
 priv fn post<B: std.Json>(c: PaneViewClient, route: str, body: B, timeout: http.ClientTimeout) -> str needs { Calls } fails { SyncError } {
+    answer_text(route, posted(c, route, body, timeout)?)?
+}
+
+/// A POST of `body`, and its answer whatever its status.
+priv fn posted<B: std.Json>(c: PaneViewClient, route: str, body: B, timeout: http.ClientTimeout) -> http.ClientResponse needs { Calls } fails { SyncError } {
     let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(timeout)
-    let answer = try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
+    try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
         e => fail call_failure("${route} failed", e),
     }
-    answer_text(route, answer)?
 }
 
 /// `answer` read as `R`.
@@ -128,6 +132,16 @@ fn PaneViewClient.upload_url(c: PaneViewClient, body: UploadUrlRequest) -> Uploa
 /// `POST /api/sync/complete-object`: records an uploaded file in the library.
 fn PaneViewClient.complete_object(c: PaneViewClient, body: CompleteObjectRequest) needs { Calls } fails { SyncError } {
     let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post(c, COMPLETE_OBJECT_ROUTE, body, PATIENT)?)?
+}
+
+/// `complete_object` for a file whose bytes were not sent, since Pane View should hold them already.
+/// Returns whether it recorded the file: not when the object it stores is missing, or is not the one
+/// declared, which it answers with a 422 before it writes anything.
+fn PaneViewClient.complete_stored_object(c: PaneViewClient, body: CompleteObjectRequest) -> bool needs { Calls } fails { SyncError } {
+    let answer = posted(c, COMPLETE_OBJECT_ROUTE, body, PATIENT)?
+    if answer.status == UPLOAD_MISMATCH { return false }
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, answer_text(COMPLETE_OBJECT_ROUTE, answer)?)?
+    true
 }
 
 /// `reportMediaFacts`: what a push learned about originals Pane View already holds. Needs no sync

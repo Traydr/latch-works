@@ -51,9 +51,14 @@ pub struct RunProgress {
     bytes_total: u64 = 0
     bytes_done: u64 = 0
     bytes_failed: u64 = 0
+    /// The part of `bytes_done` that Pane View had already: progress, but nothing the link carried.
+    bytes_stored: u64 = 0
     scan_files_found: u64 = 0
     bytes_hashed: u64 = 0
+    /// What was sent, for the throughput.
     spans: Vec<TransferSpan> = []
+    /// What was sent or already stored, for the time left.
+    settled: Vec<TransferSpan> = []
     failure_times: Vec<f64> = []
 }
 
@@ -137,8 +142,10 @@ pub fn RunState.apply(mut r: RunState, facts: PlanFacts, move event: oriel.sync.
             r.progress.bytes_total = total_bytes
             r.progress.bytes_done = 0
             r.progress.bytes_failed = 0
+            r.progress.bytes_stored = 0
             r.progress.queued_at = .Some(now)
             r.progress.spans.clear()
+            r.progress.settled.clear()
             r.progress.failure_times.clear()
         }
         .ItemStart { item } => {
@@ -154,7 +161,11 @@ pub fn RunState.apply(mut r: RunState, facts: PlanFacts, move event: oriel.sync.
             let bytes = item.bytes ?? 0
             r.progress.pushed += 1
             r.progress.bytes_done += bytes
-            if bytes > 0 { append_span(mut r.progress.spans, TransferSpan { from, to: now, bytes: bytes.to_f64() }) }
+            if bytes > 0 {
+                let span = TransferSpan { from, to: now, bytes: bytes.to_f64() }
+                append_span(mut r.progress.settled, span)
+                if item.already_stored { r.progress.bytes_stored += bytes } else { append_span(mut r.progress.spans, span) }
+            }
         }
         .ItemSkipped { item, reason } => {
             r.log("[${item.current}/${item.total}] skipped ${item.path}: $reason")
@@ -219,22 +230,23 @@ pub fn RunState.ratio(r: RunState) -> Option<f32> {
     .None
 }
 
-/// Bytes per second near the run's end, or its average once it has ended.
+/// Bytes sent per second near the run's end, or on average once it has ended.
 pub fn RunState.rate(r: RunState) -> f64 {
     let now = r.progress.ended_at ?? r.now
     let since = r.progress.queued_at ?? now
     if !r.running {
         let seconds = (now - since) / 1000.0
-        return if seconds > 0.0 { r.progress.bytes_done.to_f64() / seconds } else { 0.0 }
+        return if seconds > 0.0 { (r.progress.bytes_done - r.progress.bytes_stored).to_f64() / seconds } else { 0.0 }
     }
     current_rate(now, since, r.progress.spans)
 }
 
-/// Milliseconds left at the current rate, or none with nothing to go on.
+/// Milliseconds left at the pace the run is getting through its list, or none with nothing to go on.
 pub fn RunState.remaining_ms(r: RunState) -> Option<f64> {
     let p = r.progress
     if p.bytes_total > 0 {
-        return estimate_remaining_ms(p.bytes_total.to_f64() - (p.bytes_done + p.bytes_failed).to_f64(), r.rate())
+        let pace = current_rate(p.ended_at ?? r.now, p.queued_at ?? r.now, p.settled)
+        return estimate_remaining_ms(p.bytes_total.to_f64() - (p.bytes_done + p.bytes_failed).to_f64(), pace)
     }
     let processed = p.pushed + p.failed + p.skipped
     if processed == 0 { return .None }
