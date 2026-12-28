@@ -4,8 +4,7 @@
 ///
 /// With `dmg` it also packs that app as `build/Oriel-<version>-arm64.dmg`, to install from. Run from
 /// `apps/oriel-blood`, with the app built as `build/oriel`. The libraries and ffmpeg are the copies the
-/// Rust workspace's xtask made, put where `oriel.paths` looks in a bundle, and that xtask lays out the
-/// disk image. The signature is ad hoc: another Mac asks before it opens the app the first time.
+/// Rust workspace's xtask made, put where `oriel.paths` looks in a bundle. The signature is ad hoc: another Mac asks before it opens the app the first time.
 namespace oriel.bundle
 
 const ICON: str = "oriel.icns"
@@ -99,21 +98,42 @@ fn pack_licences(folder: str) needs { std.sys.Fs } fails { BundleError, std.sys.
     }
 }
 
-/// Packs `app` as a disk image beside it and returns its path. xtask names the image by the Rust app's
-/// version, so it works in a folder of its own and the result is named here.
+/// The mark in a folder's Finder info that says it has its own icon.
+const OWN_ICON: str = "0000000000000000040000000000000000000000000000000000000000000000"
+
+/// Packs `app` as a disk image beside it and returns its path. The image opens as a window with the app, a
+/// link to Applications and `installer/macos/background.png` behind them, laid out by `window.ds_store`.
 fn make_image(app: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BundleError, std.sys.IoError } {
-    let work = "build/.dmg"
-    discard(work)?
-    std.sys.Fs.make_dir_all(work)?
-    let copy = "$work/${oriel.paths.APP_NAME}.app"
-    // As a clone, it takes no room.
-    let _ = run("/bin/cp", ["-c", "-R", app.clone(), copy.clone()])?
-    let _ = run_in("../oriel", "cargo", ["run", "--quiet", "-p", "xtask", "--", "dmg", "--app", "../oriel-blood/$copy"])?
-    let images = [entry.name.clone() for entry in std.sys.Fs.list(work)? if entry.name.ends_with(".dmg")]
-    if images.len() != 1 { fail BundleError { why: "xtask left ${images.len()} disk images in $work" } }
+    let name = oriel.paths.APP_NAME
     let version = app_version(source("pkg/app/launch.blood")?)?
-    let image = "build/${oriel.paths.APP_NAME}-$version-arm64.dmg"
-    std.sys.Fs.rename("$work/${images[0]}", image)?
+    let work = "build/.dmg"
+    let (folder, volume, writable) = ("$work/contents", "$work/volume", "$work/writable.dmg")
+    // A run stopped midway may have left its image mounted there, and that must not be cleared as a folder.
+    let _: Option<str> = try run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", volume.clone()])
+    if run("/sbin/mount", [])?.contains("/$volume ") { fail BundleError { why: "$volume is still mounted: eject it first" } }
+    discard(work)?
+    for each in ["$folder/.background", volume.clone()] { std.sys.Fs.make_dir_all(each)? }
+
+    // As a clone, the app takes no room.
+    let _ = run("/bin/cp", ["-c", "-R", app.clone(), "$folder/$name.app"])?
+    let _ = run("/bin/ln", ["-s", "/Applications", "$folder/Applications"])?
+    let art = "installer/macos"
+    // One picture with both sizes, so Finder draws the sharp one on a Retina display.
+    let _ = run("/usr/bin/tiffutil", ["-cathidpicheck", "$art/background.png", "$art/background@2x.png", "-out", "$folder/.background/dmg-background.tiff"])?
+    std.sys.Fs.copy_file("$art/window.ds_store", "$folder/.DS_Store")?
+    std.sys.Fs.copy_file("$app/Contents/Resources/$ICON", "$folder/.VolumeIcon.icns")?
+
+    let _ = run("/usr/bin/hdiutil", ["create", "-quiet", "-srcfolder", folder, "-volname", name.clone(), "-fs", "HFS+", "-format", "UDRW", writable.clone()])?
+    let _ = run("/usr/bin/hdiutil", ["attach", "-quiet", writable.clone(), "-nobrowse", "-noautoopen", "-mountpoint", volume.clone()])?
+    let marked: Option<str> = try run("/usr/bin/xattr", ["-wx", "com.apple.FinderInfo", OWN_ICON, volume.clone()])
+    let _ = run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", volume.clone()])?
+    if marked is .None { fail BundleError { why: "the image could not be given the app's icon" } }
+
+    let packed = "$work/packed.dmg"
+    let _ = run("/usr/bin/hdiutil", ["convert", "-quiet", writable, "-format", "ULFO", "-o", packed.clone()])?
+    let _ = run("/usr/bin/hdiutil", ["verify", "-quiet", packed.clone()])?
+    let image = "build/$name-$version-arm64.dmg"
+    std.sys.Fs.rename(packed, image)?
     discard(work)?
     image
 }
@@ -185,13 +205,9 @@ fn size_of(app: str) -> str needs { std.sys.Process } fails { BundleError, std.s
 }
 
 /// Runs a system tool and returns what it wrote.
-fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } { run_in("", program, move args)? }
-
-/// Runs it in another folder: Cargo takes its toolchain from the one it starts in.
-fn run_in(folder: str, program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
+fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { BundleError, std.sys.IoError } {
     let command = std.sys.command(program)
     command.args = args
-    command.cwd = folder.clone()
     let output = std.sys.Process.run(command) catch { std.sys.Nonzero { output } => fail BundleError { why: "$program failed: ${output.stderr.trim()}" }, _ => ? }
     output.stdout
 }

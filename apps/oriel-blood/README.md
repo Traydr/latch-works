@@ -106,9 +106,13 @@ open build/Oriel-*.dmg                # quit Oriel, then drag it onto Applicatio
 ```
 
 Without `dmg` it stops at the app. The app is about 185 MB, 127 MB of it ffmpeg and ffprobe, the image
-82 MB, and it needs nothing from this repository. It takes Xcode's command-line tools, and for the image
-Rust, since the Rust workspace's xtask lays it out. The app is called Oriel, as the Rust app was, with an
-id of its own (`dev.traydr.latchworks.oriel-blood`).
+83 MB, and it needs nothing from this repository. It takes Xcode's command-line tools. The app is called
+Oriel, as the Rust app was, with an id of its own (`dev.traydr.latchworks.oriel-blood`).
+
+`installer/macos` has the image's window: `background.svg` is the art, the two PNGs are that art at one and
+two times its size, and `window.ds_store` is what Finder keeps about the window, its size and where the
+icons stand. To move them, make a writable copy (`hdiutil convert build/Oriel-*.dmg -format UDRW -o
+/tmp/oriel.dmg`), open it, arrange it in Finder, eject it, and copy its `.DS_Store` over that file.
 
 It is signed ad hoc. A Mac that downloads it refuses it the first time: open it once, then allow it under
 System Settings › Privacy & Security. `licenses/` has the texts the packages owe, beside those the
