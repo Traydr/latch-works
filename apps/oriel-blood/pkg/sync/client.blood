@@ -55,6 +55,12 @@ priv const KEPT: http.ClientReactorConfig = http.ClientReactorConfig {
 /// Only connecting is timed: a large library's snapshot takes as long as it takes.
 priv const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
 
+/// `PATIENT`, for the first try of a call that may be sent twice. A network that went silent (the
+/// laptop woke, or changed its Wi-Fi) can leave a kept connection that takes minutes to fail or never
+/// does, so one that gives no answer in this long is given up. The second try waits. An upload has no
+/// such limit, since a slow one looks the same.
+priv const FIRST_TRY: http.ClientTimeout = http.ClientTimeout { connect_ms: PATIENT.connect_ms, headers_ms: 30_000, total_ms: 0, idle_ms: 30_000 }
+
 /// The largest answer read: a snapshot is some 150 bytes a file.
 priv const MAX_ANSWER_BYTES: u64 = 1 << 30
 
@@ -111,22 +117,23 @@ priv fn answered<R: std.Json>(route: str, answer: str) -> R fails { SyncError } 
 }
 
 /// `post` over a kept connection, for a run's items. The server may close one just as a call goes out
-/// on it, and nothing then tells whether the call was handled. It is sent once more, on a new
-/// connection, so only a route where the second of two equal calls changes nothing may be called this
-/// way: Pane View's `upload-url` only signs, and `complete-object` sets the same rows again. `runs`
-/// would make a second run.
+/// on it, or the network may have gone (`FIRST_TRY`), and nothing then tells whether the call was
+/// handled. It is sent once more, on a new connection, so only a route where the second of two equal
+/// calls changes nothing may be called this way: Pane View's `upload-url` only signs, and
+/// `complete-object` sets the same rows again, and refuses a copy that comes once its run is closed.
+/// `runs` would make a second run.
 priv fn post_item<B: std.Json>(c: PaneViewClient, route: str, body: B) -> str needs { Calls } fails { SyncError } {
     answer_text(route, posted_item(c, route, body)?)?
 }
 
 /// `post_item`'s answer, whatever its status.
 priv fn posted_item<B: std.Json>(c: PaneViewClient, route: str, body: B) -> http.ClientResponse needs { Calls } fails { SyncError } {
-    let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(PATIENT)
+    let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(FIRST_TRY)
     match try http.execute_with_redirects(request, http.RedirectConfig {}) {
-        .Ok(answer) => if !may_be_unasked(answer.status) { return answer },
+        .Ok(answer) => if !may_be_unasked(answer.status) || is_refusal_of_pane_view(answer) { return answer },
         .Err(e) => if !is_unanswered(e) { fail call_failure("${route} failed", e) },
     }
-    NewConnection.send(request) catch { e => fail call_failure("${route} failed", e) }
+    NewConnection.send(request.with_timeout(PATIENT)) catch { e => fail call_failure("${route} failed", e) }
 }
 
 /// Whether an answer may be to no request at all: some servers say 400 or 408 as they close a
@@ -134,9 +141,15 @@ priv fn posted_item<B: std.Json>(c: PaneViewClient, route: str, body: B) -> http
 /// again when the request does.
 priv fn may_be_unasked(status: u16) -> bool { status == 400 || status == 408 }
 
-/// Whether a call's connection was made, and ended before the whole answer came.
+/// Whether an answer is Pane View's own `{ error }`, so to a request it has read.
+priv fn is_refusal_of_pane_view(answer: http.ClientResponse) -> bool {
+    let body = std.json.Value.parse_bytes(answer.bytes()) catch { std.json.Bad { .. } => return false }
+    body.get_view("error").is_some()
+}
+
+/// Whether a call's connection was made, and ended or went silent before the whole answer came.
 priv fn is_unanswered(e: http.ClientError) -> bool {
-    e is .Request { kind, .. } && kind is .Transport { .. } | .BodyRead { .. } | .Tls { kind: .Closed, .. }
+    e is .Request { kind, .. } && kind is .Transport { .. } | .BodyRead { .. } | .Tls { kind: .Closed, .. } | .Timeout { phase: .Header | .Idle, .. }
 }
 
 priv fn bearing(c: PaneViewClient, move request: http.ClientRequest) -> http.ClientRequest fails { SyncError } {
