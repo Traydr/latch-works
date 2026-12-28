@@ -47,7 +47,7 @@ pub fn push_changes(plan: LockstepPlan, options: PushOptions, client: PaneViewCl
 
     let (to_push, omitted) = planned_uploads(plan.items, options.max_changes)
     let probe = AudioProbe.new()
-    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+    provide { RootsOnce, http.DnsLookup, http.ClientFetch(TRANSPORT), NewConnection.Outer } {
         let result = if to_push.is_empty() {
             PushResult { summary: RunSummary.nothing_to_do(.Push, plan.counts), upload_widths: [] }
         } else {
@@ -78,7 +78,7 @@ priv fn announce(plan: LockstepPlan, to_push: Vec<u64>, omitted: u64) needs { Ob
 linear struct PushContext {
     /// The run's hash cache, which each item reads and adds the hashes it takes to.
     cache: std.sync.Mutex<HashCache>
-    roots: TrustedRoots
+    store: StoreLink
     tally: std.sync.Mutex<PushTally>
     /// The bytes every upload of the run has sent so far, for the upload width.
     sent: std.sync.Atomic<u64>
@@ -89,11 +89,11 @@ linear struct PushContext {
     stored: Set<str>
 }
 
-pub fn PushContext.finish(move c: PushContext) {
-    let PushContext { cache, roots, tally, .. } = move c
+fn PushContext.finish(move c: PushContext) needs { Sending } {
+    let PushContext { cache, store, tally, .. } = move c
     let _ = std.sync.Mutex.into_inner(move cache)
     let _ = std.sync.Mutex.into_inner(move tally)
-    TrustedRoots.finish(move roots)
+    StoreLink.finish(move store)
 }
 
 struct PushTally { pushed: u64 = 0, failed: u64 = 0, adaptive: UploadWidth, counted: u64 = 0 }
@@ -118,7 +118,7 @@ priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u6
     let run = open_run(.Push, plan, client, cancel)?
     let context = PushContext {
         cache: std.sync.Mutex.new(move cache),
-        roots: TrustedRoots.new(),
+        store: StoreLink.new(),
         tally: std.sync.Mutex.new(PushTally { adaptive: UploadWidth.new() }),
         sent: std.sync.Atomic.new<u64>(0),
         started: std.sys.Clock.now(),
@@ -132,15 +132,17 @@ priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u6
     defer WorkQueue.finish(move queue)
     let workers = std.num.min(most, to_push.len())
     // What a cancel leaves is counted below, so the guard's own answer says nothing more.
-    let _ = try guarded(cancel) { =>
-        queue.start(cancel)
-        let _ = std.tasks.run_workers(workers) { _ =>
-            queue.work(cancel) { at =>
-                let outcome = push_item(context, queue, plan, plan.items[to_push[at]], at + 1, probe, client, cancel)
-                settle(context, queue, outcome, fixed_width.is_none())
+    provide { http.Client.Reactor(KEPT) } {
+        let _ = try guarded(cancel) { =>
+            queue.start(cancel)
+            let _ = std.tasks.run_workers(workers) { _ =>
+                queue.work(cancel) { at =>
+                    let outcome = push_item(context, queue, plan, plan.items[to_push[at]], at + 1, probe, client, cancel)
+                    settle(context, queue, outcome, fixed_width.is_none())
+                }
             }
+            .Ok(())
         }
-        .Ok(())
     }
 
     save_hash_cache(context.cache.with { mut held => held.clone() })
@@ -241,10 +243,13 @@ priv fn send_item(context: PushContext, queue: WorkQueue, plan: LockstepPlan, it
     let reported: u64 = 0
     let size = oriel.domain.format.bytes(before.size)
     let upload = Upload { file_path: file_path.clone(), content_type: signing.content_type.clone(), sha256: sha256.clone(), size: before.size }
-    upload_file(target, upload, context.roots) { sent =>
-        let _ = context.sent.fetch_add(sent - reported, .AcqRel)
-        reported = sent
-        status("${place} uploading ${item.path} (${oriel.domain.format.bytes(sent)} / ${size})")
+    upload_file(target, upload, context.store) { sent =>
+        // A file sent again starts over, and only what is new counts.
+        if sent >= reported {
+            let _ = context.sent.fetch_add(sent - reported, .AcqRel)
+            reported = sent
+            status("${place} uploading ${item.path} (${oriel.domain.format.bytes(sent)} / ${size})")
+        }
     }?
 
     still_unchanged(file_path, before)?

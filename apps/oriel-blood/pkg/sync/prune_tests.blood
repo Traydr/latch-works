@@ -83,7 +83,7 @@ test "nothing is deleted once the source folder is another one" {
         defer PruneContext.finish(move context)
         // Nothing listens on this port, so a delete that was sent would fail differently.
         let client = PaneViewClient.new(ApiTarget { url: "http://127.0.0.1:1", token: "t" })?
-        provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+        provide { http.DnsLookup, http.ClientFetch(TRANSPORT), NewConnection.Outer } {
             let .Err(e) = try delete_if_gone(context, source, "gone.jpg", 1, client) else { assert false; return }
             std.r#test.assert_eq("the error", format_push_error(e), "Source folder is not available: ${source}. Prune needs it to confirm each file is still gone.")
         }

@@ -397,6 +397,57 @@ test "prune applies the reviewed deletes once and skips a file that came back" {
     }
 }
 
+// Whether such a request was handled can't be known, so it is sent again; only opening a run is not
+// safe to send twice.
+test "a server that hangs up on kept connections costs no item and opens no second run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-hang-up")?
+        defer temp.close()?
+        let files = [("file-${i}.jpg", "contents ${i}") for i in 0..20]
+        let at = place(temp, files)?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        fake.keep_and_hang_up()
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let options = PushOptions { hash_cache: at.cache.clone() }
+            let pushed = push_changes(plan_of(at, fake, .None)?, options, client(fake)?, oriel.runtime.CancelToken.new())?
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [])
+            assert pushed.summary.applied == 20 && fake.paths().len() == 20
+            // More uploads came than files: some went up twice.
+            assert fake.uploads().len() > 20
+
+            for (path, _) in files { std.sys.Fs.remove("${at.source}/${path}")? }
+            let pruned = prune_deleted(plan_of(at, fake, .None)?, .None, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert pruned.applied == 20 && fake.paths().is_empty()
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [])
+            std.r#test.assert_eq("the runs", [outcome_of(run) for run in fake.runs()], [("completed", "", 20), ("completed", "", 20)])
+        }
+    }
+}
+
+test "a server that hangs up on kept connections still records moved files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-moved-hang-up")?
+        defer temp.close()?
+        let at = place(temp, [("new/${i}.jpg", "contents ${i}") for i in 0..20])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        for i in 0..20 { fake.seed_stored("old/${i}.jpg", std.bytes.of_str("contents ${i}")) }
+        fake.keep_and_hang_up()
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let pushed = push_changes(plan_of(at, fake, .RemoteAware)?, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [])
+            assert pushed.summary.applied == 20 && fake.uploads().is_empty()
+        }
+    }
+}
+
 test "prune sends six deletes at once" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
         let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-six")?

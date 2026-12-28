@@ -1,14 +1,56 @@
 /// Calls to Pane View's sync API, as lockstep-core's `remote-api.ts` and `remote-snapshot.ts` make
 /// them, over Blood's `http` client. A call ends early when the task scope it runs in is cancelled
 /// (`guarded`), except the two that open and close a run.
+///
+/// The calls a run makes for each item keep their connections open between them (`KEPT`), and so may
+/// be sent twice (`post_item`). Every other call has a new one.
 namespace oriel.sync
 
 /// What a call needs of its caller. The `http.Client` comes from `provide { ... }` in the package's
 /// public functions, so callers never see it.
-priv bundle Calls = { http.Client, std.sys.Clock, std.tasks.Tasks }
+priv bundle Calls = { http.Client, http.HostLookup, NewConnection, std.sys.Clock, std.tasks.Tasks }
 
 /// A local Pane View is plain HTTP on a private address, so both are allowed.
 priv const TRANSPORT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Sends a call on a new connection, where the `http.Client` around it may keep them.
+shareable service NewConnection {
+    fn send(request: http.ClientRequest) -> http.ClientResponse fails { http.ClientError }
+}
+
+/// `NewConnection` by the `ClientFetch` it is provided with. Provided with a `Client.Reactor`, even left
+/// of it, it would send on kept connections.
+layer NewConnection.Outer: NewConnection needs { http.Client } {
+    fn send(request: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        http.execute_with_redirects(request, http.RedirectConfig {})?
+    }
+}
+
+/// The system's certificate authorities, read once for everything it is provided around: a run has
+/// several clients, and each would take 0.1 s to read them.
+priv layer RootsOnce: std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    let read: std.sync.Mutex<Option<std.sys.RootSource>> = std.sync.Mutex.new<Option<std.sys.RootSource>>(.None)
+    defer forget_roots(move read)
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if read.with({ mut held => held.clone() }) is .Some(roots) { return roots }
+        let roots = std.sys.TlsRoots.system_roots()?
+        read.with { mut held => held = .Some(roots.clone()) }
+        roots
+    }
+}
+
+priv fn forget_roots(move read: std.sync.Mutex<Option<std.sys.RootSource>>) { let _ = std.sync.Mutex.into_inner(move read) }
+
+/// How long a connection is kept with nothing to send: less than the 5 s after which Node, which Pane
+/// View runs on, closes one.
+priv const KEPT_IDLE_MS: u64 = 3_000
+
+/// `TRANSPORT`, for a run's items: a connection is kept for the next call. The run's width bounds how
+/// many are open, so the pool does not.
+priv const KEPT: http.ClientReactorConfig = http.ClientReactorConfig {
+    allow_http: TRANSPORT.allow_http, allow_private_ips: TRANSPORT.allow_private_ips,
+    max_idle_per_host: 64, max_idle_total: 64, idle_pool_timeout_ms: KEPT_IDLE_MS,
+}
 
 /// Only connecting is timed: a large library's snapshot takes as long as it takes.
 priv const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
@@ -44,7 +86,7 @@ fn PaneViewClient.fetch_snapshot(c: PaneViewClient) -> Vec<RemoteEntrySnapshot> 
 /// `PaneViewClient.fetch_snapshot` on its own, until it is done or cancelled.
 priv fn fetch_snapshot(c: PaneViewClient, cancel: oriel.runtime.CancelToken) -> Vec<RemoteEntrySnapshot> needs { Io } fails { SyncError } {
     check(cancel)?
-    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+    provide { http.DnsLookup, http.ClientFetch(TRANSPORT), NewConnection.Outer } {
         guarded(cancel) { => try c.fetch_snapshot() }?
     }
 }
@@ -66,6 +108,35 @@ priv fn posted<B: std.Json>(c: PaneViewClient, route: str, body: B, timeout: htt
 /// `answer` read as `R`.
 priv fn answered<R: std.Json>(route: str, answer: str) -> R fails { SyncError } {
     std.json.decode<R>(answer) catch { std.json.Bad { .. } => fail failed("${route} answered with ${answer}") }
+}
+
+/// `post` over a kept connection, for a run's items. The server may close one just as a call goes out
+/// on it, and nothing then tells whether the call was handled. It is sent once more, on a new
+/// connection, so only a route where the second of two equal calls changes nothing may be called this
+/// way: Pane View's `upload-url` only signs, and `complete-object` sets the same rows again. `runs`
+/// would make a second run.
+priv fn post_item<B: std.Json>(c: PaneViewClient, route: str, body: B) -> str needs { Calls } fails { SyncError } {
+    answer_text(route, posted_item(c, route, body)?)?
+}
+
+/// `post_item`'s answer, whatever its status.
+priv fn posted_item<B: std.Json>(c: PaneViewClient, route: str, body: B) -> http.ClientResponse needs { Calls } fails { SyncError } {
+    let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(PATIENT)
+    match try http.execute_with_redirects(request, http.RedirectConfig {}) {
+        .Ok(answer) => if !may_be_unasked(answer.status) { return answer },
+        .Err(e) => if !is_unanswered(e) { fail call_failure("${route} failed", e) },
+    }
+    NewConnection.send(request) catch { e => fail call_failure("${route} failed", e) }
+}
+
+/// Whether an answer may be to no request at all: some servers say 400 or 408 as they close a
+/// connection that was idle, and on a kept one that can cross the next request. A real one comes
+/// again when the request does.
+priv fn may_be_unasked(status: u16) -> bool { status == 400 || status == 408 }
+
+/// Whether a call's connection was made, and ended before the whole answer came.
+priv fn is_unanswered(e: http.ClientError) -> bool {
+    e is .Request { kind, .. } && kind is .Transport { .. } | .BodyRead { .. } | .Tls { kind: .Closed, .. }
 }
 
 priv fn bearing(c: PaneViewClient, move request: http.ClientRequest) -> http.ClientRequest fails { SyncError } {
@@ -126,19 +197,19 @@ priv fn finalize_once(c: PaneViewClient, route: str, body: CompleteSyncRunReques
 
 /// `POST /api/sync/upload-url`: where to put a file's bytes, signed for its size and hash.
 fn PaneViewClient.upload_url(c: PaneViewClient, body: UploadUrlRequest) -> UploadTarget needs { Calls } fails { SyncError } {
-    answered(UPLOAD_URL_ROUTE, post(c, UPLOAD_URL_ROUTE, body, PATIENT)?)?
+    answered(UPLOAD_URL_ROUTE, post_item(c, UPLOAD_URL_ROUTE, body)?)?
 }
 
 /// `POST /api/sync/complete-object`: records an uploaded file in the library.
 fn PaneViewClient.complete_object(c: PaneViewClient, body: CompleteObjectRequest) needs { Calls } fails { SyncError } {
-    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post(c, COMPLETE_OBJECT_ROUTE, body, PATIENT)?)?
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post_item(c, COMPLETE_OBJECT_ROUTE, body)?)?
 }
 
 /// `complete_object` for a file whose bytes were not sent, since Pane View should hold them already.
 /// Returns whether it recorded the file: not when the object it stores is missing, or is not the one
 /// declared, which it answers with a 422 before it writes anything.
 fn PaneViewClient.complete_stored_object(c: PaneViewClient, body: CompleteObjectRequest) -> bool needs { Calls } fails { SyncError } {
-    let answer = posted(c, COMPLETE_OBJECT_ROUTE, body, PATIENT)?
+    let answer = posted_item(c, COMPLETE_OBJECT_ROUTE, body)?
     if answer.status == UPLOAD_MISMATCH { return false }
     let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, answer_text(COMPLETE_OBJECT_ROUTE, answer)?)?
     true
@@ -154,7 +225,7 @@ fn PaneViewClient.report_media_facts(c: PaneViewClient, body: ReportMediaFactsRe
 
 /// `deleteRemoteItem`.
 fn PaneViewClient.delete_object(c: PaneViewClient, logical_path: str, sync_run_id: str) needs { Calls } fails { SyncError } {
-    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post(c, COMPLETE_OBJECT_ROUTE, delete_body(logical_path, sync_run_id), PATIENT)?)?
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post_item(c, COMPLETE_OBJECT_ROUTE, delete_body(logical_path, sync_run_id))?)?
 }
 
 priv fn unreachable(c: PaneViewClient, e: http.ClientError) -> SyncError {

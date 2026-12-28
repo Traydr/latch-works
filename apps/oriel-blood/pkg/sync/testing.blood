@@ -51,6 +51,7 @@ struct FakeState {
     finalize_failures: u64 = 0
     finalize_attempts: u64 = 0
     rewrite: Option<Rewrite> = .None
+    keep_alive: bool = false
     edit: Option<Rewrite> = .None
 }
 
@@ -217,6 +218,10 @@ pub fn FakePaneView.hold_deletes(f: FakePaneView, together: u64) { f.deletes.hol
 
 /// Answers every upload with this status, as an overloaded store would.
 pub fn FakePaneView.fail_uploads(f: FakePaneView, code: u16) { f.state.with { mut state => state.put_failure = .Some(code) } }
+
+/// Keeps connections open, and hangs up on every request that comes on one used before, once it is
+/// handled but not answered.
+pub fn FakePaneView.keep_and_hang_up(f: FakePaneView) { f.state.with { mut state => state.keep_alive = true } }
 
 /// Refuses the next `count` finalize requests with a 503.
 pub fn FakePaneView.fail_finalizes(f: FakePaneView, count: u64) { f.state.with { mut state => state.finalize_failures = count } }

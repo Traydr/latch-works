@@ -17,10 +17,18 @@ priv fn refuse(code: u16, why: str) -> FakeAnswer { FakeAnswer { code, body: "{\
 priv fn answer_connection(f: FakePaneView, move fd: std.os.Fd) needs { Serving } {
     let socket = http.Socket.from_fd(move fd) catch { _ => return }
     defer http.Socket.close(move socket)
-    let .Ok(request) = try read_request(mut socket) else { return }
-    let answer = answer(f, request)
-    let text = "HTTP/1.1 ${answer.code} Answer\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len()}\r\nConnection: close\r\n\r\n${answer.body}"
-    let _: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+    let keep_alive = f.state.with { mut state => state.keep_alive }
+    let used = false
+    loop {
+        let .Ok(request) = try read_request(mut socket) else { return }
+        let answer = answer(f, request)
+        if used { return }
+        let connection = if keep_alive { "keep-alive" } else { "close" }
+        let text = "HTTP/1.1 ${answer.code} Answer\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len()}\r\nConnection: ${connection}\r\n\r\n${answer.body}"
+        let sent: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+        if !keep_alive || sent is .None { return }
+        used = true
+    }
 }
 
 /// Why a request can't be read: the client went away.
