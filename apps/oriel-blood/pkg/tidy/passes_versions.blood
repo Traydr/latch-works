@@ -4,4 +4,4 @@ namespace oriel.tidy
 pub const PROBE_VERSION: i64 = 1
 pub const LOUDNESS_VERSION: i64 = 1
 /// Convert's estimates': bumped when a conversion's settings change, or how the samples are chosen.
-pub const ESTIMATE_VERSION: i64 = 1
+pub const ESTIMATE_VERSION: i64 = 2

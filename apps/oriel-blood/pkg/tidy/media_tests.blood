@@ -14,6 +14,23 @@ test "ffmpeg's arguments are the Rust app's" {
         "-hide_banner -loglevel error -y -i /a/in.gif -map 0:v:0 -c:v libx264 -preset medium -crf 20 -vf format=gbrap,premultiply=inplace=1,format=gbrp,pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=0x000000,format=yuv420p -pix_fmt yuv420p -fps_mode passthrough -force_key_frames expr:gte(t,n_forced*2) -an -map_metadata 0 -movflags +faststart -f mp4 /a/in.mp4"
 }
 
+test "a part of a video is made by the arguments all of it is made by" {
+    let job = TranscodeJob.Video { video: .Encode { codec: .Avc }, audio: .EncodeAac, quality: .High }
+    let whole = asked(job, "/a/in.webm", "/a/out")
+    let part = std.text.join(part_args(job, "/a/in.webm", "/a/out", VideoPart { from_ms: 1_500, length_ms: 3_000 }), " ")
+    assert part.starts_with("-hide_banner -nostats -loglevel error -y -ss 1500ms -t 3000ms -i /a/in.webm ")
+    let tracks = whole.split(" -i /a/in.webm ")[1].split(" -map_metadata ")[0]
+    assert part.contains(" -i /a/in.webm $tracks -f framecrc /a/out -map 0:v:0 -map 0:a? -c copy -f framecrc pipe:1")
+}
+
+test "ffmpeg's packet lists are read in seconds from the part's start" {
+    let list = PacketList {}
+    for line in ["#software: Lavf63.1.102", "#tb 0: 1/64", "#dimensions 0: 1280x720", "#tb 1: 1/512"] { assert list.packet(line).is_none() }
+    assert list.packet("0,        -20,        -16,        8,    19778, 0x25fae790, F=0x0") == .Some(Packet { track: "0", at: -0.25, lasts: 0.125, bytes: 19778.0 })
+    assert list.packet("1,        256,        256,       64,      345, 0x1aea8ec1") == .Some(Packet { track: "1", at: 0.5, lasts: 0.125, bytes: 345.0 })
+    assert list.packet("2,          0,          0,        1,        1, 0x00000001").is_none()
+}
+
 test "encoders are read from ffmpeg's table" {
     let listing = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264 / AVC\n A....D aac                  AAC (Advanced Audio Coding)\n"
     assert encoder_names(listing) == ["libx264", "aac"]
