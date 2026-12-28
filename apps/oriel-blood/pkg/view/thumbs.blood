@@ -121,8 +121,9 @@ priv fn store(file: str, bytes: [u8]) needs { std.sys.Fs, oriel.runtime.Sys } {
 }
 
 /// Deletes the cache's WebP files, all of them or all but the `keep` newest once there are a
-/// hundred more. How many are left, and how many went.
-pub fn trim_cache(folder: str, keep: u64) -> (u64, u64) needs { std.sys.Fs, oriel.runtime.Sys } {
+/// hundred more. The oldest go first, so a cancel leaves the newest. How many are left, and how
+/// many went.
+pub fn trim_cache(folder: str, keep: u64, cancel: Option<oriel.runtime.CancelToken>) -> (u64, u64) needs { std.sys.Fs, oriel.runtime.Sys } {
     let listing = oriel.runtime.read_folder(folder) catch { _ => return (0, 0) }
     let files: Vec<(f64, str)> = []
     for each in listing.entries { if each.name.ends_with(".webp") && each.facts.is_file() { files.push((each.facts.modified_ms(), each.name.clone())) } }
@@ -130,8 +131,11 @@ pub fn trim_cache(folder: str, keep: u64) -> (u64, u64) needs { std.sys.Fs, orie
     if keep > 0 && all <= keep + 100 { return (all, 0) }
     files.sort_by { a, b => b.0.cmp(a.0) }
     let gone: u64 = 0
-    for i in keep..all {
-        if try { std.sys.Fs.remove(std.path.join(folder, files[i].1))? } is .Ok(_) { gone += 1 }
+    let at = all
+    while at > keep {
+        if cancel is .Some(token) && token.is_cancelled() { break }
+        at -= 1
+        if try { std.sys.Fs.remove(std.path.join(folder, files[at].1))? } is .Ok(_) { gone += 1 }
     }
     (all - gone, gone)
 }
