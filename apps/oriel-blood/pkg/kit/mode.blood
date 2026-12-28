@@ -112,6 +112,11 @@ pub enum Lane {
     Sync
     /// One thread for whatever may block: listing a folder, reading a file.
     General
+    /// One thread that finds out what a path is before View opens it. The owner waits for that, so
+    /// nothing slow runs here.
+    Open
+    /// One thread for View's thumbnail folder, which may take long to prune or clear.
+    Upkeep
     /// One thread for View's scans, which may take long on a slow disk.
     Scan
     /// One thread for the video that is open. A player keeps it until it is closed.

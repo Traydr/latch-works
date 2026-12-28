@@ -62,6 +62,8 @@ priv fn start(move launch: Launch) -> u8 needs {
     let tidy = std.sync.Channel.unbounded<Task>()
     let sync = std.sync.Channel.unbounded<Task>()
     let general = std.sync.Channel.unbounded<Task>()
+    let open = std.sync.Channel.unbounded<Task>()
+    let upkeep = std.sync.Channel.unbounded<Task>()
     let scan = std.sync.Channel.unbounded<Task>()
     let play = std.sync.Channel.unbounded<Task>()
     let tidy_play = std.sync.Channel.unbounded<Task>()
@@ -79,10 +81,12 @@ priv fn start(move launch: Launch) -> u8 needs {
         let tidier = fork { work(tidy, from_view, from_tidy, from_sync, ended, host) }
         let syncer = fork { work(sync, from_view, from_tidy, from_sync, ended, host) }
         let other = fork { work(general, from_view, from_tidy, from_sync, ended, host) }
+        let opener = fork { work(open, from_view, from_tidy, from_sync, ended, host) }
+        let keeper = fork { work(upkeep, from_view, from_tidy, from_sync, ended, host) }
         let scanner = fork { work(scan, from_view, from_tidy, from_sync, ended, host) }
         let player = fork { work(play, from_view, from_tidy, from_sync, ended, host) }
         let tidy_player = fork { work(tidy_play, from_view, from_tidy, from_sync, ended, host) }
-        let lanes = Lanes.into(decode, tidy, sync, general, scan, play, tidy_play)
+        let lanes = Lanes.into(decode, tidy, sync, general, open, upkeep, scan, play, tidy_play)
         run_loop(mut sh, mut a, lanes, decoders, from_view, from_tidy, from_sync, ended)
         lanes.release()
         // Each worker ends after the job it is on, which the loop has cancelled.
@@ -90,6 +94,8 @@ priv fn start(move launch: Launch) -> u8 needs {
         std.sync.Channel.close(tidy)
         std.sync.Channel.close(sync)
         std.sync.Channel.close(general)
+        std.sync.Channel.close(open)
+        std.sync.Channel.close(upkeep)
         std.sync.Channel.close(scan)
         std.sync.Channel.close(play)
         std.sync.Channel.close(tidy_play)
@@ -99,6 +105,8 @@ priv fn start(move launch: Launch) -> u8 needs {
         tidier.join_ok()
         syncer.join_ok()
         other.join_ok()
+        opener.join_ok()
+        keeper.join_ok()
         scanner.join_ok()
         player.join_ok()
         tidy_player.join_ok()
@@ -107,6 +115,8 @@ priv fn start(move launch: Launch) -> u8 needs {
     std.sync.Channel.release(move tidy)
     std.sync.Channel.release(move sync)
     std.sync.Channel.release(move general)
+    std.sync.Channel.release(move open)
+    std.sync.Channel.release(move upkeep)
     std.sync.Channel.release(move scan)
     std.sync.Channel.release(move play)
     std.sync.Channel.release(move tidy_play)

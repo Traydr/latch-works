@@ -17,10 +17,18 @@ priv fn refuse(code: u16, why: str) -> FakeAnswer { FakeAnswer { code, body: "{\
 priv fn answer_connection(f: FakePaneView, move fd: std.os.Fd) needs { Serving } {
     let socket = http.Socket.from_fd(move fd) catch { _ => return }
     defer http.Socket.close(move socket)
-    let .Ok(request) = try read_request(mut socket) else { return }
-    let answer = answer(f, request)
-    let text = "HTTP/1.1 ${answer.code} Answer\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len()}\r\nConnection: close\r\n\r\n${answer.body}"
-    let _: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+    let keep_alive = f.state.with { mut state => state.keep_alive }
+    let used = false
+    loop {
+        let .Ok(request) = try read_request(mut socket) else { return }
+        let answer = answer(f, request)
+        if used { return }
+        let connection = if keep_alive { "keep-alive" } else { "close" }
+        let text = "HTTP/1.1 ${answer.code} Answer\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len()}\r\nConnection: ${connection}\r\n\r\n${answer.body}"
+        let sent: Option<()> = try socket.write_all(std.bytes.of_str(text), std.u64.MAX)
+        if !keep_alive || sent is .None { return }
+        used = true
+    }
 }
 
 /// Why a request can't be read: the client went away.
@@ -67,11 +75,25 @@ priv fn answer(f: FakePaneView, request: FakeRequest) -> FakeAnswer needs { Serv
     }
     if header(request, "authorization") != .Some("Bearer ${f.token}") { return refuse(401, "Unauthorized") }
     let body = std.json.Value.parse_bytes(request.body.view_of()) catch { _ => std.json.Value.Null }
+    if route == UPLOAD_URL_ROUTE { let _ = try edit_quietly(f) }
     let deletes = route == COMPLETE_OBJECT_ROUTE && text_of(body, "action") == "delete"
     if deletes { f.deletes.enter() }
     let answered = f.state.with { mut state => answer_route(f.wire, f.port, mut state, request.method, route, body) }
     if deletes { f.deletes.leave() }
     answered
+}
+
+/// Makes the edit a test asked for, as a program that puts the modified time back would.
+priv fn edit_quietly(f: FakePaneView) needs { Serving } fails { std.sys.IoError } {
+    let edit = f.state.with { mut state =>
+        let edit = state.edit.clone()
+        state.edit = .None
+        edit
+    }
+    let .Some(edit) = edit else { return }
+    let before = oriel.runtime.facts_followed(edit.path)?
+    std.sys.Fs.write(edit.path, edit.bytes)?
+    oriel.runtime.set_modified(edit.path, before.mtime_ns)?
 }
 
 priv fn text_of(body: std.json.Value, key: str) -> str {
@@ -124,10 +146,15 @@ priv fn create_run(mut state: FakeState, body: std.json.Value) -> FakeAnswer {
     ok("{\"syncRunId\":\"${id}\"}")
 }
 
+/// `originalObjectKey`: `originals/sha256/aa/bb/<hash>.<ext>`.
+priv fn object_key(sha256: str, path: str) -> str {
+    "originals/sha256/${sha256[0..2]}/${sha256[2..4]}/${sha256}.${oriel.domain.get_extension(oriel.domain.get_base_name(path))}"
+}
+
 priv fn sign_upload(port: u16, body: std.json.Value) -> FakeAnswer {
     let sha256 = std.text.lower(text_of(body, "sha256"))
     let size = if body.get_view("size") is .Some(size) { size.as_u64() ?? 0 } else { 0 }
-    let key = "originals/${sha256}"
+    let key = object_key(sha256, text_of(body, "filename"))
     let headers: Map<str, str> = Map.new()
     let _ = headers.insert("Content-Length", "${size}")
     let _ = headers.insert("Content-Type", text_of(body, "contentType"))
@@ -148,15 +175,17 @@ priv fn refuse_write(state: FakeState, body: std.json.Value) -> Option<FakeAnswe
 }
 
 priv fn complete_object(mut state: FakeState, body: std.json.Value) -> FakeAnswer {
-    if refuse_write(state, body) is .Some(refused) { return refused }
     let path = text_of(body, "logicalPath")
     if text_of(body, "action") == "delete" {
+        if refuse_write(state, body) is .Some(refused) { return refused }
         let _ = state.library.remove(path)
         return ok("{}")
     }
-    let .Some(object) = state.objects.lookup(text_of(body, "objectKey")) else { return refuse(400, "object was not uploaded") }
+    let .Some(object) = state.objects.lookup(text_of(body, "objectKey")) else { return refuse(422, "Uploaded object was not found in storage.") }
     let sha256 = std.enc.hex_str(std.crypto.sha256(object.view_of()))
-    if sha256 != text_of(body, "sha256") { return refuse(400, "sha256 does not match storage") }
+    if sha256 != text_of(body, "sha256") { return refuse(422, "Uploaded object checksum does not match declared hash.") }
+    // Pane View looks at the store first, and at the run as it writes.
+    if refuse_write(state, body) is .Some(refused) { return refused }
     let has_audio: Option<bool> = if body.get_view("hasAudio") is .Some(value) { value.as_bool() } else { .None }
     let _ = state.library.insert(path, FakeEntry { sha256, size: object.len(), has_audio })
     ok("{}")

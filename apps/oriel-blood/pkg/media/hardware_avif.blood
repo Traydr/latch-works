@@ -61,11 +61,12 @@ priv struct AvifItem {
 /// its size.
 priv struct PlainAvif { item: AvifItem, data: Vec<u8> }
 
-/// Reads the file at `path` (a C string) as far as it takes to be sure of it, then its AV1 data.
-priv fn read_plain_avif(path: [u8]) -> PlainAvif needs { Native } fails { Declined } {
-    let file = Native.open_file(path, 0)
+/// Reads the file at `path` (a C string) as far as it takes to be sure of it, then its AV1 data:
+/// through `open` when the caller has it open, and -1 when not.
+priv fn read_plain_avif(path: [u8], open: i32) -> PlainAvif needs { Native } fails { Declined } {
+    let file = if open >= 0 { open } else { Native.open_file(path, O_CLOEXEC) }
     if file < 0 { fail .NotAvif }
-    defer { let _ = Native.close_file(file) }
+    defer { if open < 0 { let _ = Native.close_file(file) } }
     let end = Native.seek_file(file, 0, SEEK_END)
     if end < 0 { fail .NotAvif }
     let length = end.to_u64()

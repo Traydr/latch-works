@@ -45,8 +45,9 @@ pub struct State {
     loaded: bool = false
     kit: Kit = Kit {}
     equipped: bool = false
-    cached: u64 = 0
-    /// `ORIEL_OPEN`, until the settings are read.
+    /// How many thumbnails the last pruning or clearing left, once one has ended.
+    cached: Option<u64> = .None
+    /// The path to open once the tools are found: `ORIEL_OPEN`, or the last one the owner chose.
     asked: str = ""
     seen: u64 = 0
 
@@ -134,10 +135,12 @@ pub struct Out {
     shell: Vec<oriel.kit.Request> = []
 }
 
-/// The state at launch. The settings are read by a job; `Loaded` goes on from there.
+/// The state at launch. A job reads the settings and the next finds the tools; `Equipped` goes on
+/// from there.
 pub fn State.new(boot: oriel.kit.Boot, mut out: Out) -> State {
     out.jobs.push(.Load { file: boot.data.view_settings() })
     out.jobs.push(.Equip { thumbnails: boot.data.view_thumbnails() })
+    out.jobs.push(.Prune { thumbnails: boot.data.view_thumbnails() })
     let volume = std.num.parse_f64(boot.prefs.get(VOLUME_KEY) ?? "1") catch { _ => 1.0 }
     State {
         data: boot.data.clone(), settings: Settings.defaults(), asked: oriel.domain.full_path(boot.variable("ORIEL_OPEN") ?? "")

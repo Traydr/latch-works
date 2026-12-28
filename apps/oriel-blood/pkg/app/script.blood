@@ -5,7 +5,7 @@
 /// | Step | Does |
 /// | --- | --- |
 /// | `wait <ms>` | waits |
-/// | `idle` | waits until no mode reports work, the activity panel is empty, every picture on screen is there or can't be made, and the new thumbnails are stored |
+/// | `idle` | waits until no mode reports work, the activity panel is empty, every picture on screen is there or can't be made, the new thumbnails are stored, and the old ones pruned |
 /// | `move <x>,<y>` | moves the pointer, for hovers; a tooltip needs `wait 600` after it |
 /// | `click <x>,<y>`, `double <x>,<y>` | presses there |
 /// | `down <x>,<y>`, `up <x>,<y>` | presses there and keeps the button down, or lets it go; a `move` between them drags |

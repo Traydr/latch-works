@@ -97,6 +97,8 @@ pub struct State {
     overview_version: u64 = 0
     /// What decisions have put in holding since it was read, so the sidebar can say it at once.
     held_since: i64 = 0
+    /// Tidy has been on screen since the launch.
+    seen: bool = false
     /// Categories whose estimate was asked for, and those whose estimate failed since the catalog
     /// last changed.
     estimating: Vec<oriel.tidy.OptimizeCategory> = []
@@ -293,8 +295,10 @@ pub fn State.overview_read(mut s: State, stamp: u64, move answer: Answer<Overvie
 }
 
 /// Asks for an estimate of each category Overview counts that has none yet. Each converts a small
-/// sample once and the engine keeps it, so Overview read again carries it.
+/// sample once and the engine keeps it, so Overview read again carries it. That can keep every core
+/// busy for a while, so it waits until the owner has looked at Tidy.
 pub fn State.want_estimates(mut s: State, mut out: Out) {
+    if !s.seen { return }
     let .Some(root) = s.root else { return }
     let wanted: Vec<oriel.tidy.OptimizeCategory> = []
     if s.overview.data is .Some(o) {
