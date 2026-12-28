@@ -8,6 +8,13 @@ priv fn on_disk(rel_path: str, ino: i64) -> WalkedFile {
     WalkedFile { rel_path: rel_path.clone(), dir: dir_of(rel_path), ext: extension_of(name), name, size: 9, mtime_ms: 5, ctime_ms: 100 + ino, dev: "1", ino: "$ino", junk: false }
 }
 
+/// Ends a walk, and says how many rows it dropped.
+fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let unseen = unseen_files(mut db, root_id, scan_id)?
+    for part in 0..unseen.parts() { unseen.settle(mut db, part)? }
+    unseen.dropped.len()
+}
+
 /// Two walks of one root, with every file read after the first.
 priv fn walk_twice(first: [WalkedFile], second: [WalkedFile]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = open_memory_catalog()?
@@ -15,6 +22,7 @@ priv fn walk_twice(first: [WalkedFile], second: [WalkedFile]) -> Vec<str> needs 
     let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
     upsert_walked_files(mut db, 1, 1, first)?
     read_rows(mut db)?
+    forget_swapped_files(mut db, 1, second)?
     upsert_walked_files(mut db, 1, 2, second)?
     let _ = settle_unseen_files(mut db, 1, 2)?
     rows_told(mut db)?
@@ -60,6 +68,24 @@ test "a renamed folder's rows go along, and no reading goes to other bytes" {
     }
 }
 
+// Copied together they have one size and the same times, so their inodes alone tell them apart.
+test "two folders of twins that change names are read again, and an inode alone reads nothing again" {
+    provide { std.sys.Host } {
+        for ctime_ms in [7_000i64, 7_001] {
+            let twins = [WalkedFile { ctime_ms, ..on_disk("a/1.png", 10) }, WalkedFile { ctime_ms, ..on_disk("b/1.png", 20) }, on_disk("c.png", 30)]
+            let swapped = walk_twice(twins, [WalkedFile { ino: "20", ..twins[0].clone() }, WalkedFile { ino: "10", ..twins[1].clone() }, twins[2].clone()])?
+            std.test.assert_eq("swapped", std.text.join(swapped, ", "), "a/1.png 1 new, b/1.png 2 new, c.png 3")
+        }
+        // exFAT keeps a file's times through a rename, to 10 ms, so two trade names in one folder unseen but
+        // for the inode, though the file before them is in its place.
+        let coarse = [WalkedFile { mtime_ms: 5_530, ctime_ms: 5_530, ..on_disk("a/$n.png", n) } for n in 1i64..4]
+        let traded = walk_twice(coarse, [coarse[0].clone(), WalkedFile { ino: "3", ..coarse[1].clone() }, WalkedFile { ino: "2", ..coarse[2].clone() }])?
+        std.test.assert_eq("traded", [row.ends_with(" new") for row in traded], [false, true, true])
+        // A volume that gives new inodes: the reading stands, though `rows_told` holds it against the old one.
+        assert walk_twice([on_disk("c.png", 30)], [WalkedFile { ino: "31", ..on_disk("c.png", 30) }])? == ["c.png 1 WRONG"]
+    }
+}
+
 test "hard links go along in order, or not at all" {
     provide { std.sys.Host } {
         let first = [on_disk("a/1/x.png", 10), on_disk("a/2/x.png", 10), on_disk("a/y.png", 10), on_disk("b/x.png", 10)]
@@ -95,6 +121,30 @@ test "a walk stopped after a rename leaves the next one to move the rows" {
         upsert_walked_files(mut db, 1, 4, [on_disk("b/3.png", 12), on_disk("b/2.png", 11), on_disk("b/1.png", 10)])?
         assert settle_unseen_files(mut db, 1, 4)? == 0
         std.test.assert_eq("rows", std.text.join(rows_told(mut db)?, ", "), "a/3.png 3, b/1.png 1, b/2.png 2, b/3.png 5 new")
+    }
+}
+
+test "a scan stopped among the moves leaves the rest to the next one" {
+    provide { std.sys.Host } {
+        let db = open_memory_catalog()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+        let count = SETTLED_TOGETHER.to_i64() + 10
+        let moved = [on_disk("z/$i.png", 100 + i) for i in 0..count]
+        upsert_walked_files(mut db, 1, 1, [on_disk("a/$i.png", 100 + i) for i in 0..count])?
+        upsert_walked_files(mut db, 1, 1, [on_disk("gone.png", 10)])?
+        read_rows(mut db)?
+        upsert_walked_files(mut db, 1, 2, moved)?
+        let unseen = unseen_files(mut db, 1, 2)?
+        assert unseen.parts() == 3
+        unseen.settle(mut db, 0)?
+        // Stopped here.
+        upsert_walked_files(mut db, 1, 3, moved)?
+        assert settle_unseen_files(mut db, 1, 3)? == 1
+        let told = rows_told(mut db)?
+        assert told.len().to_i64() == count
+        for row in told { assert row.starts_with("z/") && !row.ends_with("new") && !row.ends_with("WRONG") }
+        assert cell_int(db.query("SELECT COUNT(*) FROM files WHERE id <= $count AND name = (id - 1) || '.png'")?.rows[0], 0)? == count
     }
 }
 

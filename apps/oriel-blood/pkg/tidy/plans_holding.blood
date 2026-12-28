@@ -133,8 +133,9 @@ struct HoldRequest {
 }
 
 /// Moves a file into its root's holding folder, keeping its path inside the batch, and records
-/// where it went. Answers the holding row's id.
-priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+/// where it went. Answers the holding row's id, and what to tell the owner when it is of another file
+/// (`move_known_file`).
+priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest) -> (i64, Option<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let source = to_absolute_path(request.root_path, request.rel_path)
     spot(source).check()?
     let before = request.before ?? oriel.runtime.facts(source)?
@@ -152,7 +153,6 @@ priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest)
             fail error
         }
     }
-    moved
     let noted = catalog.ask { mut db => .Ok(try set_holding_state(mut db, id, "held")) }?
     if noted is .Err(error) {
         // Held with no row, the file would be lost to its owner, so it goes back. Any other failure
@@ -160,7 +160,7 @@ priv fn hold_file(catalog: Catalog, places: HoldingPlaces, request: HoldRequest)
         if error == .NotFound { move_file(catalog, places.held_spot(target), spot(source))? }
         fail TidyError.Catalog { error }
     }
-    id
+    (id, moved)
 }
 
 /// Records a file about to move to holding, before it does.

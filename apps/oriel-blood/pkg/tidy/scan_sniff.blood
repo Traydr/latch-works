@@ -4,10 +4,9 @@ namespace oriel.tidy
 /// Enough bytes for every signature below, including MPEG-TS's second sync byte at 188.
 pub const SNIFF_BYTES: u64 = 512
 
-/// Reads a file's first bytes and names its format. An empty file is `empty`; one that cannot
+/// Reads a file's first bytes and names its format, with the facts of the file it opened. An empty file is `empty`; one that cannot
 /// be read is an error, which the sniff pass records as `unknown`.
-pub fn sniff_file(path: str, size: i64) -> FileFormat needs { std.sys.Fs } fails { std.sys.IoError } {
-    if size == 0 { return .Empty }
+pub fn sniff_file(path: str, size: i64) -> (FileFormat, oriel.runtime.Facts) needs { std.sys.Fs } fails { std.sys.IoError } {
     let wanted = std.num.min(std.num.max(size, 0).to_u64(), SNIFF_BYTES)
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -15,7 +14,7 @@ pub fn sniff_file(path: str, size: i64) -> FileFormat needs { std.sys.Fs } fails
     while bytes.len() < wanted {
         if std.sys.Fs.read_at(fd, bytes.len(), wanted - bytes.len(), mut bytes)? == 0 { break }
     }
-    sniff_bytes(bytes)
+    (sniff_bytes(bytes), oriel.runtime.facts_of_open(fd)?)
 }
 
 /// Whether `text` is at `from`, as far as there are bytes for it.

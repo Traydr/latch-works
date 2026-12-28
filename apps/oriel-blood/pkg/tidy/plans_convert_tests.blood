@@ -18,7 +18,7 @@ priv fn check_converted(bench: Bench, plan_id: i64) -> Vec<str> needs { Works } 
         let to = step.to.clone() ?? ""
         bench.check_held(step.from)?
         std.test.assert_eq("${step.from} keeps its date", now.file(to).mtime_ns / 1_000_000, bench.before.file(step.from).mtime_ns / 1_000_000)
-        let format = sniff_file("${bench.archive}/$to", now.file(to).size.to_i64())?
+        let format = sniff_file("${bench.archive}/$to", now.file(to).size.to_i64())?.0
         std.test.assert_eq("$to is what it says", format, if step.action == .ConvertAvif { FileFormat.Avif } else { FileFormat.Mp4 })
         originals.push(step.from.clone())
         results.push(to.clone())

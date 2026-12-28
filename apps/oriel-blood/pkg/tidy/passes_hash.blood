@@ -37,8 +37,7 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
         // A file that cannot be read stays unhashed; the next scan tries again.
         let read = try hash_ends_of(file.path, size)
         if read is .Ok(hashes) {
-            let found = found_at(file.path)
-            catalog.ask { mut db => try { if is_its_file(mut db, file.id, found)? { record_edge_hash(mut db, file.id, hashes.0, hashes.1)? } } }?
+            catalog.ask { mut db => try { if is_its_file(mut db, file.id, .Some(hashes.2))? { record_edge_hash(mut db, file.id, hashes.0, hashes.1)? } } }?
         }
     } }?
 
@@ -49,10 +48,10 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
         let file = whole[index]
         // A pause lets the read finish its file.
         Progress.runs_through_pause(true)
-        let hashed = try hash_whole_file(file.path, file.expected)
+        let hashed = try hash_open_file(file.path, file.expected, false, { _ => () })
         Progress.runs_through_pause(false)
         match hashed {
-            .Ok(sha256) => catalog.ask { mut db => try record_sha256(mut db, file.id, sha256) }?
+            .Ok(read) => catalog.ask { mut db => try { if is_its_file(mut db, file.id, .Some(read.1))? { record_sha256(mut db, file.id, read.0)? } } }?
             .Err(.Cancelled) => fail TidyError.Cancelled
             // Left for the next scan.
             .Err(.Unreadable) => ()
@@ -77,12 +76,15 @@ priv fn hash_candidates(mut db: bsqlite.Database, root_id: Option<i64>, conditio
     found
 }
 
-/// A file's edge hash, and its whole SHA-256 when the edges cover it.
-priv fn hash_ends_of(path: str, size: u64) -> (str, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let edge = hash_edges(path, size)?
-    if size > EDGE_BYTES * 2 { return (edge, .None) }
-    let bytes = std.sys.Fs.read(path)?
-    (edge, .Some(hex_digest(std.crypto.sha256(bytes))))
+/// A file's edge hash, its whole SHA-256 when the edges cover it, and which file they are of. All of it
+/// comes from the file once opened: a folder renamed meanwhile, and maybe back, has the path lead to
+/// other files, and with the hash of one of those a file would pass for its copy.
+priv fn hash_ends_of(path: str, size: u64) -> (str, Option<str>, oriel.runtime.Facts) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let edge = hash_edges_of(fd, size)?
+    let whole: Option<str> = if size > EDGE_BYTES * 2 { .None } else { .Some(hex_digest(std.crypto.sha256(read_exactly_at(fd, 0, size)?))) }
+    (edge, whole, oriel.runtime.facts_of_open(fd)?)
 }
 
 /// SHA-256 of the size as decimal text, the first 64 KiB, and the last 64 KiB past those. A file
@@ -90,6 +92,10 @@ priv fn hash_ends_of(path: str, size: u64) -> (str, Option<str>) needs { std.sys
 pub fn hash_edges(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
+    hash_edges_of(fd, size)?
+}
+
+priv fn hash_edges_of(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = std.crypto.Sha256.new()
     hash.update("$size")
     let head = read_exactly_at(fd, 0, std.num.min(EDGE_BYTES, size))?
@@ -122,17 +128,23 @@ pub fn hash_whole_file(path: str, expected: HashedState) -> str needs { std.sys.
 /// background) it waits between pieces rather than reading on. The hash pass's reads do not hold and
 /// finish their file, to come to rest together at a checkpoint.
 pub fn hash_whole_file_reporting(path: str, expected: HashedState, holds: bool, on_read: (u64) -> () from { on_read }) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { HashError } {
-    let digest = try { digest_file(path, holds, on_read)? } catch {
+    hash_open_file(path, expected, holds, on_read)?.0
+}
+
+/// `hash_whole_file_reporting`, with the file it read: that one is `expected`, and so is what the path
+/// leads to afterwards.
+priv fn hash_open_file(path: str, expected: HashedState, holds: bool, on_read: (u64) -> () from { on_read }) -> (str, oriel.runtime.Facts) needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { HashError } {
+    let read = try { digest_file(path, holds, on_read)? } catch {
         std.sys.IoError { .. } => fail HashError.Unreadable
         TidyError.Cancelled => fail HashError.Cancelled
         _ => fail HashError.Unreadable
     }
     let after = try oriel.runtime.facts_followed(path)
-    if after is .Ok(facts) { if HashedState.of(facts) == expected { return digest } }
+    if after is .Ok(facts) && HashedState.of(facts) == expected && HashedState.of(read.1) == expected { return read }
     fail HashError.Unreadable
 }
 
-priv fn digest_file(path: str, holds: bool, on_read: (u64) -> () from { on_read }) -> str needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+priv fn digest_file(path: str, holds: bool, on_read: (u64) -> () from { on_read }) -> (str, oriel.runtime.Facts) needs { std.sys.Fs, Progress, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let hash = std.crypto.Sha256.new()
@@ -149,7 +161,7 @@ priv fn digest_file(path: str, holds: bool, on_read: (u64) -> () from { on_read 
         read += count
         on_read(read)
     }
-    hex_digest(hash.finish())
+    (hex_digest(hash.finish()), oriel.runtime.facts_of_open(fd)?)
 }
 
 priv fn hex_digest(digest: [u8; 32]) -> str { std.text.to_hex(digest[0..32].to_vec()) }

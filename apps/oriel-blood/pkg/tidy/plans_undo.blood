@@ -167,7 +167,7 @@ priv fn undo_conversion(catalog: Catalog, run: ChangeRun, step: StepRecord) need
         held = .Some(hold_file(catalog, run.places, HoldRequest {
             root_id: place.0, root_path: root_path_of(run.roots, place.0), rel_path: place.1.clone(), batch: run.batch.clone()
             plan_id: .Some(step.plan_id), before: .Some(facts), reason: "Undone conversion"
-        })?)
+        })?.0)
     }
     try { let _ = restore_held(catalog, run.places, holding_id)? } catch {
         // Neither would be there: the converted file goes back, and the step stays done.
