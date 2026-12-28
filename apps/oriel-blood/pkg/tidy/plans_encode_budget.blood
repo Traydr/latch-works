@@ -22,7 +22,7 @@ priv const FALLBACK_MEMORY: u64 = 8_589_934_592
 priv const MEMORY_WAIT_NS: u64 = 20_000_000
 
 /// What the encodes in flight hold, and the most they may. `plans_beside.blood` counts what its
-/// conversions hold the same way.
+/// conversions hold the same way, and `passes_detail.blood` the stills it reads.
 struct EncodeMemory { used: u64 = 0, limit: u64 }
 
 /// Takes `bytes` when they fit, or when nothing else runs.
