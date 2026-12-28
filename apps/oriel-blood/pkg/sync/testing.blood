@@ -4,7 +4,8 @@
 /// the shape of the bodies `conformance/lockstep-core/wire.json` lists for its route, which Pane
 /// View's routes are tested to accept, and may write only into a running sync run. Upload URLs are
 /// signed with the length and SHA-256 headers (plan 026), the PUT is checked as S3 checks it, and a
-/// registration must name stored bytes of its hash. Requests without the token get a 401.
+/// registration of bytes the store lacks, or holds differently, gets Pane View's 422. Requests
+/// without the token get a 401.
 ///
 ///     let fake = oriel.sync.FakePaneView.listen(TOKEN, wire_json)?
 ///     defer oriel.sync.FakePaneView.close(move fake)
@@ -50,6 +51,8 @@ struct FakeState {
     finalize_failures: u64 = 0
     finalize_attempts: u64 = 0
     rewrite: Option<Rewrite> = .None
+    keep_alive: bool = false
+    edit: Option<Rewrite> = .None
 }
 
 /// The body each route takes, from `wire.json`.
@@ -166,7 +169,19 @@ pub fn FakePaneView.stop(f: FakePaneView) needs { std.sys.Net } {
     if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(f.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
 }
 
-/// Puts an entry in the library, as an earlier push would have.
+/// Puts an entry in the library and its bytes in the store, as an earlier push would have.
+pub fn FakePaneView.seed_stored(f: FakePaneView, path: str, bytes: [u8]) {
+    f.seed(path, bytes)
+    f.store(object_key(std.enc.hex_str(std.crypto.sha256(bytes)), path), bytes)
+}
+
+/// Puts bytes in the store under `key`, whatever they hash to.
+pub fn FakePaneView.store(f: FakePaneView, key: str, bytes: [u8]) {
+    let object = std.bytes.Bytes.from_vec(bytes.to_vec())
+    f.state.with { mut state => let _ = state.objects.insert(key.clone(), object.clone()) }
+}
+
+/// Puts an entry in the library without its bytes, as if the store had lost them.
 pub fn FakePaneView.seed(f: FakePaneView, path: str, bytes: [u8]) {
     let entry = FakeEntry { sha256: std.enc.hex_str(std.crypto.sha256(bytes)), size: bytes.len(), has_audio: .None }
     f.state.with { mut state => let _ = state.library.insert(path.clone(), entry.clone()) }
@@ -204,6 +219,10 @@ pub fn FakePaneView.hold_deletes(f: FakePaneView, together: u64) { f.deletes.hol
 /// Answers every upload with this status, as an overloaded store would.
 pub fn FakePaneView.fail_uploads(f: FakePaneView, code: u16) { f.state.with { mut state => state.put_failure = .Some(code) } }
 
+/// Keeps connections open, and hangs up on every request that comes on one used before, once it is
+/// handled but not answered.
+pub fn FakePaneView.keep_and_hang_up(f: FakePaneView) { f.state.with { mut state => state.keep_alive = true } }
+
 /// Refuses the next `count` finalize requests with a 503.
 pub fn FakePaneView.fail_finalizes(f: FakePaneView, count: u64) { f.state.with { mut state => state.finalize_failures = count } }
 
@@ -213,6 +232,12 @@ pub fn FakePaneView.finalize_attempts(f: FakePaneView) -> u64 { f.state.with { m
 pub fn FakePaneView.rewrite_during_upload(f: FakePaneView, path: str, bytes: [u8]) {
     let rewrite = Rewrite { path: path.clone(), bytes: bytes.to_vec() }
     f.state.with { mut state => state.rewrite = .Some(rewrite.clone()) }
+}
+
+/// Rewrites the file at `path` once the next upload URL is asked for, keeping its modified time.
+pub fn FakePaneView.edit_before_signing(f: FakePaneView, path: str, bytes: [u8]) {
+    let edit = Rewrite { path: path.clone(), bytes: bytes.to_vec() }
+    f.state.with { mut state => state.edit = .Some(edit.clone()) }
 }
 
 pub fn Gate.finish(move g: Gate) {

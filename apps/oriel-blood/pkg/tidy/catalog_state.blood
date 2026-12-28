@@ -2,19 +2,19 @@
 ///
 /// Every write goes through the catalog's one connection, which counts the rows it changes. (The
 /// Rust also asks SQLite whether another connection wrote; `bsqlite` has no `data_version`, and
-/// this catalog has no other writer.) `convertible_files` is no change to the catalog, so its
-/// writes are counted apart and left out. Fingerprints have a generation of their own, moved only
-/// by the writes that make or drop prints for good: a scan, the fingerprint pass once it ends, and
-/// a root leaving. A change rewriting a set's files leaves it, so the similar clusters made from
-/// the prints stay through the change and the analysis after it.
+/// this catalog has no other writer.) `convertible_files` and the estimates kept in `settings` are
+/// no change to the catalog, so their writes are counted apart and left out. Fingerprints have a
+/// generation of their own, moved only by the writes that make or drop prints for good: a scan, the
+/// fingerprint pass once it ends, and a root leaving. A change rewriting a set's files leaves it, so
+/// the similar clusters made from the prints stay through the change and the analysis after it.
 namespace oriel.tidy
 
 /// Two equal states have no change to the catalog between them.
 @derive(Copy, Eq, Show)
 pub struct CatalogState { changes: i64 }
 
-/// Counts the rows written to `convertible_files`, which change nothing in the catalog. Kept
-/// beside the database, by whoever keeps results against its state.
+/// Counts the rows written to `convertible_files` and for estimates, which change nothing in the
+/// catalog. Kept beside the database, by whoever keeps results against its state.
 @derive(Copy, Eq, Show)
 pub struct ScratchWrites { rows: i64 = 0 }
 

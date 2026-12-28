@@ -295,6 +295,9 @@ pub struct CategoryCount {
     /// Of those bytes, what the open duplicate sets' suggestions would remove anyway, which their
     /// own totals already count.
     duplicate_bytes: i64
+    /// Moves when another file takes the place of one, or one is written again, even where the count
+    /// and bytes stay.
+    stamp: i64
     /// What converting these files at the current video quality is estimated to save, once
     /// `TidyEngine.estimate_optimize` has made an estimate for them.
     estimate: Option<OptimizeEstimate>

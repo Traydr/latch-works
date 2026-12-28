@@ -78,6 +78,9 @@ struct ChangeRun {
     batch: str
     /// ffmpeg has SVT-AV1, which every AV1 encode uses.
     svt_av1: bool
+    /// The held system files of the folders the plan being undone removed. Without it, each folder's
+    /// are looked up when it comes back.
+    folder_files: Option<Map<RootFolder, Vec<i64>>> = .None
 }
 
 /// What a run of the plan needs of the engine.

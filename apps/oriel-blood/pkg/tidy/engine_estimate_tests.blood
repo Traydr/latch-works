@@ -1,0 +1,101 @@
+/// Convert's estimates from one run of the app to the next.
+namespace oriel.tidy
+
+priv fn put_stills(media: Media, archive: str) needs { Works } fails { std.sys.IoError, oriel.tools.ToolError } {
+    std.sys.Fs.make_dir_all(archive)?
+    let ffmpeg = media.ffmpeg.clone() ?? "ffmpeg"
+    for seed in [1u64, 2, 3] { save_picture(ffmpeg, archive_picture(seed), "$archive/$seed.png", [])? }
+}
+
+/// The estimate Overview carries for stills, from an engine opened afresh, as the next launch does.
+priv fn next_launch(folder: str, media: Media, root_id: i64) -> Option<OptimizeEstimate> needs { Works } fails { TidyError, oriel.paths.RootError } {
+    let engine = open_engine(folder, media)?
+    defer engine.close()
+    engine.overview(root_id)?.convert.categories[0].estimate.clone()
+}
+
+test "an estimate outlives the engine while its files, their quality and the encoders stay" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-estimates")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let media = Media.locate()
+        put_stills(media, temp.join("archive")?)?
+        let bench = Bench.over(temp.path(), media)?
+        let root = bench.root.id
+        let made = bench.engine.estimate_optimize(root, .StillToAvif)?
+        assert made.sampled == 3
+        bench.engine.close()
+        assert next_launch(temp.path(), media, root)? == .Some(made.clone())
+
+        // Another quality, then the first again.
+        let engine = open_engine(temp.path(), media)?
+        let settings = engine.settings()?
+        let _ = engine.update_settings(Settings { reencode_quality: .Medium, ..settings.clone() })?
+        assert engine.overview(root)?.convert.categories[0].estimate == .None
+        let _ = engine.update_settings(settings)?
+        assert engine.overview(root)?.convert.categories[0].estimate == .Some(made.clone())
+        engine.close()
+
+        // Another libvips, then a row that does not read.
+        let stored = Bench { engine: open_engine(temp.path(), media)?, ..bench.clone() }
+        stored.sql("UPDATE settings SET value = replace(value, 'libvips 8', 'libvips 7') WHERE key LIKE 'estimate:%'")?
+        stored.engine.close()
+        assert next_launch(temp.path(), media, root)? == .None
+        for value in ["'{\"files\":'", "'[]'", "''", "x'ff00'"] {
+            let damaged = Bench { engine: open_engine(temp.path(), media)?, ..bench.clone() }
+            damaged.sql("UPDATE settings SET value = $value WHERE key LIKE 'estimate:%'")?
+            damaged.engine.close()
+            assert next_launch(temp.path(), media, root)? == .None
+        }
+
+        // Made again, it takes the row's place; a file written again at the same size ends it.
+        let again = Bench { engine: open_engine(temp.path(), media)?, ..bench.clone() }
+        assert again.engine.estimate_optimize(root, .StillToAvif)? == made
+        assert again.number("SELECT COUNT(*) FROM settings WHERE key LIKE 'estimate:%'")? == 1
+        oriel.runtime.set_modified("${again.archive}/2.png", ORIGINAL_NS)?
+        again.scan()?
+        assert again.engine.overview(root)?.convert.categories[0].estimate == .None
+        again.engine.close()
+        assert next_launch(temp.path(), media, root)? == .None
+
+        // It goes with its root.
+        let last = Bench { engine: open_engine(temp.path(), media)?, ..bench.clone() }
+        let _ = last.engine.remove_root(root)?
+        assert last.number("SELECT COUNT(*) FROM settings WHERE key LIKE 'estimate:%'")? == 0
+        last.engine.close()
+    } }
+}
+
+test "an estimate a sample is missing from is not stored" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-estimate-part")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let media = Media.locate()
+        put_stills(media, temp.join("archive")?)?
+        let bench = Bench.over(temp.path(), media)?
+        std.sys.Fs.rename("${bench.archive}/1.png", temp.join("away.png")?)?
+        let part = bench.engine.estimate_optimize(bench.root.id, .StillToAvif)?
+        assert part.sampled == 2
+        assert bench.engine.overview(bench.root.id)?.convert.categories[0].estimate == .Some(part)
+        bench.engine.close()
+        assert next_launch(temp.path(), media, bench.root.id)? == .None
+    } }
+}
+
+test "storing an estimate is no change to the catalog, and a root that has gone gets none" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        let scratch = ScratchWrites {}
+        let before = catalog_state(db, scratch)
+        let kept = KeptEstimate {
+            root_id: 1, files: 7, bytes: 1 << 50, stamp: (1 << 52) - 1, quality: .High
+            estimate: OptimizeEstimate { category: .VideoConvert, sampled: 3, ratio: 1.0 / 3.0, ratio_low: 0.0000001234567, ratio_high: 12.5 }
+        }
+        store_estimate(mut db, mut scratch, kept, "these")?
+        store_estimate(mut db, mut scratch, KeptEstimate { root_id: 2, ..kept.clone() }, "these")?
+        assert catalog_state(db, scratch) == before
+        assert read_estimates(mut db, "these")? == [kept]
+        assert read_estimates(mut db, "others")?.is_empty()
+    }
+}

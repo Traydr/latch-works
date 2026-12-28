@@ -14,11 +14,12 @@ struct KeptSets { state: CatalogState, root_id: Option<i64>, level: SimilarityLe
 /// would break it up under the owner.
 struct KeptClusters { prints: i64, root_id: Option<i64>, level: SimilarityLevel, clusters: Vec<SimilarCluster> }
 
-/// An estimate kept while its category holds the same files, bytes and quality.
-struct KeptEstimate { root_id: i64, files: i64, bytes: i64, quality: VideoQuality, estimate: OptimizeEstimate }
+/// An estimate kept while its category holds the same files at the same video quality.
+@derive(Eq, Show)
+struct KeptEstimate { root_id: i64, files: i64, bytes: i64, stamp: i64, quality: VideoQuality, estimate: OptimizeEstimate }
 
 struct EngineCaches {
-    /// The writes to the catalog's own scratch table, which change nothing in the catalog.
+    /// The writes that change nothing in the catalog: its scratch table's and the estimates'.
     scratch: ScratchWrites = ScratchWrites {}
     sets_of: Option<KeptSets> = .None
     sets: Vec<ComputedSet> = []
@@ -26,6 +27,7 @@ struct EngineCaches {
     overviews: Map<i64, (CatalogState, Tidy)> = Map.new()
     convertible: Map<i64, CatalogState> = Map.new()
     capabilities: Option<EncoderCapabilities> = .None
+    /// Those of earlier runs with them, read as the engine opens.
     estimates: Vec<KeptEstimate> = []
 }
 
@@ -111,7 +113,8 @@ fn EngineCaches.attach_estimates(caches: EngineCaches, root_id: i64, quality: Vi
 
 fn EngineCaches.estimate_for(caches: EngineCaches, root_id: i64, quality: VideoQuality, count: CategoryCount) -> Option<OptimizeEstimate> {
     for kept in caches.estimates {
-        if kept.root_id == root_id && kept.estimate.category == count.category && kept.quality == quality && kept.files == count.files && kept.bytes == count.bytes {
+        if kept.root_id == root_id && kept.estimate.category == count.category && kept.quality == quality
+            && kept.files == count.files && kept.bytes == count.bytes && kept.stamp == count.stamp {
             return .Some(kept.estimate.clone())
         }
     }

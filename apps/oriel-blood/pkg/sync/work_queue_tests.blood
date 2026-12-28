@@ -1,0 +1,37 @@
+namespace oriel.sync
+
+priv fn running(q: WorkQueue) -> u64 { q.state.with { mut state => state.running } }
+
+/// An item that lent its slot ends.
+priv fn finish_one(q: WorkQueue) {
+    q.take_back(true)
+    q.state.with { mut state => state.running -= 1 }
+}
+
+test "a lent slot starts another item, never past the most, and not on an overloaded server" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let cancel = oriel.runtime.CancelToken.new()
+        let queue = WorkQueue.new(20, 3, 6)
+        defer WorkQueue.finish(move queue)
+        queue.start(cancel)
+        assert running(queue) == 3
+        queue.lend(cancel)
+        assert running(queue) == 4
+        for _ in 0..4 { queue.lend(cancel) }
+        assert running(queue) == 6
+        // Three of the lenders end. Below the starting width the server is overloaded, so what is still
+        // lent counts too.
+        for _ in 0..3 { finish_one(queue) }
+        queue.set_width(2)
+        queue.start(cancel)
+        assert running(queue) == 3
+        queue.set_width(3)
+        queue.start(cancel)
+        assert running(queue) == 5
+        // One item that has to upload after all ends the lending.
+        queue.take_back(false)
+        for _ in 0..3 { queue.state.with { mut state => state.running -= 1 } }
+        queue.start(cancel)
+        assert running(queue) == 3
+    }
+}

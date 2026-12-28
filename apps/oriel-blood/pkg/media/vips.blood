@@ -16,6 +16,7 @@ namespace oriel.media
 priv struct VipsEnums {
     access_sequential: u64,
     fail_on_none: u64,
+    fail_on_error: u64,
     kernel_lanczos3: u64,
     intent_perceptual: u64,
     direction_horizontal: u64,
@@ -74,6 +75,21 @@ priv fn loader_of(name: str) -> Option<Loader> {
     }
 }
 
+/// The loaders of an open file that Oriel uses, by the name libvips finds them under, with the C
+/// function of each. libvips' loader of a named file opens it and is this one from there on.
+priv fn open_file_loader(name: str) -> Option<(Loader, str)> {
+    match name {
+        "VipsForeignLoadJpegSource" => .Some((Loader.Jpeg, "vips_jpegload_source")),
+        "VipsForeignLoadUhdrSource" => .Some((Loader.Jpeg, "vips_uhdrload_source")),
+        "VipsForeignLoadPngSource" => .Some((Loader.Png, "vips_pngload_source")),
+        "VipsForeignLoadWebpSource" => .Some((Loader.Webp, "vips_webpload_source")),
+        "VipsForeignLoadTiffSource" => .Some((Loader.Tiff, "vips_tiffload_source")),
+        "VipsForeignLoadNsgifSource" => .Some((Loader.Gif, "vips_gifload_source")),
+        "VipsForeignLoadHeifSource" => .Some((Loader.Heif, "vips_heifload_source")),
+        _ => .None,
+    }
+}
+
 /// sharp's `ImageTypeSupportsPage`, for the types this can meet.
 priv fn Loader.supports_page(l: Loader) -> bool {
     l is .Webp | .Gif | .Jp2 | .Tiff | .Heif
@@ -105,6 +121,7 @@ fn Vips.of_library(library: u64) -> Vips needs { Native } fails { Error } {
     let enums = VipsEnums {
         access_sequential: enum_value(nick, access, "sequential")?,
         fail_on_none: enum_value(nick, fail_on, "none")?,
+        fail_on_error: enum_value(nick, fail_on, "error")?,
         kernel_lanczos3: enum_value(nick, kernel, "lanczos3")?,
         intent_perceptual: enum_value(nick, intent, "perceptual")?,
         direction_horizontal: enum_value(nick, direction, "horizontal")?,
@@ -160,6 +177,8 @@ priv struct Refs {
     images: Vec<u64>
     /// C memory those images read, freed once they are gone.
     memory: Vec<u64> = []
+    /// The file, opened once for all the call reads of it, or -1 for libvips to open it by name each time.
+    file: i32 = -1
 }
 
 /// Pixels in memory libvips allocated.
@@ -183,6 +202,9 @@ fn Vips.release(v: Vips, refs: Refs) needs { Native } fails { Error } {
     let unref = symbol(v.library, "g_object_unref")?
     for i in 0..refs.images.len() { Native.v_1(unref, refs.images[i]) }
     for i in 0..refs.memory.len() { Native.free(refs.memory[i]) }
+    // Nothing is opened once on Windows.
+    if std.os.target() is .Windows { return }
+    if refs.file >= 0 { let _ = Native.close_file(refs.file) }
 }
 
 /// Runs operation `name` on `input`. `r2` and `d0` are its third named argument, an integer or
@@ -207,8 +229,34 @@ fn Vips.op(v: Vips, mut refs: Refs, name: str, input: u64, r2: u64, d0: f64, opt
     v.own(mut refs, out, "A libvips operation returned no image")?
 }
 
+/// A libvips source of the open file, from its start. It keeps a descriptor of its own, but all of
+/// them share one place in the file, so only the newest may still be read.
+priv fn Vips.source_of(v: Vips, file: i32) -> u64 needs { Native } fails { Error } {
+    let source = Native.u_int(symbol(v.library, "vips_source_new_from_descriptor")?, file)
+    if source == 0 { fail v.error("Could not read the open file")? }
+    source
+}
+
+/// What a load gives up on. By name, nothing, as sharp asks: a damaged picture is read as far as it goes.
+/// But a read that fails halfway looks just like damage, so a load of the open file gives up on any, and
+/// the picture is then read by name.
+priv fn Vips.fail_on(v: Vips, refs: Refs) -> u64 {
+    if refs.file >= 0 { v.enums.fail_on_error } else { v.enums.fail_on_none }
+}
+
+/// Runs loader `name` on the open file. Each load has a source of its own, as it does by name, so it
+/// never reads on from where another, or the search for a loader, left one.
+priv fn Vips.load_open(v: Vips, mut refs: Refs, mut out: u64, name: str, options: [u64]) -> i32 needs { Native } fails { Error } {
+    let s: [u64; 11] = [0; 11]
+    for i in 0..options.len() { s[i] = options[i] }
+    let source = v.source_of(refs.file)?
+    refs.images.push(source)
+    Native.va_load_open(symbol(v.library, name)?, source, mut out, 0, 0, 0, 0, 0, 0, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10])
+}
+
 /// Runs loader `name` on `file`, with its variadic name and value pairs.
-priv fn Vips.load(v: Vips, mut out: u64, name: str, file: [u8], options: [u64]) -> i32 needs { Native } fails { Error } {
+priv fn Vips.load(v: Vips, mut refs: Refs, mut out: u64, name: str, file: [u8], options: [u64]) -> i32 needs { Native } fails { Error } {
+    if refs.file >= 0 { return v.load_open(mut refs, mut out, "${name}_source", options)? }
     let s: [u64; 11] = [0; 11]
     for i in 0..options.len() { s[i] = options[i] }
     let f = symbol(v.library, name)?
@@ -262,18 +310,13 @@ priv fn Vips.is_16_bit(v: Vips, interpretation: u64) -> bool {
 /// sharp's `OpenInput` for a file: the loader libvips picks, with sharp's options, reopened at
 /// the primary image of a multi-image HEIF. `page` is -1 when none was asked for.
 fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Loader) needs { Native } fails { Error } {
-    let loader = Native.u_text(symbol(v.library, "vips_foreign_find_load")?, file)
-    if loader == 0 { fail v.error("Input file contains unsupported image format")? }
-    let name = read_text(loader)
-    let .Some(kind) = loader_of(name) else {
-        fail Error { message: "Input file contains unsupported image format ($name)" }
-    }
-    let image = v.open_page(mut refs, file, kind, page)?
+    let (kind, loader) = v.find_loader(refs, file)?
+    let image = v.open_page(mut refs, file, kind, loader, page)?
     if kind == Loader.Heif && page == -1 {
         // HeifPrimaryPageReopen.
         let pages = v.int_field(image, "n-pages")? ?? 1
         let primary = v.int_field(image, "heif-primary")? ?? 0
-        if pages > 1 && primary != 0 { image = v.open_page(mut refs, file, kind, primary)? }
+        if pages > 1 && primary != 0 { image = v.open_page(mut refs, file, kind, loader, primary)? }
     }
     // sharp's default limitInputChannels.
     if v.get("vips_image_get_bands", image)? > 5 {
@@ -282,9 +325,35 @@ fn Vips.open_input(v: Vips, mut refs: Refs, file: [u8], page: i32) -> (u64, Load
     (image, kind)
 }
 
-priv fn Vips.open_page(v: Vips, mut refs: Refs, file: [u8], kind: Loader, page: i32) -> u64 needs { Native } fails { Error } {
-    let open = symbol(v.library, "vips_image_new_from_file")?
+/// The loader libvips picks, and for an open file the C function that runs it.
+priv fn Vips.find_loader(v: Vips, refs: Refs, file: [u8]) -> (Loader, str) needs { Native } fails { Error } {
+    if refs.file >= 0 {
+        // libvips searches these in the order it searches the loaders of named files.
+        let source = v.source_of(refs.file)?
+        let found = read_text(Native.u_1(symbol(v.library, "vips_foreign_find_load_source")?, source))
+        Native.v_1(symbol(v.library, "g_object_unref")?, source)
+        let .Some(loader) = open_file_loader(found) else { fail v.error("No loader for the open file")? }
+        return loader
+    }
+    let loader = Native.u_text(symbol(v.library, "vips_foreign_find_load")?, file)
+    if loader == 0 { fail v.error("Input file contains unsupported image format")? }
+    let name = read_text(loader)
+    let .Some(kind) = loader_of(name) else {
+        fail Error { message: "Input file contains unsupported image format ($name)" }
+    }
+    (kind, "")
+}
+
+priv fn Vips.open_page(v: Vips, mut refs: Refs, file: [u8], kind: Loader, loader: str, page: i32) -> u64 needs { Native } fails { Error } {
     let e = v.enums
+    if refs.file >= 0 {
+        let options: Vec<u64> = [addr(c"access"), e.access_sequential, addr(c"fail_on"), v.fail_on(refs)]
+        if kind.supports_page() { for option in [addr(c"n"), 1, addr(c"page"), std.num.max(page, 0).to_u64()] { options.push(option) } }
+        let out: u64 = 0
+        if v.load_open(mut refs, mut out, loader, options)? != 0 { fail v.error("Input file has corrupt header")? }
+        return v.own(mut refs, out, "Input file has corrupt header")?
+    }
+    let open = symbol(v.library, "vips_image_new_from_file")?
     if std.os.target() is .Windows {
         let paged = kind.supports_page()
         let image = Native.wa_open(open, file, addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none,
@@ -389,7 +458,37 @@ fn Vips.take_pixels(v: Vips, pixels: VipsPixels) -> Vec<u8> needs { Native } fai
 /// A picture as `size` by `size` grey, one byte a pixel, read through the sharp pipeline above:
 /// EXIF orientation applied and transparency laid on white. `page` picks an animation's frame.
 pub fn Vips.grey_pixels(v: Vips, path: str, size: u32, page: Option<u32> = .None) -> Vec<u8> needs { Native } fails { Error } {
-    let refs = Refs { images: [] }
+    once_or_by_name(path) { once => try v.grey_through(path, size, page, once) }?
+}
+
+/// Reads a picture through one opening of its file. By name, libvips opens it afresh for each loader it
+/// asks and for each load, 13 to 20 times, and a slow disk or a share waits as often. A picture that
+/// will not read through one opening is read by name from the start, and what that answers stands, the
+/// words of its error included.
+priv fn once_or_by_name<T>(path: str, read: (bool) -> Result<T, Error> from { read }) -> T needs { Native } fails { Error } {
+    if bytes_alone_decide(path) { if read(true) is .Ok(found) { return found } }
+    match read(false) { .Ok(found) => found, .Err(e) => fail e }
+}
+
+/// Whether libvips goes by a file's bytes alone, whatever its name says. It takes a name in `.csv` for a
+/// table before it looks for an AVIF, and what stands in brackets at a name's end for options. Never on
+/// Windows, where libvips has a C library of its own that knows no descriptor of ours.
+priv fn bytes_alone_decide(path: str) -> bool {
+    if std.os.target() is .Windows { return false }
+    !path.ends_with("]") && !std.text.ascii_lower_str(path).ends_with(".csv")
+}
+
+/// What one call holds of the picture at `path`, with its file open when it is to be read `once`.
+priv fn refs_of(path: str, once: bool) -> Refs needs { Native } fails { Error } {
+    if std.os.target() is .Windows { return Refs { images: [] } }
+    if !once { return Refs { images: [] } }
+    let file = Native.open_file(c_bytes(path)?, O_CLOEXEC)
+    if file < 0 { fail Error { message: "Could not open the file" } }
+    Refs { images: [], file }
+}
+
+fn Vips.grey_through(v: Vips, path: str, size: u32, page: Option<u32>, once: bool) -> Vec<u8> needs { Native } fails { Error } {
+    let refs = refs_of(path, once)?
     let pixels = try v.grey_with(mut refs, path, size, page)
     v.release(refs)?
     match move pixels { .Ok(p) => p, .Err(e) => fail e }
@@ -414,13 +513,13 @@ priv fn Vips.grey_with(v: Vips, mut refs: Refs, path: str, size: u32, page: Opti
         if factor > 1 && shrink.to_u64() == factor { factor /= 2 }
         if factor > 1 {
             let out: u64 = 0
-            let status = v.load(mut out, "vips_jpegload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"shrink"), factor, 0])?
+            let status = v.load(mut refs, mut out, "vips_jpegload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), v.fail_on(refs), addr(c"shrink"), factor, 0])?
             if status != 0 { fail v.error("Could not reload the image shrunk")? }
             image = v.own(mut refs, out, "Could not reload the image shrunk")?
         }
     } else if kind == Loader.Webp && shrink > 1.0 {
         let out: u64 = 0
-        let status = v.load(mut out, "vips_webpload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), e.fail_on_none, addr(c"n"), 1,
+        let status = v.load(mut refs, mut out, "vips_webpload", file, [addr(c"access"), e.access_sequential, addr(c"fail_on"), v.fail_on(refs), addr(c"n"), 1,
             addr(c"page"), std.num.max(wanted, 0).to_u64(), addr(c"scale"), (1.0 / shrink).to_bits(), 0])?
         if status != 0 { fail v.error("Could not reload the image shrunk")? }
         image = v.own(mut refs, out, "Could not reload the image shrunk")?
@@ -536,7 +635,11 @@ fn Vips.straight_rgba(v: Vips, mut refs: Refs, from: u64) -> (u32, u32, VipsPixe
 
 /// Reads an image's header without decoding its pixels, as sharp's `metadata()` does.
 pub fn Vips.probe(v: Vips, path: str) -> ImageProbe needs { Native } fails { Error } {
-    let refs = Refs { images: [] }
+    once_or_by_name(path) { once => try v.probe_through(path, once) }?
+}
+
+fn Vips.probe_through(v: Vips, path: str, once: bool) -> ImageProbe needs { Native } fails { Error } {
+    let refs = refs_of(path, once)?
     let probe = try v.probe_with(mut refs, path)
     v.release(refs)?
     match move probe { .Ok(p) => p, .Err(e) => fail e }

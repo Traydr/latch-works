@@ -135,3 +135,55 @@ test "roots never overlap" {
         }
     }
 }
+
+/// The first column of every row.
+priv fn texts(mut db: bsqlite.Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<str> = []
+    for row in db.query(sql)?.rows { found.push(cell_text(row, 0)?) }
+    found
+}
+
+test "prints given their new key stay as they were, and a file deleted takes its own" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        prepare_catalog(mut db)?
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+        for id in 1..5 {
+            let _ = db.exec("INSERT INTO files (id, root_id, rel_path, dir, name, ext, size, mtime_ms, ctime_ms, dev, ino, is_junk, last_seen_scan, kind, fingerprint)
+              VALUES ($id, 1, '$id', '', '$id', 'x', 1, 0, 0, '1', '$id', 0, 1, 'image', 's:00')")?
+        }
+        let _ = db.exec("INSERT INTO file_details VALUES (4, 2, 9, 1.5, x'0a00ff', NULL), (1, 2, 1, 0.0, NULL, 'it would not open'), (3, 1, 7, -2.0, x'', NULL)")?
+        let _ = db.exec("INSERT INTO file_comparisons VALUES (1, 2, 2, 1, 0, 1, 0, 0), (2, 3, 2, 1, 0, 1, 0, 1), (3, 4, 2, 1, 0, 1, 0, 1)")?
+        // What a copy cut short left behind: a print the catalog has not got any more, and an old one.
+        let _ = db.exec("CREATE TABLE file_details_copy (file_id INTEGER PRIMARY KEY); INSERT INTO file_details_copy VALUES (2), (4)")?
+        let every = "SELECT file_id || ' ' || version || ' ' || size || ' ' || quote(mtime_ms) || ' ' || quote(print) || ' ' || quote(error) FROM file_details ORDER BY file_id"
+        let before = texts(mut db, every)?
+        assert before.len() == 3
+        // Another trigger, as a later version may add, on a table that has nothing to do with prints.
+        let _ = db.exec("CREATE TRIGGER root_scanned AFTER UPDATE OF last_scan_at ON roots BEGIN UPDATE roots SET added_at = 7 WHERE id = NEW.id; END")?
+        let every_trigger = "SELECT name || ' ' || sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name"
+        let triggers = texts(mut db, every_trigger)?
+        assert triggers.len() == 2
+        // A print whose file is gone, which only a damaged catalog has, does not stop it.
+        let _ = db.exec("PRAGMA foreign_keys = OFF")?
+        let _ = db.exec("INSERT INTO file_details VALUES (99, 2, 1, 0.0, NULL, NULL)")?
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+
+        key_details_by_file(mut db)?
+        assert texts(mut db, "SELECT sql FROM sqlite_schema WHERE name = 'file_details'")?[0].contains("WITHOUT ROWID")
+        assert texts(mut db, every_trigger)? == triggers
+        let _ = db.exec("UPDATE roots SET last_scan_at = 1")?
+        assert ids_of(db.query("SELECT added_at FROM roots")?)? == [7]
+        assert texts(mut db, every)? == before
+        assert texts(mut db, "SELECT name FROM sqlite_schema WHERE name LIKE 'file_details%'")? == ["file_details"]
+
+        forget_file(mut db, 1, "3")?
+        assert ids_of(db.query("SELECT file_id FROM file_details ORDER BY file_id")?)? == [1, 4]
+        assert ids_of(db.query("SELECT left_id FROM file_comparisons")?)? == [1]
+        // New bytes, which reset the fingerprint, take the print and the closer looks from either side.
+        let _ = db.exec("UPDATE files SET fingerprint = NULL WHERE id = 1")?
+        assert ids_of(db.query("SELECT file_id FROM file_details")?)? == [4]
+        assert ids_of(db.query("SELECT left_id FROM file_comparisons")?)?.is_empty()
+    }
+}

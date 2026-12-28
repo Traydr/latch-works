@@ -32,13 +32,13 @@ pub fn now_ms() -> u64 needs { ui.WindowHost } { ui.WindowHost.now_ns() / 1_000_
 
 /// Runs until the app quits. The workers are still running when it returns, their jobs cancelled.
 pub fn run_loop(
-    mut sh: ui.Window, mut a: App, l: Lanes, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
+    mut sh: ui.Window, mut a: App, l: Lanes, decoders: u64, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
     from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
 ) needs {
     ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
 } {
     let w = ui.Scene.new<oriel.msg.Msg>(a.w, a.h)
-    let s = Loop { player: Player.new(std.mem.take(mut a.launch.script)), meter: Meter.new() }
+    let s = Loop { crew: Crew { decoders }, player: Player.new(std.mem.take(mut a.launch.script)), meter: Meter.new() }
     if sh.window_display() is .Some(d) { if d.is_primary() { s.main_h = d.frame_rect().h } }
     s.saved = WindowState.read(a.launch.data.window_state())
     // Offscreen, the host only waits for events once it has been sent one.
@@ -89,6 +89,12 @@ priv fn take_answers(
 ) needs { ui.WindowHost } {
     let cx = a.look()
     let any = false
+    // The jobs that are over first: what they answered is then queued already, so none of them is counted
+    // out before the work it asks for is counted in.
+    loop {
+        let id = match ended.try_recv() { .Ok(id) => id, .Err(_) => break }
+        s.crew.ended(id)
+    }
     let tex = cx.take_textures()
     loop {
         let e = match move from_view.try_recv() { .Ok(e) => e, .Err(_) => break }
@@ -112,10 +118,6 @@ priv fn take_answers(
         any = true
     }
     cx.give_textures(move tex)
-    loop {
-        let id = match ended.try_recv() { .Ok(id) => id, .Err(_) => break }
-        s.crew.ended(id)
-    }
     if any { a.refresh() }
 }
 

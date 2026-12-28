@@ -112,6 +112,11 @@ pub enum Lane {
     Sync
     /// One thread for whatever may block: listing a folder, reading a file.
     General
+    /// One thread that finds out what a path is before View opens it. The owner waits for that, so
+    /// nothing slow runs here.
+    Open
+    /// One thread for View's thumbnail folder, which may take long to prune or clear.
+    Upkeep
     /// One thread for View's scans, which may take long on a slow disk.
     Scan
     /// One thread for the video that is open. A player keeps it until it is closed.
@@ -119,6 +124,30 @@ pub enum Lane {
     /// The same for the videos of Tidy's duplicates: View's may stay open, paused, meanwhile.
     TidyPlay
 }
+
+/// How a job shares the decoders with the others in the pool.
+@derive(Copy, Eq, Show)
+pub enum Share {
+    /// Runs as soon as a decoder is free.
+    Full
+    /// Takes several cores, or holds a picture of `pixels` whole, so only some of these run at once, and
+    /// the rest let other pictures pass.
+    Heavy { pixels: u64 }
+    /// Nobody waits for it, so it runs once no picture can. It holds `bytes` of memory until then;
+    /// when these jobs together hold too much, the oldest are dropped without an answer.
+    Later { bytes: u64 }
+}
+
+/// The most pixels that heavy jobs hold at once, once four of them run: some 800 MB, at 6 to 8 bytes each.
+pub const MOST_HEAVY_PIXELS: u64 = 100_000_000
+
+/// How making a small picture of a still of `pixels` shares the decoders. A JPEG is made small as it is
+/// read; any other kind may be held whole, which is nothing for one that twelve decoders can hold at once.
+pub fn share_of_still(path: str, pixels: u64) -> Share {
+    if is_jpeg(path) || pixels <= MOST_HEAVY_PIXELS / 12 { .Full } else { .Heavy { pixels } }
+}
+
+pub fn is_jpeg(path: str) -> bool { oriel.domain.get_extension(path) is "jpg" | "jpeg" }
 
 /// How `app` should run a job: each mode has `spec(j: Job) -> JobSpec`.
 pub struct JobSpec {
@@ -128,6 +157,7 @@ pub struct JobSpec {
     /// The picture this job makes. A job still waiting when its picture is no longer on screen is
     /// dropped, and the picture is asked for again when it comes back.
     picture: str = ""
+    share: Share = .Full
 }
 
 /// What `State.new` starts from.

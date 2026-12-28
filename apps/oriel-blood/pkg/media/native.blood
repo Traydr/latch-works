@@ -65,7 +65,8 @@ pub shareable extern service Native {
     /// The rectangle is a `CGRect` by value: four doubles in registers.
     priv fn draw_image(context: u64, x: f64, y: f64, width: f64, height: f64, image: u64) = "CGContextDrawImage";
 
-    // The hardware AVIF route: its file reads, the decoder's thread, and the planes it answers with.
+    // Pictures' files, opened once for libvips and the hardware AVIF route; then that route's own: the
+    // decoder's thread, and the planes it answers with.
     // `hardware_decoder.blood` has what the thread itself calls.
     priv fn open_file(@ptr path: [u8], flags: i32) -> i32 = "open";
     priv fn seek_file(file: i32, offset: i64, from: i32) -> i64 = "lseek";
@@ -148,6 +149,11 @@ pub shareable extern service Native {
         fp: u64, @ptr file: [u8], mut out: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
         s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64, s9: u64, s10: u64,
     ) -> i32;
+    /// `(VipsSource *, VipsImage **, ...) -> int`.
+    @indirect priv fn va_load_open(
+        fp: u64, source: u64, mut out: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
+        s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64, s8: u64, s9: u64, s10: u64,
+    ) -> i32;
     /// `(VipsImage *, VipsImage **, [int or pointer,] [double,] ...) -> int`: `r2` is the third
     /// named argument when it is an integer or pointer, `d0` when it is a double, and whichever
     /// the operation does not take is a register it does not read.
@@ -172,6 +178,8 @@ pub shareable extern service Native {
 }
 
 priv const RTLD_NOW: i32 = 2
+/// macOS's `O_CLOEXEC`, beside `O_RDONLY`, which is 0: a program started meanwhile does not get the file.
+priv const O_CLOEXEC: i32 = 0x100_0000
 /// `RTLD_DEFAULT`: every image already loaded.
 priv const EVERY_IMAGE: u64 = 0xffff_ffff_ffff_fffe
 

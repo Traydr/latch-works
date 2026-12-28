@@ -181,10 +181,12 @@ pub fn summarize_candidates(scan: CandidateScan, removable: [i64]) -> OptimizeSu
     let counted: Map<str, bool> = Map.new()
     let categories: Vec<CategoryCount> = []
     for category in CATEGORY_ORDER {
-        let count = CategoryCount { category, files: 0, bytes: 0, duplicate_bytes: 0, estimate: .None }
+        let count = CategoryCount { category, files: 0, bytes: 0, duplicate_bytes: 0, stamp: 0, estimate: .None }
         for candidate in scan.candidates {
             if candidate.change.category != category { continue }
             count.files += 1
+            // Within what a JSON number holds exactly.
+            count.stamp = (count.stamp + candidate.record.id + candidate.record.mtime_ms.to_i64()) % (1 << 52)
             let inode = candidate.record.inode()
             if counted.contains(inode) { continue }
             counted.insert(inode, true)
