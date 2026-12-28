@@ -42,9 +42,11 @@ priv fn create_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(move file)?
 }
 
-/// Removes a temp file `make_temp` made, unless it has gone in place, and its note.
-priv fn drop_temp(catalog: Catalog, temp: str) needs { std.sys.Fs } {
+/// Removes a temp file `make_temp` made, unless it has gone in place, and its note. On a drive that was
+/// unplugged the file may still be there, so the note stays for `sweep_temps`.
+priv fn drop_temp(catalog: Catalog, temp: str) needs { std.sys.Fs, oriel.runtime.Sys } {
     discard(temp)
+    if path_exists(temp) || !is_folder_at(std.path.parent(temp) ?? "") { return }
     let _ = try forget_temp(catalog, temp)
 }
 

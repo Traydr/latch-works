@@ -62,8 +62,8 @@ struct ConvertJob {
     keep_loudness: bool = false
     /// It encodes with SVT-AV1, which is timed for Shrink's estimates.
     svt: bool = false
-    /// The step says which part of it is under way: a video's or an animation's, which run one at
-    /// a time. Stills run several at once and say nothing.
+    /// The step says which part of it is under way: a video's or an animation's, which can take
+    /// minutes. A still's says nothing.
     stages: bool
 }
 
@@ -268,7 +268,7 @@ priv fn replace_row(mut db: bsqlite.Database, run: ChangeRun, step: StepRecord, 
     let .Some(place) = located else { return }
     let facts = made.facts.clone()
     replace_converted_file(mut db, step.root_id, step.from_rel, ConvertedFile {
-        rel_path: place.1.clone(), size: written.size.to_i64(), mtime_ms: whole_ms(written.mtime_ns), identity: identity_of(written)
+        rel_path: place.1.clone(), size: written.size.to_i64(), mtime_ms: whole_ms(written.mtime_ns), identity: identity_of(written), links: written.links
         kind: facts.kind, format: facts.format, width: facts.width, height: facts.height, frames: facts.frames, duration_ms: facts.duration_ms
         video_codec: facts.video_codec.clone(), audio_codec: facts.audio_codec.clone(), audio_streams: facts.audio_streams, bitrate: facts.bitrate
         head_hash: head_hash.clone(), sha256: made.sha256.clone(), keep_loudness: job.keep_loudness, reencoded: job.require_smaller

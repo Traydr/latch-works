@@ -1,0 +1,176 @@
+/// Conversions that run beside one another. An ffmpeg that copies a video's picture to an MP4, or
+/// makes one of an animation, keeps one or two cores busy, so several run at once. One that encodes a
+/// video uses many cores by itself, so those stay one at a time, in the order planned.
+///
+/// - Steps that share a file or its bytes are one chain, run by one lane in the order planned. So a
+///   set of copies is converted together, and a stop leaves few sets half done; hard links of one file,
+///   which move each other's change time, never meet; and one step never meets the moment another,
+///   whose target is its original's own path, has that path empty.
+/// - Large files are read and written few at a time (`MOST_SOURCE_BYTES`), so they do not pull a slow
+///   disk to and fro, and a disk that is nearly full holds few unfinished results beside the finished.
+/// - Animations are bounded by the memory their ffmpegs hold.
+/// - The progress names one of them, the one that began first, until it ends.
+namespace oriel.tidy
+
+/// Source bytes the videos under way may read together; one always runs, however large.
+priv const MOST_SOURCE_BYTES: u64 = 536_870_912
+
+/// Bytes an animation's ffmpeg holds per pixel at its peak: the frames x264 looks ahead at, and those
+/// of each of its threads. 1 GB at 1920×1080, measured with 18 cores; fewer make fewer threads.
+priv const ANIMATION_BYTES_PER_PIXEL: u64 = 500
+
+/// Whether a step leaves most of the machine idle, so others may run beside it.
+priv fn runs_beside_others(spec: StepSpec) -> bool {
+    match spec {
+        .ConvertAnimation { .. } => true
+        .ConvertVideo { video, .. } => video == .Copy
+        _ => false
+    }
+}
+
+/// How many of them run at once: half the cores, as each keeps up to two busy.
+priv fn beside_concurrency() -> u64 needs { std.tasks.Tasks } { std.num.max(std.tasks.Tasks.width() / 2, 1) }
+
+/// The file and the bytes a step reads, and where its result goes, as steps are compared: paths as
+/// a disk has them that ignores case and how an accent is written.
+priv fn step_keys(step: StepRecord) -> Vec<str> needs { oriel.domain.Unicode } {
+    let keys = [path_key(step.source_path())]
+    if step.to_abs is .Some(target) { keys.push(path_key(target)) }
+    if step.source_sha256 is .Some(sha256) { keys.push(sha256.clone()) }
+    keys
+}
+
+priv fn path_key(path: str) -> str needs { oriel.domain.Unicode } { oriel.domain.lowercase(oriel.domain.Unicode.nfc(path)) }
+
+/// Splits the steps at `among` into chains of those that share a key, each in the order planned, and
+/// the steps left, which run one at a time after them. One step of a chain that cannot run beside
+/// others keeps the whole chain there.
+priv fn split_chains(steps: [StepRecord], among: [u64]) -> (Vec<Vec<u64>>, Vec<u64>) needs { oriel.domain.Unicode } {
+    let none: Vec<Vec<u64>> = []
+    if !among.any({ at => runs_beside_others(steps[at].spec) }) { return (none, among.to_vec()) }
+    let first_with: Map<str, i64> = Map.new()
+    let links = DisjointSets.new()
+    for at in among {
+        for key in step_keys(steps[at]) {
+            let first = first_with.get_cloned(key) ?? at.to_i64()
+            links.union(first, at.to_i64(), 0)
+            first_with.insert(key.clone(), first)
+        }
+    }
+    // A step that shares nothing is a chain of its own.
+    let linked: Map<u64, bool> = Map.new()
+    let chains: Vec<Vec<u64>> = []
+    for set in links.clusters() {
+        let chain = [id.to_u64() for id in set.ids]
+        for at in chain { linked.insert(at, true) }
+        chain.sort()
+        chains.push(chain)
+    }
+    for at in among { if !linked.contains(at) { chains.push([at]) } }
+    chains.sort_by { one, other => one[0].cmp(other[0]) }
+    let left: Vec<u64> = []
+    for chain in chains { if !chain.all({ at => runs_beside_others(steps[at].spec) }) { for at in chain { left.push(at) } } }
+    left.sort()
+    chains.retain { chain => chain.all({ at => runs_beside_others(steps[at].spec) }) }
+    (chains, left)
+}
+
+/// Runs the chains, those of one action at once, the plan's first `done` steps being finished, and
+/// answers how many are finished then.
+priv fn run_chains(core: EngineCore, run: ChangeRun, steps: [StepRecord], chains: [Vec<u64>], mut label: str, done: u64, stale: std.sync.Atomic<u64>) -> u64 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
+} fails { TidyError } {
+    let beside = std.sync.Shared.new_mutex(Beside { done })
+    defer std.sync.Shared.release_mutex(move beside)
+    for action in [PlanStepAction.ConvertAnimation, .ConvertVideo] {
+        let now = [chain.clone() for chain in chains if steps[chain[0]].action == action]
+        if now.is_empty() { continue }
+        let finished = beside.with_mutex { mut all => all.done }
+        say_phase(mut label, describe_action(action, run.kind), finished, steps.len())
+        // The change's own, not the one estimates share: a paused change keeps what it has taken.
+        let limit = if action == .ConvertVideo { MOST_SOURCE_BYTES } else { core.encoding.with_mutex { mut memory => memory.limit } }
+        let room = std.sync.Shared.new_mutex(EncodeMemory { limit })
+        defer std.sync.Shared.release_mutex(move room)
+        // A lane looks at the others' failures only between chains, and a chain can be long.
+        let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        run_concurrently(now.len(), beside_concurrency(), 1) { index, _ => try {
+            errdefer failed.store(true, .Release)
+            for at in now[index] {
+                let step = steps[at].clone()
+                let bytes = held_bytes(core, step)?
+                take_room(room, bytes)?
+                defer room.with_mutex { mut held => held.give(bytes) }
+                // Between two steps of a chain no checkpoint comes, so a pause is waited out here.
+                Progress.pause_token().wait() catch { _ => fail TidyError.Cancelled }
+                if failed.load(.Acquire) { break }
+                let was_stale = provide { Progress.Beside(beside, step.id) } { run_step(core, run, step)? }
+                if was_stale { let _ = stale.fetch_add(1, .AcqRel) }
+                beside.with_mutex { mut all => all.end(step.id) }
+            }
+        } }?
+    }
+    beside.with_mutex { mut all => all.done }
+}
+
+/// What bounds how many conversions run at once: the bytes a video's reads, or the memory an
+/// animation's holds.
+priv fn held_bytes(core: EngineCore, step: StepRecord) -> u64 needs { std.sys.Fs } fails { TidyError } {
+    if step.action == .ConvertVideo { return std.num.max(step.expected_size, 0).to_u64() }
+    let record = catalogued_record(core, step)?
+    let pixels = if record is .Some(known) { pixels_of(known.width, known.height) } else { UNKNOWN_PIXELS }
+    pixels * ANIMATION_BYTES_PER_PIXEL
+}
+
+/// A conversion under way, with what it last said of itself.
+struct UnderWay { step_id: i64, item: ProgressPart, stage: Option<ProgressPart> = .None }
+
+/// The conversions under way, in the order they began, and how many steps of the plan are done.
+struct Beside { steps: Vec<UnderWay> = [], done: u64 }
+
+fn Beside.position(beside: Beside, step_id: i64) -> Option<u64> {
+    for at in 0..beside.steps.len() { if beside.steps[at].step_id == step_id { return .Some(at) } }
+    .None
+}
+
+/// Takes in what a step says it works on; whether it is the one the progress names.
+fn Beside.on_item(mut beside: Beside, step_id: i64, item: ProgressPart) -> bool {
+    let .Some(at) = beside.position(step_id) else {
+        beside.steps.push(UnderWay { step_id, item: item.clone() })
+        return beside.steps.len() == 1
+    }
+    beside.steps[at].item = item.clone()
+    at == 0
+}
+
+/// Takes in the part of a step under way; whether it is the one the progress names.
+fn Beside.on_stage(mut beside: Beside, step_id: i64, stage: Option<ProgressPart>) -> bool {
+    let .Some(at) = beside.position(step_id) else { return false }
+    beside.steps[at].stage = stage.clone()
+    at == 0
+}
+
+/// Counts a step that has ended, and has the progress name the next if it named that one.
+fn Beside.end(mut beside: Beside, step_id: i64) needs { Progress } {
+    if beside.position(step_id) is .Some(at) {
+        beside.steps.retain { step => step.step_id != step_id }
+        if at == 0 {
+            if beside.steps.is_empty() { Progress.item(.None) } else {
+                Progress.item(.Some(beside.steps[0].item.clone()))
+                Progress.stage(beside.steps[0].stage.clone())
+            }
+        }
+    }
+    beside.done += 1
+    Progress.done(beside.done)
+}
+
+/// The progress of one of several conversions: what it says of its file goes on only while it is the
+/// one named.
+layer Progress.Beside(beside: std.sync.Shared<std.sync.Mutex<Beside>>, step_id: i64): Progress needs { Progress } {
+    fn item(part: Option<ProgressPart>) {
+        let .Some(item) = part else { return }
+        beside.with_mutex { mut all => { if all.on_item(step_id, item) { Progress.item(part) } } }
+    }
+    fn stage(part: Option<ProgressPart>) { beside.with_mutex { mut all => if all.on_stage(step_id, part) { Progress.stage(part) } } }
+    ..
+}

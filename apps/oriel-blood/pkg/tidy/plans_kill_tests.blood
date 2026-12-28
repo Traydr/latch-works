@@ -317,6 +317,19 @@ test "a conversion in place killed at any point loses nothing" {
     } }
 }
 
+test "several conversions under way killed at any point lose nothing" {
+    provide { std.Unsafe, Machine, KillSys } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        if was_the_child()? { return }
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kill-several")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = clips_bench(temp.path(), 3)?
+        bench.engine.close()
+        let points = kill_everywhere(mut bench, [], .Remux)?
+        bench.engine.close()
+        assert points >= least_points(45, 54)
+    } }
+}
+
 /// Two files held afresh, and the engine closed for a child to work on them.
 priv fn hold_two(mut bench: Bench) -> Vec<i64> needs { Works } fails { TidyError, oriel.paths.RootError } {
     bench.engine = open_engine(bench.folder, bench.media)?

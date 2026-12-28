@@ -75,6 +75,8 @@ priv fn at_work(move p: Progress, paused: bool) -> Item {
 test "a job reads as pausing only while something runs on" {
     let encoding = Progress { phase: "Shrinking videos", done: 0, total: 4, item: "a.mp4", item_share: 0.25, stage: "Encoding", stage_share: 0.25 }
     std.r#test.assert_eq("running", at_work(encoding.clone(), false).stage_detail(), "Encoding · 25% · about 1 min left")
+    // One of several files under way, named once it was part done.
+    std.r#test.assert_eq("named part way", Item { since_share: 0.15, ..at_work(encoding.clone(), false) }.stage_detail(), "Encoding · 25% · about 3 min left")
     assert !at_work(encoding.clone(), true).is_pausing()
     std.r#test.assert_eq("no time left while paused", at_work(encoding.clone(), true).stage_detail(), "Encoding · 25%")
     assert at_work(Progress { runs_on: 1, ..encoding.clone() }, true).is_pausing()

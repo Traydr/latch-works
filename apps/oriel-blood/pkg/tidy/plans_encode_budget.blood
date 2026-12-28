@@ -9,7 +9,7 @@ namespace oriel.tidy
 /// Bytes an encode holds per pixel at its peak, with room to spare.
 priv const ENCODE_BYTES_PER_PIXEL: u64 = 32
 
-/// The pixels assumed for a still whose size the catalog does not know: 12 megapixels.
+/// The pixels assumed for a picture whose size the catalog does not know: 12 megapixels.
 priv const UNKNOWN_PIXELS: u64 = 12_000_000
 
 /// The share of the machine's memory the encodes in flight may hold together.
@@ -21,7 +21,8 @@ priv const FALLBACK_MEMORY: u64 = 8_589_934_592
 /// How long an encode that waits for memory sleeps before it looks again.
 priv const MEMORY_WAIT_NS: u64 = 20_000_000
 
-/// What the encodes in flight hold, and the most they may.
+/// What the encodes in flight hold, and the most they may. `plans_beside.blood` counts what its
+/// conversions hold the same way.
 struct EncodeMemory { used: u64 = 0, limit: u64 }
 
 /// Takes `bytes` when they fit, or when nothing else runs.
@@ -46,10 +47,21 @@ priv fn encode_memory_limit() -> u64 needs { std.sys.Process, oriel.runtime.Sys 
 }
 
 /// The bytes an encode of a still of this size holds.
-priv fn encode_bytes(width: Option<i64>, height: Option<i64>) -> u64 {
-    let pixels = UNKNOWN_PIXELS
-    if width is .Some(w) && height is .Some(h) { pixels = (std.num.max(w, 0) * std.num.max(h, 0)).to_u64() }
-    pixels * ENCODE_BYTES_PER_PIXEL
+priv fn encode_bytes(width: Option<i64>, height: Option<i64>) -> u64 { pixels_of(width, height) * ENCODE_BYTES_PER_PIXEL }
+
+priv fn pixels_of(width: Option<i64>, height: Option<i64>) -> u64 {
+    if width is .Some(w) && height is .Some(h) { (std.num.max(w, 0) * std.num.max(h, 0)).to_u64() } else { UNKNOWN_PIXELS }
+}
+
+/// Takes `bytes` of `room` once they fit; `give` must follow. Fails once the work is stopped.
+priv fn take_room(room: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, bytes: u64) needs { Progress, oriel.runtime.Sys } fails { TidyError } {
+    let cancel = progress_cancel_token()
+    loop {
+        progress_check()?
+        let taken = room.with_mutex { mut memory => memory.take(bytes) }
+        if taken { return }
+        let _ = cancel.sleep(MEMORY_WAIT_NS)
+    }
 }
 
 /// Converts a catalogued file into `out` as `convert_file` does, a still once the encodes in flight
@@ -61,13 +73,7 @@ fn EngineCore.convert(core: EngineCore, conversion: Conversion, bytes: u64, src:
         convert_file(core.media, core.libavif, conversion, src, out, on_seconds)?
         return
     }
-    let cancel = progress_cancel_token()
-    loop {
-        progress_check()?
-        let taken = core.encoding.with_mutex { mut memory => memory.take(bytes) }
-        if taken { break }
-        let _ = cancel.sleep(MEMORY_WAIT_NS)
-    }
+    take_room(core.encoding, bytes)?
     defer core.encoding.with_mutex { mut memory => memory.give(bytes) }
     convert_file(core.media, core.libavif, conversion, src, out, on_seconds)?
 }
