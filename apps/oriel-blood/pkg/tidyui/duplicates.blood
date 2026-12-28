@@ -355,13 +355,15 @@ priv fn view_of(set: oriel.tidy.DuplicateSet) -> SetView needs { std.sys.Clock }
     let why = oriel.tidy.suggestion_reason(set)
     let dirs: Vec<str> = []
     let notes: Vec<str> = []
-    for i in 0..set.folders.len() { dirs.push(set.folders[i].dir.clone()); notes.push(folder_note(set, rows, i)) }
+    let held = tiles_by_folder(set, rows)
+    for i in 0..set.folders.len() { dirs.push(set.folders[i].dir.clone()); notes.push(folder_note(set, held[i], i)) }
     let dates: Vec<str> = []
     if set.kind is .Exact {
         for r in rows { dates.push(oriel.domain.format.date_time(r.file.mtime_ms)) }
         // When two copies share a minute, "the oldest" needs the seconds to be seen to be true.
         let twins = false
-        for i in 0..dates.len() { for k in 0..i { if dates[i] == dates[k] { twins = true } } }
+        let seen: Map<str, bool> = Map.new()
+        for date in dates { if seen.contains(date) { twins = true; break }; seen.insert(date.clone(), true) }
         if twins { dates.clear(); for r in rows { dates.push(oriel.domain.format.date_time_seconds(r.file.mtime_ms)) } }
     }
     SetView { set: set.clone(), rows, reason: why.text.clone(), close_call: why.close_call, folders: folder_labels(dirs), notes, dates }

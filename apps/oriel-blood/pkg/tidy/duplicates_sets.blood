@@ -240,10 +240,13 @@ priv fn build_set(set: SetFiles, distance: u64, facts: SetFacts, settings: Setti
 /// The folders of the set's tiles in tile order, each with how it stands against the first.
 priv fn set_folders(versions: [DuplicateVersion], exact: bool, history: FolderHistory) -> Vec<SetFolder> {
     let folders: Vec<RootFolder> = []
+    let listed: Map<RootFolder, bool> = Map.new()
     for version in versions {
         for at in 0..(if exact { version.files.len() } else { 1 }) {
             let folder = RootFolder { root_id: version.files[at].root_id, dir: version.files[at].dir.clone() }
-            if !folders.contains(folder) { folders.push(folder) }
+            if listed.contains(folder) { continue }
+            listed.insert(folder.clone(), true)
+            folders.push(folder)
         }
     }
     let out: Vec<SetFolder> = []
