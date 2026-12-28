@@ -3,7 +3,7 @@
 namespace oriel.tidyui
 
 /// The letters a narrow queue's row holds on its second line.
-const NARROW_QUEUE_LETTERS: u64 = 18
+const NARROW_QUEUE_LETTERS: u64 = 19
 
 fn draw_queue(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, q: SetQueue, high: f32) {
     let d = s.duplicates
@@ -54,8 +54,9 @@ priv fn scope_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, l
     }
 }
 
-/// How many files a set has, or versions when those are more.
-priv fn files_in(set: oriel.tidy.DuplicateSet) -> u64 {
+/// What a set is counted by: identical copies by their files, the others by their versions.
+priv fn count_of(set: oriel.tidy.DuplicateSet) -> u64 {
+    if !(set.kind is .Exact) { return set.versions.len() }
     let n: u64 = 0
     for version in set.versions { n += version.files.len() }
     n
@@ -63,14 +64,14 @@ priv fn files_in(set: oriel.tidy.DuplicateSet) -> u64 {
 
 /// "7 versions · 955 KB", or "7 · 955 KB".
 fn narrow_caption(set: oriel.tidy.DuplicateSet, terse: bool) -> str {
-    let count = std.num.max<u64>(files_in(set), set.versions.len())
+    let count = count_of(set)
     let size = size_label(set.reclaimable_bytes)
     if set.reclaimable_bytes <= 0 { return count_versions(set, count) }
     if terse { "$count · $size" } else { "${count_versions(set, count)} · $size" }
 }
 
 priv fn queue_caption(set: oriel.tidy.DuplicateSet) -> str {
-    let count = count_versions(set, if set.kind is .Exact { files_in(set) } else { set.versions.len() })
+    let count = count_versions(set, count_of(set))
     // A set whose decision frees nothing, as variants' does, does not say so on every row.
     if set.reclaimable_bytes > 0 { "$count · frees ${size_label(set.reclaimable_bytes)}" } else { count }
 }

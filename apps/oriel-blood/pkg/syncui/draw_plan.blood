@@ -82,7 +82,9 @@ fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: 
     let p = cx.p
     let skipped = plan.skipped_entries.len()
     let foot: f32 = if skipped > 0 { 40.0 } else { 34.0 }
-    let shown_skips: f32 = if s.show_skipped { std.num.min<f32>(160.0, skipped.to_f32() * SKIP_LINE + 16.0) } else { 0.0 }
+    // The run log lies over the plan's end, where it would cut these words in half.
+    let covered = s.log_open
+    let shown_skips: f32 = if s.show_skipped && !covered { std.num.min<f32>(160.0, skipped.to_f32() * SKIP_LINE + 16.0) } else { 0.0 }
     let w = cx.page_w()
     filters(mut v, s, cx, plan.counts, w)
     let height = ui.nonneg_f32(room - FILTERS - foot - shown_skips)
@@ -95,6 +97,7 @@ fn draw_plan(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, plan: 
         oriel.kit.long_list(mut v, cx, "sync-plan", s.places, w, height, 0.0, 0.0) { mut v, move at => draw_row(mut v, s, cx, plan, s.rows[at.first.to_u64()], w, with_state) }
     }
     v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 12.0, align: .Center, pad: ui.Insets { left: oriel.kit.BAR_LEFT, top: 0.0, right: oriel.kit.BAR_LEFT, bottom: 0.0 } }) { mut v =>
+        if covered { return }
         let kept = oriel.domain.format.count(plan.counts.keep)
         oriel.kit.text(mut v, "kept", "$kept unchanged", oriel.kit.regular(oriel.kit.CAPTION), p.muted)
         if skipped > 0 {
