@@ -44,7 +44,7 @@ pub fn draw_history(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>)
                     }
                     ROW_STEP => step_row(mut v, h, cx, e, j, root, column - 2.0)
                     ROW_MORE_STEPS => more_steps(mut v, h, cx, e, i)
-                    _ => v.row("wait", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER, 0.0) }) { mut v => oriel.kit.spinner(mut v, "reading", 14.0, cx.p.muted) }
+                    _ => v.row("wait", ui.Box { h: .Fill, align: .Center, pad: insets(UNDER, 0.0) }) { mut v => oriel.kit.spinner(mut v, cx, "reading", 14.0, cx.p.muted) }
                 }
             }
         }

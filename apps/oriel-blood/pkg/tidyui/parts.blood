@@ -49,7 +49,7 @@ fn main_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, labe
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: size.height() }, gap: 8.0, align: .Center, justify: .Center, pad: insets(if size is .Page { 13.0 } else { 11.0 }, 0.0) }) { mut v =>
         if !off { v.on_click(move msg) }
         v.describe(if off { ui.DISABLED } else { 0u8 }, words)
-        if status is .Running { oriel.kit.spinner(mut v, "running", 14.0, ink) }
+        if status is .Running { oriel.kit.spinner(mut v, cx, "running", 14.0, ink) }
         oriel.kit.text(mut v, "label", words, oriel.kit.medium(oriel.kit.LABEL), ink)
         oriel.kit.text(mut v, "keys", oriel.kit.display(keys), oriel.kit.regular(oriel.kit.CAPTION), if off { ink } else { ink.with_alpha(0.85) })
     }
@@ -98,7 +98,7 @@ fn busy_button(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, labe
     let st = v.style(ui.Style { radius: oriel.kit.RADIUS, border_w: 1.0, border: .Some(cx.p.outline_edge), bg: .Some(cx.p.outline_fill), opacity: cx.p.unusable() })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: oriel.kit.ROW_BUTTON }, gap: 6.0, align: .Center, pad: insets(8.0, 0.0) }) { mut v =>
         v.describe(ui.DISABLED, label)
-        oriel.kit.spinner(mut v, "running", 12.0, cx.p.muted)
+        oriel.kit.spinner(mut v, cx, "running", 12.0, cx.p.muted)
         oriel.kit.text(mut v, "label", label, oriel.kit.medium(oriel.kit.SMALL), cx.p.foreground)
     }
 }

@@ -54,7 +54,7 @@ priv fn start(move launch: Launch) -> u8 needs {
     if std.os.target() is .Windows { stand_under_shortcut() }
     let sh = ui.Window.open(a.w, a.h, "Oriel", theme, mode)
     if !sh.is_open() { warn("No window could be opened."); return 2 }
-    if std.os.target() is .MacOs && !a.launch.headless { use_compact_title_bar() }
+    if std.os.target() is .MacOs && !a.launch.headless { use_compact_title_bar(); wake_when_seen(sh.host_handle()) }
     if place is .Some(p) { put_window(a, mut sh, p) }
     // On Windows libvips reads the pictures too, and a worker finds it only once it is loaded.
     if std.os.target() is .Windows { let _ = try oriel.media.open_libvips() }

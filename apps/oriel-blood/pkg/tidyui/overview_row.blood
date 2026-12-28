@@ -66,7 +66,7 @@ fn plan_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input: 
             }
             if !done && work.saving != .None { row_saving(mut v, cx, work.saving, dim) }
             if state is .Running {
-                v.row("running", ui.Box { w: .Fixed { pt: oriel.kit.BAR_BUTTON }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 14.0, p.muted) }
+                v.row("running", ui.Box { w: .Fixed { pt: oriel.kit.BAR_BUTTON }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, cx, "ring", 14.0, p.muted) }
             } else {
                 oriel.kit.button(mut v, cx, "more", oriel.kit.Button { icon: .Some(if open { .ChevronDown } else { .ChevronRight }), kind: .Ghost, tip: if open { "Less" } else { "More" } }, plan_msg(.Expand { row: row.index(), open: !open }))
             }
@@ -80,7 +80,7 @@ priv fn row_saving(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, saving: Sa
     v.col("saving", ui.Box { style: st, w: .Hug, align: .End }) { mut v =>
         match saving {
             .None => {}
-            .Pending => oriel.kit.spinner(mut v, "pending", 14.0, cx.p.muted)
+            .Pending => oriel.kit.spinner(mut v, cx, "pending", 14.0, cx.p.muted)
             .Unknown => caption(mut v, cx, "unknown", "Saving unknown")
             .Known { before, after } => if before > after {
                 oriel.kit.text(mut v, "saved", "−${oriel.domain.format.bytes(before - after)}", oriel.kit.medium(oriel.kit.BODY), cx.p.success)

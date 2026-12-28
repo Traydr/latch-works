@@ -17,6 +17,11 @@ pub extern service ObjC {
     priv fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
     priv fn bytes(data: u64) -> u64 = "CFDataGetBytePtr";
     priv fn release(object: u64) = "CFRelease";
+    priv fn notices() -> u64 = "CFNotificationCenterGetLocalCenter";
+    priv fn notice(
+        center: u64, about: u64, call: std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>, name: u64, object: u64, behavior: i64
+    ) = "CFNotificationCenterAddObserver";
+    @c_symbol("oriel_app_sight_changed") priv fn sight_changed() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
     /// `ui`'s own reading of Windows' appearance, which its Blood side leaves out: flags first.
     priv fn windows_appearance(mut flags: u32, room: u32) -> u32 = "blood_win_system_appearance";
     /// The next top window of that class, or 0. A `process` of 0 is not asked for.
@@ -54,6 +59,32 @@ fn is_full_screen() -> bool needs { ObjC } {
         return window != 0 && ObjC.window_long(window, STYLE) & SIZING_FRAME == 0
     }
     ObjC.send(mac_window(), ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+}
+
+/// `NSWindowOcclusionStateVisible`.
+const VISIBLE: u64 = 1 << 1
+
+/// Whether any of the window can be seen. A Mac says no of one minimized, hidden or wholly covered.
+/// Windows is not asked, so there it always can.
+fn can_be_seen() -> bool needs { ObjC } {
+    if std.os.target() is .Windows { return true }
+    ObjC.send(mac_window(), ObjC.selector(c"occlusionState")) & VISIBLE != 0
+}
+
+/// Has a Mac wake the loop when `can_be_seen` changes, which `ui` lets sleep through it.
+fn wake_when_seen(host: u64) needs { ObjC } {
+    let name = ObjC.string(0, c"NSWindowDidChangeOcclusionStateNotification", UTF8)
+    ObjC.notice(ObjC.notices(), host, ObjC.sight_changed(), name, 0, DELIVER_AT_ONCE)
+    ObjC.release(name)
+}
+
+/// `CFNotificationSuspensionBehaviorDeliverImmediately`.
+const DELIVER_AT_ONCE: i64 = 4
+
+/// What the notice calls, on the window's own thread; `host` is what the loop is woken by.
+@c_fn("oriel_app_sight_changed")
+pub fn sight_changed(_center: u64, host: u64, _name: u64, _object: u64, _info: u64) {
+    provide { oriel.kit.Waker } { oriel.kit.wake(host) }
 }
 
 /// The app's window on a Mac, or 0: a message to nil answers nil.
