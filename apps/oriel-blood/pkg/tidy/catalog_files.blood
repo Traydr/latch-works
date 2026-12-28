@@ -30,9 +30,9 @@ priv const REPLACED: str = "(files.size != excluded.size
   OR (CAST(files.ctime_ms AS INTEGER) != CAST(excluded.ctime_ms AS INTEGER)
     AND (files.dev != excluded.dev OR files.ino != excluded.ino)))"
 
-priv fn is_tidy_mark(column: str) -> bool {
-    column == "optimize_not_smaller" || column == "shrink_not_smaller" || column == "reencoded"
-}
+priv fn is_tidy_mark(column: str) -> bool { tidy_marks().contains(column) }
+
+priv fn tidy_marks() -> Vec<str> { ["optimize_not_smaller", "shrink_not_smaller", "reencoded"] }
 
 priv fn upsert_walked_sql() -> str {
     let resets: Vec<str> = []

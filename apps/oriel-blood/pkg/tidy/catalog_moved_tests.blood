@@ -97,3 +97,21 @@ test "a walk stopped after a rename leaves the next one to move the rows" {
         std.test.assert_eq("rows", std.text.join(rows_told(mut db)?, ", "), "a/3.png 3, b/1.png 1, b/2.png 2, b/3.png 5 new")
     }
 }
+
+// The read may have failed because the folder was renamed under it.
+test "a file that could not be read goes along to be read again" {
+    provide { std.sys.Host } {
+        for failure in ["probe_error = 'gone'", "fingerprint_error = 'gone'", "format = 'unknown'", "loudness_version = 1"] {
+            let db = open_memory_catalog()?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/r', 0)")?
+            upsert_walked_files(mut db, 1, 1, [on_disk("a/1.png", 10), on_disk("a/2.png", 11)])?
+            read_rows(mut db)?
+            let _ = db.exec("UPDATE files SET $failure WHERE id = 2")?
+            upsert_walked_files(mut db, 1, 2, [on_disk("b/1.png", 10), on_disk("b/2.png", 11)])?
+            let _ = settle_unseen_files(mut db, 1, 2)?
+            std.test.assert_eq(failure, std.text.join(rows_told(mut db)?, ", "), "b/1.png 1, b/2.png 2 new")
+            assert cell_int(db.query("SELECT COUNT(*) FROM files WHERE reencoded = 1")?.rows[0], 0)? == 2
+        }
+    }
+}

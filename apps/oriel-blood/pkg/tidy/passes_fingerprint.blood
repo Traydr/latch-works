@@ -84,13 +84,13 @@ priv fn wants_print(catalog: Catalog, file: SelectedFile) -> bool needs { std.sy
 }
 
 /// Prints a still or an animation.
-priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, Progress, oriel.media.Native } fails { TidyError } {
+priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     if !wants_print(catalog, pending.file)? { return }
     // A libvips decode runs in this process, and a pause lets it finish.
     Progress.runs_through_pause(true)
     let made = if pending.frames > 1 { try print_of_animation(vips, pending.path) } else { try fingerprint_still(vips, pending.path) }
     Progress.runs_through_pause(false)
-    record_print(catalog, pending.file, made, printed)?
+    record_print(catalog, pending.file, pending.path, made, printed)?
 }
 
 priv fn print_of_animation(vips: oriel.media.Vips, path: str) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
@@ -138,7 +138,7 @@ priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], 
         let last = decode_run(ffmpeg, video.path, entry, frames, cancel)?
         if last is .Some(state) {
             let made = try print_of_frames(state, video.duration_ms ?? 0.0)
-            record_print(catalog, video.file, made, printed)?
+            record_print(catalog, video.file, video.path, made, printed)?
             Progress.done(finished.fetch_add(1, .AcqRel) + 1)
         }
     } })
@@ -190,7 +190,7 @@ priv fn print_of_frames(state: VideoFrames, duration_ms: f64) -> Fingerprint fai
 }
 
 /// Records a file's print, or why there is none, on the row the pass selected.
-priv fn record_print(catalog: Catalog, file: SelectedFile, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { TidyError } {
+priv fn record_print(catalog: Catalog, file: SelectedFile, path: str, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
     let print: Option<str> = .None
     let error: Option<str> = .None
     match made {
@@ -200,6 +200,9 @@ priv fn record_print(catalog: Catalog, file: SelectedFile, made: Result<Fingerpr
         .Err(.Interrupted) => return
         .Err(why) => { error = .Some("$why") }
     }
-    let written = catalog.ask { mut db => try record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error) }?
+    let found = found_at(path)
+    let written = catalog.ask { mut db => try {
+        (error.is_some() || is_its_file(mut db, file.id, found)?) && record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error)?
+    } }?
     if written { printed.store(true, .Release) }
 }

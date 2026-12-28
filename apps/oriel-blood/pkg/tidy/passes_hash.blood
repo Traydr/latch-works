@@ -37,7 +37,8 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
         // A file that cannot be read stays unhashed; the next scan tries again.
         let read = try hash_ends_of(file.path, size)
         if read is .Ok(hashes) {
-            catalog.ask { mut db => try record_edge_hash(mut db, file.id, hashes.0, hashes.1) }?
+            let found = found_at(file.path)
+            catalog.ask { mut db => try { if is_its_file(mut db, file.id, found)? { record_edge_hash(mut db, file.id, hashes.0, hashes.1)? } } }?
         }
     } }?
 

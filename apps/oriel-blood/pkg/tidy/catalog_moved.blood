@@ -14,10 +14,19 @@ priv struct MoveEnd {
     size: i64
     mtime_ms: i64
     ctime_ms: i64
+    /// False when something of the file could not be read. The folder may have been renamed under that
+    /// read, and then it says nothing of the file.
+    readable: bool
 }
 
-/// A row that goes to the path of the row made there, which goes.
-priv struct Move { id: i64, made_id: i64, rel_path: str }
+/// `MoveEnd.readable`, on a row of `files`.
+priv const READABLE: str = "probe_error IS NULL AND fingerprint_error IS NULL AND COALESCE(format, '') != 'unknown'
+  AND (loudness_version = 0 OR loudness_max_db IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM file_details d WHERE d.file_id = files.id AND d.print IS NULL)"
+
+/// A row that goes to the path of the row made there, which goes. One that is not `readable` is read
+/// again there.
+priv struct Move { id: i64, made_id: i64, rel_path: str, readable: bool }
 
 /// Rows are read this many at a time: `bsqlite` refuses an answer over 128 MB. The `+` in the query
 /// has it go on from the last id, where an index of the root's would be gone through for each page.
@@ -39,6 +48,9 @@ pub fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64)
         run_each(mut db, "UPDATE files SET rel_path = ?1, dir = ?2, last_seen_scan = ?3 WHERE id = ?4", moves.len()) { index =>
             [bsqlite.OwnedVal.text(moves[index].rel_path), bsqlite.OwnedVal.text(dir_of(moves[index].rel_path)), .Int(scan_id), .Int(moves[index].id)]
         }?
+        let unread = [it.id for it in moves if !it.readable]
+        run_each(mut db, "UPDATE files SET ${derived_resets(tidy_marks())} WHERE id = ?1", unread.len()) { index => [.Int(unread[index])] }?
+        run_each(mut db, "DELETE FROM file_details WHERE file_id = ?1", unread.len()) { index => [.Int(unread[index])] }?
         delete_unseen_files(mut db, root_id, scan_id)?
     }?
 }
@@ -50,12 +62,13 @@ priv fn move_ends(mut db: bsqlite.Database, root_id: i64, scan_id: i64, gone: bo
     let ends: Vec<MoveEnd> = []
     loop {
         let after = if ends.is_empty() { 0 } else { ends[ends.len() - 1].id }
-        let page = db.query_params("SELECT id, rel_path, name, dev, ino, size, CAST(mtime_ms AS INTEGER), CAST(ctime_ms AS INTEGER)
+        let page = db.query_params("SELECT id, rel_path, name, dev, ino, size, CAST(mtime_ms AS INTEGER), CAST(ctime_ms AS INTEGER), $READABLE
           FROM files WHERE +root_id = ?1 AND $which AND id > ?3 ORDER BY id LIMIT $MOVE_PAGE", [.Int(root_id), .Int(scan_id), .Int(after)])?
         for row in page.rows {
             ends.push(MoveEnd {
                 id: cell_int(row, 0)?, gone, rel_path: cell_text(row, 1)?, name: cell_text(row, 2)?, dev: cell_text(row, 3)?
                 ino: cell_text(row, 4)?, size: cell_int(row, 5)?, mtime_ms: cell_int(row, 6)?, ctime_ms: cell_int(row, 7)?
+                readable: cell_flag(row, 8)?
             })
         }
         if page.len() < MOVE_PAGE { return ends }
@@ -91,7 +104,10 @@ priv fn moves_among(mut db: bsqlite.Database, root_id: i64, scan_id: i64, mut en
         if !known { continue }
         if !telling.contains(dev) { telling.insert(dev.clone(), tells_changes(mut db, root_id, scan_id, dev)?) }
         if telling.get_cloned(dev) != .Some(true) { continue }
-        for index in 0..old.len() { moves.push(Move { id: ends[old[index]].id, made_id: ends[made[index]].id, rel_path: ends[made[index]].rel_path.clone() }) }
+        for index in 0..old.len() {
+            let row = ends[old[index]].clone()
+            moves.push(Move { id: row.id, made_id: ends[made[index]].id, rel_path: ends[made[index]].rel_path.clone(), readable: row.readable })
+        }
     }
     moves
 }

@@ -31,7 +31,8 @@ pub fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64]) needs { 
                     .Err(why) => { error = .Some(why.message.clone()) }
                 }
             }
-            catalog.ask { mut db => try record_detail(mut db, entry.file, print, error) }?
+            let found = found_at(entry.path)
+            catalog.ask { mut db => try { if error.is_some() || is_its_file(mut db, entry.file.id, found)? { record_detail(mut db, entry.file, print, error)? } } }?
         }
     } }?
 }
@@ -54,7 +55,28 @@ pub fn run_comparison_pass(catalog: Catalog, media: Media, pairs: [(i64, i64)]) 
     let groups = pairs_by_group(pairs)
     for_each_concurrent(groups.len(), per_core(), 1, "Looking closer at similar versions") { index, _ => try {
         let answers = compare_group(vips, groups[index], files)
-        catalog.ask { mut db => try record_comparisons(mut db, answers) }?
+        store_answers(catalog, answers, files)?
+    } }?
+}
+
+/// Stores closer looks. One at a path that no longer leads to its file says nothing of the file, so the
+/// next analysis asks again.
+priv fn store_answers(catalog: Catalog, answers: [Compared], files: Map<i64, LookedAt>) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let found: Map<i64, Option<oriel.runtime.Facts>> = Map.new()
+    for answer in answers {
+        for id in [answer.left.id, answer.right.id] {
+            if !found.contains(id) { found.insert(id, if files.get_cloned(id) is .Some(file) { found_at(file.path) } else { .None }) }
+        }
+    }
+    catalog.ask { mut db => try {
+        let true_of: Map<i64, bool> = Map.new()
+        for (id, facts) in found.entries() { true_of.insert(id, is_its_file(mut db, id, facts)?) }
+        let stored: Vec<Compared> = []
+        for answer in answers {
+            let read = true_of.get_cloned(answer.left.id) == .Some(true) && true_of.get_cloned(answer.right.id) == .Some(true)
+            stored.push(if read { answer } else { Compared { left: answer.left, right: answer.right, answer: .Unreadable } })
+        }
+        record_comparisons(mut db, stored)?
     } }?
 }
 
