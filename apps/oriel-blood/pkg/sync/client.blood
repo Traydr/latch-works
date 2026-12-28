@@ -205,6 +205,16 @@ fn PaneViewClient.complete_object(c: PaneViewClient, body: CompleteObjectRequest
     let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post_item(c, COMPLETE_OBJECT_ROUTE, body)?)?
 }
 
+/// `complete_object` for a file whose bytes were not sent, since Pane View should hold them already.
+/// Returns whether it recorded the file: not when the object it stores is missing, or is not the one
+/// declared, which it answers with a 422 before it writes anything.
+fn PaneViewClient.complete_stored_object(c: PaneViewClient, body: CompleteObjectRequest) -> bool needs { Calls } fails { SyncError } {
+    let answer = posted_item(c, COMPLETE_OBJECT_ROUTE, body)?
+    if answer.status == UPLOAD_MISMATCH { return false }
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, answer_text(COMPLETE_OBJECT_ROUTE, answer)?)?
+    true
+}
+
 /// `reportMediaFacts`: what a push learned about originals Pane View already holds. Needs no sync
 /// run; the answer is only an acknowledgement.
 fn PaneViewClient.report_media_facts(c: PaneViewClient, body: ReportMediaFactsRequest) -> u64 needs { Calls } fails { SyncError } {

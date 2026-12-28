@@ -88,7 +88,7 @@ priv fn prune_items(plan: LockstepPlan, to_prune: Vec<u64>, identity: RootIdenti
         total,
     }
     defer PruneContext.finish(move context)
-    let queue = WorkQueue.new(total, PRUNE_CONCURRENCY)
+    let queue = WorkQueue.new(total, PRUNE_CONCURRENCY, PRUNE_CONCURRENCY)
     defer WorkQueue.finish(move queue)
     provide { http.Client.Reactor(KEPT) } {
         let _ = try guarded(cancel) { =>

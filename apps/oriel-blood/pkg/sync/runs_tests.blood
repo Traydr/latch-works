@@ -172,6 +172,83 @@ test "an update registers under the remote spelling" {
     }
 }
 
+/// The paths a run recorded without sending their bytes.
+priv fn stored_already(events: Vec<RunEvent>) -> Vec<str> {
+    let found: Vec<str> = []
+    for event in events { if event is .ItemSuccess { item } && item.already_stored { found.push(item.path.clone()) } }
+    found.sort()
+    found
+}
+
+test "a moved or copied file sends no bytes, and a new one does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-moved")?
+        defer temp.close()?
+        let at = place(temp, [("kept.jpg", "kept"), ("copy of kept.jpg", "kept"), ("new/moved.jpg", "moved"), ("fresh.jpg", "fresh")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            for (path, text) in [("kept.jpg", "kept"), ("old/before.JPEG", "moved")] { fake.seed_stored(path, std.bytes.of_str(text)) }
+            let plan = plan_of(at, fake, .RemoteAware)?
+            assert plan.counts.upload == 3 && plan.counts.keep == 1 && plan.counts.delete == 1
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 3 && result.summary.failed == 0
+            std.r#test.assert_eq("the uploads", fake.uploads().len(), 1)
+            std.r#test.assert_eq("stored already", stored_already(Recorder.events()), ["copy of kept.jpg", "new/moved.jpg"])
+            std.r#test.assert_eq("the library", fake.paths(), ["copy of kept.jpg", "fresh.jpg", "kept.jpg", "new/moved.jpg", "old/before.JPEG"])
+            std.r#test.assert_eq("the run", outcome_of(fake.runs()[0]), ("completed", "", 3))
+            assert plan_of(at, fake, .RemoteAware)?.counts.keep == 4
+        }
+    }
+}
+
+test "a moved file whose stored bytes are missing or wrong is uploaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-lost")?
+        defer temp.close()?
+        let at = place(temp, [("new/lost.jpg", "lost"), ("new/wrong.jpg", "wrong")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            for text in ["lost", "wrong"] { fake.seed("old/${text}.jpg", std.bytes.of_str(text)) }
+            fake.store(object_key(std.enc.hex_str(std.crypto.sha256(b"wrong")), "wrong.jpg"), b"other bytes")
+            let result = push_changes(plan_of(at, fake, .RemoteAware)?, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 2 && result.summary.failed == 0
+            std.r#test.assert_eq("the uploads", fake.uploads().len(), 2)
+            assert stored_already(Recorder.events()).is_empty()
+            std.r#test.assert_eq("the library", fake.paths(), ["new/lost.jpg", "new/wrong.jpg", "old/lost.jpg", "old/wrong.jpg"])
+        }
+    }
+}
+
+test "a moved file edited behind its size and modified time is not recorded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-edited")?
+        defer temp.close()?
+        let at = place(temp, [("new/a.jpg", "one")])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            fake.seed_stored("old/a.jpg", b"one")
+            let plan = plan_of(at, fake, .RemoteAware)?
+            fake.edit_before_signing("${at.source}/new/a.jpg", b"TWO")
+            let result = push_changes(plan, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            assert result.summary.applied == 0 && result.summary.failed == 1
+            assert failures(Recorder.events()).len() == 1
+            std.r#test.assert_eq("the library", fake.paths(), ["old/a.jpg"])
+        }
+    }
+}
+
 test "a file changed since the plan fails its item and the run" {
     provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
         let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-changed")?
@@ -347,6 +424,26 @@ test "a server that hangs up on kept connections costs no item and opens no seco
             assert pruned.applied == 20 && fake.paths().is_empty()
             std.r#test.assert_eq("failures", failures(Recorder.events()), [])
             std.r#test.assert_eq("the runs", [outcome_of(run) for run in fake.runs()], [("completed", "", 20), ("completed", "", 20)])
+        }
+    }
+}
+
+test "a server that hangs up on kept connections still records moved files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, oriel.domain.Unicode.Live, Recording } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-sync-moved-hang-up")?
+        defer temp.close()?
+        let at = place(temp, [("new/${i}.jpg", "contents ${i}") for i in 0..20])?
+        let fake = fake()?
+        defer FakePaneView.close(move fake)
+        for i in 0..20 { fake.seed_stored("old/${i}.jpg", std.bytes.of_str("contents ${i}")) }
+        fake.keep_and_hang_up()
+        scope {
+            let server = fork { fake.serve() }
+            defer std.tasks.Task.join_ok(move server)
+            defer fake.stop()
+            let pushed = push_changes(plan_of(at, fake, .RemoteAware)?, PushOptions { hash_cache: at.cache.clone() }, client(fake)?, oriel.runtime.CancelToken.new())?
+            std.r#test.assert_eq("failures", failures(Recorder.events()), [])
+            assert pushed.summary.applied == 20 && fake.uploads().is_empty()
         }
     }
 }

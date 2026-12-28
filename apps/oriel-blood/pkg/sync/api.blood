@@ -9,6 +9,9 @@ priv const UPLOAD_URL_ROUTE: str = "/api/sync/upload-url"
 priv const COMPLETE_OBJECT_ROUTE: str = "/api/sync/complete-object"
 priv const MEDIA_FACTS_ROUTE: str = "/api/sync/media-facts"
 
+/// The status of Pane View's `UploadMismatchError`: the store does not hold the object declared.
+priv const UPLOAD_MISMATCH: u16 = 422
+
 /// `completeSyncRunRoute`.
 priv fn complete_run_route(sync_run_id: str) -> str { "${RUNS_ROUTE}/${sync_run_id}/complete" }
 

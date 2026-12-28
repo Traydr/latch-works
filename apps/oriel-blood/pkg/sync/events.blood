@@ -90,6 +90,8 @@ pub struct ItemEvent {
     pub action: SyncPlanAction
     /// Size of the local file, when the item uploads one.
     pub bytes: Option<u64> = .None
+    /// Once it succeeded: Pane View had these bytes already, so they were not sent.
+    pub already_stored: bool = false
     pub current: u64
     pub path: str
     pub total: u64
