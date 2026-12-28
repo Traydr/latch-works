@@ -1,0 +1,376 @@
+/// Plain AVIF stills through the Mac's hardware AV1 decoder, for the pixels prints are made from;
+/// closer looks read through libvips. AV1's decoding is exact, so the hardware's planes are aom's
+/// bytes, and turning them to RGB as libheif does gives what libvips' loader gives, at a fraction
+/// of its CPU.
+///
+/// Stored prints depend on those bytes, so this only takes a file it can be sure of: one AV1
+/// picture at 8 bits and 4:2:0, in full range and BT.601, with no film grain and no alpha, turn,
+/// mirror or crop, beside nothing but Exif and XMP. Anything else is [[Declined]], and libvips
+/// reads it as it always has, as it does on any Mac without the decoder. This file reads the
+/// container; `hardware_sequence.blood` the AV1 header, `hardware_decoder.blood` runs the decoder
+/// and `hardware_planes.blood` makes the RGB.
+namespace oriel.media
+
+/// Why a file is left to libvips.
+@derive(Eq, Show, Copy)
+pub enum Declined {
+    /// This Mac has no hardware AV1 decoder, or it is not to be used.
+    NoDecoder
+    /// It could not be read, or it is not an AVIF.
+    NotAvif
+    /// Boxes this does not know, a sequence, or several extents.
+    Container
+    /// Another picture beside this one: alpha, a grid, a thumbnail.
+    OtherItems
+    /// A property that changes the pixels: a turn, a mirror, a crop.
+    Properties
+    /// Not full range, or not BT.601.
+    Colour
+    /// Not 8-bit 4:2:0, by the AV1 configuration or the sequence header.
+    Format
+    /// Film grain, or a sequence header this does not read.
+    Sequence
+    /// The decoder refused it, or gave another size than the file states.
+    Decoder
+}
+
+/// The most a container's `ftyp` and `meta` boxes may hold: far past any picture's profile and
+/// properties, and bytes read before anything says this is a file to read.
+priv const MOST_HEADER_BYTES: u64 = 16_777_216
+
+/// The one matrix the route takes, BT.601: the only one in the library it was checked on.
+priv const MATRIX_BT601: u64 = 6
+
+/// The matrix and range a container or an AV1 header states.
+@derive(Copy, Eq)
+priv struct AvifColour { matrix: u64, full_range: bool }
+
+/// What the container says about its one picture.
+priv struct AvifItem {
+    /// The `av1C` box's body.
+    configuration: Vec<u8> = []
+    width: u32 = 0
+    height: u32 = 0
+    /// The container's matrix and range, when it states them.
+    colour: Option<AvifColour> = .None
+    offset: u64 = 0
+    length: u64 = 0
+}
+
+/// One plain picture, ready for the decoder: its AV1 data, what the decoder is set up with, and
+/// its size.
+priv struct PlainAvif { item: AvifItem, data: Vec<u8> }
+
+/// Reads the file at `path` (a C string) as far as it takes to be sure of it, then its AV1 data.
+priv fn read_plain_avif(path: [u8]) -> PlainAvif needs { Native } fails { Declined } {
+    let file = Native.open_file(path, 0)
+    if file < 0 { fail .NotAvif }
+    defer { let _ = Native.close_file(file) }
+    let end = Native.seek_file(file, 0, SEEK_END)
+    if end < 0 { fail .NotAvif }
+    let length = end.to_u64()
+    let (ftyp, meta) = read_top_boxes(file, length)?
+    let item = read_container(ftyp, meta)?
+    if item.offset > length || item.length > length - item.offset { fail .Container }
+    let data = read_file_at(file, item.offset, item.length) ?? fail Declined.Container
+    let stated = read_sequence_header(data)?
+    // libheif takes the container's colour, or else what the AV1 says.
+    let colour = item.colour ?? stated
+    if !colour.full_range || colour.matrix != MATRIX_BT601 { fail .Colour }
+    PlainAvif { item, data }
+}
+
+/// `lseek`'s `SEEK_END`.
+priv const SEEK_END: i32 = 2
+
+/// `length` bytes from `at`, or none when the file has not got them.
+priv fn read_file_at(file: i32, at: u64, length: u64) -> Option<Vec<u8>> needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(length, 0u8)
+    let have: u64 = 0
+    while have < length {
+        let got = Native.read_file(file, mut bytes.slice_mut(have, length), std.ffi.CSize.from_u64(length - have), (at + have).to_i64())
+        if got <= 0 { return .None }
+        have += got.to_u64()
+    }
+    .Some(bytes)
+}
+
+/// A box's type as a number, for comparing.
+priv fn four_letters(name: str) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 { value = (value << 8) | name.byte(i).to_u64() }
+    value
+}
+
+/// A big-endian reader of the bytes from `at` to `end`, which fails rather than reads past them.
+@derive(Copy)
+struct Fields { at: u64, end: u64 }
+
+fn Fields.over(bytes: [u8]) -> Fields { Fields { at: 0, end: bytes.len() } }
+
+priv fn Fields.left(f: Fields) -> u64 { f.end - f.at }
+
+/// Steps over `count` bytes, and says where they start.
+priv fn Fields.take(mut f: Fields, count: u64) -> u64 fails { Declined } {
+    if count > f.end - f.at { fail .Container }
+    let start = f.at
+    f.at += count
+    start
+}
+
+/// A number of `width` bytes; one of more than 8 keeps its low 8.
+priv fn Fields.number(mut f: Fields, bytes: [u8], width: u64) -> u64 fails { Declined } {
+    let start = f.take(width)?
+    let value: u64 = 0
+    for i in start..start + width { value = (value << 8) | bytes[i].to_u64() }
+    value
+}
+
+/// A box: its type, and where its body is.
+@derive(Copy)
+priv struct AvifBox { kind: u64, body: Fields }
+
+/// The next box, or none at the end.
+priv fn Fields.next_box(mut f: Fields, bytes: [u8]) -> Option<AvifBox> fails { Declined } {
+    if f.left() == 0 { return .None }
+    let whole = f.left()
+    let start = f.at
+    let size = f.number(bytes, 4)?
+    let kind = f.number(bytes, 4)?
+    if size == 1 { size = f.number(bytes, 8)? } else if size == 0 { size = whole }
+    if size < f.at - start || size > whole { fail .Container }
+    let body = Fields { at: f.at, end: start + size }
+    f.at = body.end
+    .Some(AvifBox { kind, body })
+}
+
+/// Walks the file's top-level boxes by their headers alone and reads only `ftyp` and `meta`,
+/// declining anything else there is. Nothing of the coded data is read yet, so a file this declines
+/// costs a few small reads.
+priv fn read_top_boxes(file: i32, length: u64) -> (Vec<u8>, Vec<u8>) needs { Native } fails { Declined } {
+    let ftyp: Option<Vec<u8>> = .None
+    let meta: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    while at < length {
+        let have = std.num.min(length - at, 16)
+        if have < 8 { fail .Container }
+        let head = read_file_at(file, at, have) ?? fail Declined.NotAvif
+        let fields = Fields.over(head)
+        let size = fields.number(head, 4)?
+        let kind = fields.number(head, 4)?
+        if size == 1 { size = fields.number(head, 8)? } else if size == 0 { size = length - at }
+        if size < fields.at || size > length - at { fail .Container }
+        let body = at + fields.at
+        let end = at + size
+        if at == 0 {
+            if kind != four_letters("ftyp") { fail .NotAvif }
+            ftyp = .Some(read_header_box(file, body, end)?)
+        } else if kind == four_letters("meta") && meta.is_none() {
+            meta = .Some(read_header_box(file, body, end)?)
+        } else if kind != four_letters("mdat") && kind != four_letters("free") && kind != four_letters("skip") {
+            fail .Container
+        }
+        at = end
+    }
+    let .Some(brands) = move ftyp else { fail .NotAvif }
+    let .Some(described) = move meta else { fail .Container }
+    (brands, described)
+}
+
+priv fn read_header_box(file: i32, from: u64, to: u64) -> Vec<u8> needs { Native } fails { Declined } {
+    if to - from > MOST_HEADER_BYTES { fail .Container }
+    read_file_at(file, from, to - from) ?? fail Declined.NotAvif
+}
+
+/// Reads the `ftyp` and `meta` boxes, and declines anything but one AV1 picture.
+priv fn read_container(ftyp: [u8], meta: [u8]) -> AvifItem fails { Declined } {
+    let brands = Fields.over(ftyp)
+    let (still, moving) = (four_letters("avif"), four_letters("avis"))
+    let major = brands.number(ftyp, 4)?
+    brands.take(4)?
+    let (is_still, is_moving) = (major == still, major == moving)
+    while brands.left() >= 4 {
+        let brand = brands.number(ftyp, 4)?
+        if brand == still { is_still = true }
+        if brand == moving { is_moving = true }
+    }
+    if !is_still || is_moving { fail .NotAvif }
+
+    let primary: Option<u64> = .None
+    let picture: Option<u64> = .None
+    let location: Option<Fields> = .None
+    let properties: Option<Fields> = .None
+    let fields = Fields.over(meta)
+    fields.take(4)?
+    while fields.next_box(meta)? is .Some(found) {
+        let body = found.body
+        let kind = found.kind
+        if kind == four_letters("hdlr") {
+            body.take(8)?
+            if body.number(meta, 4)? != four_letters("pict") { fail .Container }
+        } else if kind == four_letters("pitm") {
+            primary = .Some(read_primary(meta, body)?)
+        } else if kind == four_letters("iinf") {
+            picture = .Some(read_items(meta, body)?)
+        } else if kind == four_letters("iloc") {
+            location = .Some(body)
+        } else if kind == four_letters("iprp") {
+            properties = .Some(body)
+        } else if kind == four_letters("iref") {
+            body.take(4)?
+            while body.next_box(meta)? is .Some(reference) {
+                // Exif and XMP describe the picture; anything else makes one out of others.
+                if reference.kind != four_letters("cdsc") { fail .OtherItems }
+            }
+        } else if kind == four_letters("grpl") {
+            fail .OtherItems
+        } else if kind != four_letters("dinf") && kind != four_letters("free") && kind != four_letters("skip") {
+            fail .Container
+        }
+    }
+    let .Some(id) = primary else { fail .Container }
+    if picture != .Some(id) { fail .OtherItems }
+    let .Some(described) = properties else { fail .Container }
+    let item = read_properties(meta, described, id)?
+    let .Some(placed) = location else { fail .Container }
+    let (offset, length) = read_location(meta, placed, id)?
+    item.offset = offset
+    item.length = length
+    item
+}
+
+priv fn read_primary(bytes: [u8], body: Fields) -> u64 fails { Declined } {
+    let fields = body
+    let version = fields.number(bytes, 4)? >> 24
+    fields.number(bytes, if version == 0 { 2 } else { 4 })?
+}
+
+/// The id of the file's only picture, which is AV1 and not hidden, with at most Exif and XMP beside
+/// it; declines any other.
+priv fn read_items(bytes: [u8], body: Fields) -> u64 fails { Declined } {
+    let fields = body
+    let version = fields.number(bytes, 4)? >> 24
+    fields.take(if version == 0 { 2 } else { 4 })?
+    let picture: Option<u64> = .None
+    while fields.next_box(bytes)? is .Some(found) {
+        if found.kind != four_letters("infe") { fail .Container }
+        let entry = found.body
+        let head = entry.number(bytes, 4)?
+        let id = match head >> 24 {
+            2 => entry.number(bytes, 2)?
+            3 => entry.number(bytes, 4)?
+            _ => fail .Container
+        }
+        entry.take(2)?
+        let kind = entry.number(bytes, 4)?
+        if kind == four_letters("av01") && picture.is_none() && head & 1 == 0 {
+            picture = .Some(id)
+        } else if kind != four_letters("Exif") && kind != four_letters("mime") {
+            fail .OtherItems
+        }
+    }
+    let .Some(id) = picture else { fail .OtherItems }
+    id
+}
+
+/// The primary item's properties: only those that change no pixel, all of them known.
+priv fn read_properties(bytes: [u8], body: Fields, primary: u64) -> AvifItem fails { Declined } {
+    let held: Vec<AvifBox> = []
+    let associations: Option<Fields> = .None
+    let parts = body
+    while parts.next_box(bytes)? is .Some(found) {
+        if found.kind == four_letters("ipco") {
+            let inner = found.body
+            while inner.next_box(bytes)? is .Some(property) { held.push(property) }
+        } else if found.kind == four_letters("ipma") && associations.is_none() {
+            associations = .Some(found.body)
+        } else {
+            fail .Container
+        }
+    }
+    let .Some(fields) = associations else { fail .Container }
+    let head = fields.number(bytes, 4)?
+    let index_width: u64 = if head & 1 != 0 { 2 } else { 1 }
+    let association: Option<Fields> = .None
+    let entries = fields.number(bytes, 4)?
+    for _ in 0..entries {
+        let id = fields.number(bytes, if head >> 24 < 1 { 2 } else { 4 })?
+        let count = fields.number(bytes, 1)?
+        let start = fields.take(count * index_width)?
+        if id == primary { association = .Some(Fields { at: start, end: fields.at }) }
+    }
+    let .Some(indexes) = association else { fail .Container }
+    let item = AvifItem {}
+    while indexes.left() > 0 {
+        // The top bit says whether a reader must know the property; here it must know them all.
+        let index = indexes.number(bytes, index_width)? & (if index_width == 2 { 0x7fff } else { 0x7f })
+        if index == 0 || index > held.len() { fail .Container }
+        read_property(bytes, held[index - 1], mut item)?
+    }
+    if item.configuration.is_empty() || item.width == 0 || item.height == 0 { fail .Format }
+    item
+}
+
+priv fn read_property(bytes: [u8], property: AvifBox, mut item: AvifItem) fails { Declined } {
+    let body = property.body
+    let kind = property.kind
+    if kind == four_letters("ispe") {
+        body.take(4)?
+        item.width = body.number(bytes, 4)?.to_u32()
+        item.height = body.number(bytes, 4)?.to_u32()
+    } else if kind == four_letters("av1C") {
+        item.configuration = bytes[body.at..body.end].to_vec()
+        // Marker and version; profile 0; neither high depth, monochrome, nor other than 4:2:0
+        // subsampling.
+        if body.left() < 3 { fail .Format }
+        let marker = bytes[body.at]
+        let level = bytes[body.at + 1]
+        let depth = bytes[body.at + 2]
+        if marker != 0x81 || level >> 5 != 0 || depth & 0b0111_1100 != 0b0000_1100 { fail .Format }
+    } else if kind == four_letters("colr") {
+        let form = body.number(bytes, 4)?
+        if form == four_letters("nclx") && item.colour.is_none() {
+            body.take(4)?
+            let matrix = body.number(bytes, 2)?
+            item.colour = .Some(AvifColour { matrix, full_range: body.number(bytes, 1)? & 0x80 != 0 })
+        } else if form != four_letters("prof") && form != four_letters("rICC") {
+            // A profile is one libvips has read too, and applies as it would to its own pixels.
+            fail .Properties
+        }
+    } else if kind != four_letters("pixi") {
+        fail .Properties
+    }
+}
+
+/// Where the primary item's bytes are: one extent, at an offset into the file.
+priv fn read_location(bytes: [u8], body: Fields, primary: u64) -> (u64, u64) fails { Declined } {
+    let fields = body
+    let version = fields.number(bytes, 4)? >> 24
+    let sizes = fields.number(bytes, 2)?
+    let (offset_size, length_size) = ((sizes >> 12) & 15, (sizes >> 8) & 15)
+    let (base_size, index_size) = ((sizes >> 4) & 15, sizes & 15)
+    // Offsets and lengths of no bytes tell nothing, and a loop over them advances through nothing.
+    if offset_size == 0 || length_size == 0 { fail .Container }
+    let id_size: u64 = if version < 2 { 2 } else { 4 }
+    let count = fields.number(bytes, id_size)?
+    for _ in 0..count {
+        let id = fields.number(bytes, id_size)?
+        let method: u64 = if version >= 1 { fields.number(bytes, 2)? } else { 0 }
+        fields.take(2)?
+        let base = fields.number(bytes, base_size)?
+        let extents = fields.number(bytes, 2)?
+        let found: Option<(u64, u64)> = .None
+        for _ in 0..extents {
+            if version >= 1 { fields.take(index_size)? }
+            let offset = fields.number(bytes, offset_size)?
+            let length = fields.number(bytes, length_size)?
+            found = .Some((offset, length))
+        }
+        if id == primary {
+            let .Some((offset, length)) = found else { fail .Container }
+            if extents != 1 || method & 15 != 0 || offset > std.u64.MAX - base { fail .Container }
+            return (base + offset, length)
+        }
+    }
+    fail .Container
+}

@@ -1,0 +1,123 @@
+/// The tokens a job is stopped and paused with.
+///
+/// Both are `Copy`: a handle on one word that every thread reads atomically, so a job, its message
+/// and the window's state can each hold one without owning or releasing it. The word is never
+/// freed. A job costs 16 bytes for the life of the process, which is the price of a handle that
+/// can never dangle, and far simpler than threading a linear `std.sync.Shared` through every `Job`.
+///
+/// There are no callbacks, since Blood's closures can't be stored: what waits on a token looks at
+/// it again every few milliseconds, or parks on it with `PauseToken.wait`.
+namespace oriel.runtime
+
+/// Work stopped because its token was cancelled.
+@derive(Copy, std.Eq, std.Show)
+pub struct Cancelled {}
+
+/// `word` of a `CancelToken`: the work should stop.
+priv const CANCELLED: u32 = 1
+/// `word` of a `CancelToken`: the tools running under it should hold still.
+priv const HELD: u32 = 2
+
+/// Asks work to stop. Nothing is interrupted by force: the work calls `check` between steps, and
+/// tool runs look at it as they wait. A cancelled token stays cancelled.
+@derive(Copy)
+pub struct CancelToken { priv word: u64 }
+
+/// Asks work to wait at its own checkpoints, and unless it is background work holds the tools
+/// running under its cancel token, which have no checkpoints.
+@derive(Copy)
+pub struct PauseToken { priv word: u64, priv cancel: CancelToken }
+
+/// `word` of a `PauseToken`: paused by the owner.
+priv const PAUSED: u32 = 1
+/// `word` of a `PauseToken`: background work, whose tools finish their file rather than hold.
+priv const BACKGROUND: u32 = 2
+
+pub fn CancelToken.new() -> CancelToken needs { Sys } { CancelToken { word: word_new() } }
+
+/// Cancels the work, for good.
+pub fn CancelToken.cancel(t: CancelToken) needs { Sys } { let _ = word_put(t.word, CANCELLED, true) }
+
+pub fn CancelToken.is_cancelled(t: CancelToken) -> bool needs { Sys } { (word_load(t.word) & CANCELLED) != 0 }
+
+/// Fails once the token is cancelled, so work stops with `?` between steps.
+pub fn CancelToken.check(t: CancelToken) needs { Sys } fails { Cancelled } {
+    if t.is_cancelled() { fail Cancelled {} }
+}
+
+/// Suspends the tools running under this token, or lets them go on. `PauseToken` calls it.
+pub fn CancelToken.hold(t: CancelToken, held: bool) needs { Sys } { let _ = word_put(t.word, HELD, held) }
+
+pub fn CancelToken.is_held(t: CancelToken) -> bool needs { Sys } { (word_load(t.word) & HELD) != 0 }
+
+/// Sleeps for `ns`, or until the token is cancelled: true when it was.
+pub fn CancelToken.sleep(t: CancelToken, ns: u64) -> bool needs { Sys } {
+    let end = uptime_ns() + ns
+    loop {
+        let seen = word_load(t.word)
+        if (seen & CANCELLED) != 0 { break true }
+        let now = uptime_ns()
+        if now >= end { break false }
+        word_wait(t.word, seen, end - now)
+    }
+}
+
+/// A pause token for the work `cancel` stops. Pausing it also holds that work's tools.
+pub fn PauseToken.new(cancel: CancelToken) -> PauseToken needs { Sys } { PauseToken { word: word_new(), cancel } }
+
+pub fn PauseToken.is_paused(p: PauseToken) -> bool needs { Sys } { (word_load(p.word) & PAUSED) != 0 }
+
+/// Pauses or resumes the work; whether that changed anything.
+pub fn PauseToken.set_paused(p: PauseToken, paused: bool) -> bool needs { Sys } {
+    let before = word_put(p.word, PAUSED, paused)
+    p.hold_tools()
+    ((before & PAUSED) != 0) != paused
+}
+
+pub fn PauseToken.pause(p: PauseToken) -> bool needs { Sys } { p.set_paused(true) }
+
+pub fn PauseToken.resume(p: PauseToken) -> bool needs { Sys } { p.set_paused(false) }
+
+/// Says the work is background work, whose tools a pause does not hold, or the owner's own.
+pub fn PauseToken.set_background(p: PauseToken, background: bool) needs { Sys } {
+    let _ = word_put(p.word, BACKGROUND, background)
+    p.hold_tools()
+}
+
+/// Whether the tools are held: paused, and not background work.
+pub fn PauseToken.holds_tools(p: PauseToken) -> bool needs { Sys } { (word_load(p.word) & (PAUSED | BACKGROUND)) == PAUSED }
+
+/// Two threads can change the word at once, so this goes round until the hold matches it.
+priv fn PauseToken.hold_tools(p: PauseToken) needs { Sys } {
+    loop {
+        let held = p.holds_tools()
+        p.cancel.hold(held)
+        if p.holds_tools() == held { break }
+    }
+}
+
+/// How long a paused thread parks before it looks at its cancel token, which wakes another word.
+priv const CANCEL_SLICE_NS: u64 = 20_000_000
+
+/// Blocks this thread while the work is paused. Fails as soon as the work is cancelled, paused or
+/// not. For workers only: never the window's thread.
+pub fn PauseToken.wait(p: PauseToken) needs { Sys } fails { Cancelled } {
+    loop {
+        p.cancel.check()?
+        let seen = word_load(p.word)
+        if (seen & PAUSED) == 0 { break }
+        word_wait(p.word, seen, CANCEL_SLICE_NS)
+    }
+}
+
+/// The cancel token this pause goes with.
+pub fn PauseToken.cancel_token(p: PauseToken) -> CancelToken { p.cancel }
+
+/// Blocks this thread while the token is held, and until it is cancelled at most.
+pub fn CancelToken.wait_while_held(t: CancelToken) needs { Sys } {
+    loop {
+        let seen = word_load(t.word)
+        if (seen & HELD) == 0 || (seen & CANCELLED) != 0 { break }
+        word_wait(t.word, seen, 1_000_000_000)
+    }
+}

@@ -1,0 +1,13 @@
+namespace oriel.bundle
+
+test "what a library links is read from otool" {
+    let text = "Load command 3\n          cmd LC_ID_DYLIB\n         name @rpath/libavif.16.dylib (offset 24)\nLoad command 9\n      cmd LC_BUILD_VERSION\n    minos 15.0\n      sdk 27.3\nLoad command 11\n          cmd LC_LOAD_DYLIB\n         name /usr/lib/libSystem.B.dylib (offset 24)\nLoad command 12\n          cmd LC_LOAD_WEAK_DYLIB\n         name @rpath/libaom.3.dylib (offset 24)\nLoad command 13\n          cmd LC_RPATH\n         path @loader_path (offset 12)\n"
+    let found = Links.read(text)
+    assert found.id == "@rpath/libavif.16.dylib" && found.minimum == "15.0" && found.beside
+    assert found.links == ["/usr/lib/libSystem.B.dylib", "@rpath/libaom.3.dylib"]
+}
+
+test "macOS versions compare by their numbers" {
+    assert is_newer("15.0", "13.0") && is_newer("13.10", "13.9") && is_newer("14", "13.7.1")
+    assert !is_newer("9.0", "13.0") && !is_newer("15.0", "15") && !is_newer("15.0", "15.0")
+}

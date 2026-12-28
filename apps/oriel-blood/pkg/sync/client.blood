@@ -1,0 +1,205 @@
+/// Calls to Pane View's sync API, as lockstep-core's `remote-api.ts` and `remote-snapshot.ts` make
+/// them, over Blood's `http` client. A call ends early when the task scope it runs in is cancelled
+/// (`guarded`), except the two that open and close a run.
+namespace oriel.sync
+
+/// What a call needs of its caller. The `http.Client` comes from `provide { ... }` in the package's
+/// public functions, so callers never see it.
+priv bundle Calls = { http.Client, std.sys.Clock, std.tasks.Tasks }
+
+/// A local Pane View is plain HTTP on a private address, so both are allowed.
+priv const TRANSPORT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Only connecting is timed: a large library's snapshot takes as long as it takes.
+priv const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
+
+/// The largest answer read: a snapshot is some 150 bytes a file.
+priv const MAX_ANSWER_BYTES: u64 = 1 << 30
+
+/// A client for one Pane View server. It has no `Show`, so the token never reaches a log.
+pub struct PaneViewClient {
+    priv target: ApiTarget
+    priv url: http.Url
+}
+
+pub fn PaneViewClient.new(target: ApiTarget) -> PaneViewClient fails { SyncError } {
+    let url = try { http.parse_url(target.url)? } catch {
+        http.BadUrl { .. } => fail failed("The Pane View URL ${target.url} is not a URL."),
+    }
+    PaneViewClient { target: ApiTarget { url: target.url.clone(), token: target.token.clone() }, url }
+}
+
+/// `new URL(route, apiUrl)`: an absolute route replaces the URL's path.
+fn PaneViewClient.route_url(c: PaneViewClient, route: str) -> str { "${http.origin(c.url)}${route}" }
+
+/// `fetchRemoteSnapshot`: every entry Pane View's library holds.
+fn PaneViewClient.fetch_snapshot(c: PaneViewClient) -> Vec<RemoteEntrySnapshot> needs { Calls } fails { SyncError } {
+    let request = bearing(c, http.ClientRequest.get(c.route_url(SNAPSHOT_ROUTE)))?.with_timeout(PATIENT)
+    let answer = try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
+        e => fail unreachable(c, e),
+    }
+    parse_snapshot(answer_text(SNAPSHOT_ROUTE, answer)?)?
+}
+
+/// `PaneViewClient.fetch_snapshot` on its own, until it is done or cancelled.
+priv fn fetch_snapshot(c: PaneViewClient, cancel: oriel.runtime.CancelToken) -> Vec<RemoteEntrySnapshot> needs { Io } fails { SyncError } {
+    check(cancel)?
+    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+        guarded(cancel) { => try c.fetch_snapshot() }?
+    }
+}
+
+/// `postJson`: a POST of `body`, answered by a text. A status that is not 2xx fails with the
+/// server's text, as `${route} failed with ${status}: ${text}`.
+priv fn post<B: std.Json>(c: PaneViewClient, route: str, body: B, timeout: http.ClientTimeout) -> str needs { Calls } fails { SyncError } {
+    let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(timeout)
+    let answer = try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
+        e => fail call_failure("${route} failed", e),
+    }
+    answer_text(route, answer)?
+}
+
+/// `answer` read as `R`.
+priv fn answered<R: std.Json>(route: str, answer: str) -> R fails { SyncError } {
+    std.json.decode<R>(answer) catch { std.json.Bad { .. } => fail failed("${route} answered with ${answer}") }
+}
+
+priv fn bearing(c: PaneViewClient, move request: http.ClientRequest) -> http.ClientRequest fails { SyncError } {
+    let bearing = try { request.with_bearer(c.target.token)? } catch { _ => fail failed("The sync token has characters a request can't carry.") }
+    bearing.with_max_response_bytes(MAX_ANSWER_BYTES)
+}
+
+priv fn answer_text(route: str, answer: http.ClientResponse) -> str fails { SyncError } {
+    let text = std.text.from_utf8_lossy(answer.bytes())
+    if !answer.is_ok() { fail status_failure(answer.status, "${route} failed with ${answer.status}: ${text}") }
+    text
+}
+
+/// An answer whose status is not 2xx. A 429 or a 5xx says the server is overloaded, which a push
+/// backs off on; a refused request says nothing about load.
+priv fn status_failure(code: u16, move message: str) -> SyncError {
+    .Failed { failure: Failure { message, overload: code == 429 || code >= 500 } }
+}
+
+/// `createSyncRun`. A cancel does not abort the request, since the server may already have made the
+/// run; it gets ten more seconds to answer with the id, so the run can be finalized as cancelled.
+fn PaneViewClient.create_sync_run(c: PaneViewClient, body: CreateSyncRunRequest, cancel: oriel.runtime.CancelToken) -> str needs { Calls, oriel.runtime.Sys } fails { SyncError } {
+    let answer = try {
+        guarded_after(cancel, CREATE_RUN_CANCEL_GRACE_MS * 1_000_000) { => try post(c, RUNS_ROUTE, body, PATIENT) }?
+    } catch {
+        SyncError.Cancelled => fail failed("Cancelled while Pane View was still creating the sync run, so it may be left running. If Pane View's management page shows it running, cancel it there."),
+        e => fail e,
+    }
+    let run: SyncRunAnswer = answered(RUNS_ROUTE, answer)?
+    run.sync_run_id
+}
+
+/// `finalizeSyncRun`: records the run's outcome, trying three times so a brief outage does not leave
+/// it running. It is never cancelled. Returns the last error when all failed.
+fn PaneViewClient.finalize_sync_run(c: PaneViewClient, sync_run_id: str, body: CompleteSyncRunRequest) -> Option<SyncError> needs { Calls, oriel.runtime.Sys, Observer } {
+    let route = complete_run_route(sync_run_id)
+    let limit = http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: FINALIZE_ATTEMPT_TIMEOUT_MS, idle_ms: 0 }
+    for attempt in 0..=FINALIZE_RETRY_DELAYS_MS.len() {
+        let error = match try finalize_once(c, route, body, limit) {
+            .Ok(_) => return .None,
+            .Err(e) => e,
+        }
+        if attempt == FINALIZE_RETRY_DELAYS_MS.len() { return .Some(error) }
+        status("Warning: failed to finalize sync run, retrying: ${format_push_error(error)}")
+        pause(FINALIZE_RETRY_DELAYS_MS[attempt] * 1_000_000)
+    }
+    .None
+}
+
+priv fn finalize_once(c: PaneViewClient, route: str, body: CompleteSyncRunRequest, limit: http.ClientTimeout) needs { Calls } fails { SyncError } {
+    let request = bearing(c, http.ClientRequest.post(c.route_url(route)))?.with_json_body(std.json.encode(body)).with_timeout(limit)
+    let answer = try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail failed("Pane View did not answer within ${FINALIZE_ATTEMPT_TIMEOUT_MS / 1000} s while finalizing the sync run."),
+        e => fail call_failure("${route} failed", e),
+    }
+    let _: std.json.Value = answered(route, answer_text(route, answer)?)?
+}
+
+/// `POST /api/sync/upload-url`: where to put a file's bytes, signed for its size and hash.
+fn PaneViewClient.upload_url(c: PaneViewClient, body: UploadUrlRequest) -> UploadTarget needs { Calls } fails { SyncError } {
+    answered(UPLOAD_URL_ROUTE, post(c, UPLOAD_URL_ROUTE, body, PATIENT)?)?
+}
+
+/// `POST /api/sync/complete-object`: records an uploaded file in the library.
+fn PaneViewClient.complete_object(c: PaneViewClient, body: CompleteObjectRequest) needs { Calls } fails { SyncError } {
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post(c, COMPLETE_OBJECT_ROUTE, body, PATIENT)?)?
+}
+
+/// `reportMediaFacts`: what a push learned about originals Pane View already holds. Needs no sync
+/// run; the answer is only an acknowledgement.
+fn PaneViewClient.report_media_facts(c: PaneViewClient, body: ReportMediaFactsRequest) -> u64 needs { Calls } fails { SyncError } {
+    let answer: ReportMediaFactsAnswer = answered(MEDIA_FACTS_ROUTE, post(c, MEDIA_FACTS_ROUTE, body, PATIENT)?)?
+    // A count of media objects: a whole, non-negative number.
+    if answer.updated.value > 0.0 { answer.updated.value.to_u64() } else { 0 }
+}
+
+/// `deleteRemoteItem`.
+fn PaneViewClient.delete_object(c: PaneViewClient, logical_path: str, sync_run_id: str) needs { Calls } fails { SyncError } {
+    let _: std.json.Value = answered(COMPLETE_OBJECT_ROUTE, post(c, COMPLETE_OBJECT_ROUTE, delete_body(logical_path, sync_run_id), PATIENT)?)?
+}
+
+priv fn unreachable(c: PaneViewClient, e: http.ClientError) -> SyncError {
+    if e is .Request { kind: .Cancelled, .. } { return .Cancelled }
+    .Failed { failure: Failure {
+        message: "Could not reach Pane View at ${http.origin(c.url)}: ${call_reason(e)}",
+        overload: is_link_failure(e),
+    } }
+}
+
+priv fn call_failure(move message: str, e: http.ClientError) -> SyncError {
+    if e is .Request { kind: .Cancelled, .. } { return .Cancelled }
+    .Failed { failure: Failure { message, cause: .Some(call_reason(e)), overload: is_link_failure(e) } }
+}
+
+/// Whether a call failed on its way: a timeout, or a connection that could not be made or dropped.
+priv fn is_link_failure(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true,
+            _ => false,
+        },
+        .Response { .. } => false,
+    }
+}
+
+/// Why a call never got its answer. A refused connection reads as undici's cause does
+/// (`connect ECONNREFUSED 127.0.0.1:3000`).
+priv fn call_reason(e: http.ClientError) -> str {
+    match e {
+        .Request { url, kind, .. } => match kind {
+            .Connect { detail } => if is_refusal(detail) { refused(url) } else { detail.clone() },
+            .Dns { host, detail } => "could not find ${host}: ${detail}",
+            .Tls { detail, .. } => "TLS: ${detail}",
+            .Timeout { .. } => "timed out",
+            .Transport { detail } | .BodyRead { detail } | .InvalidUrl { detail } | .BadRedirect { detail } => detail.clone(),
+            other => std.text.show(other),
+        },
+        .Response { kind, .. } => match kind {
+            .Decode { detail } | .Malformed { detail } => detail.clone(),
+            other => std.text.show(other),
+        },
+    }
+}
+
+/// The `http` package keeps only the text of the socket's error.
+priv fn is_refusal(detail: str) -> bool { detail.contains("refused") || detail.contains("ConnectionRefused") }
+
+priv fn refused(url: str) -> str {
+    let u = try { http.parse_url(url)? } catch { http.BadUrl { .. } => return "connect ECONNREFUSED" }
+    "connect ECONNREFUSED ${socket_address(u)}"
+}
+
+/// `host:port` as Node writes a socket address, an IPv6 host without its brackets.
+priv fn socket_address(url: http.Url) -> str { "${bare_host(url)}:${url_port(url)}" }
+
+priv fn bare_host(url: http.Url) -> str {
+    let host: str = url.host
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+priv fn url_port(url: http.Url) -> u16 { if url.port == 0 { http.default_port(url.scheme) } else { url.port } }

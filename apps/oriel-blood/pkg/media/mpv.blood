@@ -1,0 +1,142 @@
+/// libmpv's client API and software render API, for the calls the player makes, from mpv
+/// v0.41.0's headers (client API 2.5).
+namespace oriel.media
+
+/// A loaded libmpv. Players are made per file, so one serves every thread.
+@derive(Copy)
+pub struct Libmpv {
+    priv library: u64,
+    // The functions a playing video calls for every frame.
+    priv wait_event: u64,
+    priv time_ns: u64,
+    priv render_update: u64,
+    priv render_render: u64,
+    priv render_info: u64,
+}
+
+// `mpv_format`.
+priv const MPV_STRING: i32 = 1
+priv const MPV_FLAG: i32 = 3
+priv const MPV_INT64: i32 = 4
+priv const MPV_DOUBLE: i32 = 5
+priv const MPV_NODE: i32 = 6
+
+// `mpv_event_id`.
+priv const EVENT_NONE: i32 = 0
+priv const EVENT_LOG_MESSAGE: i32 = 2
+priv const EVENT_COMMAND_REPLY: i32 = 5
+priv const EVENT_END_FILE: i32 = 7
+priv const EVENT_FILE_LOADED: i32 = 8
+priv const EVENT_SEEK: i32 = 20
+priv const EVENT_PLAYBACK_RESTART: i32 = 21
+priv const EVENT_PROPERTY_CHANGE: i32 = 22
+
+/// `MPV_END_FILE_REASON_ERROR`.
+priv const END_FILE_ERROR: i32 = 4
+/// `MPV_ERROR_OPTION_NOT_FOUND`.
+priv const MPV_OPTION_NOT_FOUND: i32 = -5
+
+// `mpv_render_param_type`.
+priv const RENDER_API_TYPE: u32 = 1
+priv const RENDER_NEXT_FRAME_INFO: u32 = 11
+priv const RENDER_BLOCK_FOR_TARGET_TIME: u32 = 12
+priv const RENDER_SKIP: u32 = 13
+priv const RENDER_SW_SIZE: u32 = 17
+priv const RENDER_SW_FORMAT: u32 = 18
+priv const RENDER_SW_STRIDE: u32 = 19
+priv const RENDER_SW_POINTER: u32 = 20
+
+/// `MPV_RENDER_UPDATE_FRAME`: a new picture is due.
+priv const RENDER_UPDATE_FRAME: u64 = 1
+priv const FRAME_PRESENT: u64 = 1
+priv const FRAME_REDRAW: u64 = 2
+
+/// Loads libmpv from `path`, refusing a client API older than 2.5 or of another major version.
+pub fn Libmpv.open(path: str) -> Libmpv needs { Native } fails { Error } {
+    let library = open_library(path)?
+    let version = Native.u_0(symbol(library, "mpv_client_api_version")?)
+    let (major, minor) = (version >> 16, version & 0xffff)
+    if major != 2 || minor < 5 {
+        fail Error { message: "libmpv's client API is $major.$minor; this player needs 2.5 or a later 2.x" }
+    }
+    Libmpv {
+        library,
+        wait_event: symbol(library, "mpv_wait_event")?,
+        time_ns: symbol(library, "mpv_get_time_ns")?,
+        render_update: symbol(library, "mpv_render_context_update")?,
+        render_render: symbol(library, "mpv_render_context_render")?,
+        render_info: symbol(library, "mpv_render_context_get_info")?,
+    }
+}
+
+/// mpv's words for an error code.
+priv fn mpv_describe(m: Libmpv, status: i32) -> str needs { Native } fails { Error } {
+    read_text(Native.u_int(symbol(m.library, "mpv_error_string")?, status))
+}
+
+/// Runs mpv's input command `args` without waiting for it; `reply` comes back in its answer.
+priv fn mpv_command(m: Libmpv, handle: u64, reply: u64, args: [str]) needs { Native } fails { Error } {
+    // The NULL-terminated array of pointers, then the texts they point at.
+    let size: u64 = (args.len() + 1) * 8
+    for i in 0..args.len() { size += args[i].len() + 1 }
+    let block = allocate(size)?
+    defer Native.free(block)
+    let at = block + (args.len() + 1) * 8
+    for i in 0..args.len() {
+        put_u64(block + i * 8, at)
+        let _ = Native.write_memory(at, args[i], std.ffi.CSize.from_u64(args[i].len()))
+        at += args[i].len() + 1
+    }
+    let _ = Native.i_3(symbol(m.library, "mpv_command_async")?, handle, reply, block)
+}
+
+/// Sets a property without waiting for it: `kind` says how mpv reads the 8 bytes `value` holds.
+priv fn mpv_set(m: Libmpv, handle: u64, name: str, kind: i32, value: u64) needs { Native } fails { Error } {
+    let block = allocate(8)?
+    defer Native.free(block)
+    put_u64(block, value)
+    let _ = Native.i_p_u_text_int_p(symbol(m.library, "mpv_set_property_async")?, handle, 0, c_bytes(name)?, kind, block)
+}
+
+/// The tracks an `mpv_node` of the `track-list` property lists.
+priv fn read_tracks(node: u64) -> Vec<VideoTrack> needs { Native } {
+    let tracks: Vec<VideoTrack> = []
+    let list = read_u64(node)
+    // `MPV_FORMAT_NODE_ARRAY` of `MPV_FORMAT_NODE_MAP`s.
+    if read_i32(node + 8) != 7 || list == 0 { return tracks }
+    let values = read_u64(list + 8)
+    for i in 0..read_i32(list).to_u64() {
+        let entry = values + i * 16
+        if read_i32(entry + 8) == 8 {
+            if read_track(read_u64(entry)) is .Some(track) { tracks.push(track.clone()) }
+        }
+    }
+    tracks
+}
+
+/// One track's map, or none for cover art and other still images.
+priv fn read_track(map: u64) -> Option<VideoTrack> needs { Native } {
+    let track = VideoTrack { id: 0, kind: .Video, title: "", language: "", codec: "", selected: false }
+    let (values, keys) = (read_u64(map + 8), read_u64(map + 16))
+    for i in 0..read_i32(map).to_u64() {
+        let value = values + i * 16
+        let kind = read_i32(value + 8)
+        match read_text(read_u64(keys + i * 8)) {
+            "id" => track.id = read_u64(value).to_i64(),
+            "title" if kind == MPV_STRING => track.title = read_text(read_u64(value)),
+            "lang" if kind == MPV_STRING => track.language = read_text(read_u64(value)),
+            "codec" if kind == MPV_STRING => track.codec = read_text(read_u64(value)),
+            "selected" => track.selected = read_i32(value) != 0,
+            "image" | "albumart" => { if read_i32(value) != 0 { return .None } },
+            "type" => {
+                match read_text(read_u64(value)) {
+                    "audio" => track.kind = .Audio,
+                    "sub" => track.kind = .Subtitle,
+                    _ => track.kind = .Video,
+                }
+            },
+            _ => {},
+        }
+    }
+    .Some(track)
+}

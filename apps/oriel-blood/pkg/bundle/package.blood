@@ -1,0 +1,9 @@
+/// The step that packs the built app as `Oriel.app`.
+Package {
+    name: "oriel.bundle"
+    entry: "oriel.bundle.main"
+    deps: [
+        Dep { name: "oriel.paths", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+}

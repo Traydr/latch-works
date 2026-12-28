@@ -1,0 +1,139 @@
+/// Oriel in Blood. See `AGENTS.md` for how the app fits together and `script.blood` for driving it.
+namespace oriel.app
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots
+} {
+    if std.os.target() is .Windows && is_setup_asking(std.os.args()) { return 0 }
+    let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
+    try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
+    // Before anything of this data is read, and until the process ends however it ends: a second
+    // copy would take the first one's change for one a crash left, and undo it under its hands.
+    let lock = oriel.paths.FileLock.take(data.instance_lock()) catch {
+        oriel.paths.LockError.Taken => { warn("Oriel is already open on ${data.root()}. Use that window, or close it first."); return 3 }
+        oriel.paths.LockError.Failed { path, reason } => { warn("$path can't be locked, so Oriel did not start: $reason"); return 2 }
+    }
+    defer oriel.paths.FileLock.release(move lock)
+    let launch = Launch.read(move data)
+    provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks, oriel.domain.Unicode.Live, std.Unsafe } {
+        // The environment as it is now: the system's own may not be read from a worker.
+        provide { oriel.media.Native, ObjC, std.sys.Env.Snapshot } { start(move launch) }
+    }
+}
+
+/// Whether Velopack's Setup.exe or uninstaller started the app only to say what it is doing
+/// (`--veloapp-install`, `--veloapp-uninstall` and the like). It waits for the app to end, and ends it by
+/// force if it does not, so this is answered before anything of the owner's is opened.
+priv fn is_setup_asking(args: Vec<str>) -> bool { args.len() > 0 && args[0].starts_with("--veloapp-") }
+
+/// The size `ORIEL_WINDOW=<w>x<h>` asks for.
+priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {
+    let sides = launch.variable("ORIEL_WINDOW").split("x")
+    if sides.len() != 2 { return .None }
+    .Some((parse_number(sides[0])?, parse_number(sides[1])?))
+}
+
+priv fn start(move launch: Launch) -> u8 needs {
+    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.kit.Waker
+    oriel.media.Native, ObjC, oriel.domain.Unicode, oriel.syncui.Needs
+} {
+    let prefs = oriel.kit.Prefs.open(launch.data.local_storage())
+    let book = oriel.kit.open_book(oriel.kit.PICTURE_BUDGET)
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    let place = WindowState.read(launch.data.window_state())
+    let a = App.new(move launch, move prefs, book, wall_ms)
+    a.system_dark = if a.theme is .System { system_is_dark() } else { true }
+    let size = asked_size(a.launch)
+    if size is .Some((w, h)) { a.resized(w, h) }
+    else if a.launch.headless { a.resized(1440.0, 900.0) }
+    else if place is .Some(p) { a.resized(p.bounds.width.to_f32(), p.bounds.height.to_f32()) }
+    if a.launch.is_on("ORIEL_WELCOME") || (!a.launch.is_check() && !(std.sys.Fs.exists(a.launch.data.welcomed()) ?? true)) { a.dialog = .Welcome }
+    let theme: ui.tokens.Theme = if a.is_dark() { .Dark } else { .Light }
+    let mode: ui.SurfaceMode = if a.launch.headless { .Headless {} } else { .Standard { unified_toolbar: true, min_w_pt: 800.0, min_h_pt: 560.0 } }
+    if std.os.target() is .Windows { stand_under_shortcut() }
+    let sh = ui.Window.open(a.w, a.h, "Oriel", theme, mode)
+    if !sh.is_open() { warn("No window could be opened."); return 2 }
+    if std.os.target() is .MacOs && !a.launch.headless { use_compact_title_bar() }
+    if place is .Some(p) { put_window(a, mut sh, p) }
+    // On Windows libvips reads the pictures too, and a worker finds it only once it is loaded.
+    if std.os.target() is .Windows { let _ = try oriel.media.open_libvips() }
+    let decode = std.sync.Channel.unbounded<Task>()
+    let tidy = std.sync.Channel.unbounded<Task>()
+    let sync = std.sync.Channel.unbounded<Task>()
+    let general = std.sync.Channel.unbounded<Task>()
+    let scan = std.sync.Channel.unbounded<Task>()
+    let play = std.sync.Channel.unbounded<Task>()
+    let tidy_play = std.sync.Channel.unbounded<Task>()
+    let from_view = std.sync.Channel.unbounded<oriel.view.Event>()
+    let from_tidy = std.sync.Channel.unbounded<oriel.tidyui.Event>()
+    let from_sync = std.sync.Channel.unbounded<oriel.syncui.Event>()
+    let ended = std.sync.Channel.unbounded<u64>()
+    let host = sh.host_handle()
+    scope {
+        // A fork that borrows a channel has to be joined by name, so each worker has one.
+        let decoder_1 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_2 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_3 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let decoder_4 = fork { work(decode, from_view, from_tidy, from_sync, ended, host) }
+        let tidier = fork { work(tidy, from_view, from_tidy, from_sync, ended, host) }
+        let syncer = fork { work(sync, from_view, from_tidy, from_sync, ended, host) }
+        let other = fork { work(general, from_view, from_tidy, from_sync, ended, host) }
+        let scanner = fork { work(scan, from_view, from_tidy, from_sync, ended, host) }
+        let player = fork { work(play, from_view, from_tidy, from_sync, ended, host) }
+        let tidy_player = fork { work(tidy_play, from_view, from_tidy, from_sync, ended, host) }
+        let lanes = Lanes.into(decode, tidy, sync, general, scan, play, tidy_play)
+        run_loop(mut sh, mut a, lanes, from_view, from_tidy, from_sync, ended)
+        lanes.release()
+        // Each worker ends after the job it is on, which the loop has cancelled.
+        std.sync.Channel.close(decode)
+        std.sync.Channel.close(tidy)
+        std.sync.Channel.close(sync)
+        std.sync.Channel.close(general)
+        std.sync.Channel.close(scan)
+        std.sync.Channel.close(play)
+        std.sync.Channel.close(tidy_play)
+        decoder_1.join_ok()
+        decoder_2.join_ok()
+        decoder_3.join_ok()
+        decoder_4.join_ok()
+        tidier.join_ok()
+        syncer.join_ok()
+        other.join_ok()
+        scanner.join_ok()
+        player.join_ok()
+        tidy_player.join_ok()
+    }
+    std.sync.Channel.release(move decode)
+    std.sync.Channel.release(move tidy)
+    std.sync.Channel.release(move sync)
+    std.sync.Channel.release(move general)
+    std.sync.Channel.release(move scan)
+    std.sync.Channel.release(move play)
+    std.sync.Channel.release(move tidy_play)
+    std.sync.Channel.release(move from_view)
+    std.sync.Channel.release(move from_tidy)
+    std.sync.Channel.release(move from_sync)
+    std.sync.Channel.release(move ended)
+    oriel.tidyui.close(a.tidy)
+    let t = a.look().take_textures()
+    t.release_all(mut sh)
+    sh.close()
+    oriel.kit.close_book(book)
+    0
+}
+
+/// Makes an installed app one with the shortcuts its installer made, before it has a window.
+priv fn stand_under_shortcut() needs { oriel.runtime.Sys, std.sys.Fs, std.sys.Process } {
+    let .Some(bundle) = oriel.paths.Bundle.of_running_app() else { return }
+    let id = bundle.shortcut_id()
+    if id != "" { let _ = oriel.runtime.Sys.win_take_shortcut_id(id) }
+}
+
+/// Puts the window back where it was, unless that is off every screen now.
+priv fn put_window(a: App, mut sh: ui.Window, p: WindowState) needs { ui.WindowHost } {
+    if a.launch.headless { return }
+    let .Some(d) = sh.window_display() else { return }
+    if d.top_left_origin() { let _ = sh.set_panel_origin(p.bounds.x.to_f32(), p.bounds.y.to_f32()); return }
+    if d.is_primary() { let _ = sh.set_panel_origin(p.bounds.x.to_f32(), d.frame_rect().h - p.bounds.y.to_f32() - p.bounds.height.to_f32()) }
+}

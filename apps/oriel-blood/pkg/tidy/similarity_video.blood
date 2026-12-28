@@ -1,0 +1,299 @@
+/// A video's five sample frames in as few ffmpeg runs as give the same bytes. A run for one
+/// sample seeks to the keyframe before it and decodes from there, so five runs decode the start
+/// of a video up to five times over.
+///
+/// Samples that ffmpeg reaches from the same keyframe are decoded in one run here, and come out
+/// byte for byte as five runs make them:
+/// - the run seeks as the first sample's single run does, so its decoder sees the same packets;
+/// - each later sample is the first frame whose timestamp reaches that sample's seek time, worked
+///   out in the stream's time base with ffmpeg's own rounding, as a single run's `-ss` picks it;
+/// - each frame is scaled and turned grey alone, by the same filters.
+///
+/// ffprobe says which keyframe each sample starts from. A file this cannot be sure of is planned
+/// as five single runs, and a shared run that fails is made again as single runs, so errors are
+/// exactly theirs too.
+namespace oriel.tidy
+
+/// How long ffmpeg may take to hand back one frame.
+priv const FRAME_TIMEOUT_NS: u64 = 60 * oriel.tools.SECOND_NS
+/// How long ffprobe may take to read where a video's samples start.
+priv const FRAME_PLAN_TIMEOUT_NS: u64 = 30 * oriel.tools.SECOND_NS
+
+/// The demuxer whose seeks ffprobe and ffmpeg make alike: ffmpeg's `mov`, which reads MP4,
+/// QuickTime and their kin, and seeks by presentation time.
+priv const MOV_FORMAT: str = "mov,mp4,m4a,3gp,3g2,mj2"
+
+/// The bytes of one 32×32 grey frame.
+priv const FRAME_BYTES: u64 = PHASH_INPUT_SIZE * PHASH_INPUT_SIZE
+
+/// One ffmpeg run of a video: consecutive sample positions that start from the same keyframe.
+@derive(Eq)
+pub struct FrameRun {
+    /// The first sample position, an index into `SAMPLE_POSITIONS`.
+    priv first: u64
+    /// Each sample's seek time, in seconds.
+    priv seconds: Vec<f64>
+    /// Each sample's first timestamp, in the stream's time base, from the first sample's.
+    priv offsets: Vec<i64>
+    /// Seconds from its keyframe to its last sample; without a keyframe, the most it could decode.
+    priv decodes: f64
+}
+
+priv fn FrameRun.single(position: u64, seconds: f64) -> FrameRun {
+    FrameRun { first: position, seconds: [seconds], offsets: [0], decodes: seconds }
+}
+
+/// The sample positions the run makes, in order.
+pub fn FrameRun.positions(run: FrameRun) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..run.seconds.len() { out.push(run.first + i) }
+    out
+}
+
+/// Seconds of video the run decodes, to order runs longest first.
+pub fn FrameRun.decoded_seconds(run: FrameRun) -> f64 { run.decodes }
+
+/// Each sample's seek time, in seconds.
+priv fn sample_seconds(duration_ms: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..SAMPLE_POSITIONS.len() { out.push(duration_ms * SAMPLE_POSITIONS[i] / 1000.0) }
+    out
+}
+
+/// A seek time as `-ss` takes it.
+priv fn seek_text(seconds: f64) -> str { oriel.domain.number.to_fixed(seconds, 3) }
+
+/// Five single runs, one a sample: the path for a video the plan cannot be sure of.
+pub fn single_frame_runs(duration_ms: f64) -> Vec<FrameRun> {
+    let seconds = sample_seconds(duration_ms)
+    let runs: Vec<FrameRun> = []
+    for i in 0..seconds.len() { runs.push(FrameRun.single(i, seconds[i])) }
+    runs
+}
+
+/// The runs that make a video's five samples, asking ffprobe where each starts. Fails only when
+/// cancelled; a video it cannot be sure of gets `single_frame_runs`.
+pub fn plan_frame_runs(ffprobe: str, path: str, duration_ms: f64, cancel: Option<oriel.runtime.CancelToken>) -> Vec<FrameRun> needs { std.sys.Process, oriel.runtime.Sys } fails { FingerprintError } {
+    let intervals = ""
+    for seconds in sample_seconds(duration_ms) {
+        if !intervals.is_empty() { intervals.push(",") }
+        intervals.push("${seek_text(seconds)}%+#1")
+    }
+    let args: Vec<str> = [
+        "-v", "error", "-select_streams", "v", "-read_intervals", intervals, "-show_entries",
+        "packet=pts,flags:stream=time_base:stream_disposition=attached_pic:format=format_name,start_time",
+        "-of", "json", path.clone(),
+    ]
+    let run = oriel.tools.ToolRun.new(ffprobe, args, FRAME_PLAN_TIMEOUT_NS)
+    run.cancel = cancel
+    match try run.run() {
+        .Ok(output) => {
+            if !output.success() { return single_frame_runs(duration_ms) }
+            let probe = try std.json.Value.parse_bytes(output.stdout.view_of())
+            if probe is .Ok(value) { if runs_from_probe(value, duration_ms) is .Some(runs) { return runs.clone() } }
+            single_frame_runs(duration_ms)
+        }
+        .Err(error) => {
+            if error.is_cancelled() { fail FingerprintError.Cancelled }
+            single_frame_runs(duration_ms)
+        }
+    }
+}
+
+/// What ffprobe read of a video's samples: the stream's time base and the timestamp of the
+/// keyframe each sample starts from.
+priv struct SampleStarts { num: u64, den: u64, keyframes: Vec<i64> }
+
+/// Reads ffprobe's answer, `.None` for anything the runs cannot be sure of.
+priv fn sample_starts(probe: std.json.Value) -> Option<SampleStarts> {
+    let .Some(format) = probe.get_view("format") else { return .None }
+    if probe_text(format, "format_name") != Option.Some(MOV_FORMAT) { return .None }
+    if probe_text(format, "start_time") != Option.Some("0.000000") { return .None }
+    let .Some(streams) = probe.get_view("streams") else { return .None }
+    if !streams.is_array() || streams.len() != 1 { return .None }
+    let .Some(stream) = streams.at_view(0) else { return .None }
+    let .Some(disposition) = stream.get_view("disposition") else { return .None }
+    let .Some(attached) = disposition.get_view("attached_pic") else { return .None }
+    if attached.as_i64() != Option.Some(0i64) { return .None }
+    let base = (probe_text(stream, "time_base") ?? "").split("/")
+    if base.len() != 2 { return .None }
+    let .Some(num) = time_base_part(base[0]) else { return .None }
+    let .Some(den) = time_base_part(base[1]) else { return .None }
+
+    let .Some(packets) = probe.get_view("packets") else { return .None }
+    if !packets.is_array() || packets.len() != SAMPLE_POSITIONS.len() { return .None }
+    let keyframes: Vec<i64> = []
+    for i in 0..packets.len() {
+        let .Some(packet) = packets.at_view(i) else { return .None }
+        if !(probe_text(packet, "flags") ?? "").starts_with("K") { return .None }
+        let .Some(pts) = packet.get_view("pts") else { return .None }
+        let .Some(timestamp) = pts.as_i64() else { return .None }
+        keyframes.push(timestamp)
+    }
+    .Some(SampleStarts { num, den, keyframes })
+}
+
+priv fn probe_text(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// A side of a time base. ffmpeg's are C ints, which keeps the sums below in range.
+priv fn time_base_part(text: str) -> Option<u64> {
+    let .Some(value) = digits_of(text) else { return .None }
+    if value == 0 || value > 2_147_483_647 { .None } else { .Some(value) }
+}
+
+/// The whole number that `text` writes in at most 15 ASCII digits.
+priv fn digits_of(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 15 { return .None }
+    let value: u64 = 0
+    for byte in std.bytes.of_str(text) {
+        if byte < '0' || byte > '9' { return .None }
+        value = value * 10 + (byte - '0').to_u64()
+    }
+    .Some(value)
+}
+
+/// The runs ffprobe's answer allows: samples that start from the same keyframe share one.
+priv fn runs_from_probe(probe: std.json.Value, duration_ms: f64) -> Option<Vec<FrameRun>> {
+    let .Some(starts) = sample_starts(probe) else { return .None }
+    let seconds = sample_seconds(duration_ms)
+    let firsts: Vec<i64> = []
+    for second in seconds[..] {
+        let .Some(microseconds) = seek_microseconds(seek_text(second)) else { return .None }
+        firsts.push(first_timestamp(microseconds, starts.num, starts.den))
+    }
+    let runs: Vec<FrameRun> = []
+    for position in 0..seconds.len() {
+        let keyframe = starts.keyframes[position]
+        let last = runs.len()
+        if last > 0 && starts.keyframes[runs[last - 1].first] == keyframe {
+            let first = runs[last - 1].first
+            runs[last - 1].seconds.push(seconds[position])
+            runs[last - 1].offsets.push(firsts[position] - firsts[first])
+        } else {
+            runs.push(FrameRun.single(position, seconds[position]))
+        }
+        let start = keyframe.to_f64() * starts.num.to_f64() / starts.den.to_f64()
+        runs[runs.len() - 1].decodes = std.num.max(seconds[position] - start, 0.0)
+    }
+    .Some(runs)
+}
+
+/// `-ss`'s seconds in microseconds, as `av_parse_time` reads the three decimals the seeks are
+/// written with.
+priv fn seek_microseconds(seek: str) -> Option<u64> {
+    let parts = seek.split(".")
+    if parts.len() != 2 || parts[1].len() != 3 { return .None }
+    let .Some(whole) = digits_of(parts[0]) else { return .None }
+    let .Some(millis) = digits_of(parts[1]) else { return .None }
+    // Twelve digits of seconds in microseconds still fit.
+    if whole > 999_999_999_999 { return .None }
+    .Some((whole * 1000 + millis) * 1000)
+}
+
+/// The first timestamp a single run at `microseconds` keeps, in a stream of time base `num/den`:
+/// `av_rescale_q(microseconds, AV_TIME_BASE_Q, time_base)`, which rounds halves away from zero.
+/// ffmpeg shifts the stream's timestamps back by this much and keeps the first frame at or after
+/// zero.
+priv fn first_timestamp(microseconds: u64, num: u64, den: u64) -> i64 {
+    let divisor = num * 1_000_000
+    // The product of a long video and a fine time base passes 64 bits.
+    let product = std.u64.mul_wide(microseconds, den)
+    let (low, carry) = std.u64.add_carry(product.lo, divisor / 2, 0)
+    let divided: Option<(u64, u64)> = try std.u64.div_rem_wide(std.u64.Wide { hi: product.hi + carry, lo: low }, divisor)
+    let .Some((rounded, _)) = divided else { return std.i64.MAX }
+    std.num.min(rounded, std.i64.MAX.to_u64()).to_i64()
+}
+
+/// The filters that decode a run's samples once: a copy of the stream for each, the first frame
+/// at or after its timestamp, then each frame scaled and turned grey as a single run does it.
+priv fn run_filters(offsets: [i64]) -> str {
+    let count = offsets.len()
+    let graph = "[0:v:0]split=$count"
+    for i in 0..count { graph.push("[s$i]") }
+    for i in 0..count { graph.push(";[s$i]trim=start_pts=${offsets[i]},trim=end_frame=1[c$i]") }
+    graph.push(";")
+    for i in 0..count { graph.push("[c$i]") }
+    graph.push("concat=n=$count:v=1:a=0,$FRAME_FILTERS[out]")
+    graph
+}
+
+/// What every sample frame goes through.
+priv const FRAME_FILTERS: str = "scale=32:32:flags=area,format=gray"
+
+/// The pHash of each sample of a run, in order. A longer run that fails in any way is made again
+/// as single runs, so a failed sample has exactly the error a single run gives it.
+pub fn frame_run_hashes(ffmpeg: str, path: str, run: FrameRun, cancel: Option<oriel.runtime.CancelToken>) -> Vec<Result<Hash64, FingerprintError>> needs { std.sys.Process, oriel.runtime.Sys } {
+    let out: Vec<Result<Hash64, FingerprintError>> = []
+    if run.seconds.len() > 1 {
+        match try frame_run_pixels(ffmpeg, path, run, cancel) {
+            // Every sample gets an answer, so whoever counts them is not left waiting.
+            .Err(_) => {
+                for _ in 0..run.seconds.len() { out.push(.Err(FingerprintError.Cancelled)) }
+                return out
+            }
+            .Ok(.Some(frames)) => {
+                for i in 0..run.seconds.len() { out.push(try hash_of(frames[i * FRAME_BYTES..(i + 1) * FRAME_BYTES])) }
+                return out
+            }
+            .Ok(.None) => {}
+        }
+    }
+    for seconds in run.seconds[..] { out.push(try video_frame_hash(ffmpeg, path, seconds, cancel)) }
+    out
+}
+
+/// The 32×32 grey pixels of a run's samples end to end, from one ffmpeg run: `.None` when that
+/// run failed in any way or made other than one frame a sample. Fails only when cancelled.
+priv fn frame_run_pixels(ffmpeg: str, path: str, run: FrameRun, cancel: Option<oriel.runtime.CancelToken>) -> Option<Vec<u8>> needs { std.sys.Process, oriel.runtime.Sys } fails { FingerprintError } {
+    let args = seek_args(path, run.seconds[0])
+    let rest: Vec<str> = [
+        "-filter_complex", run_filters(run.offsets), "-map", "[out]", "-an", "-sn", "-fps_mode", "passthrough",
+        "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+    ]
+    for arg in rest { args.push(arg.clone()) }
+    let tool = oriel.tools.ToolRun.new(ffmpeg, args, FRAME_TIMEOUT_NS)
+    tool.cancel = cancel
+    match try tool.run() {
+        .Ok(output) => {
+            let bytes = output.stdout.view_of()
+            if output.success() && bytes.len() == FRAME_BYTES * run.seconds.len() { .Some(bytes.to_vec()) } else { .None }
+        }
+        .Err(error) => {
+            if error.is_cancelled() { fail FingerprintError.Cancelled }
+            .None
+        }
+    }
+}
+
+/// The pHash of the frame ffmpeg decodes `seconds` into the video, from a run for it alone, with
+/// the arguments Electron Oriel's prints were made with. ffmpeg's decoders give the same frame
+/// whatever their thread count, and more threads also decode frames past the one asked for.
+priv fn video_frame_hash(ffmpeg: str, path: str, seconds: f64, cancel: Option<oriel.runtime.CancelToken>) -> Hash64 needs { std.sys.Process, oriel.runtime.Sys } fails { FingerprintError } {
+    let args = seek_args(path, seconds)
+    let rest: Vec<str> = [
+        "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf", FRAME_FILTERS.clone(),
+        "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+    ]
+    for arg in rest { args.push(arg.clone()) }
+    let tool = oriel.tools.ToolRun.new(ffmpeg, args, FRAME_TIMEOUT_NS)
+    tool.cancel = cancel
+    let output = match try tool.run() {
+        .Ok(finished) => finished
+        .Err(.Cancelled) => fail FingerprintError.Cancelled
+        .Err(.Killed) => fail FingerprintError.Interrupted
+        .Err(error) => fail FingerprintError.Failed { message: "Could not run ffmpeg: $error" }
+    }
+    let bytes = output.stdout.view_of()
+    if !output.success() || bytes.len() < FRAME_BYTES {
+        let lines = output.stderr.trim().split("\n")
+        let last = lines[lines.len() - 1].trim()
+        fail FingerprintError.Failed { message: if last.is_empty() { "ffmpeg returned no frame." } else { last } }
+    }
+    hash_of(bytes[0..FRAME_BYTES])?
+}
+
+priv fn seek_args(path: str, seconds: f64) -> Vec<str> {
+    ["-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", seek_text(seconds), "-i", path.clone()]
+}

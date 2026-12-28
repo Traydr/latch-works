@@ -1,0 +1,131 @@
+/// The upload width against made-up throughputs: where it climbs, where it stops, and how it backs
+/// off. The times and widths are the Rust controller's.
+namespace oriel.sync
+
+priv const MS: u64 = 1_000_000
+priv const SEC: u64 = 1_000_000_000
+
+/// Feeds completions of 1 MB each at the throughput `rate_at` gives the current width, from `from`
+/// until `until`; returns the time after the last.
+priv fn feed(mut width: UploadWidth, from_ns: u64, until: u64, rate_at: u64 -> f64) -> u64 {
+    let at = from_ns
+    while at < until {
+        at += (1_000_000.0 / rate_at(width.width) * 1e9 + 0.5).to_u64()
+        width.record(.Completed { bytes: 1_000_000, at })
+    }
+    at
+}
+
+priv fn widths(width: UploadWidth) -> Vec<u64> { [step.width for step in width.history] }
+
+/// How long the push ran at `at_width` before `end`.
+priv fn time_at(width: UploadWidth, at_width: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..width.history.len() {
+        if width.history[i].width != at_width { continue }
+        let to = if i + 1 < width.history.len() { width.history[i + 1].at_ns } else { end }
+        total += std.num.min(to, end) - width.history[i].at_ns
+    }
+    total
+}
+
+test "the width climbs to six while each step adds speed" {
+    let width = UploadWidth.new()
+    // Latency-bound: each upload at once adds 5 MB/s.
+    let end = 300 * SEC
+    let _ = feed(mut width, 0, end) { w => w.to_f64() * 5e6 }
+    assert widths(width)[0..4].to_vec() == [3, 4, 5, 6]
+    assert width.width == 6
+    for i in 3..width.history.len() { assert width.history[i].width >= 5 }
+    assert time_at(width, 6, end) > end / 10 * 9
+}
+
+test "at six it comes back down when the link fills" {
+    let width = UploadWidth.new()
+    let climbed = feed(mut width, 0, 20 * SEC) { w => w.to_f64() * 5e6 }
+    assert width.width == 6
+    let _ = feed(mut width, climbed, climbed + 600 * SEC) { _ => 2e6 }
+    assert width.width == 3
+    let came_down: u64 = 0
+    for step in width.history { if step.at_ns > climbed && step.width == 3 { came_down = step.at_ns - climbed; break } }
+    assert came_down > 0 && came_down < 150 * SEC
+}
+
+test "on a full link it steps back and probes ever more rarely" {
+    let width = UploadWidth.new()
+    let end = 300 * SEC
+    let _ = feed(mut width, 0, end) { _ => 2e6 }
+    let probes = [step.at_ns / SEC for step in width.history if step.width == 4]
+    assert probes == [3, 23, 47, 82, 136, 211, 285]
+    assert width.width == 3
+    assert time_at(width, 3, end) > end / 4 * 3
+}
+
+test "it keeps the widest step that still paid" {
+    let width = UploadWidth.new()
+    let _ = feed(mut width, 0, 25 * SEC) { w => std.num.min(w, 5).to_f64() * 1e6 }
+    assert widths(width) == [3, 4, 5, 6, 5]
+}
+
+test "a gain must hold for a second window" {
+    let width = UploadWidth.new()
+    // A fourth upload seems to pay at first (a burst), then the link is full again.
+    let end = feed(mut width, 0, 3_400 * MS) { _ => 3e6 }
+    assert width.width == 4
+    end = feed(mut width, end, end + 2_200 * MS) { _ => 4e6 }
+    assert width.width == 4
+    let _ = feed(mut width, end, end + 10 * SEC) { _ => 3e6 }
+    assert widths(width) == [3, 4, 3]
+}
+
+test "a slow baseline does not let a probe through" {
+    let width = UploadWidth.new()
+    let end = feed(mut width, 0, 3_400 * MS) { _ => 3.3e6 }
+    // Four uploads seem 12% faster than the slower windows at three, but not than the best.
+    end = feed(mut width, end, end + 12 * SEC) { w => if w > 3 { 3.36e6 } else { 3e6 } }
+    let _ = feed(mut width, end, end + 30 * SEC) { w => if w > 3 { 3.36e6 } else { 3e6 } }
+    for step in width.history { assert step.width <= 4 }
+    assert width.width == 3
+}
+
+test "a gain under ten percent is not worth a slot" {
+    let width = UploadWidth.new()
+    let _ = feed(mut width, 0, 10 * SEC) { w => if w > 3 { 3.2e6 } else { 3e6 } }
+    assert widths(width) == [3, 4, 3]
+}
+
+test "an overload takes a slot away at once, down to one" {
+    let width = UploadWidth.new()
+    // Overloads that keep coming after each hold: 5 s, then 10 s, then 20 s.
+    for second in [1u64, 7, 18, 39] { width.record(.Overloaded { at: second * SEC }) }
+    assert widths(width) == [3, 2, 1]
+    let _ = feed(mut width, 39 * SEC, 55 * SEC) { w => w.to_f64() * 5e6 }
+    assert width.width == 1
+    let _ = feed(mut width, 80 * SEC, 120 * SEC) { w => w.to_f64() * 5e6 }
+    assert widths(width)[0..8].to_vec() == [3, 2, 1, 2, 3, 4, 5, 6]
+}
+
+test "a burst of failures takes one slot" {
+    let width = UploadWidth.new()
+    let climbed = feed(mut width, 0, 20 * SEC) { w => w.to_f64() * 5e6 }
+    assert width.width == 6
+    let before = width.history.len()
+    for _ in 0..6 { width.record(.Overloaded { at: climbed }) }
+    width.record(.Overloaded { at: climbed + 4 * SEC })
+    assert width.width == 5
+    assert width.history.len() == before + 1
+    // The hold was the first one, 5 s, not a minute.
+    let _ = feed(mut width, climbed, climbed + 15 * SEC) { w => w.to_f64() * 5e6 }
+    let back: u64 = 0
+    for step in width.history { if step.at_ns > climbed && step.width == 6 { back = step.at_ns - climbed; break } }
+    assert back > 0 && back < 10 * SEC
+}
+
+test "a window needs two completions a slot and half a second" {
+    let width = UploadWidth.new()
+    // The first completion only starts the clock; six more inside half a second decide nothing.
+    for step in 0..7 { width.record(.Completed { bytes: 1, at: 50 * MS * step }) }
+    assert width.width == 3
+    width.record(.Completed { bytes: 1, at: 500 * MS })
+    assert width.width == 4
+}

@@ -1,0 +1,114 @@
+/// Tidy's catalog: one SQLite file, through `bsqlite`. The `catalog*` files own the schema, the
+/// roots and the owner's settings, and every write to a file's row and to what hangs off it (empty
+/// folders, details and comparisons, the print generation, encode timings). The journal, holding
+/// and dismissals write their own tables, and a feature's own question reads the tables directly.
+/// Nothing in it is authoritative: the archive on disk is, so a lost catalog is rebuilt by
+/// scanning again.
+///
+/// Query functions take the open `bsqlite.Database`. Whoever shares it between threads holds a
+/// `Catalog`, which lends it to one caller at a time.
+namespace oriel.tidy
+
+/// How long a write waits for another connection's.
+priv const BUSY_TIMEOUT_MS: i64 = 5000
+
+/// Opens the catalog at `path`, creating it and its folder if absent, and brings it up to the
+/// latest version.
+pub fn open_catalog(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Tidy's own file, so opening trusts it instead of reading every page of it first.
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
+    prepare_catalog(mut db)?
+    db
+}
+
+/// A catalog in memory, for tests.
+pub fn open_memory_catalog() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    prepare_catalog(mut db)?
+    db
+}
+
+priv fn prepare_catalog(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.query("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    let migrations = catalog_migrations()
+    let version = cell_int(db.query("PRAGMA user_version")?.rows[0], 0)?.to_u64()
+    for index in version..std.num.max(migrations.len(), version) {
+        db.transaction_immediate { mut db =>
+            let _ = db.exec(migrations[index])?
+            let _ = db.exec("PRAGMA user_version = ${index + 1}")?
+        }?
+    }
+    let _ = db.exec(SCRATCH_TABLES)?
+}
+
+/// The open catalog, shared between threads: one caller at a time has the database.
+pub linear struct Catalog {
+    priv db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    path: str
+}
+
+pub fn Catalog.open(path: str) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    Catalog.of(open_catalog(path)?, path)
+}
+
+/// Shares a database already open.
+pub fn Catalog.of(move db: bsqlite.Database, path: str) -> Catalog {
+    Catalog { db: std.sync.Shared.new_mutex(move db), path: path.clone() }
+}
+
+/// Another handle on the same catalog, for another thread. Each is closed.
+pub fn Catalog.share(catalog: Catalog) -> Catalog {
+    Catalog { db: catalog.db.share(), path: catalog.path.clone() }
+}
+
+/// Runs `body` with the database, once whoever has it is done. Keep it short: a page of the
+/// Library waits behind it.
+pub fn Catalog.with<R: ?Discard>(catalog: Catalog, body: (mut bsqlite.Database) -> R from { body } fails E) -> R from { body } fails E {
+    std.sync.Shared.with_mutex(catalog.db, body)?
+}
+
+/// Lets go of this handle; the last one closes the database.
+pub fn Catalog.close(move catalog: Catalog) needs { std.sys.Fs } {
+    let Catalog { db, .. } = move catalog
+    std.sync.Shared.release_mutex_with(move db) { move db => bsqlite.Database.close(move db) }
+}
+
+/// How far a catalog has come, for measuring a run from outside the app.
+@derive(Copy, Eq, Show)
+pub struct CatalogCounts {
+    files: i64 = 0
+    fingerprinted: i64 = 0
+    fingerprint_errors: i64 = 0
+    probe_errors: i64 = 0
+    soundtracks_measured: i64 = 0
+    hashed: i64 = 0
+    /// The latest scan of any root.
+    last_scan_at: Option<i64> = .None
+}
+
+/// Reads a catalog's counts.
+pub fn catalog_counts(mut db: bsqlite.Database) -> CatalogCounts needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COUNT(*), COUNT(fingerprint), COUNT(fingerprint_error), COUNT(probe_error),
+          SUM(loudness_version > 0), COUNT(sha256), (SELECT MAX(last_scan_at) FROM roots)
+        FROM files")?
+    let row = rows.rows[0]
+    CatalogCounts {
+        files: cell_int(row, 0)?
+        fingerprinted: cell_int(row, 1)?
+        fingerprint_errors: cell_int(row, 2)?
+        probe_errors: cell_int(row, 3)?
+        soundtracks_measured: cell_sum(row, 4)?
+        hashed: cell_int(row, 5)?
+        last_scan_at: cell_opt_int(row, 6)?
+    }
+}
+
+/// Now, in whole milliseconds since the epoch, as the catalog stores it.
+pub fn catalog_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}

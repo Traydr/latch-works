@@ -1,0 +1,162 @@
+namespace oriel.paths
+
+test "every folder stays inside the root" {
+    let data = DataRoot.under_home("${drive()}/Users/someone")?
+    assert data.root() == "${drive()}/Users/someone/.latch-works/oriel-blood"
+    for folder in data.folders() { assert folder.starts_with("${data.root()}/") }
+    assert data.tidy_catalog() == "${drive()}/Users/someone/.latch-works/oriel-blood/tidy/catalog.sqlite"
+}
+
+test "the Rust app's data is never a root" {
+    for path in ["${drive()}/Users/someone/.latch-works/oriel", "${drive()}/Users/someone/.latch-works/oriel/x", "${drive()}/Users/someone/.latch-works", "${drive()}/a/../Users/someone/.Latch-Works/ORIEL/", "${drive()}/Users/someone/.latch-works/oriel-blood/../oriel"] {
+        assert (try DataRoot.at(path)).is_err()
+    }
+    assert (try DataRoot.at("${drive()}/Users/someone/.latch-works/oriel-fixtures")).is_ok()
+    assert (try DataRoot.at("relative/root")).err() == Option.Some(RootError.NotAbsolute { path: "relative/root" })
+}
+
+test "the variable moves the root, and a link into the Rust app's data is refused" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-run")?
+        defer TempFolder.close(move temp)?
+        let home = real_path(temp.path())?
+        let (owners, link) = ("$home/.latch-works/oriel", "$home/link")
+        std.sys.Fs.make_dir_all(owners)?
+        make_link(owners, link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(home_variable(), home)
+            let usual = DataRoot.of_run()?
+            assert usual.root() == "$home/.latch-works/oriel-blood"
+            // The owner's own run takes any folder, but neither app's data nor what holds it.
+            assert !usual.is_sandboxed()
+            assert usual.admits_tidy_root("${drive()}/Users/someone/Pictures") && usual.admits_tidy_root("$home/Pictures")
+            assert usual.admits_tidy_root("${usual.sandbox()}/archive")
+            for bad in ["Pictures", owners.clone(), "$link/tidy", home.clone(), "$home/.latch-works", usual.root().to_owned(), usual.tidy_holding(), "${drive()}/Volumes/Disk/.latch-works/oriel-blood/holding/1-a"] {
+                std.test.assert_eq("$bad as a Tidy root", usual.admits_tidy_root(bad), false)
+            }
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
+            let chosen = DataRoot.of_run()?
+            assert chosen.root() == "$home/elsewhere" && chosen.is_sandboxed()
+            assert !chosen.admits_tidy_root("$home/Pictures")
+            for bad in [link.clone(), "$link/tidy", home.clone(), owners.clone()] {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
+                assert (try DataRoot.of_run()).is_err()
+            }
+        }
+    }
+}
+
+test "a sandboxed run keeps Tidy roots in the sandbox or the temp folder" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-sandbox")?
+        defer TempFolder.close(move temp)?
+        let data = DataRoot.at("${drive()}/Users/someone/scratch/data")?
+        assert data.admits_tidy_root("${data.sandbox()}/archive")
+        assert data.admits_tidy_root(temp.join("archive")?)
+        assert data.admits_tidy_root(real_path(temp.path())?)
+        assert !data.admits_tidy_root(data.sandbox())
+        assert !data.admits_tidy_root(temp_folder())
+        assert !data.admits_tidy_root("${drive()}/Users/someone/Pictures")
+        assert !data.admits_tidy_root("${data.sandbox()}/../view")
+        assert !data.admits_tidy_root("sandbox/archive")
+        make_link(if std.os.target() is .Windows { "C:/Windows/Web" } else { "/usr/share" }, temp.join("out")?)?
+        assert !data.admits_tidy_root(temp.join("out")?)
+    }
+}
+
+test "holding on another volume is known by its three folders" {
+    assert volume_holding("${drive()}/Volumes/Archive") == "${drive()}/Volumes/Archive/.latch-works/oriel-blood/holding"
+    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel-blood/holding/b/a.jpg") == Option.Some("${drive()}/Volumes/Archive")
+    assert volume_holding_mount("${drive()}/.latch-works/oriel-blood/holding") == Option.Some("${drive()}/")
+    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel-blood").is_none()
+}
+
+test "the sandbox trash keeps both of one name" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-trash")?
+        defer TempFolder.close(move temp)?
+        let data = DataRoot.at(temp.join("data")?)?
+        let folder = temp.join("batch")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/held.png", "first")?
+        let first = data.move_to_sandbox_trash(folder)?
+        assert first == "${data.sandbox_trash()}/batch"
+        assert !std.sys.Fs.exists(folder)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/held.png", "second")?
+        assert data.move_to_sandbox_trash(folder)? == "${data.sandbox_trash()}/batch 2"
+        assert std.sys.Fs.read_text("$first/held.png")? == "first"
+    }
+}
+
+test "the Rust app's data is known by its folder when its place is a link, in any letter case" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-linked")?
+        defer TempFolder.close(move temp)?
+        let (home, disk) = (temp.join("home")?, temp.join("Disk")?)
+        std.sys.Fs.make_dir_all("$home/.latch-works")?
+        std.sys.Fs.make_dir_all("$disk/Kept/tidy")?
+        make_link("$disk/Kept", "$home/.latch-works/oriel")?
+        // Whether this volume takes any case for a name; one that does not has nothing at these.
+        let any_case = std.sys.Fs.exists(temp.join("DISK")?)?
+        let theirs: Vec<str> = ["$disk/Kept", "$disk/Kept/tidy", "$disk/Kept/new", disk.clone(), home.clone()]
+        if any_case { for path in [temp.join("DISK/KEPT")?, temp.join("disk/kept/Tidy")?, temp.join("disk/kept/new")?, temp.join("dISK")?] { theirs.push(path.clone()) } }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(home_variable(), home)
+            std.sys.Env.Test.set(if std.os.target() is .Windows { "TEMP" } else { "TMPDIR" }, temp.path())
+            for bad in theirs {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", bad)
+                std.test.assert_eq("$bad as the data root", (try DataRoot.of_run()).is_err(), true)
+            }
+            for own in [temp.join("own")?, ""] {
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", own)
+                let data = if own == "" { DataRoot { root: temp.join("own")?, sandboxed: false } } else { DataRoot.of_run()? }
+                for bad in theirs { std.test.assert_eq("$bad as a Tidy root", data.admits_tidy_root(bad), false) }
+                assert data.admits_tidy_root(temp.join("archive")?)
+            }
+            // Not made yet, below a link of its own.
+            std.sys.Fs.make_dir_all("$disk/works")?
+            std.sys.Fs.remove("$home/.latch-works/oriel")?
+            std.sys.Fs.remove("$home/.latch-works")?
+            make_link("$disk/works", "$home/.latch-works")?
+            std.sys.Env.Test.set("ORIEL_DATA_DIR", "$disk/works/ORIEL/data")
+            assert (try DataRoot.of_run()).is_err()
+        }
+    }
+}
+
+test "every spelling of a folder gives the one path the disk has" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-spelling")?
+        defer TempFolder.close(move temp)?
+        let made = temp.join("Caf\u{e9}/Inner")?
+        std.sys.Fs.make_dir_all(made)?
+        make_link(made, temp.join("link")?)?
+        assert true_path(temp.join("link")?)? == made
+        assert true_path("$made/not/There")? == "$made/not/There"
+        for name in ["CAF\u{c9}/inner", "Cafe\u{301}/INNER", "caf\u{e9}/Inner"] {
+            let other = temp.join(name)?
+            if !std.sys.Fs.exists(other)? { continue }
+            std.test.assert_eq(name, true_path(other)?, made)
+            assert is_same_folder(other, made) && folders_overlap(other, temp.join("Caf\u{e9}")?)
+        }
+        assert !is_same_folder(made, temp.path()) && !folders_overlap(made, temp.join("Caf")?)
+        assert is_inside_folder(made, temp.path()) && !is_inside_folder(temp.path(), made)
+    }
+}
+
+test "a lock is one holder's until it lets go" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-lock")?
+        defer TempFolder.close(move temp)?
+        let path = temp.join("instance.lock")?
+        let held = FileLock.take(path)?
+        let refused = try { let second = FileLock.take(path)?; second.release(); false } catch { LockError.Taken => true, _ => false }
+        assert refused
+        held.release()
+        let again = FileLock.take(path)?
+        again.release()
+        let nowhere = try { let lock = FileLock.take(temp.join("no/such/lock")?)?; lock.release(); false } catch { LockError.Failed { .. } => true, _ => false }
+        assert nowhere
+    }
+}

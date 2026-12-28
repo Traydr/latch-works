@@ -1,0 +1,161 @@
+/// What the engine keeps while the catalog stays as it is: duplicate sets, similar clusters,
+/// Overview's numbers, the Library's convertible files, and Convert's estimates.
+///
+/// Whoever holds the caches holds the catalog too, so nothing changes under a result being made.
+namespace oriel.tidy
+
+/// What the kept duplicate sets were computed from; they stand while nothing in the catalog changed.
+struct KeptSets { state: CatalogState, root_id: Option<i64>, level: SimilarityLevel }
+
+/// Similar clusters as last computed for a root and level, kept while no print was made or dropped
+/// for good (see `catalog_state.blood`): a file resolved away since simply drops out of its cluster
+/// when sets are built. This is not only speed: a set a Convert is rewriting stays one set through
+/// the change, its files' prints being gone until the analysis after it, where clusters made afresh
+/// would break it up under the owner.
+struct KeptClusters { prints: i64, root_id: Option<i64>, level: SimilarityLevel, clusters: Vec<SimilarCluster> }
+
+/// An estimate kept while its category holds the same files, bytes and quality.
+struct KeptEstimate { root_id: i64, files: i64, bytes: i64, quality: VideoQuality, estimate: OptimizeEstimate }
+
+struct EngineCaches {
+    /// The writes to the catalog's own scratch table, which change nothing in the catalog.
+    scratch: ScratchWrites = ScratchWrites {}
+    sets_of: Option<KeptSets> = .None
+    sets: Vec<ComputedSet> = []
+    clusters: Vec<KeptClusters> = []
+    overviews: Map<i64, (CatalogState, Tidy)> = Map.new()
+    convertible: Map<i64, CatalogState> = Map.new()
+    capabilities: Option<EncoderCapabilities> = .None
+    estimates: Vec<KeptEstimate> = []
+}
+
+/// Makes sure `caches.clusters` ends with the clusters under a root at a level.
+priv fn keep_clusters(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: Option<i64>, level: SimilarityLevel) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prints = print_generation(mut db)?
+    caches.clusters.retain { entry => entry.prints == prints }
+    let last = caches.clusters.len()
+    for index in 0..last {
+        if caches.clusters[index].root_id == root_id && caches.clusters[index].level == level {
+            caches.clusters.swap(index, last - 1)
+            return
+        }
+    }
+    caches.clusters.push(KeptClusters { prints, root_id, level, clusters: compute_similar_clusters(mut db, root_id, level)? })
+}
+
+/// Makes sure `caches.sets` holds the duplicate sets under a root at a level, before dismissals.
+priv fn keep_sets(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: Option<i64>, level: SimilarityLevel) needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let state = catalog_state(db, caches.scratch)
+    if caches.sets_of is .Some(kept) && kept.state == state && kept.root_id == root_id && kept.level == level { return }
+    let settings = read_settings(mut db)?
+    keep_clusters(mut db, mut caches, root_id, level)?
+    caches.sets = build_duplicate_sets(mut db, root_id, settings, caches.clusters[caches.clusters.len() - 1].clusters)?
+    caches.sets_of = .Some(KeptSets { state, root_id, level })
+}
+
+priv fn duplicate_page(mut db: bsqlite.Database, mut caches: EngineCaches, request: DuplicateSetRequest) -> DuplicateSetPage needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    keep_sets(mut db, mut caches, request.root_id, request.level)?
+    let dismissals = load_dismissals(mut db)?
+    let coverage = fingerprint_coverage(mut db, request.root_id)?
+    let page = page_duplicate_sets(caches.sets, dismissals, PageRequest {
+        scope: request.scope, dismissed: request.dismissed, offset: request.offset, limit: request.limit,
+    })
+    page.fingerprinted = coverage.fingerprinted
+    page.fingerprintable = coverage.fingerprintable
+    page
+}
+
+/// Convert's candidates under a root, recorded as the Library's convertible files.
+priv fn convert_candidates(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> CandidateScan needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scan = find_optimize_candidates(mut db, root_id)?
+    let files: Vec<(i64, OptimizeCategory)> = [(candidate.record.id, candidate.change.category) for candidate in scan.candidates]
+    record_convertible(mut db, mut caches.scratch, root_id, files)?
+    // The Library's convertible files are these until the catalog changes.
+    caches.convertible.insert(root_id, catalog_state(db, caches.scratch))
+    scan
+}
+
+/// Records the convertible files of a root (or every root) for Library queries.
+priv fn prepare_convertible(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let roots: Vec<i64> = if root_id is .Some(id) { [id] } else { [root.id for root in list_roots(mut db)?] }
+    for id in roots {
+        if caches.convertible.get_cloned(id) == .Some(catalog_state(db, caches.scratch)) { continue }
+        let _ = convert_candidates(mut db, mut caches, id)?
+    }
+}
+
+/// The files the open duplicate sets' suggestions would remove. Convert and Shrink would save on
+/// these too, but the duplicates' totals count them whole, so savings shown beside those totals
+/// must not count them again.
+priv fn removable_copies(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> Vec<i64> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    keep_sets(mut db, mut caches, .Some(root_id), read_settings(mut db)?.similarity)?
+    let dismissals = load_dismissals(mut db)?
+    let ids: Vec<i64> = []
+    for index in open_sets(caches.sets, dismissals, .All) { for id in caches.sets[index].removable { ids.push(id) } }
+    ids
+}
+
+priv fn optimize_summary(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> OptimizeSummary needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let removable = removable_copies(mut db, mut caches, root_id)?
+    let summary = summarize_candidates(convert_candidates(mut db, mut caches, root_id)?, removable)
+    caches.attach_estimates(root_id, read_settings(mut db)?.reencode_quality, mut summary)
+    summary
+}
+
+/// Gives each of Convert's counts under a root the estimate kept for it, if one fits.
+fn EngineCaches.attach_estimates(caches: EngineCaches, root_id: i64, quality: VideoQuality, mut summary: OptimizeSummary) {
+    for index in 0..summary.categories.len() {
+        summary.categories[index].estimate = caches.estimate_for(root_id, quality, summary.categories[index])
+    }
+}
+
+fn EngineCaches.estimate_for(caches: EngineCaches, root_id: i64, quality: VideoQuality, count: CategoryCount) -> Option<OptimizeEstimate> {
+    for kept in caches.estimates {
+        if kept.root_id == root_id && kept.estimate.category == count.category && kept.quality == quality && kept.files == count.files && kept.bytes == count.bytes {
+            return .Some(kept.estimate.clone())
+        }
+    }
+    .None
+}
+
+priv fn overview(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> Tidy needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let state = catalog_state(db, caches.scratch)
+    let known: Option<Tidy> = .None
+    if caches.overviews.get_view(root_id) is .Some(kept) && kept.0 == state { known = .Some(kept.1.clone()) }
+    let tidy = if move known is .Some(kept) { kept } else {
+        let made = make_overview(mut db, mut caches, root_id)?
+        caches.overviews.insert(root_id, (catalog_state(db, caches.scratch), made.clone()))
+        made
+    }
+    caches.attach_estimates(root_id, read_settings(mut db)?.reencode_quality, mut tidy.convert)
+    tidy
+}
+
+priv fn make_overview(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> Tidy needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let removable = removable_copies(mut db, mut caches, root_id)?
+    let dismissals = load_dismissals(mut db)?
+    let open = open_sets(caches.sets, dismissals, .All)
+    let exact: Vec<u64> = [index for index in open if caches.sets[index].set.kind == .Exact]
+    let similar: Vec<u64> = [index for index in open if caches.sets[index].set.kind == .Similar]
+    let duplicates = DuplicateTotalsByKind { exact: duplicate_totals(caches.sets, exact), similar: duplicate_totals(caches.sets, similar) }
+    let scan = convert_candidates(mut db, mut caches, root_id)?
+    let from_convert: Map<i64, OptimizeCategory> = Map.new()
+    for candidate in scan.candidates {
+        if candidate.change.category is .VideoRemux | .VideoConvert { from_convert.insert(candidate.record.id, candidate.change.category) }
+    }
+    let shrink = find_shrink_candidates(mut db, root_id)?.totals(removable, from_convert)
+    let extensions = extension_fixes(mut db, root_id, scan.candidates)?.len().to_i64()
+    let catalog = catalog_tidy(mut db, root_id)?
+    Tidy {
+        files: catalog.files
+        bytes: catalog.bytes
+        last_scan_at: catalog.last_scan_at
+        duplicates
+        convert: summarize_candidates(scan, removable)
+        shrink
+        silent_tracks: catalog.silent_tracks
+        cleanup: CleanupCounts { junk: catalog.junk, empty_folders: catalog.empty_folders, extensions }
+        attention: catalog.attention.clone()
+        analysis: catalog.analysis
+    }
+}

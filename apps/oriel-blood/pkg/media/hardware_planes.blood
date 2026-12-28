@@ -1,0 +1,150 @@
+/// The hardware decoder's planes as the RGB libheif makes of them.
+///
+/// libheif's `Op_YCbCr420_to_RGB24` at 8 bits and full range: each pixel takes the chroma of the
+/// 2×2 block it is in, unfiltered, through fixed-point coefficients, `lround(256 × coefficient)`:
+/// red `359·Cr`, green `-88·Cb - 183·Cr` and blue `454·Cb`, each plus 128 and shifted down by 8.
+/// Taking whole 256ths out of a coefficient leaves the same number and fits 16 bits:
+/// `(359·Cr + 128) >> 8` is `Cr + ((103·Cr + 128) >> 8)`, and so on.
+namespace oriel.media
+
+/// A still as 8-bit RGB in C memory, rows packed top to bottom, which its holder frees.
+priv struct HardwareStill { width: u32, height: u32, rgb: u64 }
+
+/// The still at `path` (a C string) through the hardware decoder, or why it is left to libvips.
+fn Hardware.still(h: Hardware, path: [u8]) -> HardwareStill needs { Native } fails { Declined } {
+    if !h.present() { fail .NoDecoder }
+    let plain = read_plain_avif(path)?
+    let (width, height) = (plain.item.width, plain.item.height)
+    // Neither the decoder nor libvips goes past this, and a size below multiplies these.
+    if width > 65_536 || height > 65_536 { fail .Decoder }
+    let buffer = h.planes_of(plain)?
+    let rgb = rgb_of(buffer, width.to_u64(), height.to_u64())
+    Native.release_pixels(buffer)
+    if rgb == 0 { fail .Decoder }
+    HardwareStill { width, height, rgb }
+}
+
+/// The pixel buffer's planes as RGB in memory of its own, or 0 when its size is not the one the
+/// file states.
+priv fn rgb_of(buffer: u64, width: u64, height: u64) -> u64 needs { Native } {
+    let (across, down) = ((width + 1) / 2, (height + 1) / 2)
+    if Native.plane_width(buffer, 0) != width || Native.plane_height(buffer, 0) != height { return 0 }
+    if Native.plane_width(buffer, 1) != across || Native.plane_height(buffer, 1) != down { return 0 }
+    if Native.lock_pixels(buffer, LOCK_READ_ONLY) != 0 { return 0 }
+    defer { let _ = Native.unlock_pixels(buffer, LOCK_READ_ONLY) }
+    let (luma, chroma) = (Native.plane_address(buffer, 0), Native.plane_address(buffer, 1))
+    let (luma_stride, chroma_stride) = (Native.plane_stride(buffer, 0), Native.plane_stride(buffer, 1))
+    if luma == 0 || chroma == 0 || luma_stride < width || chroma_stride < across * 2 { return 0 }
+    let rgb = Native.malloc(width * height * 3)
+    if rgb == 0 { return 0 }
+
+    let rows = RgbRows.new(width)
+    for row in 0..height {
+        if row % 2 == 0 {
+            let _ = Native.read_memory(mut rows.chroma.view_of_mut(), chroma + (row / 2) * chroma_stride, std.ffi.CSize.from_u64(across * 2))
+            rows.set_offsets()
+        }
+        let _ = Native.read_memory(mut rows.luma.view_of_mut(), luma + row * luma_stride, std.ffi.CSize.from_u64(width))
+        rows.convert()
+        let _ = Native.write_memory(rgb + row * width * 3, rows.rgb, std.ffi.CSize.from_u64(width * 3))
+    }
+    rgb
+}
+
+/// One row's planes, what its chroma adds to and takes from its luma, and its RGB. Each is a whole
+/// number of 16-pixel steps long, so the steps need no shorter one at the end.
+struct RgbRows {
+    steps: u64
+    luma: Vec<u8>
+    /// Cb and Cr by turns.
+    chroma: Vec<u8>
+    /// 96 bytes a step: what is added to red, green and blue, then what is taken from them. One of
+    /// each pair is always 0.
+    offsets: Vec<u8>
+    /// 48 bytes a step.
+    rgb: Vec<u8>
+}
+
+fn RgbRows.new(width: u64) -> RgbRows {
+    let steps = (width + 15) / 16
+    RgbRows {
+        steps
+        luma: Vec.filled(steps * 16, 0u8)
+        chroma: Vec.filled(steps * 16, 0u8)
+        offsets: Vec.filled(steps * 96, 0u8)
+        rgb: Vec.filled(steps * 48, 0u8)
+    }
+}
+
+/// Works out what `chroma` changes, for the pair of rows it covers.
+fn RgbRows.set_offsets(mut r: RgbRows) { offsets_of(r.chroma, r.steps, mut r.offsets.view_of_mut()) }
+
+/// Makes `rgb` of `luma` and the offsets.
+fn RgbRows.convert(mut r: RgbRows) { move_luma(r.luma, r.offsets, r.steps, mut r.rgb.view_of_mut()) }
+
+priv fn offsets_of(chroma: [u8], steps: u64, mut offsets: [u8]) {
+    let low = std.simd.i16x8.splat(255)
+    let middle = std.simd.i16x8.splat(128)
+    let eight = std.simd.i16x8.splat(8)
+    let one = std.simd.i16x8.splat(1)
+    let red_cr = std.simd.i16x8.splat(103)
+    let green_cb = std.simd.i16x8.splat(-88)
+    let green_cr = std.simd.i16x8.splat(73)
+    let blue_cb = std.simd.i16x8.splat(-58)
+    for step in 0..steps {
+        let pairs = std.simd.i16x8.load(chroma, step * 16)
+        let cb = (pairs & low) - middle
+        let cr = ((pairs >> eight) & low) - middle
+        let at = step * 96
+        put_offset(cr + ((red_cr * cr + middle) >> eight), mut offsets, at)
+        put_offset(((green_cb * cb + green_cr * cr + middle) >> eight) - cr, mut offsets, at + 16)
+        put_offset((cb << one) + ((blue_cb * cb + middle) >> eight), mut offsets, at + 32)
+    }
+}
+
+/// Splits a channel's offsets, all within ±255, into what is added at `at` and what is taken 48
+/// bytes on, each twice over: a chroma sample is two pixels wide.
+@inline
+priv fn put_offset(offset: simd<i16, 8>, mut offsets: [u8], at: u64) {
+    let zero = std.simd.i16x8.splat(0)
+    let eight = std.simd.i16x8.splat(8)
+    let added = std.simd.i16x8.max(offset, zero)
+    let taken = std.simd.i16x8.max(zero - offset, zero)
+    std.simd.i16x8.store(added | (added << eight), mut offsets, at)
+    std.simd.i16x8.store(taken | (taken << eight), mut offsets, at + 48)
+}
+
+// Where each byte of 48 packed RGB bytes comes from in the red, green and blue sixteens; 255 is
+// from another of the three.
+priv const RED_0: [u8; 16] = [0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255, 255, 5]
+priv const GREEN_0: [u8; 16] = [255, 0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255, 255]
+priv const BLUE_0: [u8; 16] = [255, 255, 0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255]
+priv const RED_1: [u8; 16] = [255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255, 10, 255]
+priv const GREEN_1: [u8; 16] = [5, 255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255, 10]
+priv const BLUE_1: [u8; 16] = [255, 5, 255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255]
+priv const RED_2: [u8; 16] = [255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15, 255, 255]
+priv const GREEN_2: [u8; 16] = [255, 255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15, 255]
+priv const BLUE_2: [u8; 16] = [10, 255, 255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15]
+
+priv fn move_luma(luma: [u8], offsets: [u8], steps: u64, mut rgb: [u8]) {
+    let (red_0, green_0, blue_0) = (std.simd.u8x16.from_array(RED_0), std.simd.u8x16.from_array(GREEN_0), std.simd.u8x16.from_array(BLUE_0))
+    let (red_1, green_1, blue_1) = (std.simd.u8x16.from_array(RED_1), std.simd.u8x16.from_array(GREEN_1), std.simd.u8x16.from_array(BLUE_1))
+    let (red_2, green_2, blue_2) = (std.simd.u8x16.from_array(RED_2), std.simd.u8x16.from_array(GREEN_2), std.simd.u8x16.from_array(BLUE_2))
+    for step in 0..steps {
+        let light = std.simd.u8x16.load(luma, step * 16)
+        let red = moved(light, offsets, step * 96)
+        let green = moved(light, offsets, step * 96 + 16)
+        let blue = moved(light, offsets, step * 96 + 32)
+        let at = step * 48
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(red, red_0) | std.simd.u8x16.swizzle(green, green_0) | std.simd.u8x16.swizzle(blue, blue_0), mut rgb, at)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(red, red_1) | std.simd.u8x16.swizzle(green, green_1) | std.simd.u8x16.swizzle(blue, blue_1), mut rgb, at + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(red, red_2) | std.simd.u8x16.swizzle(green, green_2) | std.simd.u8x16.swizzle(blue, blue_2), mut rgb, at + 32)
+    }
+}
+
+/// Luma with a channel's offsets, kept within a byte. One of the two is 0, so the order is no
+/// matter.
+@inline
+priv fn moved(light: simd<u8, 16>, offsets: [u8], at: u64) -> simd<u8, 16> {
+    std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(light, std.simd.u8x16.load(offsets, at)), std.simd.u8x16.load(offsets, at + 48))
+}

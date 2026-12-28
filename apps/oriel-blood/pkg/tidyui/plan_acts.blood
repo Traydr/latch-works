@@ -1,0 +1,68 @@
+/// What the Tidy page's controls and keys do.
+namespace oriel.tidyui
+
+pub fn State.on_plan(mut s: State, m: oriel.msg.TidyPlanMsg, mut out: Out) {
+    match m {
+        .Switch { row, on } => if s.queue.status("tidy-up") is .Idle { s.set_switch(PlanRow.at(row), on, mut out) }
+        .Av1 { on } => s.set_av1(on, mut out)
+        .Expand { row, open } => { s.plan_cursor = .None; s.set_expanded(PlanRow.at(row), open) }
+        .Skipped { open } => { s.skipped_open = open }
+        .TidyUp => s.tidy_up(mut out)
+        .CheckNow => if s.root is .Some(root) { s.start_analysis(root, .AskedFor, mut out) }
+        .Review { similar } => open_duplicates(mut s, similar, mut out)
+        .Show { what } => open_library(mut s, preset(what, s.switches.av1), "", mut out)
+    }
+}
+
+/// The files behind a link of the page: a row's by its place, then junk, wrong extensions, files
+/// that won't open and empty ones.
+priv fn preset(what: u8, av1: bool) -> Filters {
+    match what {
+        // AV1 takes MP4s too, which are not Convert's, so with it on every video shows.
+        0 => Filters { kinds: [.Video], flags: if av1 { [] } else { [.Convertible] } }
+        1 => Filters { kinds: [.Image], flags: [.Convertible], formats: [.Jpeg, .Png, .Bmp] }
+        2 => Filters { flags: [.Convertible], formats: [.Gif, .Webp] }
+        3 => Filters { kinds: [.Video], audio_states: [.Silent] }
+        4 => Filters { flags: [.Junk] }
+        5 => Filters { flags: [.ExtensionMismatch] }
+        6 => Filters { flags: [.Undecodable] }
+        _ => Filters { flags: [.ZeroByte] }
+    }
+}
+
+priv fn State.set_expanded(mut s: State, row: PlanRow, open: bool) {
+    let kept: Vec<PlanRow> = []
+    for r in s.expanded { if r != row { kept.push(r) } }
+    if open { kept.push(row) }
+    s.expanded = move kept
+}
+
+/// The rows the page lists: those with work, those the last Tidy up of this visit took, and the
+/// videos while AV1 is on offer.
+pub fn State.shown_rows(s: State) -> Vec<RowWork> {
+    let .Some(input) = s.plan() else { return [] }
+    let out: Vec<RowWork> = []
+    for w in plan_rows(input) {
+        if w.todo() || s.started.contains(w.row) || (w.row is .Videos && input.tidy.shrink.files > 0) { out.push(w) }
+    }
+    out
+}
+
+/// ↑ ↓ move between the rows, from the first or the last.
+pub fn State.step_plan(mut s: State, by: i64, mut out: Out) {
+    let rows = s.shown_rows()
+    if rows.is_empty() { return }
+    let last = rows.len().to_i64() - 1
+    let at: Option<i64> = .None
+    if s.plan_cursor is .Some(r) { for i in 0..rows.len() { if rows[i].row == r { at = .Some(i.to_i64()) } } }
+    let next = if at is .Some(i) { std.num.clamp<i64>(i + by, 0, last) } else if by > 0 { 0i64 } else { last }
+    s.plan_cursor = .Some(rows[next.to_u64()].row)
+    out.shell.push(.Reveal { list: PLAN_SCROLL, y: 140.0 + next.to_f32() * 61.0, h: 100.0 })
+}
+
+pub fn State.open_plan_row(mut s: State, open: bool) { if s.plan_cursor is .Some(r) { s.set_expanded(r, open) } }
+
+pub fn State.switch_plan_row(mut s: State, mut out: Out) {
+    let .Some(r) = s.plan_cursor else { return }
+    if s.queue.status("tidy-up") is .Idle { s.set_switch(r, !s.switches.is_on(r), mut out) }
+}

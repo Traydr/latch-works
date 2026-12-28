@@ -1,0 +1,65 @@
+namespace oriel.app
+
+test "made-up activity is read, and what can't be read is left out" {
+    let got = oriel.app.parse_activity("tidy=0.4, sync=working, view=lots, frame=1")
+    assert got.len() == 2
+    assert got[0].0 is .Tidy && got[0].1 == oriel.kit.Activity.Progress { ratio: 0.4 }
+    assert got[1].0 is .Sync && got[1].1 is .Working
+}
+
+test "a script's steps are read, and an unknown one is told apart" {
+    let (steps, unread) = oriel.app.parse_script("wait 500; move 10,20; click 1,2; scroll 3,4,-300; key cmd-z; dance 1; toast Moved 3 files | Undo in History; shot /tmp/a b.png")
+    assert steps.len() == 7
+    assert steps[0] is .Wait { ms: 500 }
+    if steps[3] is .Scroll { x, y, dy } { assert x == 3.0 && y == 4.0 && dy == -300.0 } else { assert false }
+    if steps[4] is .Key { stroke } { assert stroke.mods.cmd } else { assert false }
+    if steps[5] is .Toast { words, detail } { assert words == "Moved 3 files" && detail == "Undo in History" } else { assert false }
+    if steps[6] is .Shot { path } { assert path == "/tmp/a b.png" } else { assert false }
+    assert unread.len() == 1 && unread[0] == "dance 1"
+}
+
+test "the window's place reads back as the Rust app writes it" {
+    let s = oriel.app.WindowState.parse("{\"bounds\":{\"x\":96,\"y\":56,\"width\":1300,\"height\":800},\"maximized\":true}")
+    if s is .Some(w) { assert w.maximized && w.bounds.x == 96 && w.bounds.width == 1300 } else { assert false }
+    assert oriel.app.WindowState.parse("{\"bounds\":3}") is .None
+}
+
+priv fn app_at(root: str) -> App fails { oriel.paths.RootError } {
+    let launch = Launch { data: oriel.paths.DataRoot.at("${oriel.paths.drive()}$root")?, variables: Map.new<str, str>() }
+    let prefs = provide { std.sys.MemFs } { oriel.kit.Prefs.open("/none") }
+    let a = App.new(move launch, move prefs, oriel.kit.open_book(1_000_000), 0)
+    a.todo.clear()
+    a
+}
+
+test "a cancel ends the work that was there, not the job asked for with it" {
+    let a = app_at("/tmp/oriel-app-order")?
+    a.take_view(oriel.view.Out { jobs: [oriel.view.Job.List { path: "/new" }], shell: [oriel.kit.Request.Copy { text: "x" }, oriel.kit.Request.Cancel { key: "k" }] })
+    assert a.todo.len() == 3
+    assert a.todo[0] is .Cancel { .. } && a.todo[1] is .Run { .. } && a.todo[2] is .Copy { .. }
+}
+
+test "a cancel reaches the jobs waiting under its key, and only those" {
+    let c = Crew {}
+    provide { oriel.runtime.Sys } {
+        for key in ["estimate", "other", ""] {
+            c.waiting.push(Waiting { mode: .Tidy, spec: oriel.kit.JobSpec { lane: .Decode, key: key.clone() }, job: .View { job: .List { path: "/a" } } })
+        }
+        c.cancel(.Tidy, "estimate")
+        c.cancel(.Tidy, "")
+        c.cancel(.View, "other")
+    }
+    assert c.waiting[0].cancelled && !c.waiting[1].cancelled && !c.waiting[2].cancelled
+}
+
+test "the activity indicator is drawn when its delay is over, and once" {
+    let a = app_at("/tmp/oriel-app-activity")?
+    let _ = a.jobs.set(.Sync, [oriel.kit.JobRow { id: "a", label: "Push" }], 1000)
+    a.dirty = false
+    a.now_ms = 1100
+    assert a.due() == .Some(1300u64) && !a.dirty
+    a.now_ms = 1304
+    assert a.due() is .None && a.dirty
+    a.dirty = false
+    assert a.due() is .None && !a.dirty
+}

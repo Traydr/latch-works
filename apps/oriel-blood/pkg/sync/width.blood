@@ -1,0 +1,241 @@
+/// How many uploads a push runs at once when the caller leaves it to Sync: up to 6, backing off
+/// when more at once stops adding speed. lockstep-core always runs 3; more only help while the link
+/// has room, since on a full one they split the same bandwidth. So the width climbs one step at a
+/// time while each step brings a measured gain, and comes back down when it does not.
+///
+/// - It measures the throughput of all uploads over a window of completions: at least two per
+///   upload slot, and half a second. The first completion only starts the clock; after a change of
+///   width as many as there are slots pass first, so they settle.
+/// - From that baseline it adds a slot. A gain of at least 10%, over the baseline and over the
+///   fastest window of any narrower width, must hold for two windows before the width is kept and
+///   the next probed; two windows without it step back and hold.
+/// - Above 3 it checks the other way after each hold: one slot fewer for two windows. When the wider
+///   width does not pay 10% in either, it stays down and holds 5 s.
+/// - A sign of overload (a 429 or 5xx, a timeout, a dropped connection) takes a slot away at once,
+///   down to 1, and holds; more of them inside that hold are the same burst and take nothing.
+/// - A hold lasts 5 s, and each one after it without a kept gain twice as long, up to a minute. The
+///   checks of a width that keeps paying grow rare on a schedule of their own.
+///
+/// The controller only does arithmetic on the samples and times it is given.
+namespace oriel.sync
+
+priv const MAX_ADAPTIVE_UPLOADS: u64 = 6
+priv const MIN_UPLOADS: u64 = 1
+/// The gain one more upload at once must bring to be kept.
+priv const MEANINGFUL_GAIN: f64 = 0.10
+priv const SAMPLES_PER_SLOT: u64 = 2
+priv const MIN_WINDOW_NS: u64 = 500_000_000
+priv const FIRST_HOLD_NS: u64 = 5_000_000_000
+priv const LONGEST_HOLD_NS: u64 = 60_000_000_000
+
+/// What happened to one upload, at a time in nanoseconds from the push's start.
+@derive(Copy)
+enum UploadSample {
+    /// An upload completed; `bytes` is what all the uploads sent since the last sample.
+    Completed { bytes: u64, at: u64 }
+    /// It failed in a way that says the server or the link is overloaded.
+    Overloaded { at: u64 }
+}
+
+@derive(Copy)
+enum WidthPhase {
+    /// Measuring the current width. With a baseline the width is a probe, one above the baseline's:
+    /// `missed` says whether a window at it has already shown no gain, and `gained` whether the
+    /// window just before showed one.
+    Measuring { baseline: Option<f64>, missed: bool, gained: bool }
+    /// Checking whether one slot more than the current width pays: `upper` is the rate one slot up
+    /// just measured, and `missed` whether a window here has already shown it does not.
+    Checking { upper: f64, missed: bool }
+    /// Holding the current width until then; `stepped_back` when it holds after a step back.
+    Holding { until: u64, stepped_back: bool }
+}
+
+priv const FRESH: WidthPhase = WidthPhase.Measuring { baseline: .None, missed: false, gained: false }
+
+/// The completions counted toward one throughput measurement.
+@derive(Copy)
+struct WidthWindow {
+    /// When the window opened: the completion before its first, or `None` until one comes.
+    started: Option<u64>
+    /// Completions still to pass before the window opens.
+    settling: u64
+    bytes: u64 = 0
+    samples: u64 = 0
+}
+
+priv fn window_after(completions: u64) -> WidthWindow { WidthWindow { started: .None, settling: std.num.max(completions, 1) } }
+
+/// A width a push ran at, and when it took over.
+@derive(Copy, std.Eq, std.Show)
+pub struct WidthStep { pub at_ns: u64, pub width: u64 }
+
+/// The adaptive upload width.
+struct UploadWidth {
+    width: u64
+    phase: WidthPhase
+    window: WidthWindow
+    /// How long the next step back holds.
+    next_hold: u64
+    /// How long the next hold at a width that just paid lasts, before it is checked again.
+    next_check: u64
+    /// The fastest window measured at each width so far.
+    peaks: Vec<f64>
+    /// Whether the current width has passed its check against one slot fewer since the last hold, so
+    /// its next baseline probes up instead of down.
+    checked_down: bool
+    /// Each width the push ran at, with when it started.
+    history: Vec<WidthStep>
+}
+
+/// A controller at lockstep-core's width, 3, about to measure it.
+pub fn UploadWidth.new() -> UploadWidth {
+    UploadWidth {
+        width: DEFAULT_UPLOAD_CONCURRENCY,
+        phase: FRESH,
+        window: window_after(1),
+        next_hold: FIRST_HOLD_NS,
+        next_check: FIRST_HOLD_NS,
+        peaks: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        checked_down: false,
+        history: [WidthStep { at_ns: 0, width: DEFAULT_UPLOAD_CONCURRENCY }],
+    }
+}
+
+/// Folds in one upload's outcome.
+pub fn UploadWidth.record(mut w: UploadWidth, sample: UploadSample) {
+    match sample {
+        .Overloaded { at } => {
+            // A burst of failures is one overload: inside the hold its first one started, the rest
+            // take nothing more.
+            if w.phase is .Holding { until, stepped_back: true } && at < until { return }
+            set_width(mut w, if w.width > MIN_UPLOADS { w.width - 1 } else { MIN_UPLOADS }, at)
+            back_off(mut w, at)
+        },
+        .Completed { bytes, at } => {
+            if w.phase is .Holding { until, .. } {
+                if at < until { return }
+                w.phase = FRESH
+                w.window = window_after(w.width)
+                return
+            }
+            if measure(mut w, bytes, at) is .Some(rate) { judge(mut w, rate, at) }
+        },
+    }
+}
+
+/// Decides on a full window's throughput.
+priv fn judge(mut w: UploadWidth, rate: f64, at: u64) {
+    let measured = w.width
+    // A probe must beat the fastest any narrower width has gone, not only the latest baseline: on a
+    // full link a slow baseline window would otherwise let noise through.
+    let peak_below: f64 = 0.0
+    for i in 0..measured { if w.peaks[i] > peak_below { peak_below = w.peaks[i] } }
+    if rate > w.peaks[measured] { w.peaks[measured] = rate }
+    match w.phase {
+        .Holding { .. } => (),
+        .Checking { upper, missed } => check_below(mut w, upper, missed, rate, at),
+        .Measuring { baseline: .None, .. } => {
+            if measured > DEFAULT_UPLOAD_CONCURRENCY && !w.checked_down {
+                // A width above 3 not checked since the hold: one slot fewer next.
+                w.phase = .Checking { upper: rate, missed: false }
+                set_width(mut w, measured - 1, at)
+                w.window = window_after(w.width)
+            } else {
+                climb(mut w, rate, at)
+            }
+        },
+        .Measuring { baseline: .Some(baseline), missed, gained } => {
+            let to_beat = if baseline > peak_below { baseline } else { peak_below }
+            if rate < to_beat * (1.0 + MEANINGFUL_GAIN) {
+                if missed {
+                    set_width(mut w, measured - 1, at)
+                    back_off(mut w, at)
+                } else {
+                    w.phase = .Measuring { baseline: .Some(baseline), missed: true, gained: false }
+                }
+            } else if !gained {
+                // A first window with the gain: the next one must show it too.
+                w.phase = .Measuring { baseline: .Some(baseline), missed, gained: true }
+            } else {
+                // The probe paid: the next step back starts the holds over.
+                if measured < MAX_ADAPTIVE_UPLOADS { w.next_hold = FIRST_HOLD_NS }
+                climb(mut w, rate, at)
+            }
+        },
+    }
+}
+
+/// Probes one slot more; at the top there is nothing to probe, so it holds, then checks one fewer.
+priv fn climb(mut w: UploadWidth, rate: f64, at: u64) {
+    if w.width == MAX_ADAPTIVE_UPLOADS {
+        back_off_kept(mut w, at)
+        return
+    }
+    w.phase = .Measuring { baseline: .Some(rate), missed: false, gained: false }
+    set_width(mut w, w.width + 1, at)
+    w.window = window_after(w.width)
+}
+
+/// A window one slot below a width being checked. The wider width keeps its slot only if it paid in
+/// one of two windows here.
+priv fn check_below(mut w: UploadWidth, upper: f64, missed: bool, rate: f64, at: u64) {
+    let wider = w.width + 1
+    if upper >= rate * (1.0 + MEANINGFUL_GAIN) {
+        set_width(mut w, wider, at)
+        if wider < MAX_ADAPTIVE_UPLOADS {
+            // Measured again, then probed up.
+            w.checked_down = true
+            w.phase = FRESH
+            w.window = window_after(w.width)
+        } else {
+            back_off_kept(mut w, at)
+        }
+    } else if !missed {
+        w.phase = .Checking { upper, missed: true }
+    } else {
+        // The link filled up: stay one slot down, and check the next one down soon.
+        w.next_check = FIRST_HOLD_NS
+        hold(mut w, at, FIRST_HOLD_NS, true)
+    }
+}
+
+/// Adds a completion to the window; the window's throughput in bytes a second once it is full, when
+/// the next window opens.
+priv fn measure(mut w: UploadWidth, bytes: u64, at: u64) -> Option<f64> {
+    let .Some(started) = w.window.started else {
+        w.window.settling -= 1
+        if w.window.settling == 0 { w.window.started = .Some(at) }
+        return .None
+    }
+    w.window.bytes += bytes
+    w.window.samples += 1
+    let span = if at > started { at - started } else { 0 }
+    if w.window.samples < SAMPLES_PER_SLOT * w.width || span < MIN_WINDOW_NS { return .None }
+    let rate = w.window.bytes.to_f64() / (span.to_f64() / 1_000_000_000.0)
+    w.window = WidthWindow { started: .Some(at), settling: 0 }
+    .Some(rate)
+}
+
+/// Holds after a step back, each time longer until a probe pays.
+priv fn back_off(mut w: UploadWidth, at: u64) {
+    hold(mut w, at, w.next_hold, true)
+    w.next_hold = std.num.min(w.next_hold * 2, LONGEST_HOLD_NS)
+}
+
+/// Holds at a width that just paid, each time longer, so the checks of a width that keeps paying
+/// grow rare.
+priv fn back_off_kept(mut w: UploadWidth, at: u64) {
+    hold(mut w, at, w.next_check, false)
+    w.next_check = std.num.min(w.next_check * 2, LONGEST_HOLD_NS)
+}
+
+priv fn hold(mut w: UploadWidth, at: u64, length: u64, stepped_back: bool) {
+    w.phase = .Holding { until: at + length, stepped_back }
+    w.checked_down = false
+}
+
+priv fn set_width(mut w: UploadWidth, width: u64, at: u64) {
+    if width == w.width { return }
+    w.width = width
+    w.history.push(WidthStep { at_ns: at, width })
+}

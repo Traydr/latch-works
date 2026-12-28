@@ -1,0 +1,6 @@
+.blood/
+build/
+# What a plain `blood build` writes: a program named after its package.
+/app
+/pkg/app/app
+/pkg/bundle/bundle

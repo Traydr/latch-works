@@ -1,0 +1,59 @@
+/// JavaScript's `toLowerCase` (Rust's `to_lowercase`): Unicode's full mapping, which `std.text.lower`
+/// does not apply. The full mapping differs from the simple one in two places only: a dotted capital
+/// I keeps its dot as a combining mark, and a capital sigma that ends a word becomes a final sigma.
+namespace oriel.domain
+
+priv const DOTTED_CAPITAL_I: u32 = 0x130
+priv const CAPITAL_SIGMA: u32 = 0x3A3
+
+pub fn lowercase(text: str) -> str {
+    let plain = for c in text.chars() {
+        if c == DOTTED_CAPITAL_I || c == CAPITAL_SIGMA { break false }
+    } else {
+        true
+    }
+    if plain { return std.text.lower(text) }
+
+    let lowered = std.text.with_capacity(text.len() + 2)
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == DOTTED_CAPITAL_I {
+            lowered.push("i\u{307}")
+        } else if c == CAPITAL_SIGMA {
+            lowered.push(if ends_word(chars, i) { "\u{3C2}" } else { "\u{3C3}" })
+        } else {
+            lowered.push_scalar(std.text.lower_char(c))
+        }
+    }
+    lowered
+}
+
+/// Unicode's Final_Sigma condition: a cased letter comes before the sigma and none after it, looking
+/// through case-ignorable characters both ways.
+priv fn ends_word(chars: Vec<std.text.Char>, sigma: u64) -> bool {
+    let before = sigma
+    while before > 0 && in_ranges(CASE_IGNORABLE, chars[before - 1]) { before -= 1 }
+    if before == 0 || !in_ranges(CASED, chars[before - 1]) { return false }
+    let after = sigma + 1
+    while after < chars.len() && in_ranges(CASE_IGNORABLE, chars[after]) { after += 1 }
+    after == chars.len() || !in_ranges(CASED, chars[after])
+}
+
+/// Whether `c` is in one of the sorted `[first, last]` pairs that `ranges` lists.
+priv fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let low: u64 = 0
+    let high = ranges.len / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if c < ranges[middle * 2] {
+            high = middle
+        } else if c > ranges[middle * 2 + 1] {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    false
+}

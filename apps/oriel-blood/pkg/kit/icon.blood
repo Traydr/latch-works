@@ -1,0 +1,49 @@
+namespace oriel.kit
+
+/// How far apart two neighbouring numbers of a stroke are.
+priv const STEP: f32 = 0.0087890625
+
+priv fn digit(b: u8) -> u32 { if b > 92 { b.to_u32() - 41 } else { b.to_u32() - 40 } }
+
+/// The number at `i` of a stroke's text, in icon units.
+priv fn number(s: str, i: u64) -> f32 { (digit(s.byte(i)) * 64 + digit(s.byte(i + 1))).to_f32() * STEP - 10.0 }
+
+/// Draws `which` in a `size`-point square in `ink`, from strokes, so it stays sharp at any scale.
+/// A hover never recolours it: a canvas is only painted again by a new draw.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, which: Icon, size: f32, ink: ui.Color) {
+    let k = size / 24.0
+    let st = ui.canvas.StrokeStyle { width: 2.0 * k, ink, caps: ui.CAP_ROUND }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => strokes(mut c, which, 0.0, 0.0, k, st) }
+    v.decorative()
+}
+
+/// The strokes of an icon with its corner at `(x, y)` and `k` points to the unit, for a painter
+/// that draws one among other things.
+pub fn strokes(mut c: ui.canvas.Ctx, which: Icon, x: f32, y: f32, k: f32, st: ui.canvas.StrokeStyle) {
+    let s = icon_strokes(which)
+    let i: u64 = 0
+    while i < s.len() {
+        let kind = s.byte(i)
+        if kind == 51 {
+            let r = number(s, i + 5) * k
+            c.arc(at(s, i + 1, x, y, k), r, number(s, i + 7), number(s, i + 9), st)
+            i += 11
+        } else if kind == 48 {
+            let a = at(s, i + 1, x, y, k)
+            let b = at(s, i + 5, x, y, k)
+            // A point is how Lucide draws a dot, and a stroke of no length draws nothing.
+            c.line(a, if a == b { ui.canvas.Pt.new(b.x + 0.01, b.y) } else { b }, st)
+            i += 9
+        } else if kind == 49 {
+            c.quad_bezier(at(s, i + 1, x, y, k), at(s, i + 5, x, y, k), at(s, i + 9, x, y, k), st)
+            i += 13
+        } else {
+            c.cubic_bezier(at(s, i + 1, x, y, k), at(s, i + 5, x, y, k), at(s, i + 9, x, y, k), at(s, i + 13, x, y, k), st)
+            i += 17
+        }
+    }
+}
+
+priv fn at(s: str, i: u64, x: f32, y: f32, k: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x + number(s, i) * k, y + number(s, i + 2) * k)
+}

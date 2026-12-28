@@ -1,0 +1,38 @@
+namespace oriel.tidy
+
+priv fn shrink_item(file_id: i64, bytes: i64, copy_of: Option<i64>) -> ShrinkItem {
+    ShrinkItem {
+        file_id: file_id
+        bytes: bytes
+        estimated_bytes: bytes / 2
+        duration_ms: 1000.0
+        encode_ms: if copy_of.is_some() { 0.0 } else { 1000.0 }
+        copy_of: copy_of
+    }
+}
+
+test "a batch counts encodes and never leaves a set of copies behind" {
+    let items = [
+        shrink_item(1, 100, .None)
+        shrink_item(2, 100, .Some(1))
+        shrink_item(3, 100, .Some(1))
+        shrink_item(4, 100, .None)
+        shrink_item(5, 100, .None)
+    ]
+    assert shrink_batch(items, .Some(100.0)) == 3
+    assert shrink_batch(items, .Some(200.0)) == 4
+    assert shrink_batch(items, .Some(1.0)) == 3
+    assert shrink_batch(items, .None) == 5
+}
+
+test "every string enum reads back the text it stores" {
+    for format in FileFormat.all() { assert FileFormat.parse(format.as_str()) == .Some(format) }
+    for kind in PlanKind.all() { assert PlanKind.parse(kind.as_str()) == .Some(kind) }
+    assert FileFormat.parse("7z") == .Some(.SevenZ)
+    assert FileKind.parse("nope") == .None
+}
+
+test "a duplicate hold reason names the kept copy" {
+    assert kept_rel_path_of(duplicate_hold_reason("a/b.png")) == .Some("a/b.png")
+    assert kept_rel_path_of("Junk") == .None
+}

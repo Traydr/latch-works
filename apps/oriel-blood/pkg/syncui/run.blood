@@ -1,0 +1,344 @@
+/// A run as the page shows it: the events a run reports folded into progress, each of the plan's
+/// changes' state for the plan tree, the run log, the throughput, and when Prune may run.
+///
+/// A page has no clock, so every event brings the time its worker sent it, in milliseconds of the
+/// computer's uptime.
+namespace oriel.syncui
+
+/// Lines the run log keeps; older ones scroll away.
+const LOG_LINES: u64 = 200
+/// How far back the current throughput and the time left look.
+const RATE_WINDOW_MS: f64 = 10000.0
+/// Spans kept per run; older neighbours merge so a long push stays cheap to chart.
+const MAX_SPANS: u64 = 1500
+/// Failures the throughput chart marks; older ones drop off.
+const MAX_FAILURE_MARKS: u64 = 500
+
+pub const CANCELLED_LABEL: str = "Run cancelled."
+
+/// What one item of a push or prune has come to.
+@derive(std.Eq, std.Show)
+pub enum ItemState { Waiting, Active, Done, Skipped { reason: str }, Failed { error: str } }
+
+/// What the run made of one of the plan's changes, as the plan's rows count it: still to come (or
+/// under way), done or skipped, or failed.
+@derive(Copy, std.Eq, std.Show)
+pub enum ItemCode { Remaining, Settled, Failed }
+
+pub fn ItemState.code(s: ItemState) -> ItemCode {
+    match s { .Done | .Skipped { .. } => .Settled, .Failed { .. } => .Failed, .Waiting | .Active => .Remaining }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RunPhase { Idle, Preparing, Items, Done, Cancelled, Error }
+
+/// One pushed item's bytes and when it moved them, in milliseconds since the run started.
+@derive(Copy, std.Eq, std.Show)
+pub struct TransferSpan { from: f64, to: f64, bytes: f64 }
+
+pub struct RunProgress {
+    kind: Option<oriel.sync.RunAction> = .None
+    phase: RunPhase = .Idle
+    /// The computer's uptime when it began, which also tells two runs apart.
+    started_at: Option<u64> = .None
+    /// When the work list was known, in milliseconds since `started_at`.
+    queued_at: Option<f64> = .None
+    ended_at: Option<f64> = .None
+    item_total: u64 = 0
+    pushed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    bytes_total: u64 = 0
+    bytes_done: u64 = 0
+    bytes_failed: u64 = 0
+    scan_files_found: u64 = 0
+    bytes_hashed: u64 = 0
+    spans: Vec<TransferSpan> = []
+    failure_times: Vec<f64> = []
+}
+
+/// The run on screen: its progress, its label, its log, and what it made of each of the plan's
+/// changes, which it finds by the paths its events name.
+pub struct RunState {
+    running: bool = false
+    label: str = ""
+    logs: Vec<str> = []
+    progress: RunProgress = RunProgress {}
+    /// Milliseconds since the run started, at its last event.
+    now: f64 = 0.0
+    /// Each plan item's state, by its place in the plan.
+    items: Vec<ItemState> = []
+    priv item_started_at: Map<str, f64> = Map.new<str, f64>()
+    priv last_logged_scan: str = ""
+}
+
+/// A new plan of `count` items on screen, or none: what the run made of the last one's changes is
+/// dropped.
+pub fn RunState.track(mut r: RunState, count: u64) {
+    r.items = Vec.with_capacity<ItemState>(count)
+    for _ in 0..count { r.items.push(.Waiting) }
+}
+
+/// A new run of `kind`, labelled until its first event, over the plan on screen.
+pub fn RunState.begin(mut r: RunState, kind: oriel.sync.RunAction, label: str, at_ms: u64) {
+    let count = r.items.len()
+    r = RunState {
+        running: true, label: label.clone(), logs: [label.clone()]
+        progress: RunProgress { kind: .Some(kind), phase: .Preparing, started_at: .Some(at_ms) }
+    }
+    r.track(count)
+}
+
+pub fn RunState.code(r: RunState, item: u64) -> ItemCode {
+    if item < r.items.len() { r.items[item].code() } else { .Remaining }
+}
+
+/// How many of the plan's items the run has settled and failed.
+pub fn RunState.tally(r: RunState) -> (u64, u64) {
+    let settled: u64 = 0
+    let failed: u64 = 0
+    for item in r.items {
+        match item.code() { .Settled => { settled += 1 }, .Failed => { failed += 1 }, .Remaining => {} }
+    }
+    (settled, failed)
+}
+
+priv fn RunState.set_item(mut r: RunState, facts: PlanFacts, path: str, state: ItemState) {
+    facts.at_path(path) { at => if at < r.items.len() { r.items[at] = state.clone() } }
+}
+
+priv fn RunState.log(mut r: RunState, move line: str) {
+    r.logs.push(line)
+    if r.logs.len() > LOG_LINES + 1 { r.logs.drop_front(r.logs.len() - LOG_LINES - 1) }
+}
+
+/// Moves the run's clock to `at_ms`, never back.
+pub fn RunState.tick(mut r: RunState, at_ms: u64) {
+    let .Some(started) = r.progress.started_at else { return }
+    if at_ms > started { r.now = std.num.max<f64>(r.now, (at_ms - started).to_f64()) }
+}
+
+/// Folds one event in. A push plans first and reports that plan's completion too; only the run's
+/// own completion ends it.
+pub fn RunState.apply(mut r: RunState, facts: PlanFacts, move event: oriel.sync.RunEvent, at_ms: u64) {
+    r.tick(at_ms)
+    let now = r.now
+    match move event {
+        .Status { message } => {
+            r.label = message.clone()
+            r.log(message)
+        }
+        .ScanProgress { progress } => r.scanned(progress)
+        .ItemsQueued { total, total_bytes, action: _ } => {
+            r.track(r.items.len())
+            r.item_started_at.clear()
+            r.progress.phase = .Items
+            r.progress.item_total = total
+            r.progress.bytes_total = total_bytes
+            r.progress.bytes_done = 0
+            r.progress.bytes_failed = 0
+            r.progress.queued_at = .Some(now)
+            r.progress.spans.clear()
+            r.progress.failure_times.clear()
+        }
+        .ItemStart { item } => {
+            r.set_item(facts, item.path, .Active)
+            r.item_started_at.insert(item.path.clone(), now)
+            r.progress.phase = .Items
+            r.progress.item_total = item.total
+        }
+        .ItemSuccess { item } => {
+            r.log("[${item.current}/${item.total}] ${item.action.as_str()} ${item.path}")
+            let from = r.item_started_at.take_or(item.path, now)
+            r.set_item(facts, item.path, .Done)
+            let bytes = item.bytes ?? 0
+            r.progress.pushed += 1
+            r.progress.bytes_done += bytes
+            if bytes > 0 { append_span(mut r.progress.spans, TransferSpan { from, to: now, bytes: bytes.to_f64() }) }
+        }
+        .ItemSkipped { item, reason } => {
+            r.log("[${item.current}/${item.total}] skipped ${item.path}: $reason")
+            r.set_item(facts, item.path, .Skipped { reason })
+            r.progress.skipped += 1
+        }
+        .ItemFailure { item, error } => {
+            r.log("[${item.current}/${item.total}] failed ${item.path}: $error")
+            r.set_item(facts, item.path, .Failed { error })
+            r.progress.failed += 1
+            r.progress.bytes_failed += item.bytes ?? 0
+            r.progress.failure_times.push(now)
+            let marks = r.progress.failure_times.len()
+            if marks > MAX_FAILURE_MARKS { r.progress.failure_times.drop_front(marks - MAX_FAILURE_MARKS) }
+        }
+        .Complete { summary } => {
+            if r.progress.kind != .Some(summary.action) { return }
+            r.label = summary.message.clone() ?? "${summary.action.as_str()} ${summary.status.as_str()}"
+            r.progress.phase = if summary.status is .Cancelled { .Cancelled } else { .Done }
+            r.progress.failed = summary.failed
+            r.progress.pushed = summary.applied
+            r.progress.ended_at = .Some(now)
+        }
+    }
+}
+
+priv fn RunState.scanned(mut r: RunState, progress: oriel.sync.ScanArchiveProgress) {
+    let (message, key) = match progress {
+        .Hashing { path, files_found, bytes_hashed, .. } => {
+            r.progress.scan_files_found = files_found
+            r.progress.bytes_hashed = bytes_hashed
+            ("Hashing $path ($files_found files)", "hashing:$path")
+        }
+        .Scanning { files_found, skipped, path } => {
+            r.progress.scan_files_found = files_found
+            let at = path.clone() ?? ""
+            ("Scanning ($files_found files, $skipped skipped)", "scanning:$at")
+        }
+    }
+    r.label = message.clone()
+    if r.last_logged_scan != key {
+        r.last_logged_scan = key
+        r.log(message)
+    }
+}
+
+/// Ends the run when its request returned.
+pub fn RunState.finish(mut r: RunState, phase: RunPhase, label: Option<str>, at_ms: u64) {
+    r.tick(at_ms)
+    r.running = false
+    if label is .Some(words) { r.label = words.clone() }
+    if !(r.progress.phase is .Cancelled | .Done) || phase is .Error { r.progress.phase = phase }
+    if r.progress.ended_at.is_none() { r.progress.ended_at = .Some(r.now) }
+}
+
+/// The share done, by bytes once a push or prune has its list, by items before that.
+pub fn RunState.ratio(r: RunState) -> Option<f32> {
+    let p = r.progress
+    if p.phase is .Done { return .Some(1.0) }
+    if p.bytes_total > 0 { return .Some(((p.bytes_done + p.bytes_failed).to_f64() / p.bytes_total.to_f64()).to_f32()) }
+    if p.item_total > 0 { return .Some((p.pushed + p.failed + p.skipped).to_f32() / p.item_total.to_f32()) }
+    .None
+}
+
+/// Bytes per second near the run's end, or its average once it has ended.
+pub fn RunState.rate(r: RunState) -> f64 {
+    let now = r.progress.ended_at ?? r.now
+    let since = r.progress.queued_at ?? now
+    if !r.running {
+        let seconds = (now - since) / 1000.0
+        return if seconds > 0.0 { r.progress.bytes_done.to_f64() / seconds } else { 0.0 }
+    }
+    current_rate(now, since, r.progress.spans)
+}
+
+/// Milliseconds left at the current rate, or none with nothing to go on.
+pub fn RunState.remaining_ms(r: RunState) -> Option<f64> {
+    let p = r.progress
+    if p.bytes_total > 0 {
+        return estimate_remaining_ms(p.bytes_total.to_f64() - (p.bytes_done + p.bytes_failed).to_f64(), r.rate())
+    }
+    let processed = p.pushed + p.failed + p.skipped
+    if processed == 0 { return .None }
+    let queued_for = r.now - (p.queued_at ?? 0.0)
+    .Some((p.item_total.to_f64() - processed.to_f64()) * queued_for / processed.to_f64())
+}
+
+/// The part of `span`'s bytes moved between `from` and `to`, at a steady rate.
+priv fn bytes_within(span: TransferSpan, from: f64, to: f64) -> f64 {
+    let duration = span.to - span.from
+    if duration <= 0.0 { return if span.from >= from && span.from < to { span.bytes } else { 0.0 } }
+    let overlap = std.num.min<f64>(span.to, to) - std.num.max<f64>(span.from, from)
+    if overlap > 0.0 { span.bytes * overlap / duration } else { 0.0 }
+}
+
+/// Bytes per second over the ten seconds up to the latest finished item, counting from no earlier
+/// than `since`; once nothing has finished for a whole window, up to `now`.
+pub fn current_rate(now: f64, since: f64, spans: [TransferSpan]) -> f64 {
+    let latest = since
+    for span in spans { latest = std.num.max<f64>(latest, span.to) }
+    let window_end = if now - latest > RATE_WINDOW_MS { now } else { latest }
+    let window_start = std.num.max<f64>(since, window_end - RATE_WINDOW_MS)
+    let seconds = (window_end - window_start) / 1000.0
+    if seconds <= 0.0 { return 0.0 }
+    let bytes: f64 = 0.0
+    for span in spans { bytes += bytes_within(span, window_start, window_end) }
+    bytes / seconds
+}
+
+pub fn estimate_remaining_ms(remaining_bytes: f64, bytes_per_second: f64) -> Option<f64> {
+    if remaining_bytes <= 0.0 { return .Some(0.0) }
+    if bytes_per_second <= 0.0 { return .None }
+    .Some(remaining_bytes / bytes_per_second * 1000.0)
+}
+
+/// The run's throughput as `buckets` evenly spaced rates.
+pub fn throughput_series(buckets: u64, started_at: f64, ended_at: f64, spans: [TransferSpan]) -> Vec<f64> {
+    let bucket_ms = std.num.max<f64>(ended_at - started_at, 1000.0) / buckets.to_f64()
+    let rates = Vec.filled<f64>(buckets, 0.0)
+    for span in spans {
+        let first = std.num.max<f64>((span.from - started_at) / bucket_ms, 0.0).to_u64()
+        let last = std.num.min<u64>(std.num.max<f64>((span.to - started_at) / bucket_ms, 0.0).to_u64(), buckets - 1)
+        for i in first..last + 1 {
+            let start = started_at + i.to_f64() * bucket_ms
+            rates[i] += bytes_within(span, start, start + bucket_ms) / (bucket_ms / 1000.0)
+        }
+    }
+    rates
+}
+
+/// Where the throughput chart marks each failure, as a fraction of its width from the left: the
+/// failure's time over the chart's span, which is at least a second. A failure before the queue was
+/// known sits at the left edge.
+pub fn failure_marks(started_at: f64, ended_at: f64, failure_times: [f64]) -> Vec<f32> {
+    let span = std.num.max<f64>(ended_at - started_at, 1000.0)
+    [ui.clamp01(((at - started_at) / span).to_f32()) for at in failure_times]
+}
+
+/// Keeps at most `MAX_SPANS`, merging neighbours pairwise when full.
+priv fn append_span(mut spans: Vec<TransferSpan>, span: TransferSpan) {
+    if spans.len() >= MAX_SPANS {
+        let merged: Vec<TransferSpan> = []
+        let i: u64 = 0
+        while i < spans.len() {
+            let a = spans[i]
+            merged.push(if i + 1 < spans.len() {
+                let b = spans[i + 1]
+                TransferSpan { from: std.num.min<f64>(a.from, b.from), to: std.num.max<f64>(a.to, b.to), bytes: a.bytes + b.bytes }
+            } else { a })
+            i += 2
+        }
+        spans = merged
+    }
+    spans.push(span)
+}
+
+/// Why Prune may not run, or none when it may. Prune deletes exactly what the reviewed plan lists,
+/// once, and waits for that plan's push when it has one: a moved file is a delete and an upload,
+/// and the old path should go only once the new one has landed.
+pub fn prune_refusal(plan: Option<(str, oriel.sync.PlanCounts)>, pruned_plan_id: Option<str>, push_completed: bool) -> Option<str> {
+    let .Some((plan_id, counts)) = plan else { return .Some("Run Plan first. Prune deletes only what a reviewed plan lists.") }
+    if pruned_plan_id is .Some(pruned) {
+        if pruned == plan_id { return .Some("This plan's deletes were already sent to Prune. Run Plan again to prune more.") }
+    }
+    if counts.delete == 0 { return .Some("The reviewed plan has no remote deletes.") }
+    if counts.to_push() > 0 && !push_completed {
+        return .Some("Push this plan's uploads and updates first; Prune unlocks when the push completes.")
+    }
+    .None
+}
+
+/// The kept videos whose audio Pane View does not know yet, by the plan on screen. With nothing to
+/// upload, Push still runs for these: it probes them and reports their audio. The plan on screen
+/// has no hashes, so the push plans again and reports only the videos whose hash matches.
+pub fn videos_awaiting_audio(items: Vec<oriel.sync.SyncPlanItem>) -> u64 {
+    let count: u64 = 0
+    for item in items {
+        if !(item.action is .Keep) { continue }
+        let .Some(local) = item.local else { continue }
+        let .Some(remote) = item.remote else { continue }
+        if local.media_type is .Video && remote.has_audio.is_none() { count += 1 }
+    }
+    count
+}
+
+/// "3 remote entries", "1 remote entry".
+pub fn describe_remote_entries(count: u64) -> str { oriel.domain.format.plural_as(count, "remote entry", "remote entries") }

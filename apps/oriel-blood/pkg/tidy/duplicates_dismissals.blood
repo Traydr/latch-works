@@ -1,0 +1,44 @@
+/// The owner's word that some files are not duplicates of each other.
+namespace oriel.tidy
+
+/// A set is dismissed when all its files fall inside one dismissal: a set that gains a file
+/// comes back, one that loses files stays hidden. `load_dismissals` reads them.
+pub struct Dismissals {
+    /// Each dismissal's files, and each file's dismissals, as pairs and as lists.
+    priv members: Map<(i64, i64), bool>
+    priv ids_by_file: Map<i64, Vec<i64>>
+}
+
+pub fn Dismissals.new() -> Dismissals {
+    Dismissals { members: Map.new(), ids_by_file: Map.new() }
+}
+
+/// `file_id` is in the dismissal `id`.
+pub fn Dismissals.add(mut dismissals: Dismissals, id: i64, file_id: i64) {
+    if dismissals.members.contains((id, file_id)) { return }
+    dismissals.members.insert((id, file_id), true)
+    dismissals.ids_by_file.push_entry(file_id, id)
+}
+
+/// Whether the owner said these two files are not duplicates of each other.
+pub fn Dismissals.apart(dismissals: Dismissals, left: i64, right: i64) -> bool {
+    if left == right { return false }
+    let .Some(ids) = dismissals.ids_by_file.get_view(left) else { return false }
+    for id in ids[..] {
+        if dismissals.members.contains((id, right)) { return true }
+    }
+    false
+}
+
+/// The dismissal that covers every one of these files, if any.
+pub fn Dismissals.covering(dismissals: Dismissals, file_ids: [i64]) -> Option<i64> {
+    if file_ids.is_empty() { return .None }
+    let .Some(ids) = dismissals.ids_by_file.get_view(file_ids[0]) else { return .None }
+    for id in ids[..] {
+        let covers = for file_id in file_ids {
+            if !dismissals.members.contains((id, file_id)) { break false }
+        } else { true }
+        if covers { return .Some(id) }
+    }
+    .None
+}

@@ -1,0 +1,21 @@
+/// The diagnostics View's settings show and copy: plain lines, to paste into a bug report.
+namespace oriel.view
+
+pub fn write_report(s: State) -> str {
+    let o = "Oriel View Diagnostics\n\nFolder\n"
+    o.push("Path: ${if s.folder == "" { "none" } else { s.folder }}\nItems shown: ${s.items.len()}\n")
+    o.push("Recursive: ${yes_no(s.lists_all())}\nScan: ${match s.phase { .Empty => "Idle", .Loading => "Loading", .Listed => if s.problem == "" { "Done" } else { "Error" } }}\n")
+    if s.problem != "" { o.push("Problem: ${s.problem}\n") }
+    o.push("\nRuntime\nDebug logging: ${yes_no(s.settings.debug_logging)}\nPerformance monitoring: ${yes_no(s.settings.performance_monitoring)}\n")
+    o.push("\nThumbnails\nDisk cache hits: ${s.stats.from_disk}\nMade: ${s.stats.made}\nFailed: ${s.stats.failed}\nOn disk at start: ${s.cached}\n")
+    o.push("\nMedia tools\nffmpeg: ${or_missing(s.kit.ffmpeg)}\nffprobe: ${or_missing(s.kit.ffprobe)}\n")
+    o.push("libvips: ${if s.kit.vips is .Some(v) { v.version() } else { "missing" }}\nlibmpv: ${if s.kit.mpv is .Some(_) { "loaded" } else { "missing" }}\n")
+    for each in s.kit.problems { o.push("$each\n") }
+    o.push("\nRecent thumbnail failures\n")
+    if s.stats.failures.is_empty() { o.push("None\n") }
+    for each in s.stats.failures { o.push("$each\n") }
+    o
+}
+
+priv fn yes_no(on: bool) -> str { if on { "yes" } else { "no" } }
+priv fn or_missing(path: str) -> str { if path == "" { "missing" } else { path.clone() } }

@@ -1,0 +1,170 @@
+/// `wire.json`, which Pane View's sync routes are also tested against: the client must post the same
+/// bodies to the same routes, read the sample snapshot answers the same way, and wait as long.
+namespace oriel.sync
+
+priv fn wire() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode(vector_file("wire.json")?)?
+}
+
+/// A list in `wire.json`, as the type its entries read as.
+priv fn wire_list<T: std.Json>(wire: std.json.Value, key: str) -> Vec<T> fails { std.NotFound, std.json.Bad } {
+    std.json.decode(std.json.encode(wire.get(key)?))?
+}
+
+/// A body as JSON, its keys sorted: JSON says nothing by their order.
+priv fn body<T: std.Json>(x: T) -> str fails { std.json.Bad } {
+    canonical(std.json.decode(std.json.encode(x))?)
+}
+
+priv fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let fields: Vec<str> = []
+            for i in 0..keys.len() { fields.push("${keys[i]}: ${canonical(values[i])}") }
+            fields.sort()
+            "{${std.text.join(fields, ", ")}}"
+        },
+        .List { items } => {
+            let list: Vec<str> = []
+            for i in 0..items.len() { list.push(canonical(items[i])) }
+            "[${std.text.join(list, ", ")}]"
+        },
+        other => std.json.encode(other),
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WireItem { path: str, size: u64, mtime_ms: f64 = 0.0, sha256: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WireRegistration {
+    name: str
+    item: WireItem
+    has_audio: Option<bool> = .None
+    logical_path: str
+    upload_url: std.json.Value
+    complete_object: std.json.Value
+}
+
+test "wire.json registrations" {
+    provide { std.sys.Host } {
+        let wire = wire()?
+        let cases: Vec<WireRegistration> = wire_list(wire, "registrations")?
+        assert !cases.is_empty()
+        for c in cases {
+            let media = media_item(c.item.path, c.item.size, .None)
+            media.mtime_ms = c.item.mtime_ms
+            let recorded: CompleteObjectRequest = std.json.decode(std.json.encode(c.complete_object))?
+            let (signing, recording) = registration(media, c.logical_path, c.item.sha256 ?? "", media.size, c.has_audio, recorded.sync_run_id)?
+            recording.object_key = recorded.object_key.clone()
+            std.r#test.assert_eq("${c.name}: upload-url", body(signing)?, body(c.upload_url)?)
+            std.r#test.assert_eq("${c.name}: complete-object", body(recording)?, body(c.complete_object)?)
+        }
+        let deleted: DeleteObjectRequest = std.json.decode(std.json.encode(wire.get("delete")?))?
+        std.r#test.assert_eq("delete", body(delete_body(deleted.logical_path, deleted.sync_run_id))?, body(wire.get("delete")?)?)
+    }
+}
+
+/// The plan the run bodies describe: one item of each action, from `/Volumes/Archive`.
+priv fn wire_plan() -> LockstepPlan {
+    let items: Vec<SyncPlanItem> = []
+    for action in [SyncPlanAction.Upload, SyncPlanAction.Update, SyncPlanAction.Keep, SyncPlanAction.Delete] {
+        items.push(SyncPlanItem { action, path: "${action.as_str()}.jpg" })
+    }
+    LockstepPlan { counts: PlanCounts.of(items), items, skipped_entries: [], source_root: "/Volumes/Archive", total_bytes: 0, total_files: 3 }
+}
+
+@derive(std.Json)
+priv struct WireOutcome { applied: u64, capped: u64, failed: u64, skipped: u64, interruption: Option<str> = .None }
+
+@derive(std.Json)
+priv struct WireFinalize { name: str, action: RunAction, outcome: WireOutcome, body: std.json.Value }
+
+test "wire.json runs" {
+    provide { std.sys.Host } {
+        let wire = wire()?
+        let plan = wire_plan()
+        std.r#test.assert_eq("create run", body(create_run_body(plan))?, body(wire.get("createRun")?)?)
+        let cases: Vec<WireFinalize> = wire_list(wire, "finalize")?
+        assert !cases.is_empty()
+        for c in cases {
+            let interruption: Option<SyncError> = match c.outcome.interruption {
+                .None => .None,
+                .Some("cancelled") => .Some(SyncError.Cancelled),
+                .Some(_) => .Some(failed((c.body.get("error")?).as_str() ?? "")),
+            }
+            let outcome = RunOutcome { applied: c.outcome.applied, capped: c.outcome.capped, failed: c.outcome.failed, skipped: c.outcome.skipped, interruption }
+            std.r#test.assert_eq(c.name, body(outcome_body(c.action, plan, outcome))?, body(c.body)?)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct WireSnapshot { name: str, body: str, entries: Option<Vec<RemoteEntrySnapshot>> = .None, error: Option<str> = .None }
+
+test "wire.json snapshots" {
+    provide { std.sys.Host } {
+        let cases: Vec<WireSnapshot> = wire_list(wire()?, "snapshots")?
+        assert !cases.is_empty()
+        for c in cases {
+            match try parse_snapshot(c.body) {
+                .Ok(entries) => std.r#test.assert_eq(c.name, Option.Some(entries), c.entries),
+                .Err(e) => std.r#test.assert_eq(c.name, Option.Some(e.message()), c.error),
+            }
+        }
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WireFacts {
+    local: Vec<WireItem>
+    remote: Vec<RemoteEntrySnapshot>
+    missing: Vec<MissingAudioFact>
+    request: std.json.Value
+    batch_sizes: Vec<u64>
+}
+
+test "wire.json media facts" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let facts: WireFacts = std.json.decode(std.json.encode(wire()?.get("mediaFacts")?))?
+        let local = [media_item(item.path, item.size, item.sha256) for item in facts.local]
+        let plan = create_sync_plan(local, facts.remote)
+        std.r#test.assert_eq("missing", videos_missing_audio_facts(plan), facts.missing)
+
+        let requests = media_facts_requests([MediaFact { has_audio: true, sha256: f.sha256.clone(), size: f.size } for f in facts.missing])
+        assert requests.len() == 1
+        std.r#test.assert_eq("request", body(requests[0])?, body(facts.request)?)
+
+        let many: Vec<MediaFact> = []
+        for i in 0..MAX_MEDIA_FACTS_PER_REQUEST * 2 + 1 { many.push(MediaFact { has_audio: true, sha256: "a", size: i }) }
+        std.r#test.assert_eq("batches", [request.facts.len() for request in media_facts_requests(move many)], facts.batch_sizes)
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WireConstants {
+    create_run_cancel_grace_ms: u64
+    finalize_attempt_timeout_ms: u64
+    finalize_retry_delays_ms: Vec<u64>
+    max_media_facts_per_request: u64
+    routes: WireRoutes
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WireRoutes { snapshot: str, runs: str, upload_url: str, complete_object: str, media_facts: str, complete_run: str }
+
+test "wire.json constants" {
+    provide { std.sys.Host } {
+        let constants: WireConstants = std.json.decode(std.json.encode(wire()?.get("constants")?))?
+        assert constants.create_run_cancel_grace_ms == CREATE_RUN_CANCEL_GRACE_MS
+        assert constants.finalize_attempt_timeout_ms == FINALIZE_ATTEMPT_TIMEOUT_MS
+        assert constants.finalize_retry_delays_ms.len() == 2
+        assert constants.finalize_retry_delays_ms[0] == FINALIZE_RETRY_DELAYS_MS[0]
+        assert constants.finalize_retry_delays_ms[1] == FINALIZE_RETRY_DELAYS_MS[1]
+        assert constants.max_media_facts_per_request == MAX_MEDIA_FACTS_PER_REQUEST
+        let routes = constants.routes
+        assert routes.snapshot == SNAPSHOT_ROUTE && routes.runs == RUNS_ROUTE && routes.upload_url == UPLOAD_URL_ROUTE
+        assert routes.complete_object == COMPLETE_OBJECT_ROUTE && routes.media_facts == MEDIA_FACTS_ROUTE
+        assert routes.complete_run == complete_run_route("{syncRunId}")
+    }
+}

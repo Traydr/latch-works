@@ -1,0 +1,149 @@
+/// Videos and animations to MP4 through the pinned ffmpeg, Oriel's only converter. Animations get
+/// `oriel.format.ANIMATION_MP4_SETTINGS`:
+///
+/// - an odd size is padded to even, the frame at the top left;
+/// - transparency is drawn over the settings' background;
+/// - each image frame is one video frame at its own time, where ffmpeg would resample to a
+///   constant rate;
+/// - a key frame at least every so many seconds.
+///
+/// GIF delays keep ffmpeg's reading (under 20 ms shows for 100 ms): a shorter one makes a result
+/// shorter than the catalog's duration, which the executor's check rejects.
+namespace oriel.tidy
+
+/// A long video re-encoded in software takes a while; this bounds a hung ffmpeg, not a slow one.
+priv const TRANSCODE_TIMEOUT_NS: u64 = 21_600 * oriel.tools.SECOND_NS
+
+/// H.264 and HEVC take only even frame sizes, so an odd-sized video loses its last pixel row or
+/// column.
+priv const EVEN_SIZE_FILTER: str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"
+
+/// Constant-rate-factor per encoder and quality: lower is better and larger. AV1's "high" is CRF
+/// 35, the balance of size and picture the owner chose from side-by-side encodes of the library.
+pub fn crf(codec: oriel.format.ArchiveVideoCodec, quality: VideoQuality) -> u32 {
+    match codec {
+        .Avc => match quality { .Medium => 23, .High => 20, .VeryHigh => 17 }
+        .Hevc => match quality { .Medium => 28, .High => 24, .VeryHigh => 21 }
+        .Av1 => match quality { .Medium => 40, .High => 35, .VeryHigh => 30 }
+    }
+}
+
+/// What one ffmpeg conversion makes.
+@derive(Copy, Eq, Show)
+pub enum TranscodeJob {
+    Animation
+    Video { video: oriel.format.VideoTrackPlan, audio: oriel.format.AudioTrackPlan, quality: VideoQuality }
+}
+
+priv fn push_args(mut args: Vec<str>, words: str) {
+    for word in move words.split(" ") { args.push(move word) }
+}
+
+priv fn push_video_args(mut args: Vec<str>, video: oriel.format.VideoTrackPlan, quality: VideoQuality) {
+    let .Encode { codec } = video else {
+        push_args(mut args, "-c:v copy")
+        return
+    }
+    push_args(mut args, match codec {
+        .Avc => "-c:v libx264 -preset medium -pix_fmt yuv420p"
+        // `hvc1` is the tag Apple players need to play HEVC in MP4.
+        .Hevc => "-c:v libx265 -preset medium -tag:v hvc1 -pix_fmt yuv420p"
+        // SVT-AV1 takes 8- and 10-bit 4:2:0, so a 10-bit (HDR) source stays 10-bit, and its
+        // colour tags carry over.
+        .Av1 => "-c:v libsvtav1 -preset 6"
+    })
+    push_args(mut args, "-vf $EVEN_SIZE_FILTER -crf ${crf(codec, quality)}")
+}
+
+/// The filter an animation goes through: premultiplied by alpha, which is exactly "source over
+/// black", then padded to even with the frame at the top left in the background colour.
+priv fn animation_filter() -> str {
+    let color = std.text.to_hex(oriel.format.ANIMATION_MP4_SETTINGS.background[0..3].to_vec())
+    "format=gbrap,premultiply=inplace=1,format=gbrp,pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=0x$color,format=yuv420p"
+}
+
+/// ffmpeg's arguments for a job.
+pub fn ffmpeg_args(job: TranscodeJob, src: str, out: str) -> Vec<str> {
+    let args: Vec<str> = []
+    push_args(mut args, "-hide_banner -loglevel error -y -i")
+    args.push(src.clone())
+    push_args(mut args, "-map 0:v:0")
+    match job {
+        .Video { video, audio, quality } => {
+            push_video_args(mut args, video, quality)
+            push_args(mut args, match audio {
+                .Copy => "-map 0:a:0? -c:a copy"
+                .EncodeAac => "-map 0:a:0? -c:a aac -b:a 192k"
+                .Drop => "-an"
+            })
+        }
+        .Animation => {
+            let settings = oriel.format.ANIMATION_MP4_SETTINGS
+            push_args(mut args, "-c:v libx264 -preset medium -crf ${settings.crf} -vf ${animation_filter()} -pix_fmt yuv420p -fps_mode passthrough -force_key_frames expr:gte(t,n_forced*${settings.key_frame_interval_seconds}) -an")
+        }
+    }
+    push_args(mut args, "-map_metadata 0 -movflags +faststart -f mp4")
+    args.push(out.clone())
+    args
+}
+
+/// The encoders this ffmpeg was built with, by name (`libx264`, `aac`, …), as `ffmpeg -encoders`
+/// lists them; none when it cannot be asked.
+pub fn ffmpeg_encoders(ffmpeg: str) -> Vec<str> needs { std.sys.Process, oriel.runtime.Sys } {
+    let ran = try oriel.tools.ToolRun.new(ffmpeg, ["-hide_banner", "-encoders"], 15 * oriel.tools.SECOND_NS).run()
+    match ran {
+        .Ok(output) => if output.success() { encoder_names(std.text.from_utf8_lossy(output.stdout)) } else { [] }
+        .Err(_) => []
+    }
+}
+
+/// The names in `ffmpeg -encoders`' table: each line under the `------` rule is six flag letters
+/// (`V....D`), the name, then its description.
+pub fn encoder_names(listing: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let in_table = false
+    for line in listing.lines() {
+        if !in_table {
+            in_table = line.trim().starts_with("---")
+            continue
+        }
+        let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        if words.len() >= 2 && words[0].len() == 6 { names.push(words[1].clone()) }
+    }
+    names
+}
+
+/// What Tidy can encode with: the pinned ffmpeg's libx264, libx265 and SVT-AV1, and libavif.
+pub fn encoder_capabilities(media: Media, avif: bool) -> EncoderCapabilities needs { std.sys.Process, oriel.runtime.Sys } {
+    let names: Vec<str> = if media.ffmpeg is .Some(ffmpeg) { ffmpeg_encoders(ffmpeg) } else { [] }
+    EncoderCapabilities {
+        video: VideoEncoders { avc: names.contains("libx264"), hevc: names.contains("libx265"), av1: names.contains("libsvtav1") }
+        aac: names.contains("aac")
+        ffmpeg: media.ffmpeg.is_some()
+        svt_av1: names.contains("libsvtav1")
+        ffprobe: media.ffprobe.is_some()
+        avif
+    }
+}
+
+/// The position a line of ffmpeg's `-progress` says it has reached, in seconds:
+/// `out_time_us=1500000`, or `N/A` before the first frame.
+pub fn progress_seconds(line: str) -> Option<f64> {
+    if !line.starts_with("out_time_us=") { return .None }
+    let micros = try std.num.parse_f64(line["out_time_us=".len()..].trim())
+    if micros is .Ok(value) { .Some(value / 1_000_000.0) } else { .None }
+}
+
+/// Runs one conversion with ffmpeg, killed when `cancel` is; `on_seconds` hears how far through
+/// the source it has got as it goes.
+pub fn transcode_with_ffmpeg(ffmpeg: str, job: TranscodeJob, src: str, out: str, cancel: Option<oriel.runtime.CancelToken>, on_seconds: (f64) -> () from { on_seconds }) needs { std.sys.Process, oriel.runtime.Sys } fails { oriel.tools.ToolError } {
+    let args: Vec<str> = ["-nostats", "-progress", "pipe:1"]
+    args.append_move(ffmpeg_args(job, src, out))
+    let run = oriel.tools.ToolRun.new(ffmpeg, args, TRANSCODE_TIMEOUT_NS)
+    run.cancel = cancel
+    let output = run.run_lines { line => if progress_seconds(line) is .Some(seconds) { on_seconds(seconds) } }?
+    if output.success() { return }
+    let lines = output.stderr.trim().lines()
+    let last: str = if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+    fail oriel.tools.ToolError.Failed { message: if last.is_empty() { "ffmpeg could not convert the file." } else { last } }
+}

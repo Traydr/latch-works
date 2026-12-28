@@ -1,0 +1,94 @@
+/// A file's fingerprint: a perceptual hash for a still, five frames' for anything that moves,
+/// stored in the catalog's `fingerprint` column in the text form Electron Oriel's catalogs hold.
+///
+/// The thresholds were tuned on the owner's library with the prints Electron Oriel made, so the
+/// arithmetic keeps its steps; a change to how a print is made bumps its version, and the catalog
+/// makes the old ones again.
+namespace oriel.tidy
+
+/// Bumped when prints are made differently, so the catalog makes the old ones again.
+pub const FINGERPRINT_VERSION: i64 = 1
+
+/// Whether a stored print is a still's, the only kind detail prints are made for.
+pub fn is_still_print(stored: str) -> bool { stored.starts_with("s:") }
+
+/// `is_still_print` as a SQL condition on the column `column`.
+pub fn still_print_sql(column: str) -> str { "$column LIKE 's:%'" }
+
+/// A video is sampled at these points of its duration; an animation at the same share of its
+/// frames' time.
+pub const SAMPLE_POSITIONS: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9]
+
+/// A still's fingerprint, or five frames' for anything that moves.
+@derive(Eq)
+pub enum Fingerprint {
+    Still { hash: Hash64 }
+    /// The duration is a JavaScript number, so prints made before match the ones made now.
+    Motion { duration_ms: f64, frames: Vec<Hash64> }
+}
+
+/// `s:<hash>` or `m:<durationMs>:<hash>.<hash>…`, the catalog's `fingerprint` column.
+pub fn Fingerprint.to_text(print: Fingerprint) -> str {
+    match print {
+        .Still { hash } => "s:${hash.to_text()}"
+        .Motion { duration_ms, frames } => {
+            let out = "m:${oriel.domain.number.to_fixed(oriel.domain.number.js_round(duration_ms), 0)}:"
+            for i in 0..frames.len() {
+                if i > 0 { out.push(".") }
+                out.push(frames[i].to_text())
+            }
+            out
+        }
+    }
+}
+
+/// Reads what `to_text` writes; `.None` for a malformed print.
+pub fn Fingerprint.parse(stored: str) -> Option<Fingerprint> {
+    if is_still_print(stored) {
+        let .Some(hash) = Hash64.parse(stored[2..stored.len()]) else { return .None }
+        return .Some(.Still { hash })
+    }
+    let parts = stored.split(":")
+    if parts.len() < 3 || parts[0] != "m" { return .None }
+    let frames: Vec<Hash64> = []
+    for frame in parts[2].split(".") {
+        let .Some(hash) = Hash64.parse(frame) else { return .None }
+        frames.push(hash)
+    }
+    .Some(.Motion { duration_ms: oriel.domain.number.js_number(parts[1]) ?? std.f64.NAN, frames })
+}
+
+/// The display time of each frame. Browsers show a frame with no delay (or under 10 ms) for
+/// 100 ms, and so does the MP4 Gather Box makes from it, so the durations agree.
+pub fn animation_frame_times(delays_ms: [i32], frame_count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(frame_count)
+    for index in 0..frame_count {
+        let delay: i32 = if index < delays_ms.len() { delays_ms[index] } else { 0 }
+        out.push(if delay <= 10 { 100 } else { delay.to_u64() })
+    }
+    out
+}
+
+/// How long an animation with these frame times plays.
+pub fn animation_duration_ms(frame_times_ms: [u64]) -> f64 {
+    let total: f64 = 0.0
+    for time in frame_times_ms { total += time.to_f64() }
+    total
+}
+
+/// The page on screen at each sample position of an animation with these frame times.
+pub fn sampled_pages(frame_times_ms: [u64]) -> Vec<u64> {
+    let duration_ms = animation_duration_ms(frame_times_ms)
+    let out: Vec<u64> = []
+    for i in 0..SAMPLE_POSITIONS.len() {
+        let target = duration_ms * SAMPLE_POSITIONS[i]
+        let elapsed: f64 = 0.0
+        let page: u64 = 0
+        while page + 1 < frame_times_ms.len() && elapsed + frame_times_ms[page].to_f64() <= target {
+            elapsed += frame_times_ms[page].to_f64()
+            page += 1
+        }
+        out.push(page)
+    }
+    out
+}

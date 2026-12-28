@@ -1,0 +1,89 @@
+namespace oriel.paths
+
+priv fn put(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "")?
+    path.clone()
+}
+
+priv fn library() -> str { if std.os.target() is .Windows { "libvips-42.dll" } else { "libvips-cpp.8.18.7.dylib" } }
+
+test "a bundle looks only in itself, then the variable, then the development copy" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-order")?
+        defer TempFolder.close(move temp)?
+        let set = NativeSet.Libvips
+        let places = Places { bundle: .None, variable: .None, development: temp.join("vendor/lib")? }
+        let error = try set.locate_in(places)
+        assert error.err() == Option.Some(LocateError.NotInDevelopment { set, folder: places.development.clone() })
+
+        let vendored = put(temp.join("vendor/lib/${library()}")?)?
+        let _ = put(temp.join("vendor/lib/libvips-cpp.8.18.6.dylib")?)?
+        assert set.locate_in(places)? == Located { path: vendored, source: .Development }
+
+        places.variable = .Some("/elsewhere/libvips.dylib")
+        assert set.locate_in(places)? == Located { path: "/elsewhere/libvips.dylib", source: .Variable }
+
+        let bundle = Bundle { contents: temp.join("Oriel.app/Contents")? }
+        places.bundle = .Some(bundle.clone())
+        assert (try set.locate_in(places)).err() == Option.Some(LocateError.PackagedWithout { set, folder: bundle.libraries() })
+        let bundled = put("${bundle.libraries()}/${library()}")?
+        assert set.locate_in(places)? == Located { path: bundled, source: .Packaged }
+    }
+}
+
+test "the media tools variable names a folder holding both" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-tools")?
+        defer TempFolder.close(move temp)?
+        let chosen = temp.join("chosen")?
+        let _ = put("$chosen/${program_name("ffmpeg")}")?
+        let places = Places { bundle: .None, variable: .Some(chosen.clone()), development: temp.join("none")? }
+        assert (try NativeSet.MediaTools.locate_in(places)).err() == Option.Some(LocateError.VariableIncomplete { set: .MediaTools, folder: chosen.clone() })
+        let _ = put("$chosen/${program_name("ffprobe")}")?
+        assert NativeSet.MediaTools.locate_in(places)?.path == chosen
+    }
+}
+
+@target(os: "macos")
+test "a bundle is known by its executable" {
+    provide { std.sys.Host } {
+        let bundle = Bundle.of_executable("/Applications/Oriel.app/Contents/MacOS/oriel")
+        assert bundle == Option.Some(Bundle { contents: "/Applications/Oriel.app/Contents" })
+        assert Bundle.of_executable("/repo/target/debug/oriel").is_none()
+    }
+}
+
+@target(os: "windows")
+test "an installed app is known by its licences, and finds each set where the installer puts it" {
+    provide { std.sys.Host } {
+        let temp = TempFolder.with_prefix("oriel-paths-installed")?
+        defer TempFolder.close(move temp)?
+        let executable = put(temp.join("current/oriel.exe")?)?
+        assert Bundle.of_executable(executable).is_none()
+        let folder = temp.join("current")?
+        for file in ["licenses/oriel/LICENSE", "libmpv-2.dll", "libvips-42.dll", "libavif/libavif-16.dll", "media-tools/ffmpeg.exe", "media-tools/ffprobe.exe"] {
+            let _ = put("$folder/$file")?
+        }
+        let bundle = Bundle.of_executable(executable)
+        assert bundle == Option.Some(Bundle { contents: folder.clone() })
+        let places = Places { bundle, variable: .Some("C:/elsewhere"), development: "C:/elsewhere" }
+        assert NativeSet.Libmpv.locate_in(places)?.path == "$folder/libmpv-2.dll"
+        assert NativeSet.Libvips.locate_in(places)?.path == "$folder/libvips-42.dll"
+        assert NativeSet.Libavif.locate_in(places)?.path == "$folder/libavif/libavif-16.dll"
+        assert NativeSet.MediaTools.locate_in(places)?.path == "$folder/media-tools"
+    }
+}
+
+test "the Rust workspace's own sets are found from the repository" {
+    provide { std.sys.Host } {
+        let .Some(workspace) = rust_workspace() else { return }
+        for set in [NativeSet.Libvips, NativeSet.Libavif, NativeSet.Libmpv, NativeSet.MediaTools] {
+            let places = Places { bundle: .None, variable: .None, development: std.path.join(workspace, set.development()) }
+            let found = try set.locate_in(places)
+            // A checkout whose sets were never fetched has nothing to find.
+            if found is .Ok(located) { assert located.path.starts_with(workspace) } else { dbg("not fetched: ${set.name()}") }
+        }
+        assert media_tools_pin(std.path.join(workspace, NativeSet.MediaTools.development())) == Option.Some(MEDIA_TOOLS_VERSION)
+    }
+}

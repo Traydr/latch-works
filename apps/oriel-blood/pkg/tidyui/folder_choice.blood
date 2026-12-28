@@ -1,0 +1,55 @@
+/// Folders chosen in the system's picker: one to tidy, one files move to, one duplicate review prefers.
+namespace oriel.tidyui
+
+/// What a folder is being chosen for.
+pub enum Purpose {
+    /// A folder for Tidy to look after.
+    Add
+    /// Where these files go, inside the root at `path`, called `name`.
+    Move { ids: Vec<i64>, path: str, name: str }
+    /// One whose copies duplicate review keeps first, inside the same root.
+    Prefer { path: str, name: str }
+}
+
+priv const PICK: u32 = 1
+
+pub fn State.choose_root(mut s: State, mut out: Out) {
+    if !s.is_ready() { return }
+    s.locations = false
+    s.choosing = .Some(.Add)
+    out.shell.push(.PickFolder { ask: PICK, title: "Choose a folder to tidy", button: "Choose", from: "" })
+}
+
+pub fn State.choose_target(mut s: State, move ids: Vec<i64>, mut out: Out) {
+    let path = s.root_path()
+    if path == "" || ids.is_empty() { return }
+    let files = oriel.domain.format.plural(ids.len(), "file")
+    s.choosing = .Some(.Move { ids, path: path.clone(), name: s.root_name() })
+    out.shell.push(.PickFolder { ask: PICK, title: "Move $files to a folder", button: "Move", from: path })
+}
+
+pub fn State.choose_preferred(mut s: State, mut out: Out) {
+    let path = s.root_path()
+    if path == "" { return }
+    s.choosing = .Some(.Prefer { path: path.clone(), name: s.root_name() })
+    out.shell.push(.PickFolder { ask: PICK, title: "Choose a folder to prefer", button: "Prefer", from: path })
+}
+
+/// The picker's answer; none when it was cancelled. It lets any folder be chosen, so what may not be is
+/// refused here, or for one to tidy by the engine.
+fn State.folder_chosen(mut s: State, move paths: Vec<str>, mut out: Out) {
+    let .Some(purpose) = std.mem.take(mut s.choosing) else { return }
+    if paths.is_empty() { return }
+    match move purpose {
+        .Add => s.add_folder(paths[0], mut out)
+        .Move { ids, path, name } => if oriel.tidy.relative_within(paths[0], path) is .Some(_) {
+            s.act_on(.Move { file_ids: ids, target_dir: paths[0].clone() }, mut out)
+        } else {
+            out.shell.push(.Toast(oriel.kit.Toast.fault("That folder is outside $name", "Files can only move within the folder being tidied.")))
+        }
+        .Prefer { path, name } => match oriel.tidy.relative_within(paths[0], path) {
+            .Some(dir) => s.prefer_folder(dir, mut out)
+            .None => out.shell.push(.Toast(oriel.kit.Toast.fault("That folder is outside $name", "Preferred folders have to be inside the folder being tidied.")))
+        }
+    }
+}

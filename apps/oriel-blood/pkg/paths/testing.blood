@@ -1,0 +1,38 @@
+/// What tests on real files share. Only tests call it.
+namespace oriel.paths
+
+/// std's temporary folder, whose paths are written as the app keeps them.
+pub linear struct TempFolder { priv dir: std.r#test.TempDir }
+
+pub fn TempFolder.with_prefix(prefix: str) -> TempFolder needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    TempFolder { dir: std.r#test.TempDir.with_prefix(prefix)? }
+}
+pub fn TempFolder.path(t: TempFolder) -> str { oriel.domain.full_path(t.dir.path()) }
+pub fn TempFolder.join(t: TempFolder, rel: str) -> str fails { std.sys.IoError } { oriel.domain.full_path(t.dir.join(rel)?) }
+pub fn TempFolder.close(move t: TempFolder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let TempFolder { dir } = move t
+    std.r#test.TempDir.close(move dir)?
+}
+
+/// What a made-up full path starts with: `C:` on Windows, and nothing on a Mac.
+pub fn drive() -> str { if std.os.target() is .Windows { "C:" } else { "" } }
+
+/// Makes `link` lead to `target`. std makes no links on Windows, so there `mklink` does: a junction to
+/// a folder, which needs no rights, and to a file a symbolic link, which needs Developer Mode.
+pub fn make_link(target: str, link: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        // A target below the link's own folder, as a Mac's link may name it.
+        let target = if oriel.domain.is_full_path(target) { target.clone() } else { oriel.domain.normal_path(std.path.join(std.path.parent(link) ?? "", target)) }
+        let command = std.sys.command("cmd.exe")
+        std.sys.arg(mut command, "/d")
+        std.sys.arg(mut command, "/c")
+        std.sys.arg(mut command, "mklink")
+        if !is_file(target) { std.sys.arg(mut command, "/J") }
+        std.sys.arg(mut command, oriel.domain.shown_path(link))
+        std.sys.arg(mut command, oriel.domain.shown_path(target))
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if ran is .None { fail std.sys.io(.Other { code: 0 }, link) }
+        return
+    }
+    std.sys.Fs.symlink(target, link)?
+}

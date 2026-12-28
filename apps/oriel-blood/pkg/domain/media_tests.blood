@@ -1,0 +1,71 @@
+/// `media.blood` and `system_files.blood` against their files in `conformance/media-domain`.
+namespace oriel.domain
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct MediaVectors {
+    image_extensions: Vec<str>
+    video_extensions: Vec<str>
+    pdf_extensions: Vec<str>
+    /// Decoded to check that every name the TypeScript lists has a variant here.
+    media_types: Vec<MediaType>
+    gallery_sort_modes: Vec<GallerySortMode>
+    files: Vec<FileCase>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct FileCase { file_name: str, extension: str, media_type: MediaType, supported: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SystemFileVectors {
+    latch_works_directory_name: str
+    glazier_holding_directory_name: str
+    names: Vec<SystemNameCase>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct SystemNameCase { name: str, junk_file: bool, junk_directory: bool }
+
+test "the extensions, kinds and sort modes are the vectors'" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<MediaVectors>("media.json")?
+        assert vectors.image_extensions == IMAGE_EXTENSIONS.to_vec()
+        assert vectors.video_extensions == VIDEO_EXTENSIONS.to_vec()
+        assert vectors.pdf_extensions == PDF_EXTENSIONS.to_vec()
+        assert vectors.media_types.len() == 5
+        assert vectors.gallery_sort_modes.len() == 5
+    }
+}
+
+test "file names read as the vectors" {
+    provide { std.sys.SystemFs } {
+        let problems: Vec<str> = []
+        for case in read_vectors<MediaVectors>("media.json")?.files {
+            let about = describe(case.file_name)
+            check(mut problems, "extension of $about", case.extension, get_extension(case.file_name))
+            check(mut problems, "kind of $about", case.media_type, detect_media_type(case.file_name))
+            check(mut problems, "whether $about is supported", case.supported, is_supported_media_file(case.file_name))
+        }
+        assert_none(problems, "file names read differently")
+    }
+}
+
+test "scans skip the files and folders the vectors skip" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<SystemFileVectors>("system-files.json")?
+        assert vectors.latch_works_directory_name == LATCH_WORKS_DIRECTORY_NAME
+        assert vectors.glazier_holding_directory_name == GLAZIER_HOLDING_DIRECTORY_NAME
+        let problems: Vec<str> = []
+        for case in vectors.names {
+            check(mut problems, "junk file ${describe(case.name)}", case.junk_file, is_system_junk_file(case.name))
+            check(mut problems, "junk folder ${describe(case.name)}", case.junk_directory, is_system_junk_directory(case.name))
+        }
+        assert_none(problems, "names are judged differently")
+    }
+}
+
+test "a media item keeps the TypeScript's JSON" {
+    let text = r#"{"id":"1","path":"a/b.jpg","parentPath":"a","name":"b.jpg","extension":"jpg","mediaType":"image","size":5,"mtimeMs":1.5,"durationMs":2.5}"#
+    let item = std.json.decode<MediaItem>(text)?
+    assert item.width is .None
+    assert std.json.encode(item) == text
+}

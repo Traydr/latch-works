@@ -1,0 +1,110 @@
+/// Why a set's suggested copy is the one to keep, in the words Duplicates shows. Tiles are
+/// numbered from 1: a version each, or for identical copies, each copy.
+namespace oriel.tidy
+
+/// Why the suggested version is the one to keep, naming the value that decided it.
+@derive(Eq, Show)
+pub struct SuggestionReason { text: str, close_call: bool }
+
+/// The tiles of a set: each version's best file, or every copy of identical ones.
+priv fn set_tiles(set: DuplicateSet) -> Vec<FileRow> {
+    if set.kind == .Exact { return if set.versions.is_empty() { [] } else { set.versions[0].files.clone() } }
+    let tiles: Vec<FileRow> = []
+    for version in set.versions { if !version.files.is_empty() { tiles.push(version.files[0].clone()) } }
+    tiles
+}
+
+/// Pixels as "640×480", when known.
+priv fn tile_dimensions(file: FileRow) -> Option<str> {
+    let .Some(width) = file.width else { return .None }
+    let .Some(height) = file.height else { return .None }
+    .Some("$width×$height")
+}
+
+/// The index in the set's folders of the folder a file is in.
+priv fn set_folder_index(set: DuplicateSet, file: FileRow) -> Option<u64> {
+    set.folders.find_index { folder => folder.root_id == file.root_id && folder.dir == file.dir }
+}
+
+/// Why the suggestion keeps what it keeps. A copy the owner picked instead has words of its own.
+pub fn suggestion_reason(set: DuplicateSet) -> SuggestionReason needs { std.sys.Clock } {
+    if set.keep_reason == .DifferentPictures {
+        return SuggestionReason { text: "Every version differs in one area, so each one stays", close_call: false }
+    }
+    let tiles = set_tiles(set)
+    let kept: u64 = 0
+    let beaten: u64 = 1
+    let pair: Option<(u64, u64)> = if set.kind == .Similar { deciding_versions(set.versions, set.pictures) } else { .None }
+    if pair is .Some(decided) {
+        kept = decided.0
+        beaten = decided.1
+    } else {
+        kept = tiles.find_index({ tile => set.keep.len() > 0 && tile.id == set.keep[0] }) ?? 0
+        if kept != 0 { beaten = 0 }
+    }
+    if kept >= tiles.len() { return SuggestionReason { text: "", close_call: false } }
+    let runner: Option<FileRow> = if beaten < tiles.len() { .Some(tiles[beaten].clone()) } else { .None }
+    let close_call = is_close_call(set)
+    let text = reason_words(set, tiles[kept], runner, (kept + 1, beaten + 1), close_call)
+    if set.pictures is .Some(pictures) {
+        let different: Vec<i64> = pictures.clone()
+        different.sort()
+        different.dedup()
+        if different.len() > 1 { text = "${different.len()} different pictures, each kept once. $text" }
+    }
+    SuggestionReason { text, close_call }
+}
+
+priv fn reason_words(set: DuplicateSet, keeper: FileRow, runner: Option<FileRow>, numbers: (u64, u64), close_call: bool) -> str needs { std.sys.Clock } {
+    let (n, m) = numbers
+    let exact = set.kind == .Exact
+    let folder = if keeper.dir.is_empty() { "The top folder" } else { keeper.dir.clone() }
+    let runner_size: i64 = 0
+    let runner_name = "$m"
+    let runner_ms: Option<f64> = .None
+    let runner_pixels = "unknown"
+    if runner is .Some(row) {
+        runner_size = row.size
+        runner_name = row.name.clone()
+        runner_ms = row.duration_ms
+        runner_pixels = tile_dimensions(row) ?? "unknown"
+    }
+    match set.keep_reason {
+        .PreferredFolder => "Keeping $n: $folder is a preferred folder"
+        .HasSound => "Keeping $n: it has sound, $m does not"
+        .FolderPriority => folder_words(set, keeper, runner, n)
+        .MorePixels => "Keeping $n: most pixels (${tile_dimensions(keeper) ?? ""} against $runner_pixels)"
+        .Longer => "Keeping $n: longest (${oriel.domain.format.duration(keeper.duration_ms)} against ${oriel.domain.format.duration(runner_ms)})"
+        .HomeFolder => "Keeping $n: $folder holds the rest of this set"
+        // The archive's formats are these two.
+        .ArchiveFormat => "Keeping $n: already ${if keeper.format == .Some(.Avif) { "AVIF" } else { "MP4" }}"
+        .RightExtension => "Keeping $n: its extension matches its contents"
+        .OriginalName => "Keeping $n: $runner_name looks like a copy"
+        .AlreadyReencoded => "Keeping $n: Tidy already shrank it, ${oriel.domain.format.bytes(std.num.max(runner_size - keeper.size, 0))} smaller than $m"
+        .LargerFile => {
+            if close_call { return "Close call: $n is only ${oriel.domain.format.bytes(std.num.max(keeper.size - runner_size, 0))} larger" }
+            "Keeping $n: the largest file, so the least compressed"
+        }
+        .Oldest => if exact { "Keeping $n: the oldest copy (${oriel.domain.format.date_time(keeper.mtime_ms)})" } else { "Close call: $n is the oldest" }
+        .ShorterPath => if exact { "Keeping $n: the shortest path" } else { "Close call: $n has the shortest path" }
+        .NameOrder => if exact { "Keeping $n: first by name" } else { "Close call: $n comes first by name" }
+        .DifferentPictures => ""
+    }
+}
+
+/// Standings are against the first folder, which holds the keeper. With three folders or more, the
+/// runner-up's folder may stand above folder 1 alone while folder 1 wins on the whole: only a
+/// standing that favours folder 1 is named.
+priv fn folder_words(set: DuplicateSet, keeper: FileRow, runner: Option<FileRow>, n: u64) -> str {
+    let number = (set_folder_index(set, keeper) ?? 0) + 1
+    if number == 1 && runner is .Some(row) {
+        if set_folder_index(set, row) is .Some(at) {
+            match set.folders[at].standing {
+                .Some(.Ordered { first: false }) => { return "Keeping $n: folder $number comes first in your order" }
+                .Some(.Record { won, lost }) if lost > won => { return "Keeping $n: you usually keep folder $number's copy ($lost\u{2013}$won)" }
+                _ => {}
+            }
+        }
+    }
+    "Keeping $n: you usually keep folder $number's copy"
+}

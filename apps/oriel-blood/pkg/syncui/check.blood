@@ -1,0 +1,110 @@
+/// What a launch asks of Sync for a check: `ORIEL_SYNC_PLAN=1` plans the active profile at start,
+/// and `ORIEL_SYNC_CHECK` sets Sync up without a server. The plan tree, the run panel and the log
+/// need a Pane View otherwise.
+///
+/// Everything here is made up on the spot: nothing goes over the network, and no file is read or
+/// written except the check profile in the run's own data folder.
+///
+/// - `form` opens the new-profile form;
+/// - `plan` shows a pretend profile with a pretend plan;
+/// - `run` shows a pretend push under way, on the activity panel and on the plan's rows;
+/// - `done` shows it finished, in the run panel, with a failure;
+/// - `clean` shows it finished with none, which leaves Prune enabled in the bar and the panel;
+/// - `log` shows the same as `done` with the run log open.
+namespace oriel.syncui
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Check { None, Form, Plan, Run, Done, Clean, Log }
+
+/// What `ORIEL_SYNC_CHECK` asks for, or why it can't have it.
+priv fn asked_check(boot: oriel.kit.Boot) -> (Check, Option<str>) {
+    let .Some(name) = boot.variable("ORIEL_SYNC_CHECK") else { return (.None, .None) }
+    let check: Check = match name {
+        "form" => .Form, "plan" => .Plan, "run" => .Run, "done" => .Done, "clean" => .Clean, "log" => .Log
+        _ => return (.None, .Some("ORIEL_SYNC_CHECK has no check \"$name\""))
+    }
+    if !boot.data.is_sandboxed() { return (.None, .Some("ORIEL_SYNC_CHECK runs only with ORIEL_DATA_DIR set")) }
+    (check, .None)
+}
+
+/// The server a check profile names. Nothing listens there and nothing is sent.
+const CHECK_SERVER: str = "http://127.0.0.1:9"
+/// The push's item that fails, when one does.
+const FAILING_ITEM: u64 = 5
+/// How long each pretend item takes, so the chart and the rate have something to show.
+const ITEM_MS: u64 = 700
+
+/// A pretend picture of `size` bytes at `path`.
+priv fn picture(path: str, size: u64) -> oriel.domain.MediaItem {
+    let name = oriel.kit.file_name(path)
+    oriel.domain.MediaItem {
+        id: path.clone(), path: path.clone(), parent_path: folder_of(path), extension: oriel.domain.get_extension(name), name
+        media_type: .Image, size, mtime_ms: 0.0
+    }
+}
+
+/// A plan of folders with uploads, updates, deletes and keeps.
+priv fn pretend_plan(source_root: str) -> oriel.sync.LockstepPlan {
+    let items: Vec<oriel.sync.SyncPlanItem> = []
+    let total_bytes: u64 = 0
+    for roll in 1u64..7 {
+        for n in 1u64..9 {
+            let action: oriel.sync.SyncPlanAction = if roll <= 2 { .Upload } else if roll == 3 && n <= 3 { .Update } else if roll == 4 && n <= 2 { .Delete } else { .Keep }
+            let path = "Roll $roll/picture-$n.jpg"
+            let size = 1_500_000 + roll * n * 40_000
+            let local: Option<oriel.domain.MediaItem> = if action is .Delete { .None } else { .Some(picture(path, size)) }
+            let remote: Option<oriel.sync.RemoteEntrySnapshot> = if action is .Upload { .None } else { .Some(oriel.sync.RemoteEntrySnapshot { path: path.clone(), size }) }
+            if local is .Some(_) { total_bytes += size }
+            items.push(oriel.sync.SyncPlanItem { action, local, remote, path })
+        }
+    }
+    let total_files = items.len()
+    oriel.sync.LockstepPlan { counts: oriel.sync.PlanCounts.of(items), items, skipped_entries: [], source_root: source_root.clone(), total_bytes, total_files }
+}
+
+/// The check profile, made if there is none, and its pretend plan.
+priv fn pretend(mut store: oriel.sync.ProfileStore, data: oriel.paths.DataRoot) -> Stored needs { std.sys.Fs, std.sys.Random, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode } {
+    if store.active_profile().is_none() {
+        let input = oriel.sync.ProfileInput { name: "Check archive", api_url: CHECK_SERVER, source_root: data.sandbox(), token: .Some("check-only") }
+        try { let _ = store.create(input)? } catch { e => return .Failed { error: e.message() } }
+    }
+    let .Some(profile) = store.active_profile() else { return .Failed { error: "Profile not found" } }
+    let plan = pretend_plan(data.sandbox())
+    let facts = PlanFacts.of(plan.items)
+    let reviewed = Reviewed {
+        id: "check", plan, profile_id: profile.id.clone(), api_url: profile.api_url.clone(), source_root: profile.source_root.clone()
+        planned_at: now(), date: ""
+    }
+    .Pretended { reviewed, facts }
+}
+
+/// Plays a push's events into the run: half way while `finished` is false, else to its end, with
+/// one failure if `fails`. They are set back in time from `at`, when the plan was made.
+priv fn pretend_push(mut run: RunState, plan: oriel.sync.LockstepPlan, facts: PlanFacts, at: u64, finished: bool, fails: bool) {
+    let total = plan.counts.to_push()
+    let reach = if finished { total } else { total / 2 }
+    let total_bytes = facts.bytes_of(.Upload) + facts.bytes_of(.Update)
+    let took = (reach + 1) * ITEM_MS
+    let clock = if at > took { at - took } else { 0 }
+    run.begin(.Push, PUSHING, clock)
+    run.apply(facts, .ItemsQueued { action: .Push, total, total_bytes }, clock)
+    let n: u64 = 0
+    for i in 0..plan.items.len() {
+        let each = plan.items[i]
+        if !(each.action is .Upload | .Update) { continue }
+        n += 1
+        if n > reach + 1 || (finished && n > reach) { break }
+        let item = oriel.sync.ItemEvent { action: .Upload, bytes: .Some(item_size(each)), current: n, path: each.path.clone(), total }
+        run.apply(facts, .ItemStart { item: item.clone() }, clock)
+        if n > reach { break }
+        // Unevenly, as a network is.
+        clock += ITEM_MS + (n * 37 % 5) * 90
+        clock = std.num.min<u64>(clock, at)
+        if n == FAILING_ITEM + 1 && fails {
+            run.apply(facts, .ItemFailure { item, error: "The server said 503" }, clock)
+        } else {
+            run.apply(facts, .ItemSuccess { item }, clock)
+        }
+    }
+    if finished { run.finish(.Done, .Some(if fails { "push failed" } else { "push completed" }), clock) }
+}

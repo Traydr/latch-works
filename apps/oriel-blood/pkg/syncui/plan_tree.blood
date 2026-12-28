@@ -1,0 +1,139 @@
+/// The plan as a tree of folders: each change under its folders, sorted as a file browser lists
+/// them, a chain of single folders joined into one row (`a/b/c`), and rows flattened for the list
+/// with a "show more" row after a page of files.
+///
+/// Folders stand in one list and name each other by place; files name the plan's items by place.
+namespace oriel.syncui
+
+/// Files listed per open folder before a "show more" row; a first push can hold thousands.
+pub const FILES_PER_FOLDER: u64 = 200
+/// Plans up to this size open every folder; larger ones open only small folders.
+pub const OPEN_ALL_LIMIT: u64 = 300
+pub const OPEN_FOLDER_LIMIT: u64 = 40
+
+@derive(std.Eq, std.Show)
+pub struct PlanFolder {
+    /// Shown name; a chain of folders holding one folder each reads `a/b/c`.
+    label: str
+    path: str
+    /// Places in `PlanTree.folders`, in the order the tree lists them.
+    folders: Vec<u64> = []
+    /// Places in the plan, in the order the tree lists them.
+    files: Vec<u64> = []
+    /// Bytes and items in this folder and every folder below it. A delete moves no bytes.
+    size: u64 = 0
+    item_count: u64 = 0
+    /// Where its items start in `PlanTree.order`; there are `item_count` of them.
+    first: u64 = 0
+}
+
+/// The first folder is the root, whose own row is never shown.
+pub struct PlanTree {
+    folders: Vec<PlanFolder>
+    /// Every item, each folder's together: its files, then its folders'.
+    order: Vec<u64> = []
+}
+
+impl std.Default for PlanTree { fn default() -> PlanTree { PlanTree { folders: [PlanFolder { label: "", path: "" }] } } }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PlanRow {
+    Folder { depth: u32, folder: u64, open: bool }
+    File { depth: u32, item: u64 }
+    More { depth: u32, folder: u64, hidden: u64 }
+}
+
+/// The tree of the plan's items at `picks`.
+pub fn PlanTree.of(items: Vec<oriel.sync.SyncPlanItem>, picks: Vec<u64>, facts: PlanFacts) -> PlanTree {
+    let tree = PlanTree.default()
+    let places: Map<str, u64> = Map.new<str, u64>()
+    for pick in picks {
+        let path = items[pick].path
+        let at: u64 = 0
+        let from: u64 = 0
+        while true {
+            let end = std.text.find_from(path, "/", from) catch { std.NotFound {} => break }
+            at = match places.lookup(path[0..end]) {
+                .Some(known) => known
+                .None => {
+                    let new = tree.folders.len()
+                    tree.folders.push(PlanFolder { label: path[from..end].clone(), path: path[0..end].clone() })
+                    tree.folders[at].folders.push(new)
+                    places.insert(path[0..end].clone(), new)
+                    new
+                }
+            }
+            from = end + 1
+        }
+        tree.folders[at].files.push(pick)
+        if !(items[pick].action is .Delete) { tree.folders[at].size += item_size(items[pick]) }
+    }
+    // A folder stands after the one it is in, so going back meets every folder's children first.
+    let i = tree.folders.len()
+    while i > 0 {
+        i -= 1
+        finish(mut tree, i, facts)
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(picks.len())
+    lay_out(mut tree, 0, mut order)
+    tree.order = order
+    tree
+}
+
+priv fn finish(mut tree: PlanTree, at: u64, facts: PlanFacts) {
+    let folder = take_folder(mut tree.folders, at)
+    folder.item_count = folder.files.len()
+    for child in folder.folders {
+        folder.item_count += tree.folders[child].item_count
+        folder.size += tree.folders[child].size
+    }
+    // Both sorts are stable, so names that compare equal keep the plan's order.
+    folder.files.sort_by_key { item => facts.name_ranks[item] }
+    folder.folders.sort_by_key { child => facts.label_ranks.lookup(tree.folders[child].label) ?? 0 }
+    if at > 0 && folder.files.is_empty() && folder.folders.len() == 1 {
+        let only = take_folder(mut tree.folders, folder.folders[0])
+        let label = "${folder.label}/${only.label}"
+        folder = PlanFolder { label, ..only }
+    }
+    tree.folders[at] = folder
+}
+
+priv fn take_folder(mut v: Vec<PlanFolder>, at: u64) -> PlanFolder {
+    v.replace(at, PlanFolder { label: "", path: "" }) catch { std.NotFound {} => PlanFolder { label: "", path: "" } }
+}
+
+priv fn lay_out(mut tree: PlanTree, at: u64, mut order: Vec<u64>) {
+    tree.folders[at].first = order.len()
+    for item in tree.folders[at].files { order.push(item) }
+    for i in 0..tree.folders[at].folders.len() {
+        let child = tree.folders[at].folders[i]
+        lay_out(mut tree, child, mut order)
+    }
+}
+
+/// The rows top to bottom. `opened` holds folders the owner opened or closed; the rest open by
+/// size. `whole` holds folders whose every file is listed.
+pub fn PlanTree.rows(tree: PlanTree, opened: Map<str, bool>, whole: Set<str>) -> Vec<PlanRow> {
+    let rows: Vec<PlanRow> = []
+    visit(tree, 0, 0, tree.folders[0].item_count <= OPEN_ALL_LIMIT, opened, whole, mut rows)
+    rows
+}
+
+priv fn visit(tree: PlanTree, at: u64, depth: u32, open_all: bool, opened: Map<str, bool>, whole: Set<str>, mut rows: Vec<PlanRow>) {
+    let folder = tree.folders[at]
+    for child in folder.folders {
+        let open = opened.lookup(tree.folders[child].path) ?? (open_all || tree.folders[child].item_count <= OPEN_FOLDER_LIMIT)
+        rows.push(.Folder { depth, folder: child, open })
+        if open { visit(tree, child, depth + 1, open_all, opened, whole, mut rows) }
+    }
+    let count = folder.files.len()
+    let shown = if whole.contains(folder.path) { count } else { std.num.min<u64>(count, FILES_PER_FOLDER) }
+    for i in 0..shown { rows.push(.File { depth, item: folder.files[i] }) }
+    if count > shown { rows.push(.More { depth, folder: at, hidden: count - shown }) }
+}
+
+/// The items in a folder and below it, in the order the tree lists them.
+pub fn PlanTree.items_in(tree: PlanTree, folder: u64) -> Vec<u64> {
+    let first = tree.folders[folder].first
+    tree.order.slice(first, first + tree.folders[folder].item_count)
+}

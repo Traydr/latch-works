@@ -1,0 +1,72 @@
+/// Ordering long lists by the collator: a sort key per text, made once, and the keys compared as
+/// bytes, which is many times quicker than comparing the texts through the collator.
+namespace oriel.domain
+
+pub fn Collation.compare(order: Collation, a: str, b: str) -> std.Ordering needs { Unicode } {
+    Unicode.compare(order, a, b)
+}
+
+/// Comparing two sort keys as bytes orders their texts as [[Collation.compare]] does.
+pub fn Collation.sort_key(order: Collation, text: str) -> Vec<u8> needs { Unicode } {
+    let key: Vec<u8> = []
+    Unicode.push_sort_key(order, text, mut key)
+    key
+}
+
+/// The indices of `texts` in this order; texts it calls equal keep the order they came in.
+pub fn Collation.order(order: Collation, texts: Vec<str>) -> Vec<u64> needs { Unicode } {
+    let keys = SortKeys.new(texts.len())
+    for text in texts { keys.push(order, text) }
+    keys.sorted()
+}
+
+/// The sort keys of a list of texts, end to end in one buffer.
+pub struct SortKeys {
+    priv bytes: Vec<u8>
+    priv ends: Vec<u64>
+}
+
+/// A key's first 16 bytes as two numbers that order as they do, short keys padded with zeros, and
+/// the key's index. Most comparisons end here, without a look at the buffer.
+@derive(Copy)
+priv struct KeyHead { high: u64, low: u64, index: u64 }
+
+pub fn SortKeys.new(count: u64) -> SortKeys {
+    SortKeys { bytes: Vec.with_capacity(count * 24), ends: Vec.with_capacity(count) }
+}
+
+pub fn SortKeys.push(mut keys: SortKeys, order: Collation, text: str) needs { Unicode } {
+    Unicode.push_sort_key(order, text, mut keys.bytes)
+    keys.ends.push(keys.bytes.len())
+}
+
+pub fn SortKeys.key(keys: SortKeys, index: u64) -> [u8] {
+    let start = if index == 0 { 0 } else { keys.ends[index - 1] }
+    keys.bytes[start..keys.ends[index]]
+}
+
+/// The indices of the keys in order; keys that tie come by index, as from a stable sort.
+pub fn SortKeys.sorted(keys: SortKeys) -> Vec<u64> {
+    let heads: Vec<KeyHead> = Vec.with_capacity(keys.ends.len())
+    for index in 0..keys.ends.len() { heads.push(keys.head(index)) }
+    heads.sort_unstable_by { a, b =>
+        if a.high != b.high { return a.high.cmp(b.high) }
+        if a.low != b.low { return a.low.cmp(b.low) }
+        keys.key(a.index).cmp(keys.key(b.index)).then(a.index.cmp(b.index))
+    }
+    [head.index for head in heads]
+}
+
+priv fn SortKeys.head(keys: SortKeys, index: u64) -> KeyHead {
+    let key = keys.key(index)
+    KeyHead { high: load_padded(key, 0), low: load_padded(key, 8), index }
+}
+
+priv fn load_padded(key: [u8], from: u64) -> u64 {
+    if key.len >= from + 8 { return std.bytes.load_u64_be(key, from) }
+    let word: u64 = 0
+    for at in from..from + 8 {
+        word = (word << 8) | (if at < key.len { key[at].to_u64() } else { 0 })
+    }
+    word
+}

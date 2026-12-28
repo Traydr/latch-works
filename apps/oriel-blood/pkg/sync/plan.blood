@@ -1,0 +1,154 @@
+/// Planning, from `plan-sync.ts`: the source folder scanned, its hashes taken from the cache or the
+/// files as the hash mode asks, and paired with Pane View's snapshot into uploads, updates, keeps
+/// and deletes (`sync_plan.blood`).
+namespace oriel.sync
+
+/// How many files a plan hashes at once.
+priv const PLAN_HASH_CONCURRENCY: u64 = 16
+
+/// Which files a plan hashes, `HashMode`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum HashMode {
+    /// Every file without a cached hash.
+    All
+    /// None: sizes alone decide, as Sync's Plan button does.
+    None
+    /// Only files whose paired remote entry has a hash and the same size, as a push plans.
+    RemoteAware
+}
+
+/// A plan, `LockstepPlan`.
+@derive(std.Eq, std.Show)
+pub struct LockstepPlan {
+    pub counts: PlanCounts
+    pub items: Vec<SyncPlanItem>
+    pub skipped_entries: Vec<SkippedArchiveEntry>
+    pub source_root: str
+    pub total_bytes: u64
+    pub total_files: u64
+}
+
+/// A plan, and the summary its run ended with.
+pub struct PlanResult { pub plan: LockstepPlan, pub summary: RunSummary }
+
+/// `PlanSyncOptions`, less the snapshot file the CLI reads, which Sync never uses.
+pub struct PlanOptions {
+    pub source_root: str
+    /// The hash cache's folder, `DataRoot.hash_cache`.
+    pub hash_cache: str
+    pub hash_mode: HashMode = .None
+}
+
+/// `selectPlanningHashPaths`: the items a plan hashes, by index, each path once, in the local order.
+priv fn select_planning_hashes(mode: HashMode, local: Vec<oriel.domain.MediaItem>, remote: Vec<RemoteEntrySnapshot>) -> Vec<u64> needs { oriel.domain.Unicode } {
+    if mode is .None { return [] }
+    // The remote entry each local path pairs with, by index; only a remote-aware plan asks.
+    let paired: Map<str, u64> = Map.new()
+    if mode is .RemoteAware {
+        let remote_by_path: Map<str, u64> = Map.new()
+        for i in 0..remote.len() { remote_by_path.insert(remote[i].path.clone(), i) }
+        let pairs = oriel.domain.pair_sync_paths([item.path.clone() for item in local], [entry.path.clone() for entry in remote])
+        for pair in pairs {
+            if remote_by_path.lookup(pair.1) is .Some(at) { paired.insert(pair.0.clone(), at) }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let picked: Vec<u64> = []
+    for i in 0..local.len() {
+        let item = local[i]
+        if item.sha256 is .Some(_) { continue }
+        if mode is .RemoteAware {
+            let .Some(at) = paired.lookup(item.path) else { continue }
+            if remote[at].sha256 is .None || remote[at].size != item.size { continue }
+        }
+        if seen.insert(item.path.clone()) { picked.push(i) }
+    }
+    picked
+}
+
+/// `plannedUploads`: the uploads and updates by index, the first `max_changes` of them when capped,
+/// with how many the cap left out.
+priv fn planned_uploads(items: Vec<SyncPlanItem>, max_changes: Option<u64>) -> (Vec<u64>, u64) {
+    let picked: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].action is .Upload | .Update { picked.push(i) }
+    }
+    cap(move picked, max_changes)
+}
+
+/// `plannedDeletes`.
+priv fn planned_deletes(items: Vec<SyncPlanItem>, max_changes: Option<u64>) -> (Vec<u64>, u64) {
+    let picked: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].action is .Delete { picked.push(i) }
+    }
+    cap(move picked, max_changes)
+}
+
+priv fn cap(move picked: Vec<u64>, max_changes: Option<u64>) -> (Vec<u64>, u64) {
+    // `!maxChanges` lets 0 through uncapped, as the TypeScript does.
+    let max = max_changes ?? 0
+    if max == 0 || picked.len() <= max { return (picked, 0) }
+    let omitted = picked.len() - max
+    picked.truncate(max)
+    (picked, omitted)
+}
+
+/// `planSync`: compares the source folder with Pane View's snapshot, or with nothing, without a
+/// client.
+pub fn plan_sync(options: PlanOptions, client: Option<PaneViewClient>, cancel: oriel.runtime.CancelToken) -> PlanResult needs { Io, oriel.domain.Unicode, Observer } fails { SyncError } {
+    check(cancel)?
+    let remote: Vec<RemoteEntrySnapshot> = []
+    if client is .Some(client) {
+        status("Fetching remote sync snapshot...")
+        remote = fetch_snapshot(client, cancel)?
+        status("Remote snapshot loaded (${oriel.domain.format.count(remote.len())} entries).")
+    }
+    check(cancel)?
+    status("Indexing local archive...")
+    let scanned = scan_and_hash(options, remote, cancel)?
+    check(cancel)?
+
+    let items = create_sync_plan(scanned.items, remote)
+    let total_bytes: u64 = 0
+    for item in scanned.items { total_bytes += item.size }
+    let plan = LockstepPlan {
+        counts: PlanCounts.of(items),
+        items,
+        skipped_entries: scanned.skipped_entries,
+        source_root: scanned.source_root,
+        total_bytes,
+        total_files: scanned.items.len(),
+    }
+    let summary = RunSummary.planned(plan.counts)
+    Observer.emit(.Complete { summary: summary.clone() })
+    PlanResult { plan, summary }
+}
+
+priv fn scan_and_hash(options: PlanOptions, remote: Vec<RemoteEntrySnapshot>, cancel: oriel.runtime.CancelToken) -> ScanResult needs { Io, oriel.domain.Unicode, Observer } fails { SyncError } {
+    let progress = ProgressThrottle.new()
+    defer ProgressThrottle.finish(move progress)
+    let scanned = scan_archive(options.source_root, DEFAULT_SCAN_CONCURRENCY, progress, cancel)?
+    if options.hash_mode is .None { return scanned }
+
+    let loaded = load_hash_cache(scanned.source_root, options.hash_cache)
+    if loaded.warning is .Some(warning) { status("Warning: ${warning}") }
+    let cache = loaded.cache
+    let hits = cache.hydrate(mut scanned.items, scanned.fingerprints)
+    let picked = select_planning_hashes(options.hash_mode, scanned.items, remote)
+    status("Hash cache: ${oriel.domain.format.count(hits)} hit(s); ${oriel.domain.format.count(picked.len())} file(s) require hashing.")
+    if !picked.is_empty() {
+        hash_items(scanned.source_root, mut scanned.items, picked, scanned.fingerprints, PLAN_HASH_CONCURRENCY, progress, cancel)?
+    }
+    cache.update_from_items(scanned.items, scanned.fingerprints)
+    cache.retain([item.path.clone() for item in scanned.items])
+    save_hash_cache(cache)
+    scanned
+}
+
+/// A cache that can't be saved costs the next run its time, so it only warns.
+priv fn save_hash_cache(cache: HashCache) needs { std.sys.Fs, oriel.domain.Unicode, Observer } {
+    try { cache.save()? } catch {
+        std.sys.IoError { kind, .. } => status("Warning: hash cache could not be saved: ${kind.message()}"),
+    }
+}

@@ -1,0 +1,192 @@
+namespace oriel.tidy
+
+// A hash `bits` bits away from zero, flipping from the lowest bit up.
+priv fn grouped_bits(bits: u64) -> Hash64 { Hash64 { bits: if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 } } }
+
+priv fn grouped_shaped(id: i64, hash: Hash64, aspect: f64) -> FingerprintedFile {
+    FingerprintedFile { id, aspect, fingerprint: .Still { hash } }
+}
+
+priv fn grouped_still(id: i64, hash: Hash64) -> FingerprintedFile { grouped_shaped(id, hash, 4.0 / 3.0) }
+
+priv fn grouped_motion(id: i64, duration_ms: f64, frames: Vec<u64>) -> FingerprintedFile {
+    FingerprintedFile { id, aspect: 16.0 / 9.0, fingerprint: .Motion { duration_ms, frames: frames.map { bits => grouped_bits(bits) } } }
+}
+
+// The groups at `level`, as each one's distance and its ids in order: `5: 1 2`.
+priv fn groups_at(files: Vec<FingerprintedFile>, level: SimilarityLevel) -> str {
+    let out = ""
+    for cluster in group_similar_files(files, level) {
+        let ids = cluster.ids.clone()
+        ids.sort()
+        if out.len() > 0 { out.push("; ") }
+        out.push("${cluster.distance}:")
+        for id in ids { out.push(" $id") }
+    }
+    out
+}
+
+test "two stills are one picture up to each level's distance" {
+    // Strict takes 4 bits of 64, Balanced 8 and Loose 12.
+    let most: Vec<(SimilarityLevel, u64)> = [(.Strict, 4), (.Balanced, 8), (.Loose, 12)]
+    for distance in 0u64..=13 {
+        for level in most {
+            let expected = if distance <= level.1 { "$distance: 1 2" } else { "" }
+            assert groups_at([grouped_still(1, grouped_bits(0)), grouped_still(2, grouped_bits(distance))], level.0) == expected
+        }
+    }
+}
+
+test "links chain and the group keeps its largest link" {
+    // 1 and 3 are 8 bits apart, past Strict, but each is 4 from 2.
+    let files: Vec<FingerprintedFile> = [grouped_still(1, Hash64 { bits: 0x0f }), grouped_still(2, Hash64 { bits: 0 }), grouped_still(3, Hash64 { bits: 0xf0 })]
+    assert groups_at(files, .Strict) == "4: 1 2 3"
+}
+
+test "only pictures of one shape are compared" {
+    let none = grouped_bits(0)
+    // Within about 3% of each other they can match; past it, the same hash does not.
+    assert groups_at([grouped_shaped(1, none, 1.5), grouped_shaped(2, none, 1.53)], .Loose) == "0: 1 2"
+    assert groups_at([grouped_shaped(1, none, 1.5), grouped_shaped(2, none, 1.6)], .Loose) == ""
+    // No shape at all is no picture.
+    assert groups_at([grouped_shaped(1, none, 0.0), grouped_shaped(2, none, 0.0)], .Loose) == ""
+    assert groups_at([grouped_shaped(1, none, std.f64.NAN), grouped_shaped(2, none, std.f64.INFINITY)], .Loose) == ""
+}
+
+test "stills never meet motion" {
+    assert groups_at([grouped_shaped(1, grouped_bits(0), 16.0 / 9.0), grouped_motion(2, 3000.0, [0, 0, 0, 0, 0])], .Loose) == ""
+}
+
+test "footage matches by its median frame and a close length" {
+    let zero: Vec<u64> = [0, 0, 0, 0, 0]
+    // Two frames far off (a new intro, a watermark) and three close: the median, 5, is
+    // within Strict's 5; at 6 it is past it, and within Balanced's 9.
+    assert groups_at([grouped_motion(1, 60000.0, zero), grouped_motion(2, 60000.0, [40, 40, 5, 5, 0])], .Strict) == "5: 1 2"
+    assert groups_at([grouped_motion(1, 60000.0, zero), grouped_motion(3, 60000.0, [40, 40, 6, 6, 0])], .Strict) == ""
+    assert groups_at([grouped_motion(1, 60000.0, zero), grouped_motion(3, 60000.0, [40, 40, 6, 6, 0])], .Balanced) == "6: 1 3"
+    // Lengths may differ by 1.5 s or 3% of the longer, whichever is more: 1.8 s at a minute.
+    assert groups_at([grouped_motion(1, 60000.0, zero), grouped_motion(4, 58200.0, zero)], .Strict) == "0: 1 4"
+    assert groups_at([grouped_motion(1, 60000.0, zero), grouped_motion(5, 58100.0, zero)], .Loose) == ""
+    // A short clip gets the 1.5 s.
+    assert groups_at([grouped_motion(6, 4000.0, zero), grouped_motion(7, 5500.0, zero)], .Strict) == "0: 6 7"
+}
+
+// The walk over pairs and the maps of Electron Oriel, as plainly as they can be written.
+struct GroupWalk { parent: Map<i64, i64>, distance: Map<i64, u64> }
+
+priv fn GroupWalk.find(mut walk: GroupWalk, key: i64) -> i64 {
+    if walk.parent.get_cloned(key) is .None {
+        walk.parent.insert(key, key)
+        return key
+    }
+    let root = key
+    while (walk.parent.get_cloned(root) ?? root) != root { root = walk.parent.get_cloned(root) ?? root }
+    root
+}
+
+priv fn GroupWalk.union(mut walk: GroupWalk, left: i64, right: i64, link: u64) {
+    let one = walk.find(left)
+    let other = walk.find(right)
+    let distance = std.num.max(link, std.num.max(walk.distance.get_cloned(one) ?? 0, walk.distance.get_cloned(other) ?? 0))
+    if one != other { walk.parent.insert(other, one) }
+    walk.distance.insert(one, distance)
+}
+
+priv fn GroupWalk.clusters(mut walk: GroupWalk) -> Vec<LinkedSet> {
+    let by_root: Map<i64, Vec<i64>> = Map.new()
+    for key in walk.parent.keys() {
+        let root = walk.find(key)
+        let ids = by_root.get_cloned(root) ?? []
+        ids.push(key)
+        by_root.insert(root, ids)
+    }
+    let out: Vec<LinkedSet> = []
+    for root in by_root.keys() {
+        let ids = by_root.get_cloned(root) ?? []
+        if ids.len() > 1 { out.push(LinkedSet { distance: walk.distance.get_cloned(root) ?? 0, ids }) }
+    }
+    out
+}
+
+test "a block scan links as a walk over pairs does" {
+    let state: u64 = 0x123456789abcdef0
+    let limits: Vec<u64> = [4, 8, 12, 0, 64]
+    for round in 0u64..200 {
+        state = drawn_next(state)
+        let count = state % 300 + 1
+        state = drawn_next(state)
+        let shapes = state % 6 + 1
+        state = drawn_next(state)
+        let families = state % 20 + 1
+        let bases: Vec<u64> = []
+        for i in 0..families { state = drawn_next(state); bases.push(state) }
+        let hashes: Vec<u64> = []
+        let logs: Vec<f64> = []
+        let stills = GroupStills.new()
+        for index in 0..count {
+            state = drawn_next(state)
+            let hash = bases[state % families]
+            state = drawn_next(state)
+            for flip in 0..state % 16 {
+                state = drawn_next(state)
+                hash = hash ^ (1u64 << (state % 64))
+            }
+            // Aspects near bin edges, so neighbours and the tolerance both matter.
+            state = drawn_next(state)
+            let aspect = 0.5 + (state % shapes).to_f64() * 0.031
+            state = drawn_next(state)
+            let log_aspect = oriel.domain.number.v8_log(aspect + (state % 7).to_f64() * 0.004)
+            hashes.push(hash)
+            logs.push(log_aspect)
+            stills.push(index.to_i64() + 1, log_aspect, Hash64 { bits: hash })
+        }
+        let limit = limits[round % 5]
+        // Bins in the order first seen, each meeting itself and the next one up.
+        let bins: Map<i64, Vec<u64>> = Map.new()
+        for index in 0..count {
+            let key = group_bin_key(logs[index])
+            let members = bins.get_cloned(key) ?? []
+            members.push(index)
+            bins.insert(key, members)
+        }
+        let walk = GroupWalk { parent: Map.new(), distance: Map.new() }
+        for key in bins.keys() {
+            let members = bins.get_cloned(key) ?? []
+            let above = bins.get_cloned(key + 1) ?? []
+            for at in 0..members.len() {
+                let left = members[at]
+                let rest = members.slice(at + 1, members.len())
+                rest.append_copy(above)
+                for right in rest {
+                    let distance = (hashes[left] ^ hashes[right]).popcount()
+                    if distance <= limit && std.f64.abs(logs[left] - logs[right]) <= GROUP_ASPECT_TOLERANCE {
+                        walk.union(left.to_i64() + 1, right.to_i64() + 1, distance)
+                    }
+                }
+            }
+        }
+        assert stills.clusters(limit) == walk.clusters()
+    }
+}
+
+test "fingerprints round trip through their stored form" {
+    let still = Fingerprint.Still { hash: Hash64 { bits: 0xac24b64bb9994b27 } }
+    assert still.to_text() == "s:ac24b64bb9994b27"
+    assert Fingerprint.parse("s:ac24b64bb9994b27") == .Some(still)
+    let motion = Fingerprint.Motion { duration_ms: 649.5, frames: [Hash64 { bits: 1 }, Hash64 { bits: std.u64.MAX }] }
+    assert motion.to_text() == "m:650:0000000000000001.ffffffffffffffff"
+    assert Fingerprint.parse(motion.to_text()) == .Some(Fingerprint.Motion { duration_ms: 650.0, frames: [Hash64 { bits: 1 }, Hash64 { bits: std.u64.MAX }] })
+    assert Fingerprint.parse("s:xyz") == .None
+    assert Fingerprint.parse("m:650") == .None
+}
+
+test "short or missing delays show for 100 ms" {
+    assert animation_frame_times([0i32, 40, 10, 11], 5) == [100, 40, 100, 11, 100]
+}
+
+test "samples take the frame on screen at each position" {
+    // 650 ms: the samples fall at 65, 195, 325, 455 and 585 ms.
+    assert sampled_pages([100u64, 40, 100, 100, 250, 60]) == [0, 2, 3, 4, 4]
+    let none: Vec<u64> = []
+    assert sampled_pages(none) == [0, 0, 0, 0, 0]
+}

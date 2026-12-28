@@ -1,0 +1,226 @@
+/// What Convert would change: every file the archive policy (`oriel.format`) would convert or
+/// rename, and why the others are left alone. `optimize_queries.blood` reads the rows.
+namespace oriel.tidy
+
+/// What the policy reads of a catalogued image or video.
+pub struct PolicyRow {
+    id: i64
+    kind: FileKind
+    format: Option<FileFormat>
+    name: str
+    dir: str
+    rel_path: str
+    frames: Option<i64> = .None
+    /// It would not decode.
+    unread: bool = false
+    video_codec: Option<str> = .None
+    audio_streams: Option<i64> = .None
+    audio_codec: Option<str> = .None
+    not_smaller: bool = false
+}
+
+/// What the archive policy would do with a file.
+@derive(Eq, Show)
+pub struct PlannedChange {
+    id: i64
+    category: OptimizeCategory
+    target_name: str
+    /// For an animation, the MIME type its frames are read as.
+    mime_type: Option<str> = .None
+    /// For a video, what happens to each track.
+    tracks: Option<TrackPlans> = .None
+}
+
+/// What happens to a video's tracks.
+@derive(Copy, Eq, Show)
+pub struct TrackPlans { video: oriel.format.VideoTrackPlan, audio: oriel.format.AudioTrackPlan }
+
+/// A file the archive policy would change, and how.
+@derive(Eq, Show)
+pub struct OptimizeCandidate { change: PlannedChange, record: FileRecord }
+
+/// Convert's candidates under a root, and how many files each reason left out, in the order the
+/// reasons first came up.
+pub struct CandidateScan { candidates: Vec<OptimizeCandidate>, skipped: Vec<SkipCount> }
+
+/// Counts one more file left out for `reason`.
+priv fn skip_one(mut skipped: Vec<SkipCount>, move reason: SkipReason) {
+    for at in 0..skipped.len() {
+        if skipped[at].reason == reason { skipped[at].files += 1; return }
+    }
+    skipped.push(SkipCount { reason: move reason, files: 1 })
+}
+
+priv fn archive_image_format(format: Option<FileFormat>) -> Option<oriel.format.ArchiveImageFormat> {
+    match format {
+        .Some(.Png) => .Some(.Png)
+        .Some(.Jpeg) => .Some(.Jpeg)
+        .Some(.Gif) => .Some(.Gif)
+        .Some(.Webp) => .Some(.Webp)
+        .Some(.Bmp) => .Some(.Bmp)
+        .Some(.Avif) => .Some(.Avif)
+        _ => .None
+    }
+}
+
+/// The container of a video of `format`, or `.None` for a format no container is.
+pub fn video_container(format: Option<FileFormat>) -> Option<oriel.format.VideoContainer> {
+    match format {
+        .Some(.Mp4) => .Some(.Mp4)
+        .Some(.Mov) => .Some(.Mov)
+        .Some(.Matroska) => .Some(.Matroska)
+        .Some(.Webm) => .Some(.Webm)
+        .Some(.Mpegts) => .Some(.Mpegts)
+        .Some(.Avi) => .Some(.Avi)
+        .Some(.Flv) => .Some(.Flv)
+        .Some(.Asf) => .Some(.Asf)
+        _ => .None
+    }
+}
+
+/// What the video policy knows of a catalogued video, or `.None` for a format no container is.
+pub fn video_source_of(record: FileRecord) -> Option<oriel.format.ArchiveVideoSource> {
+    video_source(record.name, record.format, record.video_codec, record.audio_streams, record.audio_codec)
+}
+
+priv fn video_source(name: str, format: Option<FileFormat>, video_codec: Option<str>, audio_streams: Option<i64>, audio_codec: Option<str>) -> Option<oriel.format.ArchiveVideoSource> {
+    let .Some(container) = video_container(format) else { return .None }
+    let source = oriel.format.ArchiveVideoSource { file_name: name.clone(), container, video_codec: .None, audio_codec: .None }
+    if video_codec is .Some(codec) { source.video_codec = .Some(oriel.format.VideoCodec.from_ffprobe(codec)) }
+    if (audio_streams ?? 0) > 0 && audio_codec is .Some(codec) {
+        source.audio_codec = .Some(oriel.format.AudioCodec.from_ffprobe(codec))
+    }
+    .Some(source)
+}
+
+/// Where a renamed file would lie, as names are compared: lowercased.
+priv fn target_path(dir: str, name: str) -> str {
+    oriel.domain.lowercase(if dir.is_empty() { name.clone() } else { "$dir/$name" })
+}
+
+/// Every row the archive policy would convert or rename, and how many of the others each reason
+/// left out. A conversion whose target name is already taken, by a file or an earlier candidate,
+/// is skipped, never overwritten, and a file an earlier conversion could not shrink is left as it
+/// is. Members of duplicate sets are converted like any other: identical copies share one encode
+/// and stay identical. `taken` is the lowercased path of every file under the root.
+pub fn plan_changes(rows: [PolicyRow], move taken: Map<str, bool>) -> (Vec<PlannedChange>, Vec<SkipCount>) {
+    let changes: Vec<PlannedChange> = []
+    let skipped: Vec<SkipCount> = []
+    for row in rows {
+        if row.unread {
+            skip_one(mut skipped, .WontDecode)
+            continue
+        }
+        let planned = if row.kind == .Image { image_plan(row, mut skipped) } else { video_plan(row, mut skipped) }
+        let .Some(change) = planned else { continue }
+        if row.not_smaller {
+            skip_one(mut skipped, .NotSmaller)
+            continue
+        }
+        let target = target_path(row.dir, change.target_name)
+        if target != oriel.domain.lowercase(row.rel_path) && taken.contains(target) {
+            skip_one(mut skipped, .NameTaken)
+            continue
+        }
+        taken.insert(target, true)
+        changes.push(change)
+    }
+    (changes, skipped)
+}
+
+priv fn image_plan(row: PolicyRow, mut skipped: Vec<SkipCount>) -> Option<PlannedChange> {
+    let .Some(format) = archive_image_format(row.format) else {
+        if row.format is .Some(kept) && (kept == .Tiff || kept == .Heic) { skip_one(mut skipped, .StillKept { format: kept }) }
+        return .None
+    }
+    let frames = std.num.clamp(row.frames ?? 1, 0, std.u32.MAX.to_i64()).to_u32()
+    let .Some(plan) = oriel.format.plan_archive_image(oriel.format.ArchiveImageSource { file_name: row.name.clone(), format, frame_count: frames }) else { return .None }
+    let change = PlannedChange { id: row.id, category: .StillToAvif, target_name: plan.file_name.clone() }
+    match plan.action {
+        .ConvertAvif => {}
+        .RenameAvif => { change.category = .RenameAvif }
+        .ConvertMp4 => {
+            change.category = .AnimationToMp4
+            change.mime_type = match format {
+                .Gif => .Some("image/gif")
+                .Webp => .Some("image/webp")
+                .Png => .Some("image/png")
+                _ => { return .None }
+            }
+        }
+        .RenameMp4 => { return .None }
+    }
+    .Some(change)
+}
+
+priv fn video_plan(row: PolicyRow, mut skipped: Vec<SkipCount>) -> Option<PlannedChange> {
+    let .Some(source) = video_source(row.name, row.format, row.video_codec, row.audio_streams, row.audio_codec) else { return .None }
+    let .Some(plan) = oriel.format.plan_archive_video(source) else { return .None }
+    match plan {
+        .RenameMp4 { file_name } => .Some(PlannedChange { id: row.id, category: .RenameMp4, target_name: file_name.clone() })
+        .ConvertMp4 { file_name, video, audio } => .Some(PlannedChange {
+            id: row.id
+            category: if video == .Copy && audio == .Copy { .VideoRemux } else { .VideoConvert }
+            target_name: file_name.clone()
+            tracks: .Some(TrackPlans { video, audio })
+        })
+        .Unsupported { reason } => {
+            skip_one(mut skipped, .Unsupported { reason: reason.clone() })
+            .None
+        }
+    }
+}
+
+/// The categories in the order Convert lists them.
+priv const CATEGORY_ORDER: [OptimizeCategory; 6] = [.StillToAvif, .AnimationToMp4, .VideoRemux, .VideoConvert, .RenameAvif, .RenameMp4]
+
+/// What Convert would change, by category. `removable` names the files the open duplicate sets'
+/// suggestions would remove.
+pub fn summarize_candidates(scan: CandidateScan, removable: [i64]) -> OptimizeSummary {
+    let duplicates = id_set(removable)
+    let counted: Map<str, bool> = Map.new()
+    let categories: Vec<CategoryCount> = []
+    for category in CATEGORY_ORDER {
+        let count = CategoryCount { category, files: 0, bytes: 0, duplicate_bytes: 0, estimate: .None }
+        for candidate in scan.candidates {
+            if candidate.change.category != category { continue }
+            count.files += 1
+            let inode = candidate.record.inode()
+            if counted.contains(inode) { continue }
+            counted.insert(inode, true)
+            count.bytes += candidate.record.size
+            if duplicates.contains(candidate.record.id) { count.duplicate_bytes += candidate.record.size }
+        }
+        categories.push(count)
+    }
+    OptimizeSummary { categories, skipped: scan.skipped.clone() }
+}
+
+priv fn id_set(ids: [i64]) -> Map<i64, bool> {
+    let set: Map<i64, bool> = Map.with_capacity(ids.len)
+    for id in ids { set.insert(id, true) }
+    set
+}
+
+/// A file whose extension does not name its bytes, and the name it would get.
+@derive(Eq, Show)
+pub struct ExtensionFix { record: FileRecord, name: str }
+
+/// The extensions Clean up would fix: AVIF and MP4 under other names from Convert's candidates,
+/// then every other file of `mismatched`, those whose extension does not name their bytes.
+pub fn plan_extension_fixes(candidates: [OptimizeCandidate], mismatched: [FileRecord]) -> Vec<ExtensionFix> {
+    let fixes: Vec<ExtensionFix> = []
+    let listed: Map<i64, bool> = Map.new()
+    for candidate in candidates {
+        if candidate.change.category != .RenameAvif && candidate.change.category != .RenameMp4 { continue }
+        listed.insert(candidate.record.id, true)
+        fixes.push(ExtensionFix { record: candidate.record.clone(), name: candidate.change.target_name.clone() })
+    }
+    for record in mismatched {
+        let .Some(format) = record.format else { continue }
+        let .Some(extension) = preferred_extension(format) else { continue }
+        if listed.contains(record.id) { continue }
+        fixes.push(ExtensionFix { record: record.clone(), name: oriel.format.replace_file_extension(record.name, extension) })
+    }
+    fixes
+}

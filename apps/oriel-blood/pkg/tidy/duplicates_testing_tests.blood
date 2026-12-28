@@ -1,0 +1,40 @@
+/// What the duplicates and optimize tests share.
+namespace oriel.tidy
+
+/// The Rust tests' xorshift, so both walk the same made-up sets.
+@overflow(wrap) fn random_below(mut state: u64, below: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state % below
+}
+
+/// Name order for these tests, right for the names they use: this package may not provide
+/// `oriel.domain.Unicode.Live`, since its dependency on `oriel.domain` lacks `allow_ffi`.
+layer PlainUnicode: oriel.domain.Unicode {
+    fn compare(order: oriel.domain.Collation, a: str, b: str) -> std.Ordering {
+        plain_key(order, a).cmp(plain_key(order, b))
+    }
+
+    fn push_sort_key(order: oriel.domain.Collation, text: str, mut key: Vec<u8>) {
+        key.append_copy(plain_key(order, text))
+    }
+
+    fn nfc(text: str) -> str { text.clone() }
+}
+
+/// Letters without case or umlaut, and in `Natural` a run of digits by its length first.
+priv fn plain_key(order: oriel.domain.Collation, text: str) -> Vec<u8> {
+    let plain = oriel.domain.lowercase(text).replace("\u{F6}", "o")
+    let key: Vec<u8> = []
+    let at: u64 = 0
+    while at < plain.len() {
+        let end = at
+        while end < plain.len() && plain.byte(end) >= '0' && plain.byte(end) <= '9' { end += 1 }
+        if end > at && order == .Natural { key.push('0' + (end - at).to_u8()) }
+        end = std.num.max(end, at + 1)
+        for index in at..end { key.push(plain.byte(index)) }
+        at = end
+    }
+    key
+}

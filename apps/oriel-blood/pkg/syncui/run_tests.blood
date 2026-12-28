@@ -1,0 +1,63 @@
+namespace oriel.syncui
+
+test "prune waits for the plan's push and runs once" {
+    let counts = oriel.sync.PlanCounts { delete: 2, keep: 1, upload: 1 }
+    assert (prune_refusal(.None, .None, false) ?? "").starts_with("Run Plan first")
+    assert (prune_refusal(.Some(("p", counts)), .None, false) ?? "").starts_with("Push this plan's")
+    assert prune_refusal(.Some(("p", counts)), .None, true).is_none()
+    assert (prune_refusal(.Some(("p", counts)), .Some("p"), true) ?? "").contains("Run Plan again")
+    assert prune_refusal(.Some(("q", counts)), .Some("p"), true).is_none()
+    assert (prune_refusal(.Some(("p", oriel.sync.PlanCounts { keep: 3 })), .None, true) ?? "").contains("no remote deletes")
+}
+
+test "rates spread bytes over their transfer" {
+    let spans = [TransferSpan { from: 0.0, to: 2000.0, bytes: 2000.0 }]
+    assert current_rate(2000.0, 0.0, spans) == 1000.0
+    assert estimate_remaining_ms(1000.0, 1000.0) == .Some(1000.0)
+    assert estimate_remaining_ms(10.0, 0.0) == .None
+    std.r#test.assert_eq("series", throughput_series(4, 0.0, 2000.0, spans), [1000.0, 1000.0, 1000.0, 1000.0])
+}
+
+test "failures mark the chart where they happened" {
+    // A run queued at 1 s and ended at 5 s: failures at 2 s and 5 s sit a quarter of the way along
+    // and at the right edge; one logged before the queue at the left edge.
+    std.r#test.assert_eq("marks", failure_marks(1000.0, 5000.0, [2000.0, 5000.0, 500.0]), [0.25f32, 1.0f32, 0.0f32])
+    // The span is at least a second, as the series' is.
+    std.r#test.assert_eq("short", failure_marks(0.0, 100.0, [250.0]), [0.25f32])
+}
+
+priv fn event(current: u64, path: str) -> oriel.sync.ItemEvent {
+    oriel.sync.ItemEvent { action: .Upload, bytes: .Some(100), current, path: path.clone(), total: 2 }
+}
+
+test "a run's events reach the plan's changes and only its own end ends it" {
+    provide { std.sys.Host, oriel.domain.Unicode.Live } {
+        let remote = oriel.sync.RemoteEntrySnapshot { path: "a.jpg", size: 100 }
+        let items: Vec<oriel.sync.SyncPlanItem> = [
+            oriel.sync.SyncPlanItem { action: .Upload, path: "a.jpg", remote: .Some(remote.clone()) }
+            oriel.sync.SyncPlanItem { action: .Upload, path: "b.jpg", remote: .Some(remote) }
+        ]
+        let facts = PlanFacts.of(items)
+        let run = RunState {}
+        run.track(2)
+        run.begin(.Push, "Pushing", 1000)
+        run.apply(facts, .Complete { summary: oriel.sync.RunSummary.planned(oriel.sync.PlanCounts { upload: 2 }) }, 1100)
+        assert run.progress.phase is .Preparing
+        run.apply(facts, .ItemsQueued { action: .Push, total: 2, total_bytes: 200 }, 2000)
+        run.apply(facts, .ItemStart { item: event(1, "a.jpg") }, 2000)
+        run.apply(facts, .ItemSuccess { item: event(1, "a.jpg") }, 3000)
+        run.apply(facts, .ItemFailure { item: event(2, "b.jpg"), error: "The server said 503" }, 4000)
+        assert run.tally() == (1, 1)
+        assert run.ratio() == .Some(1.0f32)
+        assert run.rate() == 100.0
+        assert run.logs[run.logs.len() - 1] == "[2/2] failed b.jpg: The server said 503"
+        let ended = oriel.sync.RunSummary { action: .Push, completed_at: 0, status: .Failed, applied: 1, failed: 1 }
+        run.apply(facts, .Complete { summary: ended }, 5000)
+        run.finish(.Done, .None, 6000)
+        assert run.progress.phase is .Done && !run.running
+        assert run.progress.ended_at == .Some(4000.0)
+        assert run.label == "push failed"
+        run.finish(.Error, .Some("No"), 7000)
+        assert run.progress.phase is .Error
+    }
+}

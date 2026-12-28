@@ -1,0 +1,50 @@
+/// What a sync call fails with. The messages are shown to people as they stand.
+namespace oriel.sync
+
+@derive(std.Eq, std.Show)
+pub enum SyncError {
+    /// The run's token was cancelled.
+    Cancelled
+    Failed { failure: Failure }
+    /// Every attempt to record the run's outcome failed; Pane View still shows it as running.
+    Unfinalized { run: UnfinalizedSyncRun }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Failure {
+    pub message: str
+    /// What lay under it, shown in brackets beside a failed item.
+    pub cause: Option<str> = .None
+    /// The server or the link is overloaded, or could not be reached: a push backs off on these.
+    pub overload: bool = false
+    /// The source folder itself is missing or was replaced, which stops a whole prune.
+    pub stops_run: bool = false
+}
+
+priv fn failed(message: str) -> SyncError { .Failed { failure: Failure { message: message.clone() } } }
+
+pub fn SyncError.message(e: SyncError) -> str {
+    match e {
+        .Cancelled => "Run cancelled by user",
+        .Failed { failure } => failure.message.clone(),
+        .Unfinalized { run } => run.message.clone(),
+    }
+}
+
+/// `formatPushError`: the error's message, with its cause's in brackets when it has one.
+priv fn format_push_error(e: SyncError) -> str {
+    if e is .Failed { failure } {
+        if failure.cause is .Some(cause) { return "${failure.message} (${cause})" }
+    }
+    e.message()
+}
+
+pub fn SyncError.is_overload(e: SyncError) -> bool {
+    match e {
+        .Failed { failure } => failure.overload,
+        .Cancelled | .Unfinalized { .. } => false,
+    }
+}
+
+/// The error of a file call no rule words otherwise, as the operating system says it.
+priv fn io_failure(e: std.sys.IoError) -> SyncError { failed(e.kind.message()) }

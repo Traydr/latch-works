@@ -1,0 +1,106 @@
+/// `comics.blood` and `browser_entries.blood` against their files in `conformance/media-domain`.
+namespace oriel.domain
+
+@derive(std.Json) priv struct ComicVectors { cases: Vec<ComicCase> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ComicCase {
+    about: str
+    items: Vec<PageItem>
+    root_path: Option<str>
+    leaf_folders_only: bool
+    folders: Option<Vec<FolderParent>>
+    comics: Vec<ComicSummary>
+    orders: Vec<SortCase>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PageItem { id: str, name: str, path: str, mtime_ms: f64, media_type: MediaType }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct FolderParent { parent_path: str }
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "camelCase")
+priv struct ComicSummary { id: str, folder_path: str, name: str, cover_id: str, page_ids: Vec<str> }
+
+impl NamedPath for PageItem {
+    fn name(item: PageItem) -> view str { item.name }
+    fn path(item: PageItem) -> view str { item.path }
+}
+
+impl SortableMediaItem for PageItem { fn mtime_ms(item: PageItem) -> f64 { item.mtime_ms } }
+
+impl ComicMediaItem for PageItem {
+    fn id(item: PageItem) -> view str { item.id }
+    fn media_type(item: PageItem) -> MediaType { item.media_type }
+}
+
+priv fn comics_of(case: ComicCase) -> Vec<ComicEntry> needs { Unicode } {
+    let parents: Vec<str> = []
+    if case.folders is .Some(folders) {
+        for folder in folders { parents.push(folder.parent_path.clone()) }
+    }
+    build_comic_entries(case.items, case.root_path, ComicOptions { leaf_folders_only: case.leaf_folders_only, folder_parent_paths: parents })
+}
+
+test "pages group into comics as the vectors" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<ComicVectors>("comics.json")?.cases {
+            let comics: Vec<ComicSummary> = [ComicSummary {
+                id: comic.id.clone(), folder_path: comic.folder_path.clone(), name: comic.name.clone(),
+                cover_id: case.items[comic.cover].id.clone(),
+                page_ids: [case.items[page].id.clone() for page in comic.pages],
+            } for comic in comics_of(case)]
+            check(mut problems, case.about, case.comics, comics)
+        }
+        assert_none(problems, "groupings differ")
+    }
+}
+
+test "comics sort in every mode as the vectors" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<ComicVectors>("comics.json")?.cases {
+            let comics = comics_of(case)
+            for order in case.orders {
+                let ids: Vec<str> = [comics[index].id.clone() for index in sort_comic_entries(comics, case.items, order.mode, order.seed)]
+                check(mut problems, "${case.about} in ${order.mode} with seed ${order.seed}", order.ids, ids)
+            }
+        }
+        assert_none(problems, "comic orders differ")
+    }
+}
+
+@derive(std.Json) priv struct BrowserVectors { cases: Vec<BrowserCase> }
+@derive(std.Json) priv struct BrowserCase { about: str, folders: Vec<FolderNode>, items: Vec<MediaItem>, comics: Vec<ComicSummary>, views: Vec<ViewCase> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ViewCase { recursive: bool, comic_mode: bool, sort_mode: GallerySortMode, entries: Vec<EntrySummary> }
+
+@derive(std.Json, Eq, Show) @std.Json(tag: "kind", rename_all: "lowercase", rename_all_fields: "camelCase")
+priv enum EntrySummary {
+    Folder { key: str, path: str, name: str }
+    Comic { key: str, comic_id: str }
+    Media { key: str, media_id: str, media_index: u64 }
+}
+
+test "the gallery's entries are the vectors' in every view" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<BrowserVectors>("browser-entries.json")?.cases {
+            // The entries read only a comic's id, so its pages stay out.
+            let comics: Vec<ComicEntry> = [ComicEntry { cover: 0, folder_path: comic.folder_path.clone(), id: comic.id.clone(), name: comic.name.clone(), pages: [] } for comic in case.comics]
+            for shown in case.views {
+                let entries: Vec<EntrySummary> = []
+                for entry in build_browser_entries(case.folders, comics, case.items, BrowserView { recursive: shown.recursive, comic_mode: shown.comic_mode, sort_mode: shown.sort_mode }) {
+                    let key = entry.key().to_owned()
+                    entries.push(match entry {
+                        .Folder { folder, .. } => EntrySummary.Folder { key, path: case.folders[folder].path.clone(), name: case.folders[folder].name.clone() }
+                        .Comic { comic, .. } => EntrySummary.Comic { key, comic_id: comics[comic].id.clone() }
+                        .Media { media_index, .. } => EntrySummary.Media { key, media_id: case.items[media_index].id.clone(), media_index }
+                    })
+                }
+                check(mut problems, "${case.about}, recursive ${shown.recursive}, comic mode ${shown.comic_mode}, ${shown.sort_mode}", shown.entries, entries)
+            }
+        }
+        assert_none(problems, "listings differ")
+    }
+}

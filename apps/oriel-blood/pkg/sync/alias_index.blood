@@ -1,0 +1,102 @@
+/// `DirectoryAliasIndex`, from `directory-alias-index.ts`: the entries under the source folder that
+/// planning treats as one path, across case, Unicode form, and jpeg and jpg.
+namespace oriel.sync
+
+/// Coarse file systems store folder times in steps of up to 2 s, so a listing this close to its
+/// folder's last change is never reused; 1 s of it allows for clock skew.
+priv const RACY_LISTING_WINDOW_NS: i64 = 3_000_000_000
+
+/// `isListingReusable`: whether a listing taken at `listed_at_ns` may be reused while its folder
+/// keeps these times.
+priv fn listing_is_reusable(listed_at_ns: i64, modified_ns: i64, changed_ns: i64) -> bool {
+    listed_at_ns - std.num.max(modified_ns, changed_ns) > RACY_LISTING_WINDOW_NS
+}
+
+/// Finds a path's other spellings, reusing each folder's listing while the folder is unchanged.
+struct DirectoryAliasIndex { source_root: str, listings: Map<str, DirectoryListing> }
+
+struct DirectoryListing {
+    state: FolderState
+    /// Whether the folder last changed long enough before the listing for it to be reused.
+    reusable: bool
+    /// The names under each spelling planning compares them by, as files and as folders.
+    files: Map<str, Vec<str>>
+    folders: Map<str, Vec<str>>
+}
+
+@derive(Copy, std.Eq)
+struct FolderState { dev: u64, ino: u64, mtime_ns: i64, ctime_ns: i64 }
+
+pub fn DirectoryAliasIndex.new(source_root: str) -> DirectoryAliasIndex {
+    DirectoryAliasIndex { source_root: source_root.clone(), listings: Map.new() }
+}
+
+/// Archive paths planning would treat as `archive_path`: folders match across case and Unicode, the
+/// file name also across jpeg and jpg.
+pub fn DirectoryAliasIndex.find_equivalent_paths(mut x: DirectoryAliasIndex, archive_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode } fails { SyncError } {
+    let segments = archive_path.split("/")
+    let candidates: Vec<str> = [""]
+    for i in 0..segments.len() {
+        let is_file = i + 1 == segments.len()
+        let wanted = if is_file { oriel.domain.normalize_path_for_compare(segments[i]) } else { oriel.domain.normalize_path_for_compare_keeping_extensions(segments[i]) }
+        let next: Vec<str> = []
+        for parent in candidates {
+            for name in names_matching(mut x, parent, wanted, is_file)? {
+                next.push(if parent.is_empty() { name.clone() } else { "${parent}/${name}" })
+            }
+        }
+        candidates = move next
+    }
+    candidates
+}
+
+priv fn names_matching(mut x: DirectoryAliasIndex, archive_dir: str, wanted: str, is_file: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode } fails { SyncError } {
+    if !read_listing(mut x, archive_dir)? { return [] }
+    let .Some(listing) = x.listings.get_view(archive_dir) else { return [] }
+    let names = if is_file { listing.files.lookup(wanted) } else { listing.folders.lookup(wanted) }
+    names ?? []
+}
+
+/// Brings the folder's listing up to date; false when there is no such folder.
+priv fn read_listing(mut x: DirectoryAliasIndex, archive_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, oriel.domain.Unicode } fails { SyncError } {
+    let folder = if archive_dir.is_empty() { x.source_root.clone() } else { resolve_local_file_path(x.source_root, archive_dir)? }
+    // Stat before listing: a change between the two leaves newer times than the stored ones, so the
+    // next lookup reads the folder again.
+    let listed_at_ns = std.sys.Clock.wall().ns
+    let facts = try { oriel.runtime.facts_followed(folder)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = x.listings.remove(archive_dir)
+            if is_missing(kind) { return false }
+            fail cannot("stat", folder, kind)
+        },
+    }
+    let state = FolderState { dev: facts.dev, ino: facts.ino, mtime_ns: facts.mtime_ns, ctime_ns: facts.ctime_ns }
+    if x.listings.get_view(archive_dir) is .Some(known) && known.reusable && known.state == state { return true }
+    let _ = x.listings.remove(archive_dir)
+    if !facts.is_folder() { return false }
+    let read = try { oriel.runtime.read_folder(folder)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_missing(kind) { return false }
+            fail cannot("read", folder, kind)
+        },
+    }
+    if read.skipped > 0 { fail failed("cannot read ${folder}: ${read.skipped} of its entries could not be read") }
+    let listing = DirectoryListing {
+        state,
+        reusable: listing_is_reusable(listed_at_ns, state.mtime_ns, state.ctime_ns),
+        files: Map.new(),
+        folders: Map.new(),
+    }
+    for entry in read.entries {
+        add_name(mut listing.files, oriel.domain.normalize_path_for_compare(entry.name), entry.name)
+        add_name(mut listing.folders, oriel.domain.normalize_path_for_compare_keeping_extensions(entry.name), entry.name)
+    }
+    let _ = x.listings.insert(archive_dir.clone(), move listing)
+    true
+}
+
+priv fn add_name(mut index: Map<str, Vec<str>>, move key: str, name: str) {
+    let names = index.lookup(key) ?? []
+    names.push(name.clone())
+    let _ = index.insert(key, names)
+}

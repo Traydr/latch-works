@@ -1,0 +1,205 @@
+/// The fingerprint pass: a perceptual hash for stills, five frame hashes for videos and
+/// animations. It decodes every picture, so it runs as analysis after the scan. Each file is
+/// checked against the catalog just before and after.
+namespace oriel.tidy
+
+priv struct Unprinted {
+    file: SelectedFile
+    path: str
+    is_image: bool
+    frames: i64
+    duration_ms: Option<f64>
+    pixels: f64
+}
+
+/// How many files of a root the pass would fingerprint now.
+pub fn pending_fingerprints(mut db: bsqlite.Database, root_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", FINGERPRINT_VERSION)
+    params.int("root", root_id)
+    cell_int(query_named(mut db, "SELECT COUNT(*) FROM files f
+        WHERE f.fingerprint_version < :version AND $FINGERPRINTABLE_SQL AND f.root_id = :root", params)?.rows[0], 0)?
+}
+
+/// Fingerprints what has no print yet. The fingerprints' generation moves once, when the pass
+/// ends or stops: clusters made afresh from half the prints would break up a set whose files a
+/// change has just rewritten, under the owner reviewing it, until the pass had printed them all.
+pub fn run_fingerprint_pass(catalog: Catalog, media: Media, root_id: Option<i64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let printed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let outcome = try fingerprint_pending(catalog, media, root_id, printed)
+    if printed.load(.Acquire) { catalog.ask { mut db => try prints_changed(mut db) }? }
+    if outcome is .Err(error) { fail error.clone() }
+}
+
+priv fn fingerprint_pending(catalog: Catalog, media: Media, root_id: Option<i64>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    // Pictures come first.
+    let pending = catalog.ask { mut db => try unprinted_files(mut db, root_id) }?
+    let pictures = pending.len()
+    for index in 0..pending.len() { if !pending[index].is_image { pictures = index; break } }
+    Progress.phase("Fingerprinting pictures and videos", pending.len())
+    let finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    // A still is one libvips decode on one thread, so one still per core.
+    if media.vips is .Some(vips) {
+        run_concurrently(pictures, per_core(), 1) { index, _ => try {
+            fingerprint_picture(catalog, vips, pending[index], printed)?
+            Progress.done(finished.fetch_add(1, .AcqRel) + 1)
+        } }?
+    } else {
+        // They wait for a later analysis.
+        Progress.done(finished.fetch_add(pictures, .AcqRel) + pictures)
+    }
+    let videos = pending[pictures..pending.len()].to_vec()
+    fingerprint_videos(catalog, media, videos, printed, finished)?
+}
+
+priv fn unprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unprinted> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", FINGERPRINT_VERSION)
+    let within = root_clause(mut params, root_id)
+    let rows = query_named(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms, f.kind,
+        f.frames, f.duration_ms, f.width, f.height
+      FROM files f JOIN roots r ON r.id = f.root_id
+      WHERE f.fingerprint_version < :version AND $FINGERPRINTABLE_SQL
+        $within
+      ORDER BY f.kind, f.id", params)?
+    let pending: Vec<Unprinted> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        let rel_path = cell_text(row, 3)?
+        pending.push(Unprinted {
+            path: to_absolute_path(cell_text(row, 2)?, rel_path)
+            file: SelectedFile { id: cell_int(row, 0)?, root_id: cell_int(row, 1)?, rel_path, size: cell_int(row, 4)?, mtime_ms: cell_real(row, 5)? }
+            is_image: cell_kind(row, 6)? == .Image
+            frames: cell_opt_int(row, 7)? ?? 1
+            duration_ms: cell_opt_real(row, 8)?
+            pixels: (cell_opt_int(row, 9)? ?? 0).to_f64() * (cell_opt_int(row, 10)? ?? 0).to_f64()
+        })
+    }
+    pending
+}
+
+/// Whether the catalog still has the file as the pass selected it, without a print yet.
+priv fn wants_print(catalog: Catalog, file: SelectedFile) -> bool needs { std.sys.Fs } fails { TidyError } {
+    catalog.ask { mut db => try still_wants(mut db, file, "fingerprint_version", FINGERPRINT_VERSION) }?
+}
+
+/// Prints a still or an animation.
+priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, Progress, oriel.media.Native } fails { TidyError } {
+    if !wants_print(catalog, pending.file)? { return }
+    // A libvips decode runs in this process, and a pause lets it finish.
+    Progress.runs_through_pause(true)
+    let made = if pending.frames > 1 { try print_of_animation(vips, pending.path) } else { try fingerprint_still(vips, pending.path) }
+    Progress.runs_through_pause(false)
+    record_print(catalog, pending.file, made, printed)?
+}
+
+priv fn print_of_animation(vips: oriel.media.Vips, path: str) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
+    let probe = vips.probe(path) catch { oriel.media.Error { message } => fail FingerprintError.Failed { message } }
+    fingerprint_animation(vips, path, animation_frame_times(probe.frame_delays_ms, probe.frames.to_u64()))?
+}
+
+/// One ffmpeg run of one video: `video` is its place in the pass's list.
+priv struct VideoRun { video: u64, run: FrameRun, cost: f64 }
+
+/// A video's frames as its runs bring them in, and how many runs are left.
+priv struct VideoFrames { frames: Vec<Option<Result<Hash64, FingerprintError>>> = [], left: u64 = 0 }
+
+/// Prints videos. A video's five frames are decoded in as few ffmpeg runs of one thread as give the
+/// same bytes: one run for the samples that start from the same keyframe. The runs are taken one
+/// per core like stills, the longest first so that no long video is left alone at the end, and a
+/// pause waits for one run, never a whole video in turn. The video is recorded once its last run is
+/// in.
+priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], printed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
+    let .Some(ffmpeg) = media.ffmpeg else {
+        // They wait for a later analysis.
+        Progress.done(finished.fetch_add(videos.len(), .AcqRel) + videos.len())
+        return
+    }
+    let cancel = progress_cancel_token()
+    let states: Vec<VideoFrames> = []
+    for _ in videos { states.push(VideoFrames { frames: Vec.filled(SAMPLE_POSITIONS.len(), .None) }) }
+    let planned: std.sync.Mutex<Vec<VideoRun>> = std.sync.Mutex.new([])
+    let ffprobe = media.ffprobe
+    let planning = try run_concurrently(videos.len(), per_core(), 1, { index, _ => try {
+        let video = videos[index]
+        let runs = if wants_print(catalog, video.file)? { runs_of(ffprobe, video, cancel)? } else { [] }
+        if runs.is_empty() { Progress.done(finished.fetch_add(1, .AcqRel) + 1) }
+        keep_runs(planned, index, video.pixels, runs)
+    } })
+    let runs = std.sync.Mutex.into_inner(move planned)
+    if planning is .Err(error) { fail error.clone() }
+    runs.sort_by({ a, b => if a.cost > b.cost { .Less } else if a.cost < b.cost { .Greater } else { .Equal } })
+    for run in runs { states[run.video].left += 1 }
+
+    let frames: std.sync.Mutex<Vec<VideoFrames>> = std.sync.Mutex.new(states)
+    let decoding = try run_concurrently(runs.len(), per_core(), 1, { index, _ => try {
+        let entry = runs[index]
+        let video = videos[entry.video]
+        let last = decode_run(ffmpeg, video.path, entry, frames, cancel)?
+        if last is .Some(state) {
+            let made = try print_of_frames(state, video.duration_ms ?? 0.0)
+            record_print(catalog, video.file, made, printed)?
+            Progress.done(finished.fetch_add(1, .AcqRel) + 1)
+        }
+    } })
+    let _ = std.sync.Mutex.into_inner(move frames)
+    if decoding is .Err(error) { fail error.clone() }
+}
+
+/// Adds a video's runs to those planned so far, each with what it costs to decode, roughly: its
+/// seconds of video at the video's size.
+priv fn keep_runs(planned: std.sync.Mutex<Vec<VideoRun>>, video: u64, pixels: f64, runs: [FrameRun]) {
+    planned.with { mut all =>
+        for run in runs { all.push(VideoRun { video, cost: run.decoded_seconds() * std.num.max(pixels, 1.0), run: run.clone() }) }
+    }
+}
+
+/// Decodes one run into its video's frames, and gives them all back after the video's last run.
+priv fn decode_run(ffmpeg: str, path: str, entry: VideoRun, frames: std.sync.Mutex<Vec<VideoFrames>>, cancel: oriel.runtime.CancelToken) -> Option<VideoFrames> from {} needs { std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let made = frame_run_hashes(ffmpeg, path, entry.run, .Some(cancel))
+    for frame in made { if frame is .Err(.Cancelled) { fail TidyError.Cancelled } }
+    let positions = entry.run.positions()
+    let last: Option<VideoFrames> = .None
+    frames.with { mut all =>
+        for at in 0..std.num.min(positions.len(), made.len()) { all[entry.video].frames[positions[at]] = .Some(made[at].clone()) }
+        all[entry.video].left -= 1
+        if all[entry.video].left == 0 { last = .Some(all[entry.video].clone()) }
+    }
+    last
+}
+
+priv fn runs_of(ffprobe: Option<str>, video: Unprinted, cancel: oriel.runtime.CancelToken) -> Vec<FrameRun> needs { std.sys.Process, oriel.runtime.Sys } fails { TidyError } {
+    let duration_ms = video.duration_ms ?? 0.0
+    let .Some(tool) = ffprobe else { return single_frame_runs(duration_ms) }
+    // It fails only when it is cancelled.
+    plan_frame_runs(tool, video.path, duration_ms, .Some(cancel)) catch { _ => fail TidyError.Cancelled }
+}
+
+/// The print the five frames make, or the error of the first position that failed, as one run
+/// after another would have stopped there.
+priv fn print_of_frames(state: VideoFrames, duration_ms: f64) -> Fingerprint fails { FingerprintError } {
+    let hashes: Vec<Hash64> = []
+    for frame in state.frames {
+        match frame {
+            .Some(.Ok(hash)) => hashes.push(hash)
+            .Some(.Err(error)) => fail error.clone()
+            .None => fail FingerprintError.Interrupted
+        }
+    }
+    .Motion { duration_ms, frames: hashes }
+}
+
+/// Records a file's print, or why there is none, on the row the pass selected.
+priv fn record_print(catalog: Catalog, file: SelectedFile, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { TidyError } {
+    let print: Option<str> = .None
+    let error: Option<str> = .None
+    match made {
+        .Ok(fingerprint) => { print = .Some(fingerprint.to_text()) }
+        .Err(.Cancelled) => fail TidyError.Cancelled
+        // Its tool was stopped from outside the app; the file waits for a later analysis.
+        .Err(.Interrupted) => return
+        .Err(why) => { error = .Some("$why") }
+    }
+    let written = catalog.ask { mut db => try record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error) }?
+    if written { printed.store(true, .Release) }
+}

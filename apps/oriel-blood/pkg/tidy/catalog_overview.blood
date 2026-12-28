@@ -1,0 +1,79 @@
+/// The parts of Overview the catalog answers directly.
+namespace oriel.tidy
+
+/// Pane View serves originals with these extensions by presigned URL instead of Shutter.
+priv const PRESIGNED_EXTENSIONS_SQL: str = "'mkv', 'bmp'"
+
+/// What each finding counts, as a condition on `files f`; those the Library can filter by count
+/// what its flags match.
+priv fn finding_sql(kind: FindingKind) -> str {
+    match kind {
+        .Undecodable => flag_sql(.Undecodable)
+        .ZeroByte => flag_sql(.ZeroByte)
+        .Unsupported => flag_sql(.Unsupported)
+        .PresignedDelivery => "f.ext IN ($PRESIGNED_EXTENSIONS_SQL)"
+        // The containers the archive's video policy does not convert.
+        .UnconvertibleVideo => "f.kind = 'video' AND f.format IN ('avi', 'flv', 'asf')"
+    }
+}
+
+/// Totals, silent soundtracks, junk, empty folders, the findings that need a human look (only
+/// those with files) and how far the background analysis has come.
+@derive(Eq, Show)
+pub struct CatalogTidy {
+    files: i64
+    bytes: i64
+    last_scan_at: Option<i64>
+    silent_tracks: Count
+    attention: Vec<Finding>
+    analysis: AnalysisProgress
+    junk: i64
+    empty_folders: i64
+}
+
+pub fn catalog_tidy(mut db: bsqlite.Database, root_id: i64) -> CatalogTidy needs { std.sys.Fs } fails { bsqlite.Error } {
+    let findings: Vec<str> = []
+    for kind in FindingKind.all() {
+        let condition = finding_sql(kind)
+        findings.push("SUM(CASE WHEN $condition THEN 1 ELSE 0 END), SUM(CASE WHEN $condition THEN f.size ELSE 0 END)")
+    }
+    let params = SqlParams.new()
+    params.int("root", root_id)
+    params.int("loudness", LOUDNESS_VERSION)
+    let rows = query_named(mut db, "SELECT COUNT(*), SUM(f.size),
+        SUM(f.is_junk = 1),
+        SUM(($AUDIO_STATE_SQL) = 'silent'),
+        SUM(CASE WHEN ($AUDIO_STATE_SQL) = 'silent' THEN f.size ELSE 0 END),
+        SUM(f.kind = 'video' AND f.probe_version > 0 AND COALESCE(f.audio_streams, 0) > 0),
+        SUM(f.kind = 'video' AND f.probe_version > 0 AND COALESCE(f.audio_streams, 0) > 0
+          AND f.loudness_version >= :loudness),
+        SUM($FINGERPRINTABLE_SQL),
+        SUM(($FINGERPRINTABLE_SQL)
+          AND (f.fingerprint IS NOT NULL OR f.fingerprint_error IS NOT NULL)),
+        ${std.text.join(findings, ",\n        ")}
+        FROM files f WHERE f.root_id = :root", params)?
+    let row = rows.rows[0]
+    let attention: Vec<Finding> = []
+    let kinds = FindingKind.all()
+    for index in 0..kinds.len() {
+        let count = cell_sum(row, 9 + index * 2)?
+        if count > 0 { attention.push(Finding { kind: kinds[index], count: count, bytes: cell_sum(row, 10 + index * 2)? }) }
+    }
+    let empty = db.query_params("SELECT COUNT(*) FROM empty_folders WHERE root_id = ?1", [.Int(root_id)])?
+    let scans = db.query_params("SELECT last_scan_at FROM roots WHERE id = ?1", [.Int(root_id)])?
+    CatalogTidy {
+        files: cell_sum(row, 0)?
+        bytes: cell_sum(row, 1)?
+        last_scan_at: if scans.is_empty() { .None } else { cell_opt_int(scans.rows[0], 0)? }
+        silent_tracks: Count { files: cell_sum(row, 3)?, bytes: cell_sum(row, 4)? }
+        attention: move attention
+        analysis: AnalysisProgress {
+            fingerprinted: cell_sum(row, 8)?
+            fingerprintable: cell_sum(row, 7)?
+            sound_measured: cell_sum(row, 6)?
+            sound_measurable: cell_sum(row, 5)?
+        }
+        junk: cell_sum(row, 2)?
+        empty_folders: cell_int(empty.rows[0], 0)?
+    }
+}

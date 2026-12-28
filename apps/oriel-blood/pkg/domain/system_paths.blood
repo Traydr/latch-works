@@ -1,0 +1,64 @@
+/// A computer's own paths, as the app keeps them. On Windows that is `C:/Users/name`: a drive's
+/// letter in upper case, and forward slashes, which `std.path` and every rule here can take apart and
+/// which Windows reads as its own. `full_path` turns whatever came from outside into it, and
+/// `shown_path` turns it back for a person or another program. On a Mac both leave a path as it is.
+/// A network folder (`\\server\share`) is not a full path here: std's paths fold its two slashes
+/// into one, so it would lead somewhere else.
+namespace oriel.domain
+
+/// The top folder of the volume `path` is on: `/`, or a drive's `C:/`.
+pub fn top_of(path: str) -> str {
+    if std.os.target() is .Windows { if has_drive(path) { return "${path[0..2]}/" } }
+    "/"
+}
+
+priv fn has_drive(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':' && ((path.byte(0) >= 'A' && path.byte(0) <= 'Z') || (path.byte(0) >= 'a' && path.byte(0) <= 'z'))
+}
+
+/// Whether `path` starts at the top of a volume, once `full_path` has had it.
+pub fn is_full_path(path: str) -> bool {
+    if std.os.target() is .Windows { return has_drive(path) && path.len() > 2 && path.byte(2) == '/' }
+    path.starts_with("/")
+}
+
+/// A path from the system, a person or the environment, as the app keeps it.
+pub fn full_path(path: str) -> str {
+    if !(std.os.target() is .Windows) { return path.clone() }
+    let slashed = std.text.replace(path, "\\", "/")
+    let start: u64 = if slashed.starts_with("//?/") && has_drive(slashed[4..]) { 4 } else { 0 }
+    if !has_drive(slashed[start..]) { return slashed }
+    let full = std.text.with_capacity(slashed.len() + 1)
+    let letter = slashed.byte(start)
+    full.push_byte(if letter >= 'a' { letter - 32 } else { letter })
+    full.push(slashed[start + 1..])
+    // `C:` alone is wherever a program last was on that drive, and never what was meant.
+    if full.len() == 2 { full.push("/") }
+    full
+}
+
+/// A path as this system writes it, for a person to read and for other programs.
+pub fn shown_path(path: str) -> str {
+    if std.os.target() is .Windows && has_drive(path) { return std.text.replace(path, "/", "\\") }
+    path.clone()
+}
+
+/// `std.path.normalize`, which would leave a drive's top as `C:`.
+pub fn normal_path(path: str) -> str {
+    if std.os.target() is .Windows {
+        let full = full_path(path)
+        if !is_full_path(full) { return std.path.normalize(full) }
+        // From the top, so that no `..` climbs past the drive.
+        let inside = std.path.normalize(full[2..].clone())
+        return "${full[0..2]}$inside"
+    }
+    std.path.normalize(path)
+}
+
+/// The folder holding `path`, or none at the top of a volume.
+pub fn parent_folder(path: str) -> str fails { std.NotFound } {
+    if std.os.target() is .Windows { if path.len() <= 3 && has_drive(path) { fail std.NotFound {} } }
+    let above = std.path.parent(path)?
+    if std.os.target() is .Windows { if above.len() == 2 && has_drive(above) { return "$above/" } }
+    above
+}

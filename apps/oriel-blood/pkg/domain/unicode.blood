@@ -1,0 +1,147 @@
+/// macOS's own ICU (`libicucore`): the only C code in this package. The rest of Oriel sorts and
+/// normalizes through the `Unicode` service, so another collator can take ICU's place here.
+namespace oriel.domain
+
+/// The text orders Oriel sorts with, each named for the JavaScript call it matches. All use the root
+/// collation: Oriel never follows the system's locale.
+@derive(Copy, Eq, Show)
+pub enum Collation {
+    /// `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`: runs of digits by their
+    /// value, and only base letters count. The gallery's and Tidy's name order.
+    Natural,
+    /// `localeCompare(other, undefined, { sensitivity: "base" })`. View's folder list.
+    Base,
+    /// `localeCompare(other, undefined, { numeric: true })`.
+    Numeric,
+    /// `localeCompare(other)`. Sync's scan order.
+    Locale,
+}
+
+/// Collation and normalization. `provide { oriel.domain.Unicode.Live }` once, in `main` or a test;
+/// workers may share it.
+pub shareable service Unicode {
+    fn compare(order: Collation, a: str, b: str) -> std.Ordering
+    /// Appends the sort key of `text` to `key`: two keys compare as bytes as their texts compare.
+    fn push_sort_key(order: Collation, text: str, mut key: Vec<u8>)
+    /// Normalization form C.
+    fn nfc(text: str) -> str from {}
+}
+
+/// What `Unicode` needs in a program: ICU and the layer over it.
+pub bundle oriel.domain.Unicode.Live = { oriel.domain.IcuSys, oriel.domain.Unicode.Icu }
+
+/// A `UCollator *`. ICU's collators are safe to compare with from many threads once they are set up.
+@derive(Copy)
+@repr(transparent)
+pub struct Collator { priv raw: u64 }
+
+/// A `const UNormalizer2 *`, which ICU owns.
+@derive(Copy)
+@repr(transparent)
+pub struct Normalizer { priv raw: u64 }
+
+/// ICU's C functions, for `Unicode.Icu` alone.
+pub shareable extern service IcuSys {
+    priv fn open(locale: std.ffi.CStr, mut status: i32) -> Collator = "ucol_open";
+    priv fn close(collator: Collator) = "ucol_close";
+    priv fn set_attribute(collator: Collator, attribute: i32, value: i32, mut status: i32) = "ucol_setAttribute";
+    priv fn compare(collator: Collator, @ptr a: [u16], a_len: i32, @ptr b: [u16], b_len: i32) -> i32 = "ucol_strcoll";
+    priv fn sort_key(collator: Collator, @ptr text: [u16], text_len: i32, @ptr mut key: [u8], key_cap: i32) -> i32 = "ucol_getSortKey";
+    priv fn nfc_instance(mut status: i32) -> Normalizer = "unorm2_getNFCInstance";
+    priv fn normalize(normalizer: Normalizer, @ptr text: [u16], text_len: i32, @ptr mut out: [u16], out_cap: i32, mut status: i32) -> i32 = "unorm2_normalize";
+}
+
+priv const UCOL_NORMALIZATION_MODE: i32 = 4
+priv const UCOL_STRENGTH: i32 = 5
+priv const UCOL_NUMERIC_COLLATION: i32 = 7
+priv const UCOL_PRIMARY: i32 = 0
+priv const UCOL_TERTIARY: i32 = 2
+priv const UCOL_ON: i32 = 17
+priv const UCOL_OFF: i32 = 16
+
+pub layer Unicode.Icu: Unicode needs { IcuSys } {
+    let natural: Collator = open_collator(true, UCOL_PRIMARY)
+    defer close_collator(natural)
+    let base: Collator = open_collator(false, UCOL_PRIMARY)
+    defer close_collator(base)
+    let numeric: Collator = open_collator(true, UCOL_TERTIARY)
+    defer close_collator(numeric)
+    let locale: Collator = open_collator(false, UCOL_TERTIARY)
+    defer close_collator(locale)
+    let composer: Normalizer = nfc_normalizer()
+
+    fn compare(order: Collation, a: str, b: str) -> std.Ordering {
+        let a16 = std.utf16.utf8_to_utf16(a)
+        let b16 = std.utf16.utf8_to_utf16(b)
+        let collator = pick(order, natural, base, numeric, locale)
+        let result = IcuSys.compare(collator, a16, a16.len().to_i32(), b16, b16.len().to_i32())
+        if result < 0 { .Less } else if result > 0 { .Greater } else { .Equal }
+    }
+
+    fn push_sort_key(order: Collation, text: str, mut key: Vec<u8>) {
+        let text16 = std.utf16.utf8_to_utf16(text)
+        let collator = pick(order, natural, base, numeric, locale)
+        let start = key.len()
+        let room = text16.len() * 2 + 32
+        // ICU answers with the whole length when the key does not fit, so a second try always does.
+        loop (room: u64 = room) {
+            key.resize_u8(start + room, 0)
+            let needed = IcuSys.sort_key(collator, text16, text16.len().to_i32(), mut key.slice_mut(start, start + room), room.to_i32()).to_u64()
+            if needed > room { continue(needed) }
+            // The key ends in a zero byte, which would say nothing here.
+            key.truncate(start + std.num.max(needed, 1) - 1)
+            break
+        }
+    }
+
+    fn nfc(text: str) -> str {
+        if is_ascii(text) { return text.clone() }
+        let text16 = std.utf16.utf8_to_utf16(text)
+        loop (room: u64 = text16.len() * 3 + 16) {
+            let composed: Vec<u16> = Vec.filled(room, 0)
+            let status: i32 = 0
+            let length = IcuSys.normalize(composer, text16, text16.len().to_i32(), mut composed, room.to_i32(), mut status).to_u64()
+            if length > room { continue(length) }
+            assert status <= 0
+            break std.utf16.utf16_to_utf8_lossy(composed[0..length])
+        }
+    }
+}
+
+/// JavaScript's collators normalize as they compare, so decomposed names sort with composed ones.
+priv fn open_collator(numeric: bool, strength: i32) -> Collator needs { IcuSys } {
+    let status: i32 = 0
+    let collator = IcuSys.open(c"root", mut status)
+    IcuSys.set_attribute(collator, UCOL_NORMALIZATION_MODE, UCOL_ON, mut status)
+    IcuSys.set_attribute(collator, UCOL_NUMERIC_COLLATION, if numeric { UCOL_ON } else { UCOL_OFF }, mut status)
+    IcuSys.set_attribute(collator, UCOL_STRENGTH, strength, mut status)
+    // Warnings are negative. The root collation is part of the system, so this cannot fail.
+    assert status <= 0
+    collator
+}
+
+priv fn close_collator(collator: Collator) needs { IcuSys } { IcuSys.close(collator) }
+
+priv fn nfc_normalizer() -> Normalizer needs { IcuSys } {
+    let status: i32 = 0
+    let normalizer = IcuSys.nfc_instance(mut status)
+    assert status <= 0
+    normalizer
+}
+
+priv fn pick(order: Collation, natural: Collator, base: Collator, numeric: Collator, locale: Collator) -> Collator {
+    match order {
+        .Natural => natural
+        .Base => base
+        .Numeric => numeric
+        .Locale => locale
+    }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes {
+        if b >= 128 { return false }
+    }
+    true
+}

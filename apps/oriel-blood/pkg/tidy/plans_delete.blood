@@ -1,0 +1,45 @@
+/// Deleting what is held for good, when the owner asks for that instead of the Trash.
+namespace oriel.tidy
+
+/// Deletes a batch's held files one at a time, and says how many went. Only files the catalog has as
+/// held in this batch are deleted, a link as the link it is; one that cannot be stays held and is named
+/// in `failed`. A crash between a file and its record leaves the record, and the next emptying drops it.
+priv fn delete_batch(catalog: Catalog, places: HoldingPlaces, root_id: i64, batch: str, mut failed: Vec<str>) -> i64 needs {
+    std.sys.Fs, Progress, oriel.runtime.Sys
+} fails { TidyError } {
+    let held = catalog.ask { mut db => try holding_records(mut db, "h.root_id = ?1 AND h.batch_path = ?2 AND h.state = 'held' ORDER BY h.id", [.Int(root_id), bsqlite.OwnedVal.text(batch)]) }?
+    let deleted: i64 = 0
+    for record in held {
+        // Stopped, what went is gone, and the rest is still held.
+        if (try progress_checkpoint()).is_err() { failed.push("$batch: deleting was stopped, so the rest stays"); break }
+        let path = record.hold_path.clone()
+        if !path.starts_with("$batch/") || !places.holds(path) { failed.push("${record.original_rel}: not in Tidy's holding, so it stays"); continue }
+        if path_exists(path) {
+            try { places.held_spot(path).check()?; std.sys.Fs.remove(path)? } catch {
+                std.sys.IoError { kind, path } => { failed.push(if oriel.runtime.is_open_elsewhere(path) { "${name_of(path)} is open in another program." } else { io_words(kind, path) }); continue }
+                error => { failed.push("$error"); continue }
+            }
+        }
+        catalog.ask { mut db => try set_holding_state(mut db, record.id, "emptied") }?
+        deleted += 1
+    }
+    remove_empty_folders(batch)
+    let above = std.path.parent(batch) ?? ""
+    if places.holds(above) && is_folder_at(above) { discard(above) }
+    deleted
+}
+
+/// Removes a folder of holding and those in it, as far as they are empty. Finder's own note on a folder
+/// does not count. A link is left as it is, the batch's own folder too, so nothing outside is ever looked
+/// into.
+priv fn remove_empty_folders(folder: str) needs { std.sys.Fs, oriel.runtime.Sys } {
+    // `facts` does not follow a link, and `list` would.
+    let found = try oriel.runtime.facts(folder)
+    if found is .Ok(facts) && facts.is_folder() {} else { return }
+    let entries = std.sys.Fs.list(folder) ?? []
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if entry.name == ".DS_Store" { discard(path) } else { remove_empty_folders(path) }
+    }
+    discard(folder)
+}

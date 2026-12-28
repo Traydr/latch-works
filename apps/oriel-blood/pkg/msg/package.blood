@@ -1,0 +1,6 @@
+/// The one message type the window uses.
+Package {
+    name: "oriel.msg"
+    deps: [
+    ]
+}

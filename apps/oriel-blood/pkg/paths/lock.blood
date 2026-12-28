@@ -1,0 +1,43 @@
+/// A hold on something one process may have at a time. It is `flock`'s, so the system lets go of it
+/// when the process ends, however it ends, and a file left behind means nothing.
+namespace oriel.paths
+
+/// Why a lock was not taken.
+@derive(std.Eq)
+pub enum LockError {
+    /// Someone else holds it.
+    Taken
+    Failed { path: str, reason: str }
+}
+
+impl std.Show for LockError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Taken => s.push("it is held by another process")
+            .Failed { path, reason } => s.push("$path could not be locked: $reason")
+        }
+    }
+}
+
+/// A lock held, until it is released or the process ends.
+pub linear struct FileLock { priv file: std.os.Fd }
+
+/// Locks `path`, making it if need be, or says at once why not. Two holds in one process are refused
+/// as two processes' are.
+pub fn FileLock.take(path: str) -> FileLock needs { std.sys.Fs } fails { LockError } {
+    try {
+        // Closed when a tool is started, so none that outlives this process keeps the lock.
+        let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+        errdefer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+        FileLock { file }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail LockError.Taken
+        std.sys.IoError { kind, .. } => fail LockError.Failed { path: path.clone(), reason: kind.message() }
+    }
+}
+
+pub fn FileLock.release(move l: FileLock) needs { std.sys.Fs } {
+    let FileLock { file } = move l
+    std.sys.Fs.close_quiet(move file)
+}

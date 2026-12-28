@@ -1,0 +1,10 @@
+/// Sync's words that more than one file says.
+namespace oriel.syncui
+
+pub const NEEDS_TOKEN: str = "Enter a sync API token for this profile before running remote operations."
+pub const PLAN_GONE: str = "This plan is no longer current. Run Plan again and review it first."
+pub const PLAN_MOVED: str = "The profile's server or source folder changed since this plan. Run Plan again."
+/// What a token field shows before anything is typed.
+pub const TOKEN_PROMPT: str = "Paste the server's token"
+pub const PUSHING: str = "Pushing uploads and updates..."
+pub const RUN_LOG_KEYS: str = "cmd-l"

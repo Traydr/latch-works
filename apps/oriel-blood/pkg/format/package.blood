@@ -1,0 +1,12 @@
+/// Which file becomes what in the archive.
+Package {
+    name: "oriel.format"
+    deps: [
+        Dep { name: "oriel.domain", allow_ffi: true }
+    ]
+    test_caps: [.Fs]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/format/*_tests.blood"] }
+        Batch { name: "format", include: ["pkg/format/*.blood"] }
+    ]
+}

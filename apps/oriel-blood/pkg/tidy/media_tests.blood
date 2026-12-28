@@ -1,0 +1,31 @@
+/// What is asked of ffmpeg, and what is read of its answers.
+namespace oriel.tidy
+
+priv fn asked(job: TranscodeJob, src: str, out: str) -> str { std.text.join(ffmpeg_args(job, src, out), " ") }
+
+test "ffmpeg's arguments are the Rust app's" {
+    assert asked(.Video { video: .Encode { codec: .Avc }, audio: .EncodeAac, quality: .High }, "/a/in.webm", "/a/out.mp4") ==
+        "-hide_banner -loglevel error -y -i /a/in.webm -map 0:v:0 -c:v libx264 -preset medium -pix_fmt yuv420p -vf crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0 -crf 20 -map 0:a:0? -c:a aac -b:a 192k -map_metadata 0 -movflags +faststart -f mp4 /a/out.mp4"
+    assert asked(.Video { video: .Encode { codec: .Av1 }, audio: .Copy, quality: .High }, "/a/in.mp4", "/a/in.mp4.glazier-tmp") ==
+        "-hide_banner -loglevel error -y -i /a/in.mp4 -map 0:v:0 -c:v libsvtav1 -preset 6 -vf crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0 -crf 35 -map 0:a:0? -c:a copy -map_metadata 0 -movflags +faststart -f mp4 /a/in.mp4.glazier-tmp"
+    assert asked(.Video { video: .Copy, audio: .Drop, quality: .High }, "/a/in.mov", "/a/in.mp4") ==
+        "-hide_banner -loglevel error -y -i /a/in.mov -map 0:v:0 -c:v copy -an -map_metadata 0 -movflags +faststart -f mp4 /a/in.mp4"
+    assert asked(.Animation, "/a/in.gif", "/a/in.mp4") ==
+        "-hide_banner -loglevel error -y -i /a/in.gif -map 0:v:0 -c:v libx264 -preset medium -crf 20 -vf format=gbrap,premultiply=inplace=1,format=gbrp,pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=0x000000,format=yuv420p -pix_fmt yuv420p -fps_mode passthrough -force_key_frames expr:gte(t,n_forced*2) -an -map_metadata 0 -movflags +faststart -f mp4 /a/in.mp4"
+}
+
+test "encoders are read from ffmpeg's table" {
+    let listing = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264 / AVC\n A....D aac                  AAC (Advanced Audio Coding)\n"
+    assert encoder_names(listing) == ["libx264", "aac"]
+}
+
+test "ffmpeg's progress and loudness are read from its lines" {
+    assert progress_seconds("out_time_us=2500000") == .Some(2.5)
+    assert progress_seconds("out_time_us=N/A").is_none()
+    assert progress_seconds("frame=10").is_none()
+    assert parse_max_volume("[x] mean_volume: -30.1 dB\n[x] max_volume: -12.5 dB\n") == .Some(-12.5)
+    assert parse_max_volume("max_volume: -inf dB") == .Some(-120.0)
+    assert parse_max_volume("max_volume: 0.0 dB") == .Some(0.0)
+    assert (parse_max_volume("max_volume: inf dB") ?? 0.0).is_nan()
+    assert parse_max_volume("max_volume: 5 LUFS").is_none()
+}

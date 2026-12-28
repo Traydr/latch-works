@@ -1,0 +1,115 @@
+namespace oriel.tidy
+
+// RGBA pixels as `paint` draws them.
+priv fn looked_rgba(width: u64, height: u64, paint: |u64, u64| -> [u8; 4] from { paint }) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = paint(x, y)
+            out.push(pixel[0])
+            out.push(pixel[1])
+            out.push(pixel[2])
+            out.push(pixel[3])
+        }
+    }
+    out
+}
+
+priv fn looked_at(width: u64, height: u64, rgba: [u8]) -> StillLook fails { NotFound } {
+    let .Some(look) = StillLook.from_rgba(width, height, rgba) else { fail NotFound {} }
+    look
+}
+
+priv fn looked_grey(value: u64) -> [u8; 4] {
+    let level = value.to_u8()
+    [level, level, level, 255]
+}
+
+// Structure everywhere, so a print's scale is about that of a picture.
+priv fn looked_drawing(x: u64, y: u64) -> u64 { (x / 32 + y / 32) % 2 * 120 + 60 }
+
+test "a print averages the whole still and lays transparency on white" {
+    let half = looked_rgba(1024, 1024) { x, _ => looked_grey(if x % 2 == 0 { 10 } else { 20 }) }
+    // Each pixel of the print is the mean of both, 15, however fine the stripes are.
+    for value in looked_at(1024, 1024, half)?.print() { assert value == 15 }
+    let clear = looked_rgba(64, 64) { _, _ => [0u8, 0, 0, 0] }
+    for value in looked_at(64, 64, clear)?.print() { assert value == 255 }
+    let short: Vec<u8> = [0, 0, 0]
+    assert StillLook.from_rgba(2, 2, short) is .None
+}
+
+test "a closer look finds a small spot a print misses between files of one size" {
+    let look = looked_at(2048, 2048, looked_rgba(2048, 2048) { x, y => looked_grey(looked_drawing(x, y)) })?
+    // A 40-pixel patch of 2048: a fiftieth of the side, like a closed eye.
+    let patched = looked_at(2048, 2048, looked_rgba(2048, 2048) { x, y =>
+        looked_grey(if x >= 1000 && x < 1040 && y >= 1000 && y < 1040 { 250 } else { looked_drawing(x, y) })
+    })?
+    assert look_shows_variant(look, patched)
+    assert !look_shows_variant(look, look)
+
+    // A little noise everywhere, as recompression leaves, is one picture.
+    let noisy = looked_at(2048, 2048, looked_rgba(2048, 2048) { x, y => looked_grey(looked_drawing(x, y) + (x * 7 + y * 13) % 3) })?
+    assert !look_shows_variant(look, noisy)
+
+    // At another size a small grey spot is not enough, since resizing leaves as much.
+    let smaller = looked_at(1024, 1024, looked_rgba(1024, 1024) { x, y =>
+        looked_grey(if x >= 500 && x < 520 && y >= 500 && y < 520 { 250 } else { looked_drawing(x * 2, y * 2) })
+    })?
+    assert !look_shows_variant(look, smaller)
+}
+
+priv fn looked_in_area(x: u64, y: u64) -> bool { x >= 256 && x < 768 && y >= 256 && y < 768 }
+
+test "a closer look finds a recoloured area at any size" {
+    // Red and a green of nearly the same grey: a print would not see the area change.
+    let red = looked_at(1024, 1024, looked_rgba(1024, 1024) { x, y =>
+        if looked_in_area(x, y) { [200u8, 60, 60, 255] } else { looked_grey(looked_drawing(x, y)) }
+    })?
+    let green = looked_at(512, 512, looked_rgba(512, 512) { x, y =>
+        if looked_in_area(x * 2, y * 2) { [60u8, 133, 60, 255] } else { looked_grey(looked_drawing(x * 2, y * 2)) }
+    })?
+    assert look_shows_variant(red, green)
+}
+
+// A print with structure everywhere: a diagonal ramp.
+fn detail_ramp() -> Vec<u8> {
+    Vec.from_fn(DETAIL_SIZE * DETAIL_SIZE) { index => ((index % DETAIL_SIZE) * 2 + index / DETAIL_SIZE).to_u8() }
+}
+
+// The ramp with one patch changed, as another face or a caption changes it.
+fn detail_ramp_with_patch() -> Vec<u8> {
+    let changed = detail_ramp()
+    for row in 8u64..16 {
+        for column in 8u64..16 { changed[row * DETAIL_SIZE + column] = 255 }
+    }
+    changed
+}
+
+priv fn looked_variant(left: [u8], right: [u8]) -> bool { is_variant(normalize_detail(left), normalize_detail(right)) }
+
+test "a changed spot is a variant and a change everywhere is a copy" {
+    let ramp = detail_ramp()
+    assert !looked_variant(ramp, ramp)
+    // A re-encode's shifted and stretched tones cancel out.
+    let toned = ramp.map { value => value / 2 + 20 }
+    assert !looked_variant(ramp, toned)
+    // A little noise everywhere, as recompression leaves, is still the same picture.
+    let noisy: Vec<u8> = []
+    for index in 0..ramp.len() { noisy.push(std.num.min(ramp[index].to_u64() + index % 3, 255).to_u8()) }
+    assert !looked_variant(ramp, noisy)
+    // One block of 64 changed hard is another picture.
+    assert looked_variant(ramp, detail_ramp_with_patch())
+}
+
+test "a flat print is left unscaled" {
+    let flat: Vec<u8> = Vec.filled(DETAIL_SIZE * DETAIL_SIZE, 9)
+    for value in normalize_detail(flat) { assert value == 0.0 }
+}
+
+test "hashes round trip through hex" {
+    let hash = Hash64 { bits: 0x0123456789abcdef }
+    assert hash.to_text() == "0123456789abcdef"
+    assert Hash64.parse("0123456789abcdef") == .Some(hash)
+    assert Hash64.parse("0123456789ABCDEF") == .None
+    assert Hash64.parse("0123") == .None
+}

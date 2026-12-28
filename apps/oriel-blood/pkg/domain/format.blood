@@ -1,0 +1,185 @@
+/// How every mode writes numbers, sizes, lengths of time and dates for people to read, and the
+/// timestamps the data files hold.
+///
+/// Sizes are in decimal units (1 KB is 1,000 bytes) everywhere in Oriel. Counts and dates are written
+/// as `Intl` writes them in English, since Oriel never follows the system's locale.
+namespace oriel.domain.format
+
+/// A number of bytes or milliseconds, whatever type the caller holds it in.
+pub trait Number { fn value(n: Self) -> f64 }
+
+pub impl Number for f64 { fn value(n: f64) -> f64 { n } }
+pub impl Number for i64 { fn value(n: i64) -> f64 { n.to_f64() } }
+pub impl Number for u64 { fn value(n: u64) -> f64 { n.to_f64() } }
+pub impl Number for i32 { fn value(n: i32) -> f64 { n.to_f64() } }
+pub impl Number for u32 { fn value(n: u32) -> f64 { n.to_f64() } }
+
+/// A count of something, whatever integer type the caller holds it in.
+pub trait Integer {
+    fn is_negative(n: Self) -> bool
+    fn magnitude(n: Self) -> u64
+}
+
+pub impl Integer for u64 {
+    fn is_negative(n: u64) -> bool { false }
+    fn magnitude(n: u64) -> u64 { n }
+}
+pub impl Integer for u32 {
+    fn is_negative(n: u32) -> bool { false }
+    fn magnitude(n: u32) -> u64 { n.to_u64() }
+}
+pub impl Integer for i64 {
+    fn is_negative(n: i64) -> bool { n < 0 }
+    fn magnitude(n: i64) -> u64 { i64_magnitude(n) }
+}
+pub impl Integer for i32 {
+    fn is_negative(n: i32) -> bool { n < 0 }
+    fn magnitude(n: i32) -> u64 { i64_magnitude(n.to_i64()) }
+}
+
+@overflow(wrap)
+priv fn i64_magnitude(n: i64) -> u64 { if n < 0 { (-n).to_u64() } else { n.to_u64() } }
+
+priv const BYTE_UNITS: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+
+/// A size in decimal units: "512 B", "1.5 KB", "84.6 KB", "250 MB". One decimal under 100, none from
+/// 100 up; a value that rounds up to 1,000 reads as one of the next unit.
+pub fn bytes<N: Number>(size: N) -> str { size_text(size.value()) }
+
+priv fn size_text(size: f64) -> str {
+    let value = size
+    let unit: u64 = 0
+    while magnitude_of(value) >= 1000.0 && unit < 4 {
+        value = value / 1000.0
+        unit += 1
+    }
+    if unit == 0 { return "${whole_text(oriel.domain.number.js_round(size))} B" }
+    let text = oriel.domain.number.to_fixed(value, 1)
+    if reads_at_least(text, 100.0) {
+        text = oriel.domain.number.to_fixed(value, 0)
+        if reads_at_least(text, 1000.0) && unit < 4 {
+            unit += 1
+            text = oriel.domain.number.to_fixed(value / 1000.0, 1)
+        }
+    }
+    "$text ${BYTE_UNITS[unit]}"
+}
+
+/// A whole double without a point, as Rust writes it.
+priv fn whole_text(value: f64) -> str { std.text.fmt_f64_fixed(value, 0) }
+
+priv fn magnitude_of(value: f64) -> f64 { if value < 0.0 { -value } else { value } }
+
+priv fn reads_at_least(text: str, bound: f64) -> bool { magnitude_of(std.num.parse_f64(text) ?? 0.0) >= bound }
+
+/// A whole number with its digits grouped by threes: "1,234,567".
+pub fn count<N: Integer>(n: N) -> str { grouped(n.is_negative(), n.magnitude()) }
+
+priv fn grouped(negative: bool, magnitude: u64) -> str {
+    let digits = std.text.show(magnitude)
+    let text = if negative { "-" } else { "" }
+    for index in 0..digits.len() {
+        if index > 0 && (digits.len() - index) % 3 == 0 { text.push(",") }
+        text.push(digits[index..index + 1])
+    }
+    text
+}
+
+/// A count and its noun, with an `s` for any count but one: "1 file", "1,206 files".
+pub fn plural<N: Integer>(n: N, singular: str) -> str { plural_as(n, singular, "${singular}s") }
+
+/// [[plural]] with its own plural form: "1 copy", "2 copies".
+pub fn plural_as<N: Integer>(n: N, singular: str, plural: str) -> str {
+    let one = n.magnitude() == 1 && !n.is_negative()
+    "${count(n)} ${if one { singular.clone() } else { plural.clone() }}"
+}
+
+/// A time on a clock or a position in a video, in whole seconds: "0:41", "1:02:05".
+pub fn clock(seconds: u64) -> str {
+    let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60)
+    if hours > 0 { "$hours:${two(minutes)}:${two(rest)}" } else { "$minutes:${two(rest)}" }
+}
+
+/// A length in milliseconds as a [[clock]], to the nearest second; empty without a length.
+pub fn duration(ms: Option<f64>) -> str {
+    match ms {
+        .Some(length) => clock(std.f64.round(length / 1000.0).to_u64())
+        .None => ""
+    }
+}
+
+/// A rough length of time: "40 min", "2 h 40 min".
+pub fn span(ms: f64) -> str {
+    let minutes = std.num.max(std.f64.round(ms / 60_000.0).to_i64(), 1)
+    if minutes < 60 { return "$minutes min" }
+    let rounded = std.f64.round(minutes.to_f64() / 10.0).to_i64() * 10
+    let (hours, rest) = (rounded / 60, rounded % 60)
+    if rest == 0 { "$hours h" } else { "$hours h $rest min" }
+}
+
+/// Milliseconds since 1970, as `Date.now()` gives them.
+pub fn now_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
+/// UTC to the millisecond, as `Date.prototype.toISOString` writes it: `2026-10-29T01:32:29.123Z`.
+/// `ms` counts from 1970; anything earlier is written as 1970.
+pub fn iso_timestamp(ms: i64) -> str {
+    let since = std.num.max(ms, 0).to_u64()
+    let seconds = since / 1000
+    let of_day = seconds % 86_400
+    let (year, month, day) = civil_from_days((seconds / 86_400).to_i64())
+    "${padded(year.to_u64(), 4)}-${two(month)}-${two(day)}T${two(of_day / 3600)}:${two(of_day % 3600 / 60)}:${two(of_day % 60)}.${padded(since % 1000, 3)}Z"
+}
+
+/// Milliseconds since 1970 of a timestamp [[iso_timestamp]] wrote.
+pub fn parse_iso_timestamp(text: str) -> Option<i64> {
+    if text.len() < 20 || text.byte(4) != '-' || text.byte(10) != 'T' { return .None }
+    let year = number_in(text, 0, 4)?
+    let month = number_in(text, 5, 7)?
+    let day = number_in(text, 8, 10)?
+    let hour = number_in(text, 11, 13)?
+    let minute = number_in(text, 14, 16)?
+    let second = number_in(text, 17, 19)?
+    let millis = if text.byte(19) == '.' { number_in(text, 20, 23) ?? 0 } else { 0 }
+    .Some((days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + millis)
+}
+
+priv fn number_in(text: str, from: u64, to: u64) -> Option<i64> {
+    if to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return .None }
+    let digits = text[from..to]
+    try { .Some(std.num.parse_i64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Howard Hinnant's `civil_from_days`: the proleptic Gregorian date of a day count from 1970.
+priv fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_index = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month.to_u64(), day.to_u64())
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March here, so a leap day ends its year.
+    let march_year = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(march_year, 400)
+    let year_of_era = march_year - era * 400
+    let month_index = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+priv fn two(n: u64) -> str { padded(n, 2) }
+
+priv fn padded(n: u64, width: u64) -> str {
+    let digits = std.text.show(n)
+    let text = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { text.push("0") }
+    text.push(digits)
+    text
+}

@@ -1,0 +1,22 @@
+namespace oriel.domain
+
+test "collations differ in digits, case and accents" {
+    provide { Unicode.Live } {
+        assert Collation.Natural.compare("a2", "A10") == .Less
+        assert Collation.Natural.compare("E\u{301}t\u{E9}", "ete") == .Equal
+        assert Collation.Base.compare("a2", "A10") == .Greater
+        assert Collation.Numeric.compare("a", "A") == .Less
+        assert Collation.Numeric.compare("a2", "a10") == .Less
+        assert Collation.Locale.compare("a2", "a10") == .Greater
+        assert Collation.Locale.compare("e\u{301}", "\u{E9}") == .Equal
+        assert Unicode.nfc("Caf\u{65}\u{301}") == "Caf\u{E9}"
+    }
+}
+
+test "lowercasing is Unicode's full mapping" {
+    assert lowercase("ABC \u{212A}") == "abc k"
+    assert lowercase("\u{130}") == "i\u{307}"
+    assert lowercase("\u{39F}\u{394}\u{39F}\u{3A3}.JPG") == "\u{3BF}\u{3B4}\u{3BF}\u{3C3}.jpg"
+    assert lowercase("\u{39F}\u{394}\u{39F}\u{3A3}") == "\u{3BF}\u{3B4}\u{3BF}\u{3C2}"
+    assert lowercase("\u{3A3}") == "\u{3C3}"
+}

@@ -1,0 +1,114 @@
+/// Works off what the state wants done: files, the system's pickers, workers, the window.
+namespace oriel.app
+
+fn do_todo(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>, l: Lanes) needs {
+    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.media.Native, ObjC
+} {
+    for each in move std.mem.take(mut a.todo) {
+        match move each {
+            // A word to the open player, which is at its own work on its own thread.
+            .Run { job: .View { job: .Nudge { link } } } => oriel.view.nudge(link)
+            .Run { job: .Tidy { job: oriel.tidyui.Job { work: .Duplicates(.Nudge { reel }), .. } } } => oriel.tidyui.nudge(reel)
+            .Run { job } => s.crew.start(l, move job)
+            .Cancel { mode, key } => s.crew.cancel(mode, key)
+            .Pause { mode, key, paused } => s.crew.pause(mode, key, paused)
+            .SavePrefs => {
+                try { a.prefs.save(a.launch.data.local_storage())? } catch { std.sys.IoError { .. } => warn("The preferences could not be saved.") }
+            }
+            .ApplyTheme => {
+                if a.theme is .System { a.system_dark = system_is_dark() }
+                let _ = sh.set_theme(a.window_theme())
+                a.dirty = true
+            }
+            .PickFolder { mode, ask, title, button, from } => {
+                let paths = pick(mut a, title, button, from, true, [])
+                if from != "" { paths = [oriel.paths.true_path(each) catch { std.sys.IoError { .. } => each.clone() } for each in paths] }
+                a.tell(mode, .Picked { ask, paths })
+                a.refresh()
+            }
+            .PickFile { mode, ask, prompt, extensions } => {
+                let paths = pick(mut a, prompt, "Choose", "", false, extensions)
+                a.tell(mode, .Picked { ask, paths })
+                a.refresh()
+            }
+            .PickWelcome => {
+                let paths = pick(mut a, "Choose your archive folder", "Choose", "", true, [])
+                if !paths.is_empty() {
+                    a.welcome.admitted = a.launch.data.admits_tidy_root(paths[0])
+                    a.welcome.folder = paths[0].clone()
+                    a.welcome.problem = ""
+                }
+                a.dirty = true
+            }
+            .ShowInFinder { path } => {
+                try { ui.desktop.reveal_file(oriel.domain.shown_path(path))? } catch { _ => a.show_toast(oriel.kit.Toast.fault(if std.os.target() is .Windows { "Explorer can't show that" } else { "Finder can't show that" }, path), .None) }
+            }
+            .OpenUrl { url } => {
+                try { ui.desktop.open_url(url)? } catch { _ => a.show_toast(oriel.kit.Toast.fault("That link can't be opened", url), .None) }
+            }
+            .Copy { text } => { let _ = sh.clipboard_write(text) }
+            .DropPicture { key } => {
+                let t = a.look().take_textures()
+                t.release(mut sh, key)
+                a.look().give_textures(move t)
+                a.dirty = true
+            }
+            .ScrollTo { list, y } => if a.look().marked(list) is .Some(id) { scroll_to(mut a, mut w, id, y) }
+            .Reveal { list, y, h } => {
+                if a.look().marked(list) is .Some(id) {
+                    let at = w.scroll_of(id)
+                    let room = if w.rect_of(id) is .Some(r) { r.h } else { 0.0 }
+                    if y < at + 16.0 { scroll_to(mut a, mut w, id, ui.nonneg_f32(y - 16.0)) }
+                    else if y + h > at + room - 16.0 { scroll_to(mut a, mut w, id, y + h + 16.0 - room) }
+                }
+            }
+            .Focus { name } => {
+                let bits = if a.look().marked(name) is .Some(id) { id.bits } else { 0 }
+                say(mut a, mut w, .Focus { id: bits })
+            }
+            .FullScreen => say(mut a, mut w, .FullScreen)
+            .MarkWelcomed => {
+                let at = std.time.format_rfc3339(std.sys.Clock.wall())
+                try { oriel.kit.write_atomically(a.launch.data.welcomed(), at)? } catch { std.sys.IoError { .. } => warn("The welcome could not be marked as seen.") }
+            }
+            .Quit => ask_quit(mut a, mut s, mut sh)
+        }
+    }
+}
+
+/// Sends the window a message of the shell's own, for what only `ui`'s commands can do.
+priv fn say(mut a: App, mut w: ui.Scene<oriel.msg.Msg>, move m: oriel.msg.ShellMsg) {
+    ui.dispatch_with(mut w, mut a, .Shell(move m), { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
+}
+
+/// Moves a scroller to `y`. `ui`'s `Effect.Animate` takes `Prop.Scroll` and does nothing with it, so
+/// this turns the scroller's own offset; the next layout stops it at the end.
+priv fn scroll_to(mut a: App, mut w: ui.Scene<oriel.msg.Msg>, id: ui.Id, y: f32) needs { ui.WindowHost } {
+    let _ = w.eph.scroll_by(id, y - w.scroll_of(id), 1.0e9, ui.WindowHost.now_ns())
+    a.dirty = true
+}
+
+/// The system's picker. It holds the window until it is answered; none chosen gives an empty list.
+/// A script can answer it first, and a headless run has nobody else to.
+priv fn pick(mut a: App, title: str, button: str, from: str, folders: bool, extensions: [str]) -> Vec<str> needs { ui.desktop.Host, oriel.runtime.Sys, ObjC } {
+    if std.mem.take(mut a.picks) is .Some(path) { return [oriel.domain.full_path(path)] }
+    if a.launch.headless { return [] }
+    if std.os.target() is .Windows && folders {
+        let chosen = oriel.runtime.pick_windows_folder(windows_window(), title, button, oriel.domain.shown_path(from)) catch {
+            oriel.runtime.NoPicker { words } => { a.show_toast(oriel.kit.Toast.fault("The picker could not open", words), .None); Option<str>.None }
+        }
+        return if chosen is .Some(path) { [oriel.domain.full_path(path)] } else { [] }
+    }
+    let kinds: Vec<str> = []
+    for each in extensions { kinds.push(each.clone()) }
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some(title.clone()), prompt: .Some(button.clone())
+        directory: if from == "" { .None } else { .Some(oriel.domain.shown_path(from)) }
+        can_choose_files: !folders, can_choose_directories: folders
+        allows_multiple: false, allowed_extensions: kinds
+    }
+    let got: Option<Vec<str>> = try { ui.desktop.open_files(options)? } catch {
+        _ => { a.show_toast(oriel.kit.Toast.fault("The picker could not open", ""), .None); Option<Vec<str>>.None }
+    }
+    [oriel.domain.full_path(each) for each in got ?? []]
+}

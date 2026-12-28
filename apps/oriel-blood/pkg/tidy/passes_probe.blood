@@ -1,0 +1,96 @@
+/// The probe pass: dimensions, frame counts, codecs, duration and audio tracks for every media
+/// file not probed yet. A file that fails records why, which is what the "won't decode" finding
+/// lists.
+namespace oriel.tidy
+
+/// Formats libvips cannot decode, so they are reported rather than probed.
+priv const UNDECODABLE_IMAGE_FORMATS: str = "'heic', 'psd', 'svg'"
+
+/// Files probed at once. libvips reads headers no faster past about 3 at once (its loader search
+/// takes shared locks): 18 at once took 2.4 times the CPU of 6, in the same time.
+priv const PROBES_AT_ONCE: u64 = 6
+
+priv struct Unprobed { id: i64, path: str, is_image: bool }
+
+/// What a probe found, or why it found nothing.
+priv enum ProbeOutcome {
+    Image { probe: StillProbe }
+    Video { facts: VideoFacts }
+    Failed { message: str }
+    /// The tool the file needs is not here, or was stopped from outside the app; the file waits
+    /// for a later scan.
+    Skipped
+}
+
+pub fn run_probe_pass(catalog: Catalog, media: Media, root_id: Option<i64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let pending = catalog.ask { mut db => try unprobed_files(mut db, root_id) }?
+    let cancel = progress_cancel_token()
+    for_each_concurrent(pending.len(), PROBES_AT_ONCE, 1, "Reading media details") { index, _ => try {
+        let outcome = probe_file(media, pending[index], cancel)?
+        catalog.ask { mut db => try record_outcome(mut db, pending[index].id, outcome) }?
+    } }?
+}
+
+priv fn unprobed_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unprobed> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    params.int("version", PROBE_VERSION)
+    let within = root_clause(mut params, root_id)
+    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.kind
+      FROM files f JOIN roots r ON r.id = f.root_id
+      WHERE f.probe_version < :version AND f.is_junk = 0 AND f.size > 0
+        AND (f.kind = 'image' AND COALESCE(f.format, '') NOT IN ($UNDECODABLE_IMAGE_FORMATS)
+          OR f.kind = 'video')
+        $within", params)?
+    let pending: Vec<Unprobed> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        pending.push(Unprobed { id: cell_int(row, 0)?, path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?), is_image: cell_kind(row, 3)? == .Image })
+    }
+    pending
+}
+
+priv fn probe_file(media: Media, file: Unprobed, cancel: oriel.runtime.CancelToken) -> ProbeOutcome needs { std.sys.Process, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    if file.is_image {
+        let .Some(vips) = media.vips else { return .Skipped }
+        return try { ProbeOutcome.Image { probe: still_probe_of(vips.probe(file.path)?) } } catch {
+            oriel.media.Error { message } => ProbeOutcome.Failed { message }
+        }
+    }
+    let .Some(ffprobe) = media.ffprobe else { return .Skipped }
+    try { ProbeOutcome.Video { facts: video_facts_of(oriel.tools.probe_video(ffprobe, file.path, .Some(cancel))?) } } catch {
+        oriel.tools.ToolError.Cancelled => fail TidyError.Cancelled
+        oriel.tools.ToolError.Killed => ProbeOutcome.Skipped
+        error => ProbeOutcome.Failed { message: "$error" }
+    }
+}
+
+priv fn still_probe_of(read: oriel.media.ImageProbe) -> StillProbe {
+    let frames = read.frames.to_u64()
+    StillProbe {
+        width: read.width.to_i64()
+        height: read.height.to_i64()
+        frames: frames.to_i64()
+        has_alpha: read.has_alpha
+        duration_ms: if frames > 1 { .Some(animation_duration_ms(animation_frame_times(read.frame_delays_ms, frames))) } else { .None }
+    }
+}
+
+pub fn video_facts_of(read: oriel.tools.VideoProbe) -> VideoFacts {
+    VideoFacts {
+        width: read.width
+        height: read.height
+        duration_ms: read.duration_ms
+        video_codec: read.video_codec.clone()
+        audio_codec: read.audio_codec.clone()
+        audio_streams: read.audio_streams
+        bitrate: read.bitrate
+    }
+}
+
+priv fn record_outcome(mut db: bsqlite.Database, id: i64, outcome: ProbeOutcome) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match outcome {
+        .Image { probe } => record_still_probe(mut db, id, PROBE_VERSION, probe)?
+        .Video { facts } => record_video_probe(mut db, id, PROBE_VERSION, facts)?
+        .Failed { message } => record_probe_error(mut db, id, PROBE_VERSION, message)?
+        .Skipped => ()
+    }
+}

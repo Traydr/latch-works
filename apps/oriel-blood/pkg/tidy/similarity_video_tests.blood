@@ -1,0 +1,109 @@
+/// Which samples of a video share an ffmpeg run, and that sharing changes no print.
+namespace oriel.tidy
+
+priv const GOOD_STREAM: str = r#"{"time_base":"1/15360","disposition":{"attached_pic":0}}"#
+
+/// An answer of ffprobe's, put together from these parts.
+priv struct ProbeParts {
+    keyframes: Vec<i64> = [0, 0, 0, 0, 0]
+    /// The fourth packet's.
+    flags: str = "K__"
+    streams: str = GOOD_STREAM
+    format: str = MOV_FORMAT
+    start: str = "0.000000"
+}
+
+/// The runs a 9 s video gets from this answer.
+priv fn ProbeParts.runs(p: ProbeParts) -> Option<Vec<FrameRun>> fails { std.json.Bad } {
+    let packets = ""
+    for i in 0..p.keyframes.len() {
+        if i > 0 { packets.push(",") }
+        let flags = if i == 3 { p.flags } else { "K__" }
+        packets.push("{\"pts\":${p.keyframes[i]},\"flags\":\"$flags\"}")
+    }
+    let text = "{\"packets\":[$packets],\"streams\":[${p.streams}],\"format\":{\"format_name\":\"${p.format}\",\"start_time\":\"${p.start}\"}}"
+    runs_from_probe(std.json.Value.parse(text)?, 9000.0)
+}
+
+test "first timestamps round as av_rescale_q does" {
+    // 0.6 s at 1/15360 is exactly frame 36 of a 60 fps video.
+    assert first_timestamp(600_000, 1, 15360) == 9216
+    // 1.001 s is 15375.36 ticks, and 0.0325 s at 1/1000 a true half, which goes up.
+    assert first_timestamp(1_001_000, 1, 15360) == 15375
+    assert first_timestamp(32_500, 1, 1000) == 33
+    assert first_timestamp(1_000, 1001, 30000) == 0
+    // Three hours at a nanosecond time base, a product past 64 bits.
+    assert first_timestamp(10_800_000_000, 1, 2_000_000_000) == 21_600_000_000_000
+    assert seek_microseconds("12.345") == Option.Some(12_345_000u64)
+    assert seek_microseconds("NaN").is_none()
+}
+
+test "samples from one keyframe share a run" {
+    // Keyframes at 0 and 8.333 s: every sample starts from the first.
+    let one = ProbeParts {}.runs()? ?? []
+    assert one.len() == 1
+    assert one[0].positions() == [0u64, 1, 2, 3, 4]
+    assert one[0].offsets == [0i64, 27648, 55296, 82944, 110592]
+
+    // A keyframe at 4.5 s starts a second run with the third sample.
+    let two = ProbeParts { keyframes: [0, 0, 69120, 69120, 69120] }.runs()? ?? []
+    assert two.len() == 2
+    assert two[0].positions() == [0u64, 1]
+    assert two[1].positions() == [2u64, 3, 4]
+    assert two[1].offsets == [0i64, 27648, 55296]
+    assert (two[1].decoded_seconds() - 3.6).abs() < 0.000000001
+}
+
+test "files it cannot be sure of get single runs" {
+    assert ProbeParts {}.runs()?.is_some()
+    assert ProbeParts { format: "matroska,webm" }.runs()?.is_none()
+    assert ProbeParts { start: "0.023220" }.runs()?.is_none()
+    assert ProbeParts { streams: GOOD_STREAM.replace(":0}", ":1}") }.runs()?.is_none()
+    assert ProbeParts { flags: "___" }.runs()?.is_none()
+    assert ProbeParts { keyframes: [0, 0, 0, 0] }.runs()?.is_none()
+    assert ProbeParts { streams: "$GOOD_STREAM,$GOOD_STREAM" }.runs()?.is_none()
+    assert single_frame_runs(9000.0).len() == 5
+}
+
+test "a run keeps one frame from each sample's timestamp" {
+    assert run_filters([0i64, 27648]) == "[0:v:0]split=2[s0][s1];[s0]trim=start_pts=0,trim=end_frame=1[c0];[s1]trim=start_pts=27648,trim=end_frame=1[c1];[c0][c1]concat=n=2:v=1:a=0,scale=32:32:flags=area,format=gray[out]"
+}
+
+priv fn hashes_of(ffmpeg: str, path: str, runs: [FrameRun]) -> str needs { std.sys.Process, oriel.runtime.Sys } {
+    let out = ""
+    for run in runs {
+        for hash in frame_run_hashes(ffmpeg, path, run, .None) {
+            if !out.is_empty() { out.push(".") }
+            match hash { .Ok(h) => out.push(h.to_text()), .Err(e) => out.push("$e") }
+        }
+    }
+    out
+}
+
+test "shared runs make the prints single runs make" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let videos = "${std.sys.Env.var("HOME") ?? ""}/.latch-works/oriel-fixtures/spike-fixture-smoke/videos"
+        let found = try oriel.tools.MediaTools.locate()
+        if found.is_err() || !std.sys.Fs.exists(videos)? {
+            dbg("skipped: no pinned ffmpeg or no fixture")
+            return
+        }
+        let .Ok(tools) = move found else { return }
+        let shared = false
+        for codec in ["av1", "h264", "hevc"] {
+            let path = "$videos/$codec/VID_1.mp4"
+            let duration_ms = oriel.tools.probe_video(tools.ffprobe, path, .None)?.duration_ms ?? 0.0
+            let runs = plan_frame_runs(tools.ffprobe, path, duration_ms, .None)?
+            shared = shared || runs.len() < 5
+            let prints = hashes_of(tools.ffmpeg, path, runs)
+            dbg("$codec $duration_ms ${runs.len()} $prints")
+            assert prints.len() == 5 * 16 + 4
+            assert prints == hashes_of(tools.ffmpeg, path, single_frame_runs(duration_ms))
+        }
+        assert shared
+        let missing = frame_run_hashes(tools.ffmpeg, "/nowhere/clip.mp4", single_frame_runs(1000.0)[0], .None)
+        assert missing.len() == 1 && missing[0] is .Err(.Failed { .. })
+        let absent = frame_run_hashes("/nowhere/ffmpeg", "/nowhere/clip.mp4", single_frame_runs(1000.0)[0], .None)
+        assert absent[0] is .Err(.Failed { .. })
+    }
+}

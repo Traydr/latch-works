@@ -1,0 +1,35 @@
+/// File names, from `media-format`'s `file-names.ts`.
+namespace oriel.format
+
+/// The lowercased extension of a file name or path's last segment, without the dot, or `""` when it
+/// has none. Both `/` and `\` end a segment, and a dotfile (`.jpg`) has no extension.
+pub fn get_file_extension(file_name: str) -> str {
+    match extension_dot(file_name) {
+        .Some(dot) => oriel.domain.lowercase(file_name[dot + 1..])
+        .None => ""
+    }
+}
+
+/// Swaps a file name's extension for `extension`, or appends it when the last segment has none.
+///
+/// A dotfile keeps its name and gains the extension (`.jpg` becomes `.jpg.avif`), and a name ending
+/// in a dot loses the dot (`photo.` becomes `photo.avif`), as in the TypeScript.
+pub fn replace_file_extension(file_name: str, extension: str) -> str {
+    let end = extension_dot(file_name) ?? file_name.len()
+    "${file_name[0..end]}.${extension}"
+}
+
+/// Where the last segment's last dot is, unless the segment has none or starts with it.
+priv fn extension_dot(file_name: str) -> Option<u64> {
+    let bytes: [u8] = file_name
+    let at = bytes.len
+    while at > 0 {
+        at -= 1
+        if bytes[at] == '/' || bytes[at] == '\\' { return .None }
+        if bytes[at] == '.' {
+            let starts_segment = at == 0 || bytes[at - 1] == '/' || bytes[at - 1] == '\\'
+            return if starts_segment { .None } else { .Some(at) }
+        }
+    }
+    .None
+}

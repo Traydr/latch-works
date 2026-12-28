@@ -1,0 +1,58 @@
+/// The archive's AVIF settings, from `media-format`'s `avif.ts`. Gather Box encodes with the same
+/// settings through libavif in wasm.
+namespace oriel.format
+
+/// The archive stores every still as an AVIF at this libavif quality (0 to 100).
+pub const ARCHIVE_AVIF_QUALITY: i32 = 70
+
+/// libavif speed (0 slowest, 10 fastest) for archive stills.
+pub const ARCHIVE_AVIF_SPEED: i32 = 6
+
+/// The speed of the second attempt. Hard-edged line art makes the encoder build block-matching
+/// tables at speeds 6 and 7 that double its memory; speed 8 skips them, for a file around half again
+/// as large.
+pub const ARCHIVE_AVIF_LOW_MEMORY_SPEED: i32 = 8
+
+/// The libavif options the wasm encoder (`@jsquash/avif`) takes, with its field names and codes:
+/// `subsample` 1 is 4:2:0, `tune` 0 is libavif's default tuning, and `quality_alpha` -1 means the
+/// alpha plane takes `quality`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AvifEncodeOptions {
+    pub quality: i32
+    pub quality_alpha: i32
+    pub denoise_level: i32
+    pub tile_rows_log2: i32
+    pub tile_cols_log2: i32
+    pub speed: i32
+    pub subsample: i32
+    pub chroma_delta_q: bool
+    pub sharpness: i32
+    @std.Json(rename: "enableSharpYUV") pub enable_sharp_yuv: bool
+    pub tune: i32
+    pub bit_depth: i32
+}
+
+pub const ARCHIVE_AVIF_OPTIONS: AvifEncodeOptions = AvifEncodeOptions {
+    quality: ARCHIVE_AVIF_QUALITY
+    quality_alpha: -1
+    denoise_level: 0
+    tile_rows_log2: 0
+    tile_cols_log2: 0
+    speed: ARCHIVE_AVIF_SPEED
+    subsample: 1
+    chroma_delta_q: false
+    sharpness: 0
+    enable_sharp_yuv: false
+    tune: 0
+    bit_depth: 8
+}
+
+/// Encodes with [[ARCHIVE_AVIF_OPTIONS]], and once more at [[ARCHIVE_AVIF_LOW_MEMORY_SPEED]] when
+/// that fails. The first failure is dropped; the second is returned. There is no third attempt.
+pub fn encode_archive_avif<T, E>(encode: |AvifEncodeOptions| -> Result<T, E>) -> Result<T, E> {
+    match encode(ARCHIVE_AVIF_OPTIONS) {
+        .Ok(encoded) => .Ok(encoded)
+        .Err(_) => encode(AvifEncodeOptions { speed: ARCHIVE_AVIF_LOW_MEMORY_SPEED, ..ARCHIVE_AVIF_OPTIONS })
+    }
+}

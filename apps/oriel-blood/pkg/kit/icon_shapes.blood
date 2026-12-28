@@ -1,0 +1,109 @@
+/// The icons: Lucide's paths (ISC licence) on its 24-unit grid with a 2-unit round stroke, written
+/// by a script from the SVG files the Rust app bundles, so each is the same shape.
+///
+/// A shape is a run of strokes: a digit for the kind, then its numbers. `0` is a line (x0 y0 x1 y1),
+/// `1` a quadratic with its control point, `2` a cubic with its two, `3` an arc (cx cy r a0 a1, in
+/// radians). A number is two characters, base 64 from `(` leaving out the backslash, for 4096 steps
+/// between -10 and 26. It is text because only a `str` literal can be lent out as static data.
+namespace oriel.kit
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Archive, ArrowLeft, ArrowRight, ArrowRightLeft, ArrowUp, ArrowDown, ArrowUpDown, BookOpen,
+    Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, CircleAlert,
+    CircleCheck, CircleX, Clapperboard, Clock, Close, Copy, Delete, Download, Ellipsis, Equal,
+    Eraser, ExternalLink, FastForward, File, FileText, Film, Folder, FolderInput, FolderOpen,
+    FolderUp, Folders, Gauge, HardDrive, House, Image, Images, Info, LayoutGrid, Library, List,
+    ListFilter, ListTree, Lock, Maximize, Minimize, Minus, Monitor, MousePointerClick,
+    PanelLeftClose, PanelLeftOpen, PanelRight, Pause, PencilLine, Play, Plus, RefreshCcw,
+    RefreshCw, Repeat2, RotateCcw, RotateCw, Search, Settings, Shrink, Shuffle, SkipBack,
+    SkipForward, SlidersHorizontal, Sparkles, Square, Trash, TriangleAlert, Undo2, Volume1,
+    Volume2, VolumeX, WandSparkles,
+}
+
+/// The strokes of `icon`.
+fn icon_strokes(icon: Icon) -> str {
+    match icon {
+        .Archive => "0?/?/`/?/0ab@babF60`/H(?/H(0==F6==@b3`/@b;L6h9Z3`/F6;L9Z<L3?/F6;L<L??3?/@b;L??B20@bH(@b[L3DD[L==??<L0DD`/YZ`/3YZ[L==<L9Z0^=[L^=H(0KLO/RSO/"
+        .ArrowLeft => "0O/[LBSO/0BSO/O/BS0[LO/BSO/"
+        .ArrowRight => "0BSO/[LO/0O/BS[LO/0[LO/O/[L"
+        .ArrowRightLeft => "0V6?/^=F60^=F6V6M=0^=F6@bF60H(`/@bX(0@bX(H(Pb0@bX(^=X("
+        .ArrowUp => "0BSO/O/BS0O/BS[LO/0O/[LO/BS"
+        .ArrowDown => "0O/BSO/[L0[LO/O/[L0O/[LBSO/"
+        .ArrowUpDown => "0`/V6X(^=0X(^=PbV60X(^=X(@b0?/H(F6@b0F6@bM=H(0F6@bF6^="
+        .BookOpen => "0O/BSO/`/3^=X(==<L9Z0abX(abBS3^=BS==9Z6h0^=?/V6?/3V6H(BS6h5>3H(H(BS8Q6h0H(?/@b?/3@bBS==6h440==BS==X(3@bX(==441B0@b[LH([L3H(eDBS6h8Q3V6eDBS5>6h0V6[L^=[L"
+        .Check => "0^=DDIZX(0IZX(@bO/"
+        .ChevronDown => "0DDIZO/TD0O/TDYZIZ"
+        .ChevronLeft => "0TDYZIZO/0IZO/TDDD"
+        .ChevronRight => "0IZYZTDO/0TDO/IZDD"
+        .ChevronUp => "0YZTDO/IZ0O/IZDDTD"
+        .ChevronsUpDown => "0F6TDO/^=0O/^=X(TD0F6IZO/@b0O/@bX(IZ"
+        .CircleAlert => "3O/O/KL9ZDf0O/H(O/O/0O/V6O0V6"
+        .CircleCheck => "3O/O/KL9ZDf0V6IZLDSL0LDSLH(O/"
+        .CircleX => "3O/O/KL9ZDf0TDIZIZTD0IZIZTDTD"
+        .Clapperboard => "0OQ?eU(Fg0^TDD?/M=0?/M==II,2=II,<hG/>+E2?^DP0?^DPW^=I2W^=IYZ<h[W>+]9?^0]9?^^TDD0?/M=`/M=0`/M=`/[L3[L[L==9Z<L0[L`/BS`/3BS[L==<L??0?/[L?/M=0DYC2J:J."
+        .Clock => "3O/O/KL9ZDf0O/DDO/O/0O/O/V6RS"
+        .Close => "0YZDDDDYZ0DDDDYZYZ"
+        .Copy => "0KLH(^=H(0abKLab^=0^=abKLab0H(^=H(KL3^=KL==6h9Z3^=^===9Z<L3KL^===<L??3KLKL==??B22@bV6>eV6==TP==RS0==RS==@b2==@b==>e>e==@b==0@b==RS==2RS==TP==V6>eV6@b"
+        .Delete => "3KLF6==6h5S0I3CN=dM[3?/O/;L5S2U0=dPCI3ZQ3KLX(===a<M0KL[L^=[L3^=X(==<L9Z0abX(abF63^=F6==9Z6h0^=BSKLBS0O/IZYZTD0YZIZO/TD"
+        .Download => "0O/TDO/?/0`/TD`/[L3[L[L==9Z<L0[L`/BS`/3BS[L==<L??0?/[L?/TD0F6KLO/TD0O/TDX(KL"
+        .Ellipsis => "3O/O/;L9ZDf3[LO/;L9ZDf3BSO/;L9ZDf"
+        .Equal => "0BSIZ[LIZ0BSTD[LTD"
+        .Eraser => "0`/`/H(`/3Gh[L==<L=g0EF_,>@Vf3@bTD===g@Y0>@QeP2@23RSBS==5N8@0U4@2`_J]3^=M===8@;30`_O_PN`/0B]MHRH^4"
+        .ExternalLink => "0TD?/`/?/0`/?/`/IZ0KLRS`/?/0YZPbYZ[L3V6[L==9Z<L0V6`/BS`/3BS[L==<L??0?/[L?/H(3BSH(==??B20BSDDM=DD"
+        .FastForward => "3RSDD==448@0U4Ae`_LN3^=O/==8@;30`_QPU4];3RSYZ==;3??0O/YZO/DD3@bDD==448@0CBAeN,LN3KLO/==8@;30N,QPCB];3@bYZ==;3??0==YZ==DD"
+        .File => "3DD^===<L??0@b^=@b@b3DD@b==??B20DD==RS==3RSAN>+6h8A0UU>N]-Dg3Y,H(>+8@9Z0^=H(^=^=3YZ^===9Z<L0YZabDDab0RS==RSF63TDF6;L??<L0TDH(^=H("
+        .FileText => "3DD^===<L??0@b^=@b@b3DD@b==??B20DD==RS==3RSAN>+6h8A0UU>N]-Dg3Y,H(>+8@9Z0^=H(^=^=3YZ^===9Z<L0YZabDDab0RS==RSF63TDF6;L??<L0TDH(^=H(0KLIZH(IZ0V6PbH(Pb0V6X(H(X("
+        .Film => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B20F6?/F6`/0?/G/F6G/0?/O/`/O/0?/W/F6W/0X(?/X(`/0X(G/`/G/0X(W/`/W/"
+        .Folder => "3^=YZ==<L9Z0abYZabH(3^=H(==9Z6h0^=DDO:DD3O8@b==<K>=0L:B_J_@V3GaBS==8X6h0Ga?/@b?/3@bBS==6h440==BS==YZ3@bYZ==??<L0@b^=^=^="
+        .FolderInput => "0==IZ==BS3@bBS==??B20@b?/G^?/3G`BS==6g8X0J^@VL9B_3O7@b==>=<M0O7DD^=DD3^=H(==6h9Z0abH(abYZ3^=YZ==9Z<L0^=^=@b^=3@bYZ==<L??0==YZ==X(0==PbO/Pb0IZV6O/Pb0O/PbIZKL"
+        .FolderOpen => "0DDRSG/MI3J:O/==5)6e0J5KL^=KL3^>O/==6h:70aZP(_+ZS3ZOYZ==:7<M0ZM^=@b^=3@bYZ==<L??0==YZ==BS3@bBS==??B20@b?/G^?/3G`BS==6g8X0J^@VL9B_3O7@b==>=<M0O7DDYZDD3YZH(==6h9Z0^=H(^=KL"
+        .FolderUp => "3^=YZ==<L9Z0abYZabH(3^=H(==9Z6h0^=DDO:DD3O8@b==<K>=0L:B_J_@V3GaBS==8X6h0Ga?/@b?/3@bBS==6h440==BS==YZ3@bYZ==??<L0@b^=^=^=0O/KLO/V60IZPbO/KL0O/KLTDPb"
+        .Folders => "3^=F6==6h9Z0abF6abRS3^=RS==9Z<L0^=V6IZV63IZRS==<L??0F6RSF6BS3IZBS==??B20IZ?/N6?/3N6AZ<D6h8Q0P?@3QCAN3SL@(<D>6<L0SLBS^=BS3@bKL==6+440==KL==[L3@b[L==??<L0@b`/TD`/3TD[L==<L:U"
+        .Gauge => "0O/RSV6KL3O/RSKL>DEa"
+        .HardDrive => "0KLV6KMV63@bOf==5)440==Of==YZ3@bYZ==??<L0@b^=^=^=3^=YZ==<L9Z0abYZabOf3^=Of==9Z8f0aIN?ZXB`3WMDD==8f6h0WM@bFR@b3FRDD==6h5)0CFB`=UN?0a[O1=CO10DDV6DFV6"
+        .House => "0TD`/TDPb3RSPb;L9Z6h0RSO/KLO/3KLPb;L6h440IZPbIZ`/3BSKL==??@c0@@H_L]>33O/@b==5W870QB>3^_H_3[LKL==879Z0`/KL`/[L3[L[L==9Z<L0[L`/BS`/3BS[L==<L??0?/[L?/KL"
+        .Image => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B23IZIZ==9ZDf0`/TDYPNf3W/QF==8@5N0TNNfDD`/"
+        .Images => "0abM=_MK*3[LN*>+8A5M0XJK*M=V63@bKL==6h440==KL==^=3@b^===??<L0@babRSab3RS^===<L9Z0PbF6PbF63PbF6;L9ZDf0KL==^===0ab@babRS0^=V6KLV60H(RSH(@b3^=@b==6h9Z3^=RS==9Z<L3KLRS==<L??3KL@b==??B2"
+        .Info => "3O/O/KL9ZDf0O/V6O/O/0O/H(O0H("
+        .LayoutGrid => "0@b?/IZ?/0KL@bKLIZ0IZKL@bKL0?/IZ?/@b3IZ@b;L6h9Z3IZIZ;L9Z<L3@bIZ;L<L??3@b@b;L??B20TD?/^=?/0`/@b`/IZ0^=KLTDKL0RSIZRS@b3^=@b;L6h9Z3^=IZ;L9Z<L3TDIZ;L<L??3TD@b;L??B20TDRS^=RS0`/TD`/^=0^=`/TD`/0RS^=RSTD3^=TD;L6h9Z3^=^=;L9Z<L3TD^=;L<L??3TDTD;L??B20@bRSIZRS0KLTDKL^=0IZ`/@b`/0?/^=?/TD3IZTD;L6h9Z3IZ^=;L9Z<L3@b^=;L<L??3@bTD;L??B2"
+        .Library => "0V6DD^=^=0O/DDO/^=0H(H(H(^=0@b@b@b^="
+        .List => "0?/BS?0BS0?/O/?0O/0?/[L?0[L0H(BS`/BS0H(O/`/O/0H([L`/[L"
+        .ListFilter => "0==BSabBS0DDO/YZO/0IZ[LTD[L"
+        .ListTree => "0H(BS`/BS0PbO/`/O/0Pb[L`/[L3BSKL==??<L0BSO/H(O/0?/BS?/X(3BSX(==??<L0BS[LH([L"
+        .Lock => "0BSM=[LM=0`/Pb`/^=0[LabBSab0?/^=?/Pb3[LPb==6h9Z3[L^===9Z<L3BS^===<L??3BSPb==??B20F6M=F6F63O/F6BS??Df0X(F6X(M="
+        .Maximize => "0H(?/BS?/3BSBS==6h440?/BS?/H(0`/H(`/BS3[LBS==9Z6h0[L?/V6?/0?/V6?/[L3BS[L==??<L0BS`/H(`/0V6`/[L`/3[L[L==<L9Z0`/[L`/V6"
+        .Minimize => "0H(?/H(DD3DDDD==9Z<L0DDH(?/H(0`/H(YZH(3YZDD==<L??0V6DDV6?/0?/V6DDV63DDYZ==6h9Z0H(YZH(`/0V6`/V6YZ3YZYZ==??B20YZV6`/V6"
+        .Minus => "0BSO/[LO/"
+        .Monitor => "0@b?/^=?/0abBSabTD0^=X(@bX(0==TD==BS3^=BS==6h9Z3^=TD==9Z<L3@bTD==<L??3@bBS==??B20H(`/V6`/0O/X(O/`/"
+        .MousePointerClick => "0RSA,O/DD0B_H(=TFM0DDO/A,RS0FM=TH(B_3JRJR:R>RBa0K(I__LQ_3_6RS:S7S<20_CSJVUU@3W/W/;L6L4O0U@VTSJ_C3RS_6:S:4>S0Q__LI_K("
+        .PanelLeftClose => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B20IZ?/IZ`/0V6TDPbO/0PbO/V6IZ"
+        .PanelLeftOpen => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B20IZ?/IZ`/0RSIZX(O/0X(O/RSTD"
+        .PanelRight => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B20TD?/TD`/"
+        .Pause => "0TD?/YZ?/0[L@b[L^=0YZ`/TD`/0RS^=RS@b3YZ@b;L6h9Z3YZ^=;L9Z<L3TD^=;L<L??3TD@b;L??B20DD?/IZ?/0KL@bKL^=0IZ`/DD`/0BS^=BS@b3IZ@b;L6h9Z3IZ^=;L9Z<L3DD^=;L<L??3DD@b;L??B2"
+        .PencilLine => "0Pb`/`/`/0TDBS[LIZ3[aB>>[;35N0X=>[@OVJ3C0Y+==5N4V0?VX(=@`X3>6a(:S4U0a0>Ga_F6_H3E4[.==<+;30GT^P`CEb"
+        .Play => "3F6BS==??C.0H)?N^>L*3[LO/==7d;P0^>R4H)_P3F6[L==;P??0BS[LBSBS"
+        .Plus => "0BSO/[LO/0O/BSO/[L"
+        .RefreshCcw => "3O/O/IZ9Z6h3O3PDK/6h5P0C0Ch?/H(0?/?/?/H(0?/H(H(H(3O/O/IZ??<L3O+MZK/<L;50[.Z7`/V60V6V6`/V60`/V6`/`/"
+        .RefreshCw => "3O/O/IZ??B23O+PDK/6h8>0[.Ch`/H(0`/?/`/H(0`/H(V6H(3O/O/IZ9Z<L3O3MZK/<M=e0C0Z7?/V60H(V6?/V60?/V6?/`/"
+        .Repeat2 => "0==IZBSDD0BSDDH(IZ0PbYZF6YZ3F6V6==<L??0BSV6BSDD0abTD[LYZ0[LYZV6TD0M=DDX(DD3X(H(==6h9Z0[LH([LYZ"
+        .RotateCcw => "3O/O/IZ??6h3O3PDK/6h5P0C0Ch?/H(0?/?/?/H(0?/H(H(H("
+        .RotateCw => "3O/O/IZ9ZB22O/?/SN?/Wa@b[.Ch0[.Ch`/H(0`/?/`/H(0`/H(V6H("
+        .Search => "0`/`/WAWA3M=M=H(9ZDf"
+        .Settings => "3O/AJ=e4?9O3WA@Y=e?5;[3ZaH==e67;F3`TO/=e5b2G3ZaUb=e8.==3WA^E=e7Y4>3O/]U=e9f?43F^^E=e9P653C>Ub=e;]A+3>JO/=e;G8-3C?H==e=SBc3F^@Y=e=>9e3O/O/?/9ZDf"
+        .Shrink => "0TDTD`/`/0TDTDTD]h0TDTD]hTD0IZ]hIZTD0IZTDA8TD0IZTD?/`/0TDA8TDIZ0TDIZ]hIZ0TDIZ`/?/0IZA8IZIZ0IZIZA8IZ0IZIZ?/?/"
+        .Shuffle => "0YZRSabYZ0abYZYZab0YZ==abDD0abDDYZKL0==YZ@_YZ3@bRS@b<M:`0FUVXPBGF3V6KL@b5:7(0V9DDabDD0==DD@_DD3@bKL@b6g8f0abYZV2YZ3V6RS@b<N>=0P:VMOQUZ"
+        .SkipBack => "3[LDD==6*9Z0`/DD`/YZ3[LYZ==9Z=J0YV]^GfR23IZO/===JA40GfL,YVAA0?/^=?/@b"
+        .SkipForward => "0`/@b`/^=3BSDD==7f440?/DD?/YZ3BSYZ==440D0DH]^V9R23TDO/==;O7f0V:L,DHAA"
+        .SlidersHorizontal => "0KLBS?/BS0O/[L?/[L0RS?/RSF60V6X(V6`/0`/O/O/O/0`/[LV6[L0`/BSRSBS0H(KLH(RS0H(O/?/O/"
+        .Sparkles => "3O/?/;L4I9E0P`>ZRWHR3V6H(==?*<c0ULKH`DM?3`/O/;L7<<70`DP`ULRW3V6V6==6R4J0RWULP``D3O/`/;L:/?*0M?`DKHUL3H(V6==9E7<0HRRW>ZP`3?/O/;L<cA^0>ZM?HRKH3H(H(==<7:/0KHHRM?>Z0^===^=DD0ab@bYZ@b3@b^===9ZDf"
+        .Square => "0BS?/[L?/0`/BS`/[L0[L`/BS`/0?/[L?/BS3[LBS==6h9Z3[L[L==9Z<L3BS[L==<L??3BSBS==??B2"
+        .Trash => "0KLM=KLX(0RSM=RSX(0[LDD[L^=3X(^===9Z<L0X(abF6ab3F6^===<L??0BS^=BSDD0?/DD`/DD0H(DDH(@b3KL@b==??B20KL==RS==3RS@b==6h9Z0V6@bV6DD"
+        .TriangleAlert => "0aBYZR4@b3O.BQ==8`5/0L(@b=ZYZ3@`[L==501A0@b`/^=`/3^=[L==<L8_0O/IZO/Pb0O/X(O0X("
+        .Undo2 => "0IZRS@bIZ0@bIZIZ@b0@bIZSLIZ3SLSLCL6h9Z3SLSLCL9Z<L0SL^=M=^="
+        .Volume1 => "3L-B1;*9Z5N0K4A8E3G93CBEI<9;3<M0CBH(?/H(3?/IZ;L6h440==IZ==TD3?/TD;L??<L0?/V6CBV63CBXV<96h8A0E3VfK4]g3L-].;*=g9Z0M=]-M=B13O/O/BS8Q:d"
+        .Volume2 => "3L-B1;*9Z5N0K4A8E3G93CBEI<9;3<M0CBH(?/H(3?/IZ;L6h440==IZ==TD3?/TD;L??<L0?/V6CBV63CBXV<96h8A0E3VfK4]g3L-].;*=g9Z0M=]-M=B13O/O/BS8Q:d3PbO/IZ;38@"
+        .VolumeX => "3L.B/;)9]5L0K4A8E3G93CBEI<9;3<M0CBH(?/H(3?/IZ;L6h440==IZ==TD3?/TD;L??<L0?/V6CBV63CBXV<96h8A0E3VfK4]g3L.]/;)>(9X0M=]-M=B10W/SLa(JS0W/JSa(SL"
+        .WandSparkles => "0a8@8^g=g3]D?G;d8A5M0Zd=g=gZd3?G]D;d5N2Z0=g^g@8a83AZ_Y;c=h;20C<a8a8C<3_YAZ;c;58?0RSF6X(KL0BSDDBSKL0[LRS[LYZ0KL==KL@b0F6H(?/H(0`/V6X(V60M=?/IZ?/"
+    }
+}

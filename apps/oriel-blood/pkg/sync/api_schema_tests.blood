@@ -1,0 +1,102 @@
+/// `api-schema.json`, Pane View's request and answer types: every body this client writes must fit
+/// its definition, and between them the samples must write every property the definition has. The
+/// Rust app generates its types from the schema; these are written by hand.
+namespace oriel.sync
+
+/// Why `value` does not fit `schema`, if it does not. Knows the few keywords the schema uses.
+priv fn unfit(definitions: std.json.Value, schema: std.json.Value, value: std.json.Value, at: str) -> Option<str> {
+    if schema.get_view("$$ref") is .Some(reference) {
+        let name = (reference.as_str() ?? "").replace("#/definitions/", "")
+        let .Some(target) = definitions.get_view(name) else { return .Some("${at}: no definition ${name}") }
+        return unfit(definitions, target, value, at)
+    }
+    let kind = text_of(schema, "type")
+    let fits = match value {
+        .Object { .. } => kind == "object",
+        .List { .. } => kind == "array",
+        .Str { .. } => kind == "string",
+        .Number { .. } => kind == "number",
+        .Bool { .. } => kind == "boolean",
+        .Null => false,
+    }
+    if !fits { return .Some("${at} is not a ${kind}") }
+    if schema.get_view("const") is .Some(only) && only.as_str() != value.as_str() { return .Some("${at} is not the constant") }
+    if schema.get_view("enum") is .Some(allowed) {
+        let found = false
+        for i in 0..allowed.len() { if allowed.at_view(i) is .Some(one) && one.as_str() == value.as_str() { found = true } }
+        if !found { return .Some("${at} is not one of the values allowed") }
+    }
+    if value is .List { items } {
+        let .Some(item) = schema.get_view("items") else { return .Some("${at}: a list with no items in the schema") }
+        for i in 0..items.len() { if unfit(definitions, item, items[i], "${at}[${i}]") is .Some(why) { return .Some(why) } }
+    }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let property = if schema.get_view("properties") is .Some(properties) { properties.get_view(keys[i]) } else { schema.get_view("additionalProperties") }
+            let .Some(property) = property else { return .Some("${at}.${keys[i]} is not in the schema") }
+            if unfit(definitions, property, values[i], "${at}.${keys[i]}") is .Some(why) { return .Some(why) }
+        }
+        if schema.get_view("required") is .Some(required) {
+            for i in 0..required.len() {
+                let .Some(key) = required.at_view(i) else { continue }
+                if value.get_view(key.as_str() ?? "") is .None { return .Some("${at} lacks ${key.as_str() ?? ""}") }
+            }
+        }
+    }
+    .None
+}
+
+/// `samples` fit the definition `name`, and the first writes every property it has.
+priv fn check_type(definitions: std.json.Value, name: str, samples: Vec<str>) needs { std.r#test.Asserts } fails { std.json.Bad, std.NotFound } {
+    let schema = definitions.get(name)?
+    for sample in samples { std.r#test.assert_eq(name, unfit(definitions, schema, std.json.Value.parse(sample)?, name), .None) }
+    let written = std.json.Value.parse(samples[0])?
+    if schema.get("properties")? is .Object { keys, .. } {
+        for i in 0..keys.len() { std.r#test.assert_eq("${name}.${keys[i]} is written", written.get_view(keys[i]).is_some(), true) }
+    }
+}
+
+test "api-schema.json" {
+    provide { std.sys.Host } {
+        let schema = std.json.Value.parse(vector_file("api-schema.json")?)?
+        let definitions = schema.get("definitions")?
+        let id = "00000000-0000-4000-8000-000000000001"
+        let video = media_item("clips/a.mp4", 12, .None)
+        video.mtime_ms = 1_700_000_000_000.25
+        let (signing, recording) = registration(video, "clips/a.mp4", "ab", 12, .Some(true), id)?
+        let (_, photo) = registration(media_item("b.jpg", 12, .None), "b.jpg", "ab", 12, .None, id)?
+        let counts = SyncRunOutcomeCounts { delete: 1, keep: 2, update: 3, upload: 4, capped: 5, failed: 6, planned: 7, pushed: 8 }
+        let headers: Map<str, str> = Map.new()
+        let _ = headers.insert("Content-Length", "12")
+        let fact = MediaFact { has_audio: true, sha256: "ab", size: 12 }
+        let plan_counts = PlanCounts { delete: 1, keep: 2, update: 3, upload: 4 }
+        check_type(definitions, "UploadUrlRequest", [std.json.encode(signing)])?
+        check_type(definitions, "CompleteObjectRequest", [std.json.encode(recording), std.json.encode(photo)])?
+        check_type(definitions, "CompleteSyncRunRequest", [
+            std.json.encode(CompleteSyncRunRequest { counts, error: .Some("stopped"), status: .Failed }),
+            std.json.encode(CompleteSyncRunRequest { counts, error: .None, status: .Completed }),
+            std.json.encode(CompleteSyncRunRequest { counts, error: .None, status: .Cancelled }),
+        ])?
+        check_type(definitions, "SyncRunOutcomeCounts", [std.json.encode(counts)])?
+        check_type(definitions, "LockstepPlanCounts", [std.json.encode(plan_counts)])?
+        check_type(definitions, "CreateSyncRunRequest", [std.json.encode(CreateSyncRunRequest { counts: plan_counts, source_root: "/a" })])?
+        check_type(definitions, "DeleteObjectRequest", [std.json.encode(delete_body("a.jpg", id))])?
+        check_type(definitions, "MediaFact", [std.json.encode(fact)])?
+        check_type(definitions, "ReportMediaFactsRequest", [std.json.encode(ReportMediaFactsRequest { facts: [fact] })])?
+
+        // The answers are read, so each must decode from its fullest form and from its required keys.
+        check_type(definitions, "SyncRun", [std.json.encode(SyncRunAnswer { sync_run_id: id })])?
+        check_type(definitions, "UploadTarget", [std.json.encode(UploadTarget { headers: .Some(headers), object_key: "k", upload_url: "u" })])?
+        let bare: UploadTarget = std.json.decode("{\"objectKey\":\"k\",\"uploadUrl\":\"u\"}")?
+        assert bare.headers is .None
+        let answer: ReportMediaFactsAnswer = std.json.decode("{\"updated\":2}")?
+        assert answer.updated.value == 2.0
+        check_type(definitions, "ReportMediaFactsResponse", ["{\"updated\":2}"])?
+        let entries = "{\"entries\":[{\"hasAudio\":true,\"path\":\"a.mp4\",\"sha256\":\"ab\",\"size\":3},{\"path\":\"b.jpg\",\"size\":4}]}"
+        check_type(definitions, "RemoteSnapshotResponse", [entries.clone()])?
+        assert parse_snapshot(entries)? == [
+            RemoteEntrySnapshot { has_audio: .Some(true), path: "a.mp4", sha256: .Some("ab"), size: 3 },
+            RemoteEntrySnapshot { path: "b.jpg", size: 4 },
+        ]
+    }
+}

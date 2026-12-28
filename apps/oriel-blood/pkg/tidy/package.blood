@@ -1,0 +1,17 @@
+/// The Tidy engine.
+Package {
+    name: "oriel.tidy"
+    deps: [
+        Dep { name: "oriel.domain", allow_ffi: true }
+        Dep { name: "oriel.format", allow_ffi: true }
+        Dep { name: "oriel.paths", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.runtime", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.tools", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oriel.media", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // Tests that read pictures provide `std.Unsafe`, which needs this. The symbols are for the kill
+    // tests alone, which run a change in a child process; the engine calls no C of its own.
+    ffi: Ffi { symbols: ["fork", "waitpid", "alarm", "_exit", "oriel_win_test_*"] }
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+}

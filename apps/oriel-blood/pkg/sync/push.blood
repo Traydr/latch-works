@@ -1,0 +1,253 @@
+/// Pushing, from `push-changes.ts` and `remote-api.ts`: a plan's uploads and updates sent to Pane
+/// View through a bounded queue, inside one sync run that is always finalized.
+///
+/// Each item is checked against the plan (a file that changed since is refused), hashed unless the
+/// cache knows it, registered for a signed upload URL, streamed with its bytes hashed again on the
+/// way out, checked once more, and recorded in the library. An item's failure is counted and the
+/// queue goes on; a cancel stops new items, aborts those under way, and finalizes the run as
+/// cancelled.
+///
+/// A video is probed for audio before it is registered, and once a run completes, even one with
+/// nothing to send, the kept videos whose audio Pane View does not know are probed and reported
+/// (`media_facts.blood`). The run's `Complete` waits for that.
+namespace oriel.sync
+
+/// `PushChangesOptions`.
+pub struct PushOptions {
+    /// The hash cache's folder, `DataRoot.hash_cache`.
+    pub hash_cache: str
+    /// Pushes at most this many of the plan's uploads and updates, in plan order.
+    pub max_changes: Option<u64> = .None
+    /// The upload queue's width, 1 to 8. Unset, `UploadWidth` picks it as the push goes.
+    pub upload_concurrency: Option<u64> = .None
+}
+
+pub struct PushResult {
+    pub summary: RunSummary
+    /// Each width the upload queue ran at, with when it took over, from the first upload.
+    pub upload_widths: Vec<WidthStep>
+}
+
+/// `pushChanges`: uploads and updates the items of `plan`, the plan the user reviewed; it never
+/// plans again.
+pub fn push_changes(plan: LockstepPlan, options: PushOptions, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> PushResult needs { Io, oriel.domain.Unicode, Observer } fails { SyncError } {
+    check(cancel)?
+    // A width the caller asks for is checked, and kept; none leaves it to the controller.
+    let fixed_width: Option<u64> = if options.upload_concurrency is .Some(_) { .Some(resolve_upload_concurrency(options.upload_concurrency)?) } else { .None }
+    let loaded = load_hash_cache(plan.source_root, options.hash_cache)
+    if loaded.warning is .Some(warning) { status("Warning: ${warning}") }
+    check(cancel)?
+
+    let (to_push, omitted) = planned_uploads(plan.items, options.max_changes)
+    let probe = AudioProbe.new()
+    provide { http.DnsLookup, http.ClientFetch(TRANSPORT) } {
+        let result = if to_push.is_empty() {
+            PushResult { summary: RunSummary.nothing_to_do(.Push, plan.counts), upload_widths: [] }
+        } else {
+            announce(plan, to_push, omitted)
+            push_items(plan, to_push, fixed_width, loaded.cache, probe, client, cancel)?
+        }
+        if result.summary.status is .Completed {
+            result.summary.media_facts_reported = report_missing_audio_facts(plan, probe, client, cancel)
+        }
+        Observer.emit(.Complete { summary: result.summary.clone() })
+        result
+    }
+}
+
+priv fn announce(plan: LockstepPlan, to_push: Vec<u64>, omitted: u64) needs { Observer } {
+    let total = to_push.len()
+    if omitted > 0 {
+        status("Pushing ${total} of ${plan.counts.changes()} changes (capped by max-changes).")
+    } else {
+        status("Pushing ${total} upload/update change(s).")
+    }
+    let total_bytes: u64 = 0
+    for at in to_push { if plan.items[at].local is .Some(local) { total_bytes += local.size } }
+    Observer.emit(.ItemsQueued { action: .Push, total, total_bytes })
+}
+
+/// What a push's items share.
+linear struct PushContext {
+    /// The run's hash cache, which each item reads and adds the hashes it takes to.
+    cache: std.sync.Mutex<HashCache>
+    roots: TrustedRoots
+    tally: std.sync.Mutex<PushTally>
+    /// The bytes every upload of the run has sent so far, for the upload width.
+    sent: std.sync.Atomic<u64>
+    started: u64
+    total: u64
+    sync_run_id: str
+}
+
+pub fn PushContext.finish(move c: PushContext) {
+    let PushContext { cache, roots, tally, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move cache)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    TrustedRoots.finish(move roots)
+}
+
+struct PushTally { pushed: u64 = 0, failed: u64 = 0, adaptive: UploadWidth, counted: u64 = 0 }
+
+/// One sync run over the items: opened, applied and finalized.
+priv fn push_items(plan: LockstepPlan, to_push: Vec<u64>, fixed_width: Option<u64>, move cache: HashCache, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> PushResult needs { Io, Calls, oriel.domain.Unicode, Observer } fails { SyncError } {
+    let run = open_run(.Push, plan, client, cancel)?
+    let context = PushContext {
+        cache: std.sync.Mutex.new(move cache),
+        roots: TrustedRoots.new(),
+        tally: std.sync.Mutex.new(PushTally { adaptive: UploadWidth.new() }),
+        sent: std.sync.Atomic.new<u64>(0),
+        started: std.sys.Clock.now(),
+        total: to_push.len(),
+        sync_run_id: run.id.clone(),
+    }
+    defer PushContext.finish(move context)
+    let queue = WorkQueue.new(to_push.len(), fixed_width ?? DEFAULT_UPLOAD_CONCURRENCY)
+    defer WorkQueue.finish(move queue)
+    let workers = std.num.min(fixed_width ?? MAX_ADAPTIVE_UPLOADS, to_push.len())
+    // What a cancel leaves is counted below, so the guard's own answer says nothing more.
+    let _ = try guarded(cancel) { =>
+        queue.start(cancel)
+        let _ = std.tasks.run_workers(workers) { _ =>
+            queue.work(cancel) { at =>
+                let outcome = push_item(context, plan, plan.items[to_push[at]], at + 1, probe, client, cancel)
+                settle(context, queue, outcome, fixed_width.is_none())
+            }
+        }
+        .Ok(())
+    }
+
+    save_hash_cache(context.cache.with { mut held => held.clone() })
+    let (pushed, failures, history) = context.tally.with { mut tally => (tally.pushed, tally.failed, tally.adaptive.history.clone()) }
+    let summary = finish_run(run, plan, client, RunOutcome {
+        applied: pushed,
+        capped: context.total,
+        failed: failures,
+        interruption: if cancel.is_cancelled() { .Some(.Cancelled) } else { .None },
+    })?
+    PushResult { summary, upload_widths: if fixed_width is .Some(width) { [WidthStep { at_ns: 0, width }] } else { history } }
+}
+
+/// How one item ended.
+@derive(Copy)
+enum ItemOutcome {
+    Pushed
+    /// `overload` when the failure says the server or the link is overloaded.
+    Failed { overload: bool }
+    /// Skipped or aborted by a cancel, or with nothing to send.
+    NotRun
+}
+
+/// Counts an item, and tells the adaptive width how it went.
+priv fn settle(context: PushContext, queue: WorkQueue, outcome: ItemOutcome, adapts: bool) needs { std.sys.Clock } {
+    // Once every item has started, the queue cannot fill a wider width, so what it shows says
+    // nothing about the link.
+    let informs = adapts && !queue.is_drained()
+    let at = std.sys.Clock.now() - context.started
+    let width = context.tally.with { mut tally =>
+        match outcome {
+            .Pushed => {
+                tally.pushed += 1
+                // Throughput is the bytes the uploads sent, not the sizes of those that finished, so
+                // a large file finishing in a window does not read as a faster link.
+                if informs {
+                    let sent = context.sent.load(.Acquire)
+                    tally.adaptive.record(.Completed { bytes: sent - tally.counted, at })
+                    tally.counted = sent
+                }
+            },
+            .Failed { overload } => {
+                tally.failed += 1
+                if informs && overload { tally.adaptive.record(.Overloaded { at }) }
+            },
+            .NotRun => (),
+        }
+        tally.adaptive.width
+    }
+    if adapts { queue.set_width(width) }
+}
+
+/// One queue slot: an item from start to success or failure. A cancel before it starts skips it; one
+/// while it runs aborts it, uncounted.
+priv fn push_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) -> ItemOutcome needs { Sending, Probing, Calls } {
+    let .Some(local) = item.local else { return .NotRun }
+    if cancel.is_cancelled() { return .NotRun }
+    let event = ItemEvent { action: item.action, bytes: .Some(local.size), current, path: item.path.clone(), total: context.total }
+    Observer.emit(.ItemStart { item: event.clone() })
+    match try send_item(context, plan, item, local, current, probe, client, cancel) {
+        .Ok(_) => {
+            Observer.emit(.ItemSuccess { item: event })
+            .Pushed
+        },
+        .Err(e) => {
+            if cancel.is_cancelled() || e is .Cancelled { return .NotRun }
+            Observer.emit(.ItemFailure { item: event, error: format_push_error(e) })
+            .Failed { overload: e.is_overload() }
+        },
+    }
+}
+
+priv fn send_item(context: PushContext, plan: LockstepPlan, item: SyncPlanItem, local: oriel.domain.MediaItem, current: u64, probe: AudioProbe, client: PaneViewClient, cancel: oriel.runtime.CancelToken) needs { Sending, Probing, Calls } fails { SyncError } {
+    let file_path = resolve_local_file_path(plan.source_root, local.path)?
+    let place = "[${current}/${context.total}]"
+    let (sha256, before) = prepare_item(context, file_path, local, place, cancel)?
+    let has_audio = upload_audio(probe, plan.source_root, local, cancel)?
+    // Keep the existing library row when only case or the jpeg/jpg spelling differs.
+    let logical_path = local.path.clone()
+    if item.action is .Update { if item.remote is .Some(remote) { logical_path = remote.path.clone() } }
+
+    let (signing, recording) = registration(local, logical_path, sha256, before.size, has_audio, context.sync_run_id)?
+    status("${place} registering ${item.path} (requesting upload URL)")
+    let target = client.upload_url(signing)?
+
+    // `on_progress` hears the bytes sent so far; the width wants what was added.
+    let reported: u64 = 0
+    let size = oriel.domain.format.bytes(before.size)
+    let upload = Upload { file_path: file_path.clone(), content_type: signing.content_type.clone(), sha256: sha256.clone(), size: before.size }
+    upload_file(target, upload, context.roots) { sent =>
+        let _ = context.sent.fetch_add(sent - reported, .AcqRel)
+        reported = sent
+        status("${place} uploading ${item.path} (${oriel.domain.format.bytes(sent)} / ${size})")
+    }?
+
+    let after = stat_file(file_path)?
+    if after.size != before.size || after.mtime_ns != before.mtime_ns { fail failed("File changed during sync; retry this item.") }
+    status("${place} registering ${item.path} (recording ingest)")
+    recording.object_key = target.object_key.clone()
+    client.complete_object(recording)?
+}
+
+priv fn stat_file(path: str) -> oriel.runtime.Facts needs { std.sys.Fs, oriel.runtime.Sys } fails { SyncError } {
+    try { oriel.runtime.facts_followed(path)? } catch { std.sys.IoError { kind, .. } => fail cannot("stat", path, kind) }
+}
+
+/// `resolvePushItemHash`, then `pushMediaItem`'s first look at the file: its SHA-256, from the cache
+/// when the file is unchanged, else hashed now and added to the cache, and the file as it was just
+/// before it is registered. A file that differs from the plan, or changes while hashed, is refused.
+priv fn prepare_item(context: PushContext, file_path: str, item: oriel.domain.MediaItem, place: str, cancel: oriel.runtime.CancelToken) -> (str, oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, Observer } fails { SyncError } {
+    let found = Fingerprint.of(stat_file(file_path)?)
+    let changed = failed("Local file changed after planning; rerun sync: ${item.path}")
+    if found.size != item.size || found.mtime_ms != trunc(item.mtime_ms) { fail changed }
+    if context.cache.with({ mut cache => cache.hash_of(item.path, found) }) is .Some(sha256) {
+        return (sha256, stat_file(file_path)?)
+    }
+    let sha256 = hash_reporting(file_path, item, place, cancel)?
+    if !found.matches(Fingerprint.of(stat_file(file_path)?)) { fail changed }
+    let kept = context.cache.with { mut cache => try cache.set(item.path, found, sha256) }
+    kept?
+    (sha256, stat_file(file_path)?)
+}
+
+/// `hashLocalFile`: the file's SHA-256, reporting its bytes every 100 ms.
+priv fn hash_reporting(file_path: str, item: oriel.domain.MediaItem, place: str, cancel: oriel.runtime.CancelToken) -> str needs { std.sys.Fs, std.sys.Clock, oriel.runtime.Sys, Observer } fails { SyncError } {
+    status("${place} hashing ${item.path}")
+    let last = std.sys.Clock.now()
+    let size = oriel.domain.format.bytes(item.size)
+    hash_file(file_path, .None, cancel) { hashed =>
+        let now = std.sys.Clock.now()
+        if now - last >= PROGRESS_INTERVAL_NS || hashed == item.size {
+            last = now
+            status("${place} hashing ${item.path} (${oriel.domain.format.bytes(hashed)} / ${size})")
+        }
+    }?
+}

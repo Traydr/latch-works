@@ -1,0 +1,189 @@
+/// A file's catalog row, how queries select it, and the conditions on it that queries and Blood
+/// both test, each written beside its twin.
+namespace oriel.tidy
+
+/// A track whose loudest moment stays under this is silence (digital silence reads -91 dB).
+pub const SILENCE_THRESHOLD_DB: f64 = -60.0
+
+/// `FileRecord.audio_state` as SQL over `files f`, for filtering in queries. A track the
+/// loudness pass could not measure keeps its version and no level, and stays unmeasured.
+pub const AUDIO_STATE_SQL: str = "CASE
+  WHEN f.kind != 'video' OR f.probe_version = 0 THEN NULL
+  WHEN COALESCE(f.audio_streams, 0) = 0 THEN 'none'
+  WHEN f.loudness_version = 0 OR f.loudness_max_db IS NULL THEN 'unmeasured'
+  WHEN f.loudness_max_db <= -60.0 THEN 'silent'
+  ELSE 'sound' END"
+
+/// Every column a file row query selects, with its root's path, in the order
+/// `FileRecord.from_row` reads them. A query may select more after them.
+pub const FILE_COLUMNS: str = "f.id, f.root_id, r.path AS root_path, f.rel_path, f.dir, f.name, f.ext, f.size, f.mtime_ms, f.ctime_ms, f.dev, f.ino, f.is_junk, f.kind, f.format, f.ext_mismatch, f.probe_version, f.probe_error, f.width, f.height, f.frames, f.has_alpha, f.duration_ms, f.video_codec, f.audio_codec, f.audio_streams, f.bitrate, f.sha256, f.fingerprint, f.loudness_version, f.loudness_max_db, f.optimize_not_smaller, f.shrink_not_smaller, f.reencoded, f.fingerprint_version"
+
+/// How many columns `FILE_COLUMNS` selects, for a query that adds its own after them.
+pub const FILE_COLUMN_COUNT: u64 = 35
+
+pub const FILES_FROM: str = "files f JOIN roots r ON r.id = f.root_id"
+
+/// The files the similarity pass can fingerprint, as SQL over `files f`.
+pub const FINGERPRINTABLE_SQL: str = "f.is_junk = 0 AND f.probe_version > 0 AND f.probe_error IS NULL AND f.width IS NOT NULL AND f.height IS NOT NULL AND (f.kind = 'image' OR (f.kind = 'video' AND COALESCE(f.duration_ms, 0) > 0))"
+
+/// A file as the catalog stores it, including what the Library never shows.
+@derive(Eq, Show)
+pub struct FileRecord {
+    id: i64
+    root_id: i64
+    root_path: str
+    rel_path: str
+    dir: str
+    name: str
+    ext: str
+    size: i64
+    mtime_ms: f64
+    ctime_ms: f64
+    dev: str
+    ino: str
+    is_junk: bool = false
+    kind: FileKind
+    format: Option<FileFormat> = .None
+    ext_mismatch: bool = false
+    probe_version: i64 = 0
+    probe_error: Option<str> = .None
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    frames: Option<i64> = .None
+    has_alpha: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    video_codec: Option<str> = .None
+    audio_codec: Option<str> = .None
+    audio_streams: Option<i64> = .None
+    bitrate: Option<f64> = .None
+    sha256: Option<str> = .None
+    fingerprint: Option<str> = .None
+    loudness_version: i64 = 0
+    loudness_max_db: Option<f64> = .None
+    /// Set once a Convert of these bytes came out no smaller and was not kept.
+    optimize_not_smaller: bool = false
+    shrink_not_smaller: bool = false
+    /// These bytes are a re-encode Tidy made to save space, until they change.
+    reencoded: bool = false
+    fingerprint_version: i64 = 0
+}
+
+/// Reads a row selected with `FILE_COLUMNS` first.
+pub fn FileRecord.from_row(row: bsqlite.OutRow) -> FileRecord fails { bsqlite.Error } {
+    FileRecord {
+        id: cell_int(row, 0)?
+        root_id: cell_int(row, 1)?
+        root_path: cell_text(row, 2)?
+        rel_path: cell_text(row, 3)?
+        dir: cell_text(row, 4)?
+        name: cell_text(row, 5)?
+        ext: cell_text(row, 6)?
+        size: cell_int(row, 7)?
+        mtime_ms: cell_real(row, 8)?
+        ctime_ms: cell_real(row, 9)?
+        dev: cell_text(row, 10)?
+        ino: cell_text(row, 11)?
+        is_junk: cell_flag(row, 12)?
+        kind: cell_kind(row, 13)?
+        format: cell_format(row, 14)?
+        ext_mismatch: cell_flag(row, 15)?
+        probe_version: cell_int(row, 16)?
+        probe_error: cell_opt_text(row, 17)?
+        width: cell_opt_int(row, 18)?
+        height: cell_opt_int(row, 19)?
+        frames: cell_opt_int(row, 20)?
+        has_alpha: cell_opt_int(row, 21)?
+        duration_ms: cell_opt_real(row, 22)?
+        video_codec: cell_opt_text(row, 23)?
+        audio_codec: cell_opt_text(row, 24)?
+        audio_streams: cell_opt_int(row, 25)?
+        bitrate: cell_opt_real(row, 26)?
+        sha256: cell_opt_text(row, 27)?
+        fingerprint: cell_opt_text(row, 28)?
+        loudness_version: cell_int(row, 29)?
+        loudness_max_db: cell_opt_real(row, 30)?
+        optimize_not_smaller: cell_flag(row, 31)?
+        shrink_not_smaller: cell_flag(row, 32)?
+        reencoded: cell_flag(row, 33)?
+        fingerprint_version: cell_int(row, 34)?
+    }
+}
+
+pub fn cell_kind(row: bsqlite.OutRow, column: u64) -> FileKind fails { bsqlite.Error } {
+    let .Some(kind) = FileKind.parse(cell_text(row, column)?) else { fail bsqlite.Error.Mismatch }
+    kind
+}
+
+pub fn cell_format(row: bsqlite.OutRow, column: u64) -> Option<FileFormat> fails { bsqlite.Error } {
+    let .Some(text) = cell_opt_text(row, column)? else { return .None }
+    let .Some(format) = FileFormat.parse(text) else { fail bsqlite.Error.Mismatch }
+    .Some(format)
+}
+
+/// What a probe must have found for a print: it read the file, with a size, and a still or a
+/// video with a length.
+priv fn probe_facts_allow_a_print(file: FileRecord) -> bool {
+    file.probe_error.is_none() && file.width.is_some() && file.height.is_some() &&
+        (file.kind == .Image || (file.kind == .Video && (file.duration_ms ?? 0.0) > 0.0))
+}
+
+/// Whether this file has no print but the analysis will make one: it can be fingerprinted, or is
+/// not probed yet and so may yet be; one whose print failed or that can never have one (a junk
+/// file, one that will not open) is not waited for.
+pub fn FileRecord.awaits_print(file: FileRecord) -> bool {
+    file.fingerprint.is_none() && file.fingerprint_version < FINGERPRINT_VERSION && !file.is_junk &&
+        (file.probe_version == 0 || probe_facts_allow_a_print(file))
+}
+
+/// Whether the video can be heard; `.None` for anything else, or a video not probed yet.
+pub fn FileRecord.audio_state(file: FileRecord) -> Option<AudioState> {
+    if file.kind != .Video || file.probe_version == 0 { return .None }
+    if (file.audio_streams ?? 0) == 0 { return .Some(.None) }
+    let .Some(peak) = file.loudness_max_db else { return .Some(.Unmeasured) }
+    if file.loudness_version == 0 { return .Some(.Unmeasured) }
+    .Some(if peak <= SILENCE_THRESHOLD_DB { .Silent } else { .Sound })
+}
+
+pub fn FileRecord.abs_path(file: FileRecord) -> str {
+    to_absolute_path(file.root_path, file.rel_path)
+}
+
+/// The file as the Library shows it.
+pub fn FileRecord.to_file_row(file: FileRecord) -> FileRow {
+    FileRow {
+        id: file.id
+        root_id: file.root_id
+        rel_path: file.rel_path.clone()
+        abs_path: file.abs_path()
+        name: file.name.clone()
+        dir: file.dir.clone()
+        ext: file.ext.clone()
+        size: file.size
+        mtime_ms: file.mtime_ms
+        ctime_ms: file.ctime_ms
+        kind: file.kind
+        format: file.format
+        extension_mismatch: file.ext_mismatch
+        width: file.width
+        height: file.height
+        frames: file.frames
+        duration_ms: file.duration_ms
+        video_codec: file.video_codec.clone()
+        audio_codec: file.audio_codec.clone()
+        audio_state: file.audio_state()
+        bitrate: file.bitrate
+        probe_error: file.probe_error.clone()
+        sha256: file.sha256.clone()
+    }
+}
+
+/// Device and inode: hard links to one file share both.
+pub fn FileRecord.inode(file: FileRecord) -> str {
+    "${file.dev}:${file.ino}"
+}
+
+/// Joins an archive path (forward slashes) onto its root.
+pub fn to_absolute_path(root_path: str, rel_path: str) -> str {
+    if rel_path.is_empty() { return root_path.clone() }
+    if root_path.ends_with("/") { "$root_path$rel_path" } else { "$root_path/$rel_path" }
+}

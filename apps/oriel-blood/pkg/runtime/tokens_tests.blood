@@ -1,0 +1,59 @@
+namespace oriel.runtime
+
+test "a cancelled token stays cancelled and every copy sees it" {
+    provide { Sys } {
+        let token = CancelToken.new()
+        let copy = token
+        assert !copy.is_cancelled()
+        copy.check()?
+        token.cancel()
+        token.cancel()
+        assert copy.is_cancelled()
+        assert (try copy.check()).is_err()
+        assert copy.sleep(5_000_000_000)
+    }
+}
+
+test "a pause holds the tools unless the work is background work" {
+    provide { Sys } {
+        let cancel = CancelToken.new()
+        let pause = PauseToken.new(cancel)
+        assert pause.pause()
+        assert !pause.pause()
+        assert cancel.is_held()
+        pause.set_background(true)
+        assert !cancel.is_held()
+        assert pause.is_paused()
+        pause.set_background(false)
+        assert cancel.is_held()
+        assert pause.resume()
+        assert !cancel.is_held()
+        pause.wait()?
+    }
+}
+
+test "a paused worker goes on when resumed and stops when cancelled" {
+    provide { std.tasks.PoolTasks, Sys } {
+        let cancel = CancelToken.new()
+        let pause = PauseToken.new(cancel)
+        let _ = pause.pause()
+        let started = uptime_ns()
+        let resumed = scope {
+            let waiting = fork { (try pause.wait()).is_ok() }
+            let _ = cancel.sleep(60_000_000)
+            let _ = pause.resume()
+            std.tasks.Task.join_ok(move waiting)
+        }
+        assert resumed
+        assert uptime_ns() - started >= 50_000_000
+
+        let _ = pause.pause()
+        let stopped = scope {
+            let waiting = fork { (try pause.wait()).is_err() }
+            let _ = cancel.sleep(30_000_000)
+            cancel.cancel()
+            std.tasks.Task.join_ok(move waiting)
+        }
+        assert stopped
+    }
+}

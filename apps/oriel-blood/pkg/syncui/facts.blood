@@ -1,0 +1,103 @@
+/// What the plan on screen says beside its items, worked out once on the worker that planned, since
+/// a page's state change has no collator and must stay quick.
+namespace oriel.syncui
+
+/// Marks the end of a path's chain in `PlanFacts.previous`.
+priv const END: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(std.Default)
+pub struct PlanFacts {
+    /// How many items the plan has.
+    count: u64 = 0
+    /// Each item's path in lower case, for the filter.
+    lower_paths: Vec<str> = []
+    /// Where each item's file name falls in natural order; the same for names that compare equal.
+    name_ranks: Vec<u32> = []
+    /// The same for every name a folder row can have: a folder, or a chain of them (`a/b/c`).
+    label_ranks: Map<str, u32> = Map.new<str, u32>()
+    /// The bytes behind each action, by `SyncPlanAction`'s order.
+    bytes: Vec<u64> = []
+    /// The items that are not keeps, in order.
+    changes: Vec<u64> = []
+    /// The last change at each path, and before each change the one with the same path.
+    priv last: Map<str, u64> = Map.new<str, u64>()
+    priv previous: Vec<u64> = []
+}
+
+priv fn action_index(a: oriel.sync.SyncPlanAction) -> u64 {
+    match a { .Upload => 0, .Update => 1, .Keep => 2, .Delete => 3 }
+}
+
+pub fn PlanFacts.bytes_of(f: PlanFacts, a: oriel.sync.SyncPlanAction) -> u64 { f.bytes.get_cloned(action_index(a)) ?? 0 }
+
+/// An item's bytes: the local file's, or for a delete the server's.
+pub fn item_size(item: oriel.sync.SyncPlanItem) -> u64 {
+    if item.local is .Some(local) { return local.size }
+    if item.remote is .Some(remote) { return remote.size }
+    0
+}
+
+pub fn PlanFacts.of(items: Vec<oriel.sync.SyncPlanItem>) -> PlanFacts needs { oriel.domain.Unicode } {
+    let facts = PlanFacts { count: items.len(), bytes: Vec.filled<u64>(4, 0), previous: Vec.filled<u64>(items.len(), END) }
+    let names: Vec<str> = []
+    let labels: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let folders: Set<str> = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items[i]
+        facts.lower_paths.push(oriel.domain.lowercase(item.path))
+        facts.bytes[action_index(item.action)] += item_size(item)
+        if item.action is .Keep { continue }
+        facts.changes.push(i)
+        if facts.last.replace(item.path.clone(), i) is .Some(before) { facts.previous[i] = before }
+        names.push(oriel.kit.file_name(item.path))
+        let folder = folder_of(item.path)
+        if folder != "" && folders.insert(folder.clone()) { add_labels(folder, mut seen, mut labels) }
+    }
+    let name_ranks = ranks(names)
+    facts.name_ranks = Vec.filled<u32>(items.len(), 0)
+    for i in 0..facts.changes.len() { facts.name_ranks[facts.changes[i]] = name_ranks[i] }
+    let label_ranks = ranks(labels)
+    for i in 0..labels.len() { facts.label_ranks.insert(labels[i].clone(), label_ranks[i]) }
+    facts
+}
+
+/// A path's folder, empty at the top.
+priv fn folder_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { std.NotFound {} => return "" }
+    path[0..at].clone()
+}
+
+/// Every run of `folder`'s segments that ends at its last one or before, since a row may join any.
+priv fn add_labels(folder: str, mut seen: Set<str>, mut labels: Vec<str>) {
+    let segments = [part.clone() for part in folder.split("/")]
+    for from in 0..segments.len() {
+        let label = ""
+        for to in from..segments.len() {
+            label = if to == from { segments[to].clone() } else { "$label/${segments[to]}" }
+            if seen.insert(label.clone()) { labels.push(label.clone()) }
+        }
+    }
+}
+
+/// Where each text falls in natural order, the same for texts that compare equal.
+priv fn ranks(texts: Vec<str>) -> Vec<u32> needs { oriel.domain.Unicode } {
+    let ranks = Vec.filled<u32>(texts.len(), 0)
+    let order = oriel.domain.Collation.Natural.order(texts)
+    let rank: u32 = 0
+    for i in 1..std.num.max<u64>(order.len(), 1) {
+        if oriel.domain.Collation.Natural.compare(texts[order[i - 1]], texts[order[i]]) != .Equal { rank += 1 }
+        ranks[order[i]] = rank
+    }
+    ranks
+}
+
+/// Calls `each` with every change at `path`.
+@inline
+pub fn PlanFacts.at_path(f: PlanFacts, path: str, each: |u64| -> ()) {
+    let at = f.last.lookup(path) ?? END
+    while at != END {
+        each(at)
+        at = f.previous[at]
+    }
+}

@@ -1,0 +1,25 @@
+namespace oriel.domain
+
+@target(os: "windows")
+test "a Windows path is kept with its drive and forward slashes" {
+    for (given, kept) in [("c:\\Users\\x", "C:/Users/x"), ("\\\\?\\D:\\a", "D:/a"), ("c:", "C:/"), ("E:/b", "E:/b"), ("rel\\a", "rel/a")] {
+        std.test.assert_eq(given, full_path(given), kept)
+    }
+    assert !is_full_path("C:") && !is_full_path("/a") && !is_full_path(full_path("\\\\server\\share")) && is_full_path("C:/")
+    assert shown_path("C:/Users/x") == "C:\\Users\\x"
+    for (given, kept) in [("C:/", "C:/"), ("C:/a/../..", "C:/"), ("C:/a/./b/", "C:/a/b"), ("c:\\a\\..\\b", "C:/b")] {
+        std.test.assert_eq(given, normal_path(given), kept)
+    }
+    assert parent_folder("C:/a/b")? == "C:/a"
+    assert parent_folder("C:/a")? == "C:/"
+    assert (try parent_folder("C:/")).is_err()
+    assert top_of("D:/a/b") == "D:/"
+}
+
+@target(os: "macos")
+test "a Mac path is kept as it is" {
+    assert full_path("/a\\b") == "/a\\b" && shown_path("/a/b") == "/a/b"
+    assert is_full_path("/") && !is_full_path("a")
+    assert normal_path("/a/../b/") == "/b" && top_of("/a") == "/"
+    assert parent_folder("/a")? == "/"
+}

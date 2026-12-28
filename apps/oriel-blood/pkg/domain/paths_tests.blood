@@ -1,0 +1,58 @@
+/// `paths.blood` and `pairs.blood` against `conformance/media-domain/paths.json`.
+namespace oriel.domain
+
+@derive(std.Json) priv struct PathVectors { paths: Vec<PathCase>, extensions: Vec<ExtensionCase>, joins: Vec<JoinCase>, pairs: Vec<PairCase> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct PathCase {
+    path: str
+    archive_path: str
+    without_trailing_slash: str
+    parent_path: str
+    base_name: str
+    display_name: str
+    comparable: str
+    comparable_as_written: str
+}
+
+@derive(std.Json) priv struct ExtensionCase { extension: str, canonical: str }
+@derive(std.Json) priv struct JoinCase { parts: Vec<str>, joined: str }
+@derive(std.Json) priv struct PairCase { about: str, locals: Vec<str>, remotes: Vec<str>, pairs: Vec<Vec<str>> }
+
+test "paths normalize, split and compare as the vectors" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<PathVectors>("paths.json")?.paths {
+            let about = describe(case.path)
+            check(mut problems, "archive path of $about", case.archive_path, to_archive_path(case.path))
+            check(mut problems, "$about without its slash", case.without_trailing_slash, trim_trailing_slash(case.path).to_owned())
+            check(mut problems, "parent of $about", case.parent_path, get_parent_path(case.path))
+            check(mut problems, "base name of $about", case.base_name, get_base_name(case.path))
+            check(mut problems, "display name of $about", case.display_name, display_name_from_path(case.path))
+            check(mut problems, "key of $about", case.comparable, normalize_path_for_compare(case.path))
+            check(mut problems, "key of $about as written", case.comparable_as_written, normalize_path_for_compare_keeping_extensions(case.path))
+        }
+        assert_none(problems, "paths differ")
+    }
+}
+
+test "extensions and joins are the vectors'" {
+    provide { std.sys.SystemFs } {
+        let vectors = read_vectors<PathVectors>("paths.json")?
+        let problems: Vec<str> = []
+        for case in vectors.extensions { check(mut problems, describe(case.extension), case.canonical, canonicalize_extension(case.extension)) }
+        for case in vectors.joins { check(mut problems, "join of ${case.parts}", case.joined, join_archive_path(case.parts)) }
+        assert_none(problems, "extensions or joins differ")
+    }
+}
+
+test "sync paths pair as the vectors, in their order" {
+    provide { std.sys.SystemFs, Unicode.Live } {
+        let problems: Vec<str> = []
+        for case in read_vectors<PathVectors>("paths.json")?.pairs {
+            let pairs: Vec<Vec<str>> = [[pair.0.clone(), pair.1.clone()] for pair in pair_sync_paths(case.locals, case.remotes)]
+            check(mut problems, case.about, case.pairs, pairs)
+        }
+        assert_none(problems, "pairings differ")
+    }
+}

@@ -1,0 +1,109 @@
+/// What a run reports as it goes, as lockstep-core's run events, and the summary it ends with.
+namespace oriel.sync
+
+/// Which run: Sync's four buttons.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RunAction { Plan, Push, Prune, Doctor }
+
+pub fn RunAction.as_str(a: RunAction) -> str {
+    match a {
+        .Plan => "plan",
+        .Push => "push",
+        .Prune => "prune",
+        .Doctor => "doctor",
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RunStatus { Cancelled, Completed, Failed }
+
+pub fn RunStatus.as_str(s: RunStatus) -> str {
+    match s {
+        .Cancelled => "cancelled",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+/// How a run ended.
+@derive(std.Eq, std.Show)
+pub struct RunSummary {
+    pub action: RunAction
+    /// Nanoseconds since 1970.
+    pub completed_at: i64
+    pub status: RunStatus
+    /// What a push sent or a prune deleted.
+    pub applied: u64 = 0
+    pub failed: u64 = 0
+    /// Prune only: planned deletes left alone because the file is back in the source folder.
+    pub skipped: Option<u64> = .None
+    pub message: Option<str> = .None
+    pub plan_counts: Option<PlanCounts> = .None
+    /// Push only: synced videos whose audio was reported to Pane View after their upload.
+    pub media_facts_reported: u64 = 0
+}
+
+/// A run that ended now.
+pub fn RunSummary.ended(action: RunAction, status: RunStatus, plan_counts: Option<PlanCounts>) -> RunSummary needs { std.sys.Clock } {
+    RunSummary { action, completed_at: std.sys.Clock.wall().ns, status, plan_counts }
+}
+
+/// A plan that was made.
+pub fn RunSummary.planned(counts: PlanCounts) -> RunSummary needs { std.sys.Clock } {
+    RunSummary.ended(.Plan, .Completed, .Some(counts))
+}
+
+/// A push or prune whose plan held nothing for it.
+pub fn RunSummary.nothing_to_do(action: RunAction, counts: PlanCounts) -> RunSummary needs { std.sys.Clock } {
+    let summary = RunSummary.ended(action, .Completed, .Some(counts))
+    summary.message = .Some("Nothing to ${action.as_str()}.")
+    summary
+}
+
+/// The doctor's checks, all passed or not.
+pub fn RunSummary.checked(ok: bool) -> RunSummary needs { std.sys.Clock } {
+    let summary = RunSummary.ended(.Doctor, if ok { .Completed } else { .Failed }, .None)
+    summary.failed = if ok { 0 } else { 1 }
+    summary.message = .Some(if ok { "All checks passed." } else { "Some checks failed." })
+    summary
+}
+
+/// One thing a run reports, `LockstepRunEvent`.
+@derive(std.Eq, std.Show)
+pub enum RunEvent {
+    Complete { summary: RunSummary }
+    ItemFailure { item: ItemEvent, error: str }
+    ItemSkipped { item: ItemEvent, reason: str }
+    ItemStart { item: ItemEvent }
+    ItemSuccess { item: ItemEvent }
+    /// Sent once a push or prune knows its work list, before the first item starts.
+    ItemsQueued { action: RunAction, total: u64, total_bytes: u64 }
+    ScanProgress { progress: ScanArchiveProgress }
+    Status { message: str }
+}
+
+/// The item an event is about: the `current`th of `total`.
+@derive(std.Eq, std.Show)
+pub struct ItemEvent {
+    pub action: SyncPlanAction
+    /// Size of the local file, when the item uploads one.
+    pub bytes: Option<u64> = .None
+    pub current: u64
+    pub path: str
+    pub total: u64
+}
+
+/// Where a run sends its events. It is called from the run's tasks, so it must be quick; Sync
+/// forwards them to the window through a channel.
+pub shareable service Observer {
+    fn emit(move event: RunEvent)
+}
+
+/// Hears nothing.
+pub layer Observer.Quiet: Observer {
+    fn emit(move event: RunEvent) {}
+}
+
+priv fn status(move message: str) needs { Observer } { Observer.emit(.Status { message }) }

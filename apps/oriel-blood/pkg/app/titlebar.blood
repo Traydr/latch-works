@@ -1,0 +1,73 @@
+/// The header as Windows' title bar. `ui` draws minimize, maximize and close over its end and Windows
+/// moves the window by the rest, so the parts of ours that take presses have to be named to it.
+/// A Mac's header moves the window by its empty parts by itself, and only two clicks there are ours.
+namespace oriel.app
+
+/// The window's own look, which colours its buttons on Windows. They stand on black over a picture or a
+/// comic, whatever the theme.
+fn App.window_theme(a: App) -> ui.tokens.Theme {
+    let stage = std.os.target() is .Windows && a.mode is .View && a.settings is .None && (a.view.viewer.open || a.view.reader.open)
+    if a.is_dark() || stage { .Dark } else { .Light }
+}
+
+/// Tells Windows where the header's own controls are, when that changed. What could not be said is said
+/// on a later frame.
+fn note_title_bar(a: App, mut s: Loop, mut sh: ui.Window) needs { ObjC, ui.WindowHost } {
+    if a.launch.headless || !(std.os.target() is .Windows) { return }
+    let dark = a.window_theme() is .Dark
+    if s.dark_window != .Some(dark) {
+        s.dark_window = .Some(dark)
+        let _ = sh.set_theme(a.window_theme())
+    }
+    let taken = header_controls(a)
+    if taken == s.title_bar { return }
+    let window = windows_window()
+    if window == 0 { return }
+    if ObjC.set_title_bar(window, oriel.kit.TOP_BAR, 0, taken, (taken.len() / 4).to_u32()) == 1 { s.title_bar = taken }
+}
+
+/// Whether something with controls of its own lies over the header.
+priv fn App.is_covered(a: App) -> bool {
+    if a.settings is .Some(_) { return false }
+    match a.mode {
+        .View => a.view.viewer.open || a.view.reader.open || a.view.browser is .Some(_)
+        .Tidy => a.tidy.question is .Some(_) || a.tidy.library.look || a.tidy.holding.look
+        .Sync => !(a.sync.question is .None)
+    }
+}
+
+/// `x, y, width, height` of each part of the header that is not for moving the window by. What lies
+/// over the whole window has controls of its own there, so then all of it is taken.
+priv fn header_controls(a: App) -> Vec<f32> {
+    let cx = a.look()
+    let end = ui.nonneg_f32(a.w - cx.captions)
+    let all: Vec<f32> = [0.0, 0.0, end, oriel.kit.TOP_BAR]
+    if !(a.dialog is .None) || a.is_covered() { return all }
+    let .Some(toggle) = cx.anchor(oriel.kit.HEAD_TOGGLE) else { return all }
+    if a.settings is .Some(_) { return [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR] }
+    let .Some(gap) = cx.anchor(oriel.kit.HEAD_GAP) else { return all }
+    let after = gap.x + gap.w
+    let taken: Vec<f32> = [toggle.x, 0.0, toggle.w, oriel.kit.TOP_BAR, after, 0.0, ui.nonneg_f32(end - after), oriel.kit.TOP_BAR]
+    if a.mode is .View && cx.anchor(oriel.kit.HEAD_LEAD) is .Some(lead) { for each in [lead.x, 0.0, lead.w, oriel.kit.TOP_BAR] { taken.push(each) } }
+    taken
+}
+
+/// How long apart and how far two presses may be to count as one double click.
+priv const CLICKS_NS: u64 = 500_000_000
+priv const CLICKS_APART: f32 = 4.0
+
+/// A press on a Mac's header, once `ui` has had it. The second of two on a part with no control fills the
+/// screen, as on any title bar: the system leaves that to the app when it draws there itself.
+fn press_title_bar(a: App, mut s: Loop, w: ui.Scene<oriel.msg.Msg>, e: ui.engine.HostEvent) needs { ObjC, std.sys.Process } {
+    if a.launch.headless || !(std.os.target() is .MacOs) { return }
+    let (x, y) = (e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+    let before = std.mem.take(mut s.pressed)
+    // The host puts which button above the held keys; the left one is 0.
+    if e.mods >> 16 & 3 != 0 { return }
+    if y >= oriel.kit.TOP_BAR || w.pressed().bits != 0 || a.view.full || !(a.dialog is .None) || a.is_covered() { return }
+    if before is .Some((at, bx, by)) && e.t_ns - at < CLICKS_NS && std.f32.abs(x - bx) < CLICKS_APART && std.f32.abs(y - by) < CLICKS_APART {
+        double_click_title_bar()
+        return
+    }
+    s.pressed = .Some((e.t_ns, x, y))
+}

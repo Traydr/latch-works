@@ -1,0 +1,113 @@
+/// The media types from `media-domain`'s `media.ts`: kinds, extensions, sort modes, and the item and
+/// folder records the gallery shows. Their JSON is the TypeScript's.
+namespace oriel.domain
+
+pub const IMAGE_EXTENSIONS: [str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"]
+
+pub const VIDEO_EXTENSIONS: [str; 5] = ["mp4", "webm", "mov", "mkv", "m4v"]
+
+pub const PDF_EXTENSIONS: [str; 1] = ["pdf"]
+
+/// Stills Oriel shows beyond the shared lists, since ImageIO decodes them. Kept out of
+/// `IMAGE_EXTENSIONS` so the shared rules stay as the TypeScript has them.
+pub const EXTRA_IMAGE_EXTENSIONS: [str; 2] = ["heic", "heif"]
+
+/// Every extension a Latch Works app shows.
+pub fn shown_extensions() -> Vec<str> {
+    let shown: Vec<str> = []
+    for extension in IMAGE_EXTENSIONS { shown.push(extension.clone()) }
+    for extension in EXTRA_IMAGE_EXTENSIONS { shown.push(extension.clone()) }
+    for extension in VIDEO_EXTENSIONS { shown.push(extension.clone()) }
+    for extension in PDF_EXTENSIONS { shown.push(extension.clone()) }
+    shown
+}
+
+/// What kind of media a file is, by its extension.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum MediaType { Image, Gif, Video, Pdf, Unknown }
+
+/// How the gallery orders its items.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum GallerySortMode { NameAsc, NameDesc, DateNewest, DateOldest, Random }
+
+/// One file the gallery shows, as `MediaItemSchema` describes it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MediaItem {
+    pub id: str
+    pub path: str
+    pub parent_path: str
+    pub name: str
+    pub extension: str
+    pub media_type: MediaType
+    pub size: u64
+    /// Milliseconds since the epoch, with a fraction, as `fs.stat`'s `mtimeMs` gives it.
+    pub mtime_ms: f64
+    @std.Json(omit_empty) pub sha256: Option<str> = .None
+    @std.Json(omit_empty) pub width: Option<u32> = .None
+    @std.Json(omit_empty) pub height: Option<u32> = .None
+    @std.Json(omit_empty) pub duration_ms: Option<f64> = .None
+    @std.Json(omit_empty) pub page_count: Option<u32> = .None
+    @std.Json(omit_empty) pub thumbnail_url: Option<str> = .None
+    @std.Json(omit_empty) pub original_url: Option<str> = .None
+}
+
+pub impl NamedPath for MediaItem {
+    fn name(item: MediaItem) -> view str { item.name }
+    fn path(item: MediaItem) -> view str { item.path }
+}
+
+pub impl SortableMediaItem for MediaItem {
+    fn mtime_ms(item: MediaItem) -> f64 { item.mtime_ms }
+}
+
+pub impl ComicMediaItem for MediaItem {
+    fn id(item: MediaItem) -> view str { item.id }
+    fn media_type(item: MediaItem) -> MediaType { item.media_type }
+}
+
+/// A folder the gallery shows.
+@derive(Eq, Show, std.Json)
+pub struct FolderNode {
+    pub path: str
+    pub name: str
+}
+
+/// The canonical extension after the last dot, or `""` when there is none or it ends the name.
+///
+/// The last dot is found in the whole string, so a dotfile has an extension (`.jpg` is a JPEG) and a
+/// dot in a folder's name counts when the file has none (`dir.mp4/file` gives `mp4/file`).
+/// `oriel.format.get_file_extension` reads only the last segment and skips dotfiles; the two differ
+/// in the TypeScript too.
+pub fn get_extension(file_name: str) -> str {
+    if std.bytes.rfind_byte(file_name, '.') is .Some(dot) && dot + 1 < file_name.len() {
+        return canonicalize_extension(file_name[dot + 1..])
+    }
+    ""
+}
+
+pub fn detect_media_type(file_name: str) -> MediaType {
+    let extension = get_extension(file_name)
+    if extension == "gif" {
+        .Gif
+    } else if lists(IMAGE_EXTENSIONS, extension) {
+        .Image
+    } else if lists(VIDEO_EXTENSIONS, extension) {
+        .Video
+    } else if lists(PDF_EXTENSIONS, extension) {
+        .Pdf
+    } else {
+        .Unknown
+    }
+}
+
+pub fn is_supported_media_file(file_name: str) -> bool { detect_media_type(file_name) != .Unknown }
+
+priv fn lists(names: [str], name: str) -> bool {
+    for listed in names {
+        if listed == name { return true }
+    }
+    false
+}

@@ -1,0 +1,200 @@
+/// What Shrink would re-encode, and how long its encodes are expected to take.
+/// `optimize_queries.blood` reads the rows.
+namespace oriel.tidy
+
+/// Below this many bits per pixel each second a video is already compact: an AV1 re-encode at
+/// Tidy's settings saves little and can come out larger.
+priv const COMPACT_BITS_PER_PIXEL_SECOND: f64 = 0.8
+
+/// The share of its bytes a video is expected to keep as AV1 (SVT-AV1, CRF 35), from its bits per
+/// pixel each second. Fitted to measurements on the owner's library (plan 060). It ranks videos
+/// and sizes batches; the encode itself decides what is kept.
+pub fn expected_share(bits_per_pixel_second: f64) -> f64 {
+    std.f64.min(std.f64.max(0.55 / bits_per_pixel_second, 0.2), 1.0)
+}
+
+/// SVT-AV1's speed as a multiple of real time, by picture size, measured on an M5 Pro at preset 6
+/// (plan 060). It is the guess until this machine has timed encodes of its own.
+priv const M5_PRO_SPEEDS: [f64; 3] = [3.5, 2.4, 1.7]
+
+/// The most pixels of the first two size classes; the last has no bound.
+priv const CLASS_PIXELS: [f64; 2] = [1_000_000.0, 2_200_000.0]
+
+/// A size class needs this many timed encodes before its own speed counts.
+priv const MIN_SAMPLES: u64 = 3
+
+/// A size class's speed is the median of its latest this many encodes.
+priv const RECENT_ENCODES: u64 = 50
+
+/// Clips shorter than this mostly time ffmpeg starting up, so they say little about the encoder.
+pub const MIN_MEDIA_MS: f64 = 10_000.0
+
+/// This machine's SVT-AV1 speed: each size class with enough timed encodes uses their median, and
+/// one without scales the M5 Pro's figure by how this machine compares in the classes it has
+/// timed. With no timings yet, the M5 Pro's figures stand.
+@derive(Eq, Show)
+pub struct EncodeSpeed { measured: Vec<Option<f64>>, factor: f64 }
+
+priv fn speed_median(values: [f64]) -> f64 {
+    let sorted: Vec<f64> = values.to_vec()
+    sorted.sort_by { a, b => by_number(a, b) }
+    if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] }
+}
+
+priv fn speed_class(pixels: f64) -> u64 {
+    if pixels <= CLASS_PIXELS[0] { 0 } else if pixels <= CLASS_PIXELS[1] { 1 } else { 2 }
+}
+
+/// The speed from timings, newest first, as the catalog lists them.
+pub fn EncodeSpeed.from_timings(timings: [EncodeTiming]) -> EncodeSpeed {
+    let by_class: Vec<Vec<f64>> = [[], [], []]
+    for timing in timings {
+        if timing.media_ms < MIN_MEDIA_MS || timing.wall_ms <= 0.0 { continue }
+        let class = speed_class(timing.pixels)
+        if by_class[class].len() < RECENT_ENCODES { by_class[class].push(timing.media_ms / timing.wall_ms) }
+    }
+    let measured: Vec<Option<f64>> = []
+    let ratios: Vec<f64> = []
+    for class in 0u64..3 {
+        if by_class[class].len() < MIN_SAMPLES { measured.push(.None); continue }
+        let speed = speed_median(by_class[class])
+        measured.push(.Some(speed))
+        ratios.push(speed / M5_PRO_SPEEDS[class])
+    }
+    EncodeSpeed { measured, factor: if ratios.is_empty() { 1.0 } else { speed_median(ratios) } }
+}
+
+/// The real-time multiple to expect for a video of this many pixels.
+pub fn EncodeSpeed.at(speed: EncodeSpeed, pixels: f64) -> f64 {
+    let class = speed_class(pixels)
+    speed.measured[class] ?? M5_PRO_SPEEDS[class] * speed.factor
+}
+
+/// Whether the speeds come from this machine's encodes rather than the M5 Pro's.
+pub fn EncodeSpeed.is_measured(speed: EncodeSpeed) -> bool {
+    for class in speed.measured { if class.is_some() { return true } }
+    false
+}
+
+/// A video Shrink would re-encode.
+@derive(Eq, Show)
+pub struct ShrinkCandidate { record: FileRecord, item: ShrinkItem }
+
+/// Shrink's candidates under a root, most bytes saved first, and why others are left out.
+pub struct ShrinkScan {
+    candidates: Vec<ShrinkCandidate>
+    skipped: Vec<SkipCount>
+    speed_measured: bool
+}
+
+/// The candidates added up. `removable` names the files the open duplicate sets' suggestions would
+/// remove, and `converted` the videos Convert would copy (`VideoRemux`) or re-encode
+/// (`VideoConvert`) into MP4.
+pub fn ShrinkScan.totals(scan: ShrinkScan, removable: [i64], converted: Map<i64, OptimizeCategory>) -> ShrinkTotals {
+    let duplicates = id_set(removable)
+    let totals = ShrinkTotals { files: scan.candidates.len().to_i64() }
+    for candidate in scan.candidates {
+        let item = candidate.item
+        totals.bytes += item.bytes
+        totals.estimated_bytes += item.estimated_bytes
+        totals.encode_ms += oriel.domain.number.js_round(item.encode_ms).to_i64()
+        if duplicates.contains(candidate.record.id) { totals.duplicate_saving += item.bytes - item.estimated_bytes }
+        let .Some(category) = converted.get_cloned(candidate.record.id) else { continue }
+        if category == .VideoRemux { totals.from_remux += 1 } else { totals.from_reencode += 1 }
+        totals.convert_bytes += item.bytes
+    }
+    totals
+}
+
+priv fn shrink_skip_reason(record: FileRecord) -> Option<SkipReason> {
+    if record.probe_error.is_some() { return .Some(.WontDecode) }
+    if record.video_codec == .Some("av1") { return .Some(.AlreadyAv1) }
+    if record.shrink_not_smaller { .Some(.NotSmallerAsAv1) } else { .None }
+}
+
+/// Every video of `records` that an AV1 re-encode should shrink, the most bytes saved for an
+/// encode first. Videos already AV1 or already compact are left out, as are those an earlier
+/// attempt could not shrink. Identical copies are listed together and cost one encode; a hard link
+/// of a video listed already adds no bytes. `taken` is the lowercased path of every file under the
+/// root.
+pub fn plan_shrink(records: [FileRecord], move taken: Map<str, bool>, speed: EncodeSpeed) -> ShrinkScan needs { oriel.domain.Unicode } {
+    let candidates: Vec<ShrinkCandidate> = []
+    let skipped: Vec<SkipCount> = []
+    for record in records {
+        match shrink_candidate(record, mut taken, speed) {
+            .Ok(item) => candidates.push(ShrinkCandidate { record: record.clone(), item: item.clone() })
+            .Err(reason) => skip_one(mut skipped, reason.clone())
+        }
+    }
+    ShrinkScan { candidates: in_encode_order(candidates), skipped, speed_measured: speed.is_measured() }
+}
+
+/// What shrinking one video would take, or why it is left as it is.
+priv fn shrink_candidate(record: FileRecord, mut taken: Map<str, bool>, speed: EncodeSpeed) -> Result<ShrinkItem, SkipReason> {
+    if shrink_skip_reason(record) is .Some(reason) { return .Err(reason.clone()) }
+    let .Some(source) = video_source_of(record) else { return .Err(.CannotReencode) }
+    let .ConvertMp4 { file_name, .. } = oriel.format.plan_video_reencode(source, .Av1) else { return .Err(.CannotReencode) }
+    let .Some(width) = record.width else { return .Err(.SizeUnknown) }
+    let .Some(height) = record.height else { return .Err(.SizeUnknown) }
+    let .Some(bitrate) = record.bitrate else { return .Err(.SizeUnknown) }
+    let .Some(duration_ms) = record.duration_ms else { return .Err(.SizeUnknown) }
+    let pixels = (width * height).to_f64()
+    let bits_per_pixel_second = if pixels > 0.0 { bitrate / pixels } else { 0.0 }
+    if bits_per_pixel_second < COMPACT_BITS_PER_PIXEL_SECOND { return .Err(.AlreadyCompact) }
+    let target = target_path(record.dir, file_name)
+    if target != oriel.domain.lowercase(record.rel_path) && taken.contains(target) { return .Err(.NameTaken) }
+    taken.insert(target, true)
+    .Ok(ShrinkItem {
+        file_id: record.id
+        bytes: record.size
+        estimated_bytes: oriel.domain.number.js_round(record.size.to_f64() * expected_share(bits_per_pixel_second)).to_i64()
+        duration_ms: duration_ms
+        encode_ms: oriel.domain.number.js_round(duration_ms / speed.at(pixels))
+        copy_of: .None
+    })
+}
+
+/// The videos of one content, and the bytes shrinking them saves.
+struct EncodeGroup { members: Vec<ShrinkCandidate>, saved: i64 = 0 }
+
+/// The candidates as a run takes them: each encode with the copies that share it, the most bytes
+/// saved first, so a run stopped partway has done the best of its batch. Only the first of a set
+/// of copies costs an encode, and a hard link of one already listed frees nothing more.
+priv fn in_encode_order(candidates: [ShrinkCandidate]) -> Vec<ShrinkCandidate> needs { oriel.domain.Unicode } {
+    let groups: Vec<EncodeGroup> = []
+    let by_content: Map<str, u64> = Map.new()
+    for candidate in candidates {
+        let content = candidate.record.sha256.clone() ?? "file ${candidate.record.id}"
+        match by_content.get_cloned(content) {
+            .Some(at) => groups[at].members.push(candidate.clone())
+            .None => {
+                by_content.insert(content, groups.len())
+                groups.push(EncodeGroup { members: [candidate.clone()] })
+            }
+        }
+    }
+    for at in 0..groups.len() {
+        groups[at].members.sort_by { a, b => oriel.domain.Collation.Locale.compare(a.record.rel_path, b.record.rel_path) }
+        let leader = groups[at].members[0].record.id
+        let inodes: Map<str, bool> = Map.new()
+        for index in 0..groups[at].members.len() {
+            if index > 0 {
+                groups[at].members[index].item.copy_of = .Some(leader)
+                groups[at].members[index].item.encode_ms = 0.0
+            }
+            let inode = groups[at].members[index].record.inode()
+            if inodes.contains(inode) {
+                groups[at].members[index].item.bytes = 0
+                groups[at].members[index].item.estimated_bytes = 0
+            }
+            inodes.insert(inode, true)
+            groups[at].saved += groups[at].members[index].item.bytes - groups[at].members[index].item.estimated_bytes
+        }
+    }
+    groups.sort_by { a, b =>
+        b.saved.cmp(a.saved).then_with { => oriel.domain.Collation.Locale.compare(a.members[0].record.rel_path, b.members[0].record.rel_path) }
+    }
+    let ordered: Vec<ShrinkCandidate> = []
+    for group in groups { ordered.append_cloned(group.members) }
+    ordered
+}

@@ -1,0 +1,113 @@
+/// The Rust's own tests of `number.rs` and `format.rs`.
+namespace oriel.domain.format
+
+test "toFixed rounds ties away from zero on the exact value" {
+    let cases: Vec<(f64, u64, str)> = [
+        (1.25, 1, "1.3"), (0.75, 1, "0.8"), (2.5, 0, "3"), (1.45, 1, "1.4"), (9.96, 1, "10.0"), (999.95, 1, "1000.0"),
+        (-0.04, 1, "-0.0"), (-0.0, 1, "0.0"), (5e-324, 1, "0.0"), (1e21, 1, "1e+21"), (-1.5e300, 1, "-1.5e+300"),
+        (123456789012345680000.0, 2, "123456789012345683968.00"),
+    ]
+    for (value, digits, text) in cases { assert oriel.domain.number.to_fixed(value, digits) == text }
+}
+
+test "the logarithm is V8's, bit for bit" {
+    // `Math.log` in Node 24.18 on arm64; unfused fdlibm is one bit off on the first four.
+    let cases: Vec<(f64, u64)> = [
+        (1866.0339999999999, 0x401e_2054_0b3d_02fe), (333.25199999999995, 0x4017_3c50_0255_2bce),
+        (47708889248571.0, 0x403f_7f02_f4b7_a8a8), (94543389552228.0, 0x4040_170c_dc79_ea62),
+    ]
+    for (x, bits) in cases { assert std.f64.to_bits(oriel.domain.number.v8_log(x)) == bits }
+    assert oriel.domain.number.v8_log(1024.0) == 6.931471805599453
+    assert oriel.domain.number.v8_log(1.0) == 0.0
+    assert oriel.domain.number.v8_log(0.0) == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(oriel.domain.number.v8_log(-1.0))
+}
+
+test "text reads as JavaScript's Number reads it" {
+    let cases: Vec<(str, Option<f64>)> = [
+        ("", .Some(0.0)), (" 12.5 ", .Some(12.5)), ("1e3", .Some(1000.0)), (".5", .Some(0.5)), ("5.", .Some(5.0)), ("+7", .Some(7.0)),
+        ("-7", .Some(-7.0)), ("+-7", .None), ("1e", .None), ("inf", .None), ("N/A", .None), ("1.2.3", .None), (".", .None),
+    ]
+    for (text, value) in cases { assert oriel.domain.number.js_number(text) == value }
+    assert oriel.domain.number.js_integer(5.0) == .Some(5)
+    assert oriel.domain.number.js_integer(5.5) == .None
+    assert oriel.domain.number.js_integer(9007199254740992.0) == .None
+    assert oriel.domain.number.js_round(-2.5) == -2.0
+}
+
+test "sizes are in decimal units" {
+    assert bytes(0u64) == "0 B"
+    assert bytes(999.0f64) == "999 B"
+    assert bytes(1_250i32) == "1.3 KB"
+    assert bytes(1_500.0f64) == "1.5 KB"
+    assert bytes(84_640u32) == "84.6 KB"
+    assert bytes(99_960u64) == "100 KB"
+    assert bytes(250_000_000i64) == "250 MB"
+    assert bytes(999_960u64) == "1.0 MB"
+    assert bytes(1_159_079u64) == "1.2 MB"
+    assert bytes(5e12f64) == "5.0 TB"
+    assert bytes(-1_500.0f64) == "-1.5 KB"
+}
+
+test "counts group their digits" {
+    assert count(0u64) == "0"
+    assert count(999u32) == "999"
+    assert count(21_135u64) == "21,135"
+    assert count(-1_000i64) == "-1,000"
+    assert count(1_234_567u64) == "1,234,567"
+    assert plural(1u64, "file") == "1 file"
+    assert plural(1206u64, "file") == "1,206 files"
+    assert plural_as(2u64, "copy", "copies") == "2 copies"
+}
+
+test "lengths of time" {
+    provide { std.sys.Clock.Fixed } {
+        assert clock(0) == "0:00"
+        assert clock(3599) == "59:59"
+        assert clock(3725) == "1:02:05"
+        assert duration(.Some(65_000.0)) == "1:05"
+        assert duration(.Some(40_600.0)) == "0:41"
+        assert duration(.Some(-5.0)) == "0:00"
+        assert duration(.None) == ""
+        assert span(30_000.0) == "1 min"
+        assert span(9_600_000.0) == "2 h 40 min"
+        assert relative(.None, 0.0) == "never"
+        assert relative(.Some(0.0), 20_000.0) == "just now"
+        assert relative(.Some(0.0), 300_000.0) == "5 min ago"
+        assert relative(.Some(0.0), 10_800_000.0) == "3 h ago"
+    }
+}
+
+test "iso timestamps read back" {
+    assert iso_timestamp(1_761_701_549_123) == "2025-10-29T01:32:29.123Z"
+    assert iso_timestamp(0) == "1970-01-01T00:00:00.000Z"
+    assert iso_timestamp(-5) == "1970-01-01T00:00:00.000Z"
+    assert iso_timestamp(951_782_400_000) == "2000-02-29T00:00:00.000Z"
+    assert parse_iso_timestamp("2025-10-29T01:32:29.123Z") == .Some(1_761_701_549_123)
+    assert parse_iso_timestamp("1969-12-31T23:59:59Z") == .Some(-1000)
+    assert parse_iso_timestamp("not a timestamp at all") == .None
+}
+
+/// A zone two hours east of UTC, so the dates do not depend on the machine.
+layer EastClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 5_500_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 7200 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+test "dates and times of day are local and in English" {
+    provide { EastClock } {
+        assert now_ms() == 5.0
+        assert date(1_761_701_549_123i64) == "Oct 29, 2025"
+        assert time(1_761_701_549_123i64) == "3:32 AM"
+        assert time(1_761_688_800_000i64) == "12:00 AM"
+        assert date_time(1_761_732_000_000i64) == "Oct 29, 2025, 12:00 PM"
+        assert date_time_seconds(1_761_701_549_123.0f64) == "Oct 29, 2025, 3:32:29 AM"
+        assert local_time(-1) == LocalTime { year: 1970, month: 1, day: 1, hour: 1, minute: 59, second: 59 }
+        assert day(1_761_701_549_123i64, 1_761_688_800_000.0) == "Today"
+        assert day(1_761_688_799_000i64, 1_761_688_800_000.0) == "Yesterday"
+        assert day(0u64, 1_761_688_800_000.0) == "Jan 1, 1970"
+        assert relative(.Some(0.0), 1_761_688_800_000.0) == "Jan 1, 1970"
+    }
+}

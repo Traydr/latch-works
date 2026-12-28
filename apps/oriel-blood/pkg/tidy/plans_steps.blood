@@ -1,0 +1,54 @@
+/// What a step does, stored as JSON beside it in the form the Rust app's catalogs have it: the
+/// `kind` matches the step's `action` column.
+namespace oriel.tidy
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "kebab-case", rename_all_fields: "camelCase")
+enum StepSpec {
+    Hold {
+        reason: str
+        /// What makes this file safe to take away, as the catalog had them when it was drafted.
+        /// Steps recorded before this was kept have none.
+        @std.Json(default: true, omit_empty: true)
+        keepers: Vec<Keeper>
+        /// For a duplicate, the copies the set suggested keeping, by their paths in the root, so
+        /// how often the owner changed the suggestion can be counted. Older steps have none.
+        @std.Json(default: true, omit_empty: true)
+        suggested: Vec<str>
+    }
+    Move
+    Rename
+    ConvertAvif
+    ConvertAnimation { mime_type: oriel.format.AnimatedImageMimeType }
+    ConvertVideo {
+        video: oriel.format.VideoTrackPlan
+        audio: oriel.format.AudioTrackPlan
+        quality: VideoQuality
+        /// Re-encodes must save space to be kept; container moves only need to succeed.
+        require_smaller: bool
+    }
+    RemoveFolder
+}
+
+/// A file a duplicate goes in favour of, as it must still be for that to hold.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Keeper { path: str, size: i64, mtime_ms: f64, ctime_ms: f64, @std.Json(default: true) sha256: Option<str> }
+
+fn StepSpec.action(spec: StepSpec) -> PlanStepAction {
+    match spec {
+        .Hold { .. } => .Hold
+        .Move => .Move
+        .Rename => .Rename
+        .ConvertAvif => .ConvertAvif
+        .ConvertAnimation { .. } => .ConvertAnimation
+        .ConvertVideo { .. } => .ConvertVideo
+        .RemoveFolder => .RemoveFolder
+    }
+}
+
+fn StepSpec.converts(spec: StepSpec) -> bool { spec.action() is .ConvertAvif | .ConvertAnimation | .ConvertVideo }
+
+fn StepSpec.to_text(spec: StepSpec) -> str { std.json.encode(spec) }
+
+fn StepSpec.parse(text: str) -> Option<StepSpec> { (try std.json.decode<StepSpec>(text)).ok() }

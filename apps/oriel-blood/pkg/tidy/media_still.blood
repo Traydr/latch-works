@@ -1,0 +1,24 @@
+/// Stills to the archive's AVIF: decoded the way sharp decodes them (EXIF orientation applied,
+/// 8-bit sRGB RGBA, through the same libvips build), then encoded by the vendored libavif at the
+/// archive's settings.
+namespace oriel.tidy
+
+/// libavif's output depends on its thread count; one thread gives the same bytes every time and
+/// leaves the other cores to the encodes beside it.
+priv const ENCODER_THREADS: u32 = 1
+
+/// What an encode wrote.
+@derive(Copy, Eq, Show)
+pub struct StillEncodeResult { width: u32, height: u32, bytes: u64 }
+
+/// Encodes the still at `source` to an AVIF at `out`.
+pub fn encode_still_to_avif(vips: oriel.media.Vips, libavif: oriel.media.Libavif, source: str, out: str) -> StillEncodeResult needs { std.sys.Fs, oriel.media.Native } fails { oriel.media.Error, std.sys.IoError } {
+    let still = vips.rgba_pixels(source)?
+    let encoded = libavif.encode_archive(still, ENCODER_THREADS)?
+    let bytes = encoded.len()
+    // `Fs.write` would make the file readable by its owner alone.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out), .Truncate, 0o644)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, encoded)?
+    StillEncodeResult { width: still.width, height: still.height, bytes }
+}

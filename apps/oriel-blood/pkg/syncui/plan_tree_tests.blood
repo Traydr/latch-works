@@ -1,0 +1,71 @@
+namespace oriel.syncui
+
+priv fn change(action: oriel.sync.SyncPlanAction, path: str, size: u64) -> oriel.sync.SyncPlanItem {
+    let remote = oriel.sync.RemoteEntrySnapshot { path: path.clone(), size }
+    oriel.sync.SyncPlanItem { action, path: path.clone(), remote: .Some(remote) }
+}
+
+priv fn tree_of(items: Vec<oriel.sync.SyncPlanItem>) -> PlanTree needs { oriel.domain.Unicode } {
+    let facts = PlanFacts.of(items)
+    PlanTree.of(items, facts.changes, facts)
+}
+
+test "changes stand in sorted folders and chains of folders join" {
+    provide { oriel.domain.Unicode.Live } {
+        let items: Vec<oriel.sync.SyncPlanItem> = [
+            change(.Upload, "b/10.jpg", 10)
+            change(.Upload, "b/2.jpg", 2)
+            change(.Delete, "a/x/y/gone.jpg", 99)
+            change(.Update, "top.png", 5)
+        ]
+        let tree = tree_of(items)
+        let root = tree.folders[0].clone()
+        assert root.item_count == 4
+        std.r#test.assert_eq("a delete moves no bytes", root.size, 17)
+        std.r#test.assert_eq("labels", [tree.folders[f].label.clone() for f in root.folders], ["a/x/y", "b"])
+        std.r#test.assert_eq("natural order", tree.folders[root.folders[1]].files.clone(), [1, 0])
+
+        let rows = tree.rows(Map.new<str, bool>(), Set.new<str>())
+        std.r#test.assert_eq("rows", rows, [
+            PlanRow.Folder { depth: 0, folder: root.folders[0], open: true }
+            PlanRow.File { depth: 1, item: 2 }
+            PlanRow.Folder { depth: 0, folder: root.folders[1], open: true }
+            PlanRow.File { depth: 1, item: 1 }
+            PlanRow.File { depth: 1, item: 0 }
+            PlanRow.File { depth: 0, item: 3 }
+        ])
+        std.r#test.assert_eq("in the order the tree lists them", tree.items_in(root.folders[1]), [1, 0])
+        std.r#test.assert_eq("all", tree.items_in(0), [3, 2, 1, 0])
+    }
+}
+
+test "folders sort in natural order, joined or not" {
+    provide { oriel.domain.Unicode.Live } {
+        let items: Vec<oriel.sync.SyncPlanItem> = [
+            change(.Upload, "Roll 10/a.jpg", 1)
+            change(.Upload, "Roll 2/x/b.jpg", 1)
+            change(.Upload, "Roll 2/c.jpg", 1)
+            change(.Upload, "roll 1/deep/d.jpg", 1)
+        ]
+        let tree = tree_of(items)
+        std.r#test.assert_eq("labels", [tree.folders[f].label.clone() for f in tree.folders[0].folders], ["roll 1/deep", "Roll 2", "Roll 10"])
+    }
+}
+
+test "a large folder lists a page and offers the rest" {
+    provide { oriel.domain.Unicode.Live } {
+        let items = [change(.Upload, "big/$i.jpg", 1) for i in 0..250]
+        let tree = tree_of(items)
+        let opened = Map.new<str, bool>()
+        opened.insert("big", true)
+        let rows = tree.rows(opened, Set.new<str>())
+        assert rows.len() == 1 + FILES_PER_FOLDER + 1
+        std.r#test.assert_eq("last", rows[rows.len() - 1], PlanRow.More { depth: 1, folder: 1, hidden: 50 })
+        let whole = Set.new<str>()
+        let _ = whole.insert("big")
+        assert tree.rows(opened, whole).len() == 251
+        // Too many changes to open every folder, and this one is not small.
+        let many = [change(.Upload, "big/$i.jpg", 1) for i in 0..301]
+        assert tree_of(many).rows(Map.new<str, bool>(), Set.new<str>()).len() == 1
+    }
+}

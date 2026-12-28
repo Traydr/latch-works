@@ -1,0 +1,35 @@
+/// What the conformance tests share. The vectors are made from the TypeScript, never by hand (each
+/// file's `about` says how), so a failure is a difference between the two implementations.
+namespace oriel.domain
+
+/// A vector file of `apps/oriel/conformance/media-domain`, read from the workspace's folder.
+priv fn read_vectors<T: std.Json>(file_name: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("../oriel/conformance/media-domain/$file_name")?
+    std.json.decode<T>(text)?
+}
+
+/// A string as a failure shows it: quoted, with its code points, since many of the names are
+/// invisible or differ only in normalization.
+priv fn describe(value: str) -> str {
+    let shown = std.text.fmt_quoted(value)
+    shown.push(" [")
+    let count: u64 = 0
+    for c in value.chars() {
+        if count == 24 { shown.push(" ..."); break }
+        if count > 0 { shown.push(" ") }
+        shown.push("U+")
+        shown.push(std.text.fmt_hex_u64_upper(c.to_u64(), 4))
+        count += 1
+    }
+    shown.push("]")
+    shown
+}
+
+/// Compares one result, adding a line to `problems` when Blood differs from the vectors.
+priv fn check<T: std.Eq + std.Show>(mut problems: Vec<str>, what: str, expected: T, actual: T) {
+    if expected != actual { problems.push("$what:\n  vectors $expected\n  Blood   $actual") }
+}
+
+priv fn assert_none(problems: Vec<str>, what: str) needs { std.test.Asserts } {
+    if !problems.is_empty() { std.test.fail_msg("${problems.len()} $what:\n${std.text.join(problems, "\n")}") }
+}

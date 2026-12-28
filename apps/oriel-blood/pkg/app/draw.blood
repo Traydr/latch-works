@@ -1,0 +1,162 @@
+/// The window: the sidebar, the page beside it, and what floats over both.
+namespace oriel.app
+
+pub fn draw(a: App, mut v: ui.View<oriel.msg.Msg>) {
+    // Without this `ui` lays the last page out again in a window of another size and says nothing, so a
+    // maximized one would keep the page it had.
+    let _ = v.width()
+    let cx = a.look()
+    let ground = v.style(ui.Style { bg: .Some(cx.p.background) })
+    v.stack("window", ui.Box { style: ground, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        bind_keys(mut v, a)
+        v.row("body", ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+            draw_side(mut v, a, cx)
+            v.col("page", ui.Box { w: .Fixed { pt: cx.page_w() }, h: .Fixed { pt: cx.h } }) { mut v =>
+                match a.settings {
+                    .Some(section) => draw_settings(mut v, a, cx, section)
+                    .None => match a.mode {
+                        .View => v.col("view", ui.Box { h: .Fill }) { mut v => oriel.view.draw_page(a.view, cx, mut v) }
+                        .Tidy => v.col("tidy", ui.Box { h: .Fill }) { mut v => oriel.tidyui.draw_page(a.tidy, cx, mut v) }
+                        .Sync => v.col("sync", ui.Box { h: .Fill }) { mut v => oriel.syncui.draw_page(a.sync, cx, mut v) }
+                    }
+                }
+            }
+        }
+        draw_name(mut v, cx)
+        // Asked for here so that the frame settles with them: see `titlebar.blood`.
+        if std.os.target() is .Windows { for name in [oriel.kit.HEAD_TOGGLE, oriel.kit.HEAD_GAP, oriel.kit.HEAD_LEAD] { let _ = cx.anchor(name) } }
+        oriel.kit.scroll_bars(mut v, cx, false)
+        if a.settings is .None {
+            match a.mode {
+                .View => oriel.view.draw_overlay(a.view, cx, mut v)
+                .Tidy => oriel.tidyui.draw_overlay(a.tidy, cx, mut v)
+                .Sync => oriel.syncui.draw_overlay(a.sync, cx, mut v)
+            }
+        }
+        draw_corner(mut v, a, cx)
+        oriel.kit.scroll_bars(mut v, cx, true)
+        match a.dialog {
+            .None => {}
+            .About => draw_about(mut v, a, cx)
+            .Shortcuts => draw_shortcuts(mut v, a, cx)
+            .Welcome => draw_welcome(mut v, a, cx)
+        }
+        if cx.due_tip() is .Some((id, words)) {
+            cx.mark("tooltip", id)
+            if cx.anchor("tooltip") is .Some(rect) { oriel.kit.tooltip(mut v, cx, rect, words) }
+        }
+    }
+}
+
+/// Every key that means something now. A field that has the keyboard gets its keys first.
+priv fn bind_keys(mut v: ui.View<oriel.msg.Msg>, a: App) {
+    for each in a.mode_commands() { bind(mut v, a, each) }
+    for each in shell_commands() { bind(mut v, a, each) }
+}
+
+priv fn bind(mut v: ui.View<oriel.msg.Msg>, a: App, c: oriel.kit.Command) {
+    if (c.keys == "" && c.also == "") || !a.allows(c.name) { return }
+    // `ui` asks these before the field that has the keyboard, so some stand back for it.
+    for s in c.strokes(a.typing) { v.key(s.key, s.mods, .Shell(.Command { name: c.name.clone() })) }
+}
+
+/// The app's name and the sidebar's toggle, in the header beside the window's own buttons, whatever the
+/// sidebar's width.
+priv fn draw_name(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look) {
+    v.row("name-place", ui.Box { w: .Hug, h: .Fixed { pt: oriel.kit.TOP_BAR - 1.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: oriel.kit.NAME_LEFT, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        oriel.kit.text(mut v, "name", "Oriel", oriel.kit.semibold(oriel.kit.TITLE), cx.p.foreground)
+        oriel.kit.button(mut v, cx, "toggle-sidebar", oriel.kit.Button {
+            icon: .Some(if cx.rail { .PanelLeftOpen } else { .PanelLeftClose }), kind: .Ghost
+            tip: oriel.kit.labelled(if cx.rail { "Expand sidebar" } else { "Compact sidebar" }, oriel.kit.SIDEBAR_KEYS)
+        }, .Shell(.ToggleRail))
+        cx.mark(oriel.kit.HEAD_TOGGLE, v.scope_id().child("toggle-sidebar"))
+    }
+}
+
+priv fn draw_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let p = cx.p
+    let w = cx.sidebar_w()
+    v.col("side", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        // The header's part over the sidebar, whose line goes on into the page's.
+        v.spacer("strip", .Fill, .Fixed { pt: oriel.kit.TOP_BAR - 1.0 })
+        let under = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("strip-line", ui.Box { style: under, w: .Fill, h: .Fixed { pt: 1.0 } })
+        let high = ui.nonneg_f32(cx.h - oriel.kit.TOP_BAR)
+        let st = v.style(ui.Style { bg: .Some(p.sidebar) })
+        v.row("sidebar", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
+            v.col("column", ui.Box { w: .Fixed { pt: w - 1.0 }, h: .Fixed { pt: high }, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if a.settings is .Some(section) { draw_settings_side(mut v, a, cx, section) } else { draw_mode_side(mut v, a, cx) }
+            }
+            let edge = v.style(ui.Style { bg: .Some(p.sidebar_border) })
+            v.rect("edge", ui.Box { style: edge, w: .Fixed { pt: 1.0 }, h: .Fill })
+        }
+    }
+}
+
+priv fn side_pad() -> ui.Insets { ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } }
+
+priv fn draw_mode_side(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look) {
+    let align: ui.Align = if cx.rail { .Center } else { .Start }
+    if cx.rail {
+        v.col("modes", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for m in oriel.kit.ModeId.all() { rail_mode(mut v, a, cx, m) }
+        }
+        v.col("rule", ui.Box { align: .Center }) { mut v => oriel.kit.line(mut v, "rule", 24.0, cx.p.sidebar_border, 6.0) }
+    } else {
+        v.col("switcher", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+            let items: Vec<oriel.kit.Segment> = []
+            for m in oriel.kit.ModeId.all() {
+                items.push(oriel.kit.Segment { label: m.label().clone(), icon: .Some(m.icon()), tip: mode_tip(a, m) })
+            }
+            oriel.kit.segmented(mut v, cx, "modes", items, a.mode.index().to_u64(), true) { i => .Shell(.Go { mode: i.to_u8() }) }
+        }
+    }
+    let nav = v.scope_id().child("nav")
+    cx.lasting_bar(nav, .Child { id: nav.child("items") }, false)
+    v.scroll("nav", ui.Box { h: .Fill }) { mut v =>
+        // As high as its place, so a mode can stand an item at the foot of it with a filling spacer.
+        v.col("items", ui.Box { gap: 2.0, align, min_h: nav_room(cx), pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            match a.mode {
+                .View => oriel.view.draw_sidebar(a.view, cx, mut v)
+                .Tidy => oriel.tidyui.draw_sidebar(a.tidy, cx, mut v)
+                .Sync => oriel.syncui.draw_sidebar(a.sync, cx, mut v)
+            }
+        }
+    }
+    v.col("foot", ui.Box { gap: 2.0, align, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        oriel.kit.nav_item(mut v, cx, "settings", oriel.kit.NavItem {
+            label: "Settings", icon: .Settings, tip: oriel.kit.labelled("Settings", oriel.kit.SETTINGS_KEYS)
+        }, .Shell(.OpenSettings { section: a.mode.index() + 1 }))
+    }
+}
+
+/// What the strip, the switcher and Settings leave of the sidebar's height.
+priv fn nav_room(cx: oriel.kit.Look) -> f32 {
+    let taken: f32 = oriel.kit.TOP_BAR + 8.0 + (if !cx.rail { 36.0 + 10.0 + oriel.kit.NAV_ITEM } else { oriel.kit.RAIL_ITEM * 3.0 + 8.0 + 13.0 + 10.0 + oriel.kit.RAIL_ITEM })
+    ui.nonneg_f32(cx.h - taken)
+}
+
+/// What a mode that is not on screen is doing.
+priv fn App.mark_of(a: App, m: oriel.kit.ModeId) -> Option<oriel.kit.Activity> {
+    if a.mode == m { .None } else { a.marks[m.index().to_u64()] }
+}
+
+priv fn mode_tip(a: App, m: oriel.kit.ModeId) -> str {
+    let words = if a.mark_of(m) is .Some(activity) { activity.describe(m) } else { m.label().clone() }
+    oriel.kit.labelled(words, m.keys())
+}
+
+priv fn rail_mode(mut v: ui.View<oriel.msg.Msg>, a: App, cx: oriel.kit.Look, m: oriel.kit.ModeId) {
+    let p = cx.p
+    let on = a.mode == m
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, bg: .Some(if on { p.sidebar_active } else { ui.Color.clear() })
+        hover_bg: .Some(if on { p.sidebar_active } else { p.sidebar_hover })
+    })
+    v.row(m.key(), ui.Box { style: st, w: .Fixed { pt: oriel.kit.RAIL_ITEM }, h: .Fixed { pt: oriel.kit.RAIL_ITEM }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Shell(.Go { mode: m.index() }))
+        v.describe(if on { ui.SELECTED } else { 0u8 }, m.label())
+        oriel.kit.icon(mut v, "icon", m.icon(), 18.0, if on { p.primary } else { p.muted })
+    }
+    cx.tip(v.scope_id().child(m.key()), mode_tip(a, m))
+}

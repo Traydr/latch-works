@@ -1,0 +1,100 @@
+/// Archive paths, from `media-domain`'s `paths.ts`: the relative, `/`-separated paths Pane View keys
+/// its library by, and the identities a sync pairs them on.
+namespace oriel.domain
+
+/// The archive form of a path: backslashes become slashes, leading slashes go, and runs of slashes
+/// become one. A trailing slash stays; `.` and `..` segments are kept as written.
+pub fn to_archive_path(path: str) -> str {
+    let archive = std.text.with_capacity(path.len())
+    let bytes: [u8] = path
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes[at] == '/' || bytes[at] == '\\' {
+            if !archive.is_empty() && !archive.ends_with("/") { archive.push("/") }
+            at += 1
+            continue
+        }
+        let start = at
+        while at < bytes.len && bytes[at] != '/' && bytes[at] != '\\' { at += 1 }
+        archive.push(path[start..at])
+    }
+    archive
+}
+
+/// The path without its trailing slashes. Backslashes are not slashes here.
+pub fn trim_trailing_slash(path: str) -> view str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end]
+}
+
+/// The archive path of the folder holding `path`, or `""` at the top.
+pub fn get_parent_path(path: str) -> str {
+    let archive = to_archive_path(path)
+    let normalized = trim_trailing_slash(archive)
+    match std.bytes.rfind_byte(normalized, '/') {
+        .Some(separator) => normalized[0..separator].clone()
+        .None => ""
+    }
+}
+
+/// The last segment of the archive path.
+pub fn get_base_name(path: str) -> str {
+    let archive = to_archive_path(path)
+    let normalized = trim_trailing_slash(archive)
+    match std.bytes.rfind_byte(normalized, '/') {
+        .Some(separator) => normalized[separator + 1..].clone()
+        .None => normalized.to_owned()
+    }
+}
+
+/// Joins the parts that are not empty with slashes, as an archive path.
+pub fn join_archive_path(parts: Vec<str>) -> str {
+    let joined = ""
+    for part in parts {
+        if part.is_empty() { continue }
+        if !joined.is_empty() { joined.push("/") }
+        joined.push(part)
+    }
+    to_archive_path(joined)
+}
+
+/// One spelling per extension for sync and storage identities: without one leading dot, lowercased
+/// by Unicode's full mapping as JavaScript does, and `jpeg` as `jpg`.
+pub fn canonicalize_extension(extension: str) -> str {
+    let normalized = lowercase(if extension.starts_with(".") { extension[1..] } else { extension[0..] })
+    if normalized == "jpeg" { "jpg" } else { normalized }
+}
+
+/// The identity key sync matches paths on: the archive path without its trailing slashes, in NFC,
+/// lowercased, with the extension canonical (`jpeg` as `jpg`).
+pub fn normalize_path_for_compare(path: str) -> str needs { Unicode } {
+    canonicalize_path_extension(normalize_path_for_compare_keeping_extensions(path))
+}
+
+/// [[normalize_path_for_compare]] with the extension as written, so `a.jpeg` and `a.jpg` differ.
+pub fn normalize_path_for_compare_keeping_extensions(path: str) -> str needs { Unicode } {
+    let archive = to_archive_path(path)
+    // NFC before lowercasing, as the TypeScript does: lowercasing a composed character can give
+    // characters that compose no further.
+    let trimmed = trim_trailing_slash(archive).to_owned()
+    lowercase(Unicode.nfc(trimmed))
+}
+
+/// Canonicalizes the extension of an already normalized path's last segment. A dotfile, or a name
+/// ending in a dot, has no extension to change.
+priv fn canonicalize_path_extension(move path: str) -> str {
+    let base_start = match std.bytes.rfind_byte(path, '/') {
+        .Some(separator) => separator + 1
+        .None => 0
+    }
+    let .Some(dot) = std.bytes.rfind_byte(path, '.') else { return path }
+    if dot <= base_start || dot + 1 >= path.len() { return path }
+    let canonical = canonicalize_extension(path[dot + 1..])
+    "${path[0..dot + 1]}${canonical}"
+}
+
+/// The last segment, with underscores and hyphens shown as spaces.
+pub fn display_name_from_path(path: str) -> str {
+    get_base_name(path).replace_ascii_byte('_', ' ').replace_ascii_byte('-', ' ')
+}

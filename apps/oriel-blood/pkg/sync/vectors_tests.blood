@@ -1,0 +1,26 @@
+/// lockstep-core's conformance vectors, `apps/oriel/conformance/lockstep-core/*.json`, which the
+/// TypeScript's tests write. A failure is a difference between the two implementations.
+namespace oriel.sync
+
+/// Read in place, from the Rust app beside this one.
+priv const VECTORS: str = "../oriel/conformance/lockstep-core"
+
+priv fn vector_file(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${VECTORS}/${name}")?
+}
+
+/// `mediaItem` in the TypeScript suite: a scanned file, and its hash when one is known.
+priv fn media_item(path: str, size: u64, sha256: Option<str>) -> oriel.domain.MediaItem {
+    let name = oriel.domain.get_base_name(path)
+    oriel.domain.MediaItem {
+        id: sha256.clone() ?? path.clone(),
+        path: path.clone(),
+        parent_path: oriel.domain.get_parent_path(path),
+        extension: oriel.domain.get_extension(name),
+        media_type: oriel.domain.detect_media_type(name),
+        name,
+        size,
+        mtime_ms: 1_700_000_000_000.0,
+        sha256: sha256.clone(),
+    }
+}

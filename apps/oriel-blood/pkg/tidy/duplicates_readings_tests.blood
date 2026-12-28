@@ -1,0 +1,178 @@
+/// Spot variants off, where nothing judges whether two stills differ but a removal still may not
+/// rest on the hardware route, and what the owner said to keep. With the Rust's cases.
+namespace oriel.tidy
+
+priv fn avif_and_png() -> TestArchive {
+    let archive = test_archive([test_still(1, "a/photo.avif", "aa", 0), sized_still(2, "b/photo.png", "bb", 0b1, 5000)])
+    archive.is_format([1], .Avif)
+    archive
+}
+
+test "with spot variants off an avif is read before anything goes" {
+    provide { PlainUnicode } {
+        let archive = avif_and_png()
+        let waiting = archive.sets(.Balanced, false)
+        assert waiting[0].awaiting == [(1, 2)]
+        assert waiting[0].checking
+        assert waiting[0].set.keep == [1, 2]
+        assert waiting[0].removable.is_empty()
+
+        // Unread keeps both, whichever would have been kept.
+        archive.look(1, 2, .Unreadable)
+        let unread = archive.sets(.Balanced, false)
+        assert !unread[0].checking
+        assert unread[0].set.keep.len() == 2
+        assert unread[0].removable.is_empty()
+        assert unread[0].set.reclaimable_bytes == 0
+    }
+}
+
+test "with spot variants off any answer that read the files is enough" {
+    provide { PlainUnicode } {
+        for found in [CloserLook.Copies, CloserLook.Different] {
+            let archive = avif_and_png()
+            archive.look(1, 2, found)
+            let read = archive.sets(.Balanced, false)
+            assert !read[0].checking
+            // The judgement stays off.
+            assert read[0].set.keep == [1]
+            assert read[0].set.pictures == .None
+            assert read[0].set.keep_reason == .ArchiveFormat
+            assert read[0].removable == [2]
+        }
+    }
+}
+
+// What the hardware route cannot have read needs no reading, and identical bytes rest on their
+// hash, so Spot variants off costs nothing there.
+test "with spot variants off only files the hardware route can print wait" {
+    provide { PlainUnicode } {
+        let plain = test_archive([test_still(1, "a/photo.png", "aa", 0), sized_still(2, "b/photo.png", "bb", 0b1, 5000)]).sets(.Balanced, false)
+        assert plain[0].awaiting.is_empty()
+        assert plain[0].set.keep == [2]
+
+        let copies = test_archive([test_still(1, "a/photo.avif", "aa", 0), test_still(2, "b/photo.avif", "aa", 0)])
+        copies.is_format([1, 2], .Avif)
+        let identical = copies.sets(.Balanced, false)
+        assert identical[0].set.kind == .Exact
+        assert identical[0].awaiting.is_empty() && !identical[0].checking
+        assert identical[0].removable.len() == 1
+    }
+}
+
+test "with spot variants off frames are not waited for" {
+    provide { PlainUnicode } {
+        // An animated AVIF's and a video's frames never come through the hardware route.
+        let archive = test_archive([test_still(1, "a/clip.avif", "aa", 0), sized_still(2, "b/clip.mp4", "bb", 0b1, 5000)])
+        archive.is_format([1], .Avif)
+        archive.moves([1, 2], [0, 0, 0, 0, 0], 60_000.0)
+        let moving = archive.sets(.Balanced, false)
+        assert moving.len() == 1
+        assert moving[0].awaiting.is_empty() && !moving[0].checking
+        assert moving[0].removable.len() == 1
+    }
+}
+
+// The copy ranked first has no print and its twin has one from the hardware route: the twin is
+// what must be read, and is what a closer look can store an answer about.
+test "with spot variants off a version is judged by its copies with prints" {
+    provide { PlainUnicode } {
+        let archive = test_archive([test_still(1, "a/photo.avif", "aa", 0), test_still(2, "bb/photo.avif", "aa", 0), sized_still(3, "c/photo.png", "cc", 0b1, 500)])
+        archive.is_format([1, 2], .Avif)
+        archive.print_failed(1)
+        let clusters: Vec<SimilarCluster> = [SimilarCluster { kind: .Image, distance: 1, ids: [1, 2, 3] }]
+        let waiting = archive.built(clusters, false)
+        assert waiting[0].awaiting == [(2, 3)]
+        assert waiting[0].removable.is_empty()
+
+        archive.look(2, 3, .Unreadable)
+        let unread = archive.built(clusters, false)
+        assert !unread[0].checking
+        // The PNG stays.
+        assert unread[0].set.keep.contains(3)
+    }
+}
+
+// A closer look stores no answer about a file with no print. Whatever a set's copies have, what it
+// waits for can be answered, so no set is hidden for good.
+test "with spot variants off every pair waited for can be answered" {
+    provide { PlainUnicode } {
+        let seed = 0x0bad_cafe_dead_beefu64
+        let names = ["a/1.avif", "b/2.avif", "c/3.avif", "d/4.avif", "e/5.avif", "f/6.avif"]
+        let contents = ["aa", "aa", "bb", "bb", "cc", "dd"]
+        let clusters: Vec<SimilarCluster> = [SimilarCluster { kind: .Image, distance: 0, ids: [1, 2, 3, 4, 5, 6] }]
+        let held_back: u64 = 0
+        for _ in 0..100 {
+            let stills: Vec<FileRecord> = []
+            for index in 0u64..6 { stills.push(test_still(index.to_i64() + 1, names[index], contents[index], 0)) }
+            let archive = test_archive(stills)
+            archive.is_format([1, 2, 3, 4, 5, 6], .Avif)
+            let printless: Vec<i64> = []
+            for id in 1i64..=6 {
+                if random_below(mut seed, 3) == 0 { archive.print_failed(id); printless.push(id); held_back += 1 }
+            }
+            for _ in 0..16 {
+                let found = archive.built(clusters, false)
+                if found.is_empty() || found[0].awaiting.is_empty() { break }
+                for pair in found[0].awaiting {
+                    assert !printless.contains(pair.0) && !printless.contains(pair.1)
+                    archive.look(pair.0, pair.1, .Copies)
+                }
+            }
+        }
+        assert held_back > 0
+    }
+}
+
+priv fn three_stills() -> Vec<FileRecord> {
+    [sized_still(1, "a/photo.png", "aa", 0, 3000), sized_still(2, "b/photo.png", "bb", 0b1, 2000), test_still(3, "c/photo.png", "cc", 0b11)]
+}
+
+// The set gained a file, so it comes back, but what the owner said to keep is still kept: here
+// with no print or look to go by.
+test "with spot variants off a dismissed pair stays two pictures" {
+    provide { PlainUnicode } {
+        let archive = test_archive(three_stills())
+        assert sorted_ids(archive.sets(.Balanced, false)[0].removable) == [2, 3]
+        archive.keep_these([1, 2])
+        let after = archive.sets(.Balanced, false)
+        assert sorted_ids(after[0].set.keep) == [1, 2]
+        assert after[0].removable == [3]
+        assert after[0].set.pictures == .Some([0, 0, 1])
+    }
+}
+
+test "with spot variants on a dismissed pair stays two pictures" {
+    provide { PlainUnicode } {
+        // A copy-by-look answer does not outrank the owner's word.
+        let archive = printed_archive(three_stills())
+        archive.look(1, 2, .Copies)
+        archive.look(1, 3, .Copies)
+        archive.keep_these([1, 2])
+        let after = archive.sets(.Balanced, true)
+        assert !after[0].checking
+        assert after[0].removable == [3]
+        // No look is asked for the pair.
+        assert after[0].awaiting.is_empty()
+    }
+}
+
+test "identical copies the owner kept stay when another arrives" {
+    provide { PlainUnicode } {
+        let archive = test_archive([test_still(1, "a/photo.png", "aa", 0), test_still(2, "b/photo.png", "aa", 0), test_still(3, "c/photo.png", "aa", 0)])
+        archive.keep_these([1, 2])
+        let after = archive.sets(.Balanced, false)
+        assert after[0].set.kind == .Exact
+        assert after[0].removable == [3]
+    }
+}
+
+test "videos the owner kept stay two pictures" {
+    provide { PlainUnicode } {
+        let archive = test_archive([sized_still(1, "a/clip.mp4", "aa", 0, 3000), test_still(2, "b/clip.mp4", "bb", 0)])
+        archive.moves([1, 2], [0, 0, 0, 0, 0], 60_000.0)
+        assert archive.sets(.Balanced, true)[0].removable == [2]
+        archive.keep_these([1, 2])
+        assert archive.sets(.Balanced, true)[0].removable.is_empty()
+    }
+}

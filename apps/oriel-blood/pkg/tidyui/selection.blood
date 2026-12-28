@@ -1,0 +1,55 @@
+/// Finder's selection over an ordered list of files, which Library and Holding share: a click
+/// picks a file alone, ⌘ toggles it, ⇧ extends from the anchor, and ⇧⌘ extends keeping the rest.
+namespace oriel.tidyui
+
+/// The files selected, and where ⇧ extends from. Ids stay selected when their rows are read again.
+@derive(std.Default)
+pub struct Selection {
+    ids: Map<i64, bool> = Map.new<i64, bool>()
+    anchor: Option<u64> = .None
+}
+
+pub fn Selection.has(s: Selection, id: i64) -> bool { s.ids.contains(id) }
+pub fn Selection.len(s: Selection) -> u64 { s.ids.len() }
+pub fn Selection.is_empty(s: Selection) -> bool { s.ids.len() == 0 }
+
+/// The files, lowest id first.
+pub fn Selection.list(s: Selection) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in s.ids.keys_view() { out.push(id) }
+    out.sort()
+    out
+}
+
+pub fn Selection.clear(mut s: Selection) { s.ids = Map.new<i64, bool>() }
+
+pub fn Selection.replace(mut s: Selection, ids: [i64]) {
+    s.clear()
+    for id in ids { s.ids.insert(id, true) }
+}
+
+/// Checks or unchecks one file, which ⇧ then extends from.
+pub fn Selection.toggle(mut s: Selection, at: u64, id: i64) {
+    if s.ids.contains(id) { let _ = s.ids.remove(id) } else { s.ids.insert(id, true) }
+    s.anchor = .Some(at)
+}
+
+/// A press at `at` with ⌘ (`command`) and ⇧ (`shift`) held. `id_at` names the file at a position,
+/// or none while its row is not read.
+pub fn Selection.press(mut s: Selection, at: u64, command: bool, shift: bool, id_at: |u64| -> Option<i64>) {
+    if shift && s.anchor is .Some(anchor) {
+        if !command { s.clear() }
+        for i in std.num.min<u64>(anchor, at)..std.num.max<u64>(anchor, at) + 1 {
+            if id_at(i) is .Some(id) { s.ids.insert(id, true) }
+        }
+        return
+    }
+    if id_at(at) is .Some(id) {
+        if command { s.toggle(at, id); return }
+        s.clear()
+        s.ids.insert(id, true)
+    } else {
+        s.clear()
+    }
+    s.anchor = .Some(at)
+}

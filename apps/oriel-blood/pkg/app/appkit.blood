@@ -1,0 +1,89 @@
+/// What `ui` does not say about its window and the keyboard, asked of the system.
+namespace oriel.app
+
+/// The Objective-C runtime, and what reads the keyboard's layout (`number_keys.blood`). A message here
+/// takes no argument, or for `tell` one, and answers a word. The main thread, which is the window's, may do all of it.
+pub extern service ObjC {
+    priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn send(object: u64, selector: u64) -> u64 = "objc_msgSend";
+    priv fn tell(object: u64, selector: u64, about: u64) -> u64 = "objc_msgSend";
+    priv fn input_source() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource";
+    priv fn input_property(source: u64, name: u64) -> u64 = "TISGetInputSourceProperty";
+    priv fn keyboard_kind() -> u8 = "LMGetKbdType";
+    priv fn translate(
+        layout: u64, key: u16, action: u16, held: u32, kind: u32, options: u32, mut dead: u32, room: u64, mut length: u64, @ptr mut text: [u16]
+    ) -> i32 = "UCKeyTranslate";
+    priv fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    priv fn bytes(data: u64) -> u64 = "CFDataGetBytePtr";
+    priv fn release(object: u64) = "CFRelease";
+    /// `ui`'s own reading of Windows' appearance, which its Blood side leaves out: flags first.
+    priv fn windows_appearance(mut flags: u32, room: u32) -> u32 = "blood_win_system_appearance";
+    /// The next top window of that class, or 0. A `process` of 0 is not asked for.
+    priv fn next_window(parent: u64, after: u64, class: std.ffi.CStr, title: u64) -> u64 = "FindWindowExA";
+    priv fn thread_of(window: u64, process: u64) -> u32 = "GetWindowThreadProcessId";
+    priv fn this_thread() -> u32 = "GetCurrentThreadId";
+    priv fn window_long(window: u64, what: i32) -> i64 = "GetWindowLongPtrW";
+    priv fn set_title_bar(window: u64, height: f32, flags: u32, @ptr taken: [f32], count: u32) -> u32 = "blood_win_set_titlebar";
+}
+
+/// `NSWindowStyleMaskFullScreen`.
+const FULL_SCREEN: u64 = 1 << 14
+
+/// `GWL_STYLE` and `WS_THICKFRAME`.
+const STYLE: i32 = -16
+const SIZING_FRAME: i64 = 0x40000
+
+/// The app's own window on Windows, or 0 before there is one. `ui` keeps it to itself, and
+/// `GetActiveWindow` knows it only while no other app is in front.
+fn windows_window() -> u64 needs { ObjC } {
+    let at = 0u64
+    loop {
+        at = ObjC.next_window(0, at, c"BloodUiWindowClass", 0)
+        if at == 0 || ObjC.thread_of(at, 0) == ObjC.this_thread() { return at }
+    }
+}
+
+/// Whether the app's window fills the screen. Asked, not remembered: the green button, the menu
+/// bar and Mission Control change it without telling the app, as F11 does on Windows.
+fn is_full_screen() -> bool needs { ObjC } {
+    if std.os.target() is .Windows {
+        // `ui` takes the frame off then. A maximized window keeps it, and may be as large as the
+        // screen too, where the taskbar hides or there is none.
+        let window = windows_window()
+        return window != 0 && ObjC.window_long(window, STYLE) & SIZING_FRAME == 0
+    }
+    ObjC.send(mac_window(), ObjC.selector(c"styleMask")) & FULL_SCREEN != 0
+}
+
+/// The app's window on a Mac, or 0: a message to nil answers nil.
+priv fn mac_window() -> u64 needs { ObjC } {
+    let app = ObjC.send(ObjC.class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
+    ObjC.send(ObjC.send(app, ObjC.selector(c"windows")), ObjC.selector(c"firstObject"))
+}
+
+/// `NSWindowToolbarStyleUnifiedCompact`.
+const COMPACT: u64 = 4
+
+/// Gives a Mac's window the lower title bar, 40 high, which `ui` does not offer.
+fn use_compact_title_bar() needs { ObjC } { let _ = ObjC.tell(mac_window(), ObjC.selector(c"setToolbarStyle:"), COMPACT) }
+
+/// What two clicks on a Mac's title bar do, by the owner's choice in System Settings: fill the screen or
+/// go back, minimize, or nothing.
+fn double_click_title_bar() needs { ObjC, std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    c.args = ["read", "-g", "AppleActionOnDoubleClick"]
+    // Never chosen, it has no value there and the tool fails.
+    let choice = try { std.sys.Process.run(c)?.stdout.trim().clone() } catch { _ => "Maximize" }
+    if choice == "None" { return }
+    let _ = ObjC.tell(mac_window(), if choice == "Minimize" { ObjC.selector(c"miniaturize:") } else { ObjC.selector(c"zoom:") }, 0)
+}
+
+/// `BLOOD_WIN_APPEARANCE_APPS_LIGHT`.
+const APPS_LIGHT: u32 = 1
+
+/// Whether Windows asks apps to be dark.
+fn windows_is_dark() -> bool needs { ObjC } {
+    let flags = 0u32
+    ObjC.windows_appearance(mut flags, 1) > 0 && flags & APPS_LIGHT == 0
+}

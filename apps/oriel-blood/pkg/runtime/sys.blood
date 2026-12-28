@@ -1,0 +1,53 @@
+/// The system calls this package makes. Blood lets only `main` and tests provide a C service, so
+/// it is one service rather than several: they `provide { oriel.runtime.Sys }`, and whatever uses
+/// a token or a file call names it in `needs`.
+namespace oriel.runtime
+
+/// macOS's `struct attrlist`: which attributes a call returns.
+@derive(Copy)
+@repr(C)
+priv struct AttrList {
+    priv bitmapcount: u16,
+    priv reserved: u16,
+    priv commonattr: u32,
+    priv volattr: u32,
+    priv dirattr: u32,
+    priv fileattr: u32,
+    priv forkattr: u32,
+}
+
+pub shareable extern service Sys {
+    // `words.blood`: the addresses are `calloc`'s own, so no caller can name another.
+    priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    /// Both answer the value from before, with a full barrier.
+    priv fn or_word(mask: u32, at: u64) -> u32 = "OSAtomicOr32OrigBarrier";
+    priv fn and_word(mask: u32, at: u64) -> u32 = "OSAtomicAnd32OrigBarrier";
+    priv fn wait_on(at: u64, value: u64, size: u64, flags: u32, clock: u32, timeout_ns: u64) -> i32 = "os_sync_wait_on_address_with_timeout";
+    priv fn wake_all(at: u64, size: u64, flags: u32) -> i32 = "os_sync_wake_by_address_all";
+    priv fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np";
+    // `facts.blood` and `files.blood`.
+    priv fn getattrlist(path: std.ffi.CStr, mut attrs: AttrList, mut out: [u8], options: u32) -> i32 fails { std.os.Errno } = "getattrlist";
+    priv fn getattrlistbulk(dir: i32, mut attrs: AttrList, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+    priv fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    priv fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+
+    // Windows' own of the above, from `win/runtime_win.c`. The file calls answer 0 or Windows' error.
+    priv fn win_or(mask: u32, at: u64) -> u32 = "oriel_win_or";
+    priv fn win_and(mask: u32, at: u64) -> u32 = "oriel_win_and";
+    priv fn win_wait(at: u64, seen: u32, ms: u32) = "oriel_win_wait";
+    priv fn win_wake(at: u64) = "oriel_win_wake";
+    priv fn win_uptime() -> u64 = "oriel_win_uptime";
+    fn win_memory() -> u64 = "oriel_win_memory";
+    fn win_private_bytes() -> u64 = "oriel_win_private_bytes";
+    priv fn win_rename_new(from: [u8], to: [u8]) -> u32 = "oriel_win_rename_new";
+    priv fn win_copy_new(from: [u8], to: [u8]) -> u32 = "oriel_win_copy_new";
+    priv fn win_in_use(path: [u8]) -> u32 = "oriel_win_in_use";
+    /// Answers 0 or an `HRESULT`.
+    priv fn win_recycle(path: [u8]) -> u32 = "oriel_win_recycle";
+    /// Windows' words for an `HRESULT`, and how many bytes of `out` they take.
+    priv fn win_words(code: u32, mut out: [u8]) -> u64 = "oriel_win_words";
+    /// Answers 0 or an `HRESULT`, and in `taken` how many bytes of `out` the folder takes.
+    priv fn win_pick_folder(owner: u64, title: [u8], button: [u8], from: [u8], mut out: [u8], mut taken: u64) -> u32 = "oriel_win_pick_folder";
+    /// Answers an `HRESULT`. The window stands under the shortcut of that id on the taskbar.
+    fn win_take_shortcut_id(id: [u8]) -> u32 = "oriel_win_take_shortcut_id";
+}

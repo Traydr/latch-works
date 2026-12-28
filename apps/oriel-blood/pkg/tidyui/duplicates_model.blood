@@ -1,0 +1,259 @@
+/// What Duplicates works out about a set: its tiles, what resolving keeps and moves, its folders,
+/// and what the buttons call the choice. `duplicates_facts.blood` compares the versions.
+namespace oriel.tidyui
+
+/// One tile of a set: a version, or for identical copies, one copy.
+pub struct SetRow {
+    file: oriel.tidy.FileRow
+    /// Byte-identical copies that go with this version.
+    copies: Vec<oriel.tidy.FileRow> = []
+}
+
+pub fn rows_of(set: oriel.tidy.DuplicateSet) -> Vec<SetRow> {
+    let out: Vec<SetRow> = []
+    if set.kind is .Exact {
+        if set.versions.is_empty() { return out }
+        for file in set.versions[0].files { out.push(SetRow { file: file.clone() }) }
+        return out
+    }
+    for version in set.versions {
+        if version.files.is_empty() { continue }
+        let copies: Vec<oriel.tidy.FileRow> = []
+        for i in 1..version.files.len() { copies.push(version.files[i].clone()) }
+        out.push(SetRow { file: version.files[0].clone(), copies })
+    }
+    out
+}
+
+/// The ids of every file of the set.
+pub fn member_ids(set: oriel.tidy.DuplicateSet) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for version in set.versions { for file in version.files { out.push(file.id) } }
+    out
+}
+
+/// What resolving keeps: the owner's choice while it still names files of the set, else the
+/// suggestion.
+pub fn kept_ids(set: oriel.tidy.DuplicateSet, chosen: Option<Vec<i64>>) -> Vec<i64> {
+    let .Some(keep) = chosen else { return set.keep.clone() }
+    let members = member_ids(set)
+    for id in keep { if !members.contains(id) { return set.keep.clone() } }
+    if keep.is_empty() { set.keep.clone() } else { keep.clone() }
+}
+
+pub fn has(ids: [i64], id: i64) -> bool {
+    for each in ids { if each == id { return true } }
+    false
+}
+
+priv fn joined(parts: [str], between: str) -> str {
+    let out = ""
+    for i in 0..parts.len { if i > 0 { out.push(between) }; out.push(parts[i]) }
+    out
+}
+
+/// Whether two lists hold the same ids, in any order.
+pub fn same_ids(a: [i64], b: [i64]) -> bool {
+    if a.len != b.len { return false }
+    for id in a { if !has(b, id) { return false } }
+    true
+}
+
+/// The place in the set's folders of the folder a file is in.
+pub fn folder_index(set: oriel.tidy.DuplicateSet, file: oriel.tidy.FileRow) -> Option<u64> {
+    set.folders.find_index { f => f.root_id == file.root_id && f.dir == file.dir }
+}
+
+priv fn picture_of(set: oriel.tidy.DuplicateSet, at: u64) -> i64 {
+    if set.kind is .Exact { return 0 }
+    if set.pictures is .Some(pictures) && at < pictures.len() { pictures[at] } else { 0 }
+}
+
+/// What keeping from a folder keeps: that folder's copy of each picture, and the suggested copy of
+/// any picture the folder lacks, so no picture is lost. Among a picture's versions in the folder,
+/// the best ranked. Files kept for another reason that are not tiles (copies the owner said are
+/// not duplicates) stay kept.
+pub fn keep_from_folder(set: oriel.tidy.DuplicateSet, rows: [SetRow], folder: u64) -> Vec<i64> {
+    if folder >= set.folders.len() { return set.keep.clone() }
+    let pictures: Vec<i64> = []
+    for i in 0..rows.len { let p = picture_of(set, i); if !pictures.contains(p) { pictures.push(p) } }
+    let keep: Vec<i64> = []
+    for picture in pictures {
+        let there: Option<i64> = .None
+        let first: Option<i64> = .None
+        let suggested: Vec<i64> = []
+        for i in 0..rows.len {
+            if picture_of(set, i) != picture { continue }
+            let id = rows[i].file.id
+            if first is .None { first = .Some(id) }
+            if there is .None && folder_index(set, rows[i].file) == .Some(folder) { there = .Some(id) }
+            if set.keep.contains(id) { suggested.push(id) }
+        }
+        if there is .Some(id) { keep.push(id) }
+        else if !suggested.is_empty() { for id in suggested { keep.push(id) } }
+        else if first is .Some(id) { keep.push(id) }
+    }
+    for id in set.keep { if rows.find_index({ r => r.file.id == id }) is .None { keep.push(id) } }
+    // Identical copies are all tiles: those kept beside the first are copies the owner said are
+    // not duplicates, which a pick keeps too.
+    if set.kind is .Exact { for i in 1..std.num.max<u64>(set.keep.len(), 1) { if !keep.contains(set.keep[i]) { keep.push(set.keep[i]) } } }
+    keep
+}
+
+/// The folder whose pick keeps exactly `kept`, if one does.
+pub fn chosen_folder(set: oriel.tidy.DuplicateSet, rows: [SetRow], kept: [i64]) -> Option<u64> {
+    for folder in 0..set.folders.len() { if same_ids(keep_from_folder(set, rows, folder), kept) { return .Some(folder) } }
+    .None
+}
+
+/// Each folder as the folder panel names it: the part of its path that tells it from the set's
+/// other folders, the path parts they all start with left out.
+pub fn folder_labels(dirs: [str]) -> Vec<str> {
+    let parts: Vec<Vec<str>> = []
+    for dir in dirs {
+        let own: Vec<str> = []
+        for part in dir.split("/") { if part != "" { own.push(part.clone()) } }
+        parts.push(own)
+    }
+    let shared: u64 = 0
+    if dirs.len > 1 {
+        loop {
+            let same = true
+            for own in parts { if own.len() <= shared || own[shared] != parts[0][shared] { same = false; break } }
+            if !same { break }
+            shared += 1
+        }
+    }
+    let out: Vec<str> = []
+    for own in parts {
+        if own.len() > shared { out.push(joined(own[shared..own.len()], "/")) }
+        else if shared == 0 { out.push("The top folder") }
+        else { out.push(own[shared - 1].clone()) }
+    }
+    out
+}
+
+/// What the folder panel says under a folder: how many tiles it holds, and how the owner chose
+/// between it and the first folder before.
+pub fn folder_note(set: oriel.tidy.DuplicateSet, rows: [SetRow], folder: u64) -> str {
+    let held: u64 = 0
+    for r in rows { if folder_index(set, r.file) == .Some(folder) { held += 1 } }
+    let noun = count_versions(set, held)
+    if folder == 0 { return "$noun · suggested" }
+    let record = match set.folders[folder].standing {
+        .Some(.Ordered { first: false }) => "after 1 in your order"
+        .Some(.Ordered { first: true }) => "before 1 in your order"
+        .Some(.Record { won, lost }) => "1 won $lost\u{2013}$won"
+        .None => "never compared"
+    }
+    "$noun · $record"
+}
+
+/// "3 versions", or "3 copies" of identical ones.
+pub fn count_versions(set: oriel.tidy.DuplicateSet, n: u64) -> str {
+    if set.kind is .Exact { oriel.domain.format.plural_as(n, "copy", "copies") } else { oriel.domain.format.plural(n, "version") }
+}
+
+/// The files resolving moves away.
+pub fn removal_ids(set: oriel.tidy.DuplicateSet, kept: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in member_ids(set) { if !has(kept, id) { out.push(id) } }
+    out
+}
+
+/// Bytes resolving frees; a file hard-linked to a kept one frees nothing.
+pub fn freed_bytes(set: oriel.tidy.DuplicateSet, kept: [i64]) -> i64 {
+    let sum: i64 = 0
+    for version in set.versions { for f in version.files { if !has(kept, f.id) && !set.hard_linked_ids.contains(f.id) { sum += f.size } } }
+    sum
+}
+
+/// The tile a tile's facts compare against: with Spot variants, the kept copy of the same picture;
+/// otherwise the first kept one.
+pub fn keeper_at(set: oriel.tidy.DuplicateSet, rows: [SetRow], at: u64, kept: [i64]) -> u64 {
+    let first = rows.find_index({ r => has(kept, r.file.id) }) ?? 0
+    let .Some(pictures) = set.pictures else { return first }
+    if at >= pictures.len() { return first }
+    for i in 0..rows.len { if i < pictures.len() && pictures[i] == pictures[at] && has(kept, rows[i].file.id) { return i } }
+    first
+}
+
+/// The number of the version a tile is a copy of, when Spot variants found it one.
+pub fn copy_of_number(set: oriel.tidy.DuplicateSet, at: u64) -> Option<u64> {
+    let .Some(pictures) = set.pictures else { return .None }
+    if at >= pictures.len() { return .None }
+    for i in 0..at { if pictures[i] == pictures[at] { return .Some(i + 1) } }
+    .None
+}
+
+/// Whether every version of the set is the same picture, which then is said once for the set.
+pub fn one_picture(set: oriel.tidy.DuplicateSet) -> bool {
+    let .Some(pictures) = set.pictures else { return false }
+    if pictures.len() < 2 { return false }
+    for p in pictures { if p != pictures[0] { return false } }
+    true
+}
+
+/// The kept tiles by number, from 1.
+pub fn kept_numbers(rows: [SetRow], kept: [i64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len { if has(kept, rows[i].file.id) { out.push(i + 1) } }
+    out
+}
+
+/// The most characters a list of versions takes where the stage is wide, and on the decision line,
+/// which has a row of its own.
+pub const NAMED_LONGEST: u64 = 16
+
+/// How many characters a text has, as a reader counts them.
+pub fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() { i += std.text.decode_char(text, i).len; n += 1 }
+    n
+}
+
+/// "1", "1 and 3", "1, 2 and 4", with runs of three or more as ranges: "1–15", "1–3, 5 and 9–12".
+pub fn version_numbers(numbers: [u64]) -> str {
+    let runs: Vec<str> = []
+    let i: u64 = 0
+    while i < numbers.len {
+        let end = i
+        while end + 1 < numbers.len && numbers[end + 1] == numbers[end] + 1 { end += 1 }
+        if end - i >= 2 { runs.push("${numbers[i]}–${numbers[end]}") } else { for k in i..end + 1 { runs.push("${numbers[k]}") } }
+        i = end + 1
+    }
+    if runs.is_empty() { return "" }
+    let last = runs.len() - 1
+    if last == 0 { return runs[0].clone() }
+    "${joined(runs[0..last], ", ")} and ${runs[last]}"
+}
+
+/// The versions kept, in at most `longest` characters where it can: by number ("1–15"), else by
+/// those left out ("all but 3, 9 and 12"), else by count ("8 of 16").
+pub fn kept_versions(numbers: [u64], total: u64, longest: u64) -> str {
+    let named = version_numbers(numbers)
+    if letters(named) <= longest { return named }
+    let left_out: Vec<u64> = []
+    for n in 1..total + 1 { if numbers.find_index({ x => x == n }) is .None { left_out.push(n) } }
+    let all_but = "all but ${version_numbers(left_out)}"
+    if !left_out.is_empty() && letters(all_but) <= longest { return all_but }
+    "${numbers.len} of $total"
+}
+
+/// What keeping every version is called. The set is then marked as not duplicates; the command
+/// never takes that name.
+pub fn keep_every_label(tiles: u64) -> str { if tiles == 2 { "Keep both" } else { "Keep all" } }
+
+/// The primary button's label: the versions it keeps.
+pub fn decision_label(rows: [SetRow], kept: [i64], longest: u64) -> str {
+    let numbers = kept_numbers(rows, kept)
+    if numbers.len() == rows.len { return keep_every_label(rows.len) }
+    "Keep ${kept_versions(numbers, rows.len, longest)}"
+}
+
+/// Why the owner's own choice keeps what it keeps.
+pub fn pick_words(rows: [SetRow], kept: [i64]) -> str {
+    let numbers = kept_numbers(rows, kept)
+    if numbers.len() == rows.len { "You are keeping every version" } else { "Your pick: keep ${kept_versions(numbers, rows.len, NAMED_LONGEST)}" }
+}

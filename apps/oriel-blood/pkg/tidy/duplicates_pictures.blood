@@ -1,0 +1,404 @@
+/// Which versions of a duplicate set show the same picture: with Spot variants, by each still's
+/// detail print and a closer look; without, only that what a removal rests on was really read.
+namespace oriel.tidy
+
+/// What the catalog knows of the files duplicate sets are built from. `load_set_facts` reads it.
+pub struct SetFacts {
+    records: Vec<FileRecord>
+    /// Each Shrink result whose original is still in holding, by path. Only these can say they
+    /// lost nothing a holding could not give back.
+    held_sources: Map<str, HeldSource> = Map.new()
+    dismissals: Dismissals
+    history: FolderHistory
+    /// With Spot variants, the stills' detail prints: a file whose print failed maps to `.None`,
+    /// one not printed yet is missing.
+    prints: Map<i64, Option<Vec<u8>>> = Map.new()
+    /// With Spot variants, whether a closer look found a pair to be different pictures, by the
+    /// pair's ids, smaller first.
+    comparisons: Map<(i64, i64), bool> = Map.new()
+    /// Without, whether a closer look could read the pair.
+    readings: Map<(i64, i64), bool> = Map.new()
+}
+
+/// A re-encode's size, and the hash of the original it was made from.
+pub struct HeldSource { size: i64, sha256: str }
+
+/// One set's files, and which of them hold the same bytes: a content is numbered by the order it
+/// was first seen in, and files of one content are byte-identical copies.
+struct SetFiles {
+    files: Vec<FileRecord>
+    content: Vec<u64>
+    contents: u64
+}
+
+fn SetFiles.of(files: Vec<FileRecord>) -> SetFiles {
+    let numbers: Map<str, u64> = Map.new()
+    let content: Vec<u64> = []
+    for file in files {
+        let bytes = file.sha256.clone() ?? "file:${file.id}"
+        let number = numbers.get_cloned(bytes) ?? numbers.len()
+        numbers.insert(bytes, number)
+        content.push(number)
+    }
+    SetFiles { files: files.clone(), content, contents: numbers.len() }
+}
+
+/// Files of one content: byte-identical copies, best first, by their places in the set.
+struct SetVersion { files: Vec<u64> }
+
+/// Ranked order grouped into versions, best first, each with its copies best first.
+priv fn versions_of(set: SetFiles, ranked: [u64]) -> Vec<SetVersion> {
+    let at_content: Vec<Option<u64>> = Vec.filled(set.contents, .None)
+    let versions: Vec<SetVersion> = []
+    for file in ranked {
+        let content = set.content[file]
+        match at_content[content] {
+            .Some(at) => versions[at].files.push(file)
+            .None => {
+                at_content[content] = .Some(versions.len())
+                versions.push(SetVersion { files: [file] })
+            }
+        }
+    }
+    versions
+}
+
+/// Which picture each version shows, by content, and what is still to be found out.
+struct PicturesFound {
+    /// By content; -1 for one not placed.
+    picture_of: Vec<i64>
+    /// Pairs waiting for a closer look, smaller id first.
+    awaiting: Vec<(i64, i64)> = []
+    /// A still has no print yet, not even a failed one.
+    unprinted: bool = false
+}
+
+/// Only stills get detail prints; a video's or animation's frames never line up well enough.
+priv fn is_still_record(record: FileRecord) -> bool {
+    let .Some(print) = record.fingerprint else { return false }
+    is_still_print(print)
+}
+
+/// A version's print with the file it stands for: its copies hold the same bytes, so the smallest
+/// id of those with a print, or `.None` when none has one.
+priv fn print_of_version(set: SetFiles, version: SetVersion, facts: SetFacts) -> Option<(i64, Vec<f32>)> {
+    let best: Option<i64> = .None
+    for file in version.files {
+        let id = set.files[file].id
+        let .Some(print) = facts.prints.get_view(id) else { continue }
+        if print.is_none() { continue }
+        if best is .Some(smallest) { if smallest < id { continue } }
+        best = .Some(id)
+    }
+    let .Some(id) = best else { return .None }
+    let .Some(.Some(print)) = facts.prints.get_view(id) else { return .None }
+    .Some((id, normalize_detail(print)))
+}
+
+/// Whether the owner said a file of one version is no duplicate of a file of the other: "Keep
+/// these" holds in any set they later fall into, so those are two pictures, whatever prints and
+/// closer looks say.
+priv fn said_apart(set: SetFiles, left: SetVersion, right: SetVersion, dismissals: Dismissals) -> bool {
+    for one in left.files {
+        for other in right.files {
+            if dismissals.apart(set.files[one].id, set.files[other].id) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a version without a print holds its set until it has one. A version with none shows a
+/// picture nobody has compared yet, as when Convert has just rewritten it under the clusters kept
+/// through the change, so nothing may be suggested about it. One whose print failed for good is
+/// a picture of its own, and is not waited for, or the set would wait for ever.
+priv fn holds_for_print(set: SetFiles, version: SetVersion) -> bool {
+    for file in version.files {
+        if set.files[file].awaits_print() { return true }
+    }
+    false
+}
+
+priv fn pair_of(one: i64, other: i64) -> (i64, i64) {
+    if one < other { (one, other) } else { (other, one) }
+}
+
+/// Two videos' lengths may differ by this for their sample frames to still line up.
+priv const SAME_LENGTH_MS: f64 = 100.0
+
+/// The best version of one piece of footage: a file with its print, its frames, its place.
+struct FootageHead { file: u64, frames: Vec<Hash64>, version: u64 }
+
+/// Only videos of one size and length can be told apart by their frames.
+priv fn footage_lines_up(left: FileRecord, right: FileRecord) -> bool {
+    let .Some(one) = left.duration_ms else { return false }
+    let .Some(other) = right.duration_ms else { return false }
+    left.width == right.width && left.height == right.height && (one - other).abs() <= SAME_LENGTH_MS
+}
+
+/// Which piece of footage each version of a set of videos shows, by its sample frames, as
+/// `pictures_of` sorts stills. Only videos of one size and length can tell; those that differ stay
+/// one. `.None` when a version is not a video, or when all of them show one piece of footage,
+/// which is a set like any other.
+priv fn footage_of(set: SetFiles, versions: [SetVersion], dismissals: Dismissals) -> Option<PicturesFound> {
+    let heads: Vec<FootageHead> = []
+    let without_print: Vec<u64> = []
+    let found = PicturesFound { picture_of: Vec.filled(set.contents, -1) }
+    for at in 0..versions.len {
+        // A new copy of a video joins by its bytes before it has a print of its own: any copy's
+        // print speaks for the version.
+        let printed: Option<u64> = .None
+        for file in versions[at].files {
+            if set.files[file].fingerprint.is_some() { printed = .Some(file); break }
+        }
+        let .Some(file) = printed else { without_print.push(at); continue }
+        let .Some(.Motion { duration_ms: _, frames }) = Fingerprint.parse(set.files[file].fingerprint ?? "") else { return .None }
+        let joined = heads.len()
+        for picture in 0..heads.len() {
+            let head = heads[picture]
+            if said_apart(set, versions[at], versions[head.version], dismissals) { continue }
+            let distances: Vec<u64> = []
+            for index in 0..std.num.min(head.frames.len(), frames.len()) {
+                distances.push(head.frames[index].distance(frames[index]))
+            }
+            if footage_lines_up(set.files[head.file], set.files[file]) && frames_show_variant(distances) { continue }
+            joined = picture
+            break
+        }
+        found.picture_of[set.content[file]] = joined.to_i64()
+        if joined == heads.len() { heads.push(FootageHead { file, frames, version: at }) }
+    }
+    if heads.is_empty() { return .None }
+    let pictures = heads.len().to_i64()
+    for at in without_print {
+        if holds_for_print(set, versions[at]) { found.unprinted = true }
+        found.picture_of[set.content[versions[at].files[0]]] = pictures
+        pictures += 1
+    }
+    if pictures > 1 { .Some(found) } else { .None }
+}
+
+/// The best version of one picture, which later versions are compared with.
+struct PictureHead { id: i64, print: Vec<f32>, needs_reading: bool, picture: i64, version: u64 }
+
+/// Which picture each version shows. In ranked order, a version joins the first picture whose best
+/// version it is a copy of (by its print, and a closer look agrees), or starts a picture when it is
+/// a variant of all of them. A still whose print failed has its answer: it is a picture of its own,
+/// which keeps the file, and among stills so is a version of frames alone. `.None` when no version
+/// holds a still to compare, and frames are all there is to go by.
+priv fn pictures_of(set: SetFiles, versions: [SetVersion], facts: SetFacts) -> Option<PicturesFound> {
+    let holds_a_still = false
+    for file in set.files { if is_still_record(file) { holds_a_still = true } }
+    let heads: Vec<PictureHead> = []
+    let pictures: i64 = 0
+    let found = PicturesFound { picture_of: Vec.filled(set.contents, -1) }
+    for at in 0..versions.len {
+        let version = versions[at]
+        let content = set.content[version.files[0]]
+        let stills: u64 = 0
+        let unasked = false
+        let printless = true
+        for file in version.files {
+            let record = set.files[file]
+            if record.fingerprint.is_some() { printless = false }
+            if !is_still_record(record) { continue }
+            stills += 1
+            if !facts.prints.contains(record.id) { unasked = true }
+        }
+        if stills == 0 {
+            if !printless && !holds_a_still { return .None }
+            if printless && holds_for_print(set, version) { found.unprinted = true }
+            found.picture_of[content] = pictures
+            pictures += 1
+            continue
+        }
+        let .Some(own) = print_of_version(set, version, facts) else {
+            if unasked { found.unprinted = true }
+            found.picture_of[content] = pictures
+            pictures += 1
+            continue
+        }
+        let joined: Option<i64> = .None
+        for head in heads {
+            if said_apart(set, version, versions[head.version], facts.dismissals) || is_variant(head.print, own.1) { continue }
+            let pair = pair_of(own.0, head.id)
+            match facts.comparisons.get_cloned(pair) {
+                .Some(true) => { continue }
+                .Some(false) => {}
+                // One look at a time: the version counts as this picture's for now, so those after
+                // it are not compared with it too, and the set offers nothing until it is answered.
+                .None => found.awaiting.push(pair)
+            }
+            joined = .Some(head.picture)
+            break
+        }
+        if joined is .Some(picture) {
+            found.picture_of[content] = picture
+        } else {
+            found.picture_of[content] = pictures
+            heads.push(PictureHead { id: own.0, print: own.1, needs_reading: false, picture: pictures, version: at })
+            pictures += 1
+        }
+    }
+    .Some(found)
+}
+
+/// Whether a still's fingerprint may rest on the Mac's hardware route, which reads damaged AVIFs
+/// that libvips refuses. It goes by the bytes' brands, which HEIF files can also carry, and a file
+/// not yet told apart could be either. This port runs on macOS alone, so the route always exists.
+priv fn may_be_read_by_hardware(record: FileRecord) -> bool {
+    is_still_record(record) && record.format is .None | .Some(.Avif) | .Some(.Heic)
+}
+
+/// With Spot variants off a set keeps one file, whatever its versions show, but no removal may rest
+/// on the hardware route alone: where one of a pair could have come through it, a closer look reads
+/// both through libvips first. Any answer that read them will do; a pair it could not read is two
+/// pictures, which keeps both. Identical bytes rest on their hash, and need no version of this.
+/// `.None` when there is one picture and nothing to wait for, which is the set as it always was.
+priv fn read_pictures(set: SetFiles, versions: [SetVersion], facts: SetFacts) -> Option<PicturesFound> {
+    let heads: Vec<PictureHead> = []
+    let pictures: i64 = 0
+    let found = PicturesFound { picture_of: Vec.filled(set.contents, -1) }
+    for at in 0..versions.len {
+        let version = versions[at]
+        let content = set.content[version.files[0]]
+        // Only copies with prints count: one with none was not read by anything yet, and a closer
+        // look stores no answer about it.
+        let smallest: Option<i64> = .None
+        let needs_reading = false
+        for file in version.files {
+            let record = set.files[file]
+            if record.fingerprint.is_none() { continue }
+            if may_be_read_by_hardware(record) { needs_reading = true }
+            smallest = .Some(std.num.min(smallest ?? record.id, record.id))
+        }
+        let .Some(id) = smallest else {
+            if holds_for_print(set, version) { found.unprinted = true }
+            found.picture_of[content] = pictures
+            pictures += 1
+            continue
+        }
+        let joined: Option<i64> = .None
+        for head in heads {
+            if said_apart(set, version, versions[head.version], facts.dismissals) { continue }
+            if needs_reading || head.needs_reading {
+                let pair = pair_of(id, head.id)
+                match facts.readings.get_cloned(pair) {
+                    .Some(true) => {}
+                    .Some(false) => { continue }
+                    // One look at a time: the set offers nothing until it is answered.
+                    .None => found.awaiting.push(pair)
+                }
+            }
+            joined = .Some(head.picture)
+            break
+        }
+        if joined is .Some(picture) {
+            found.picture_of[content] = picture
+        } else {
+            found.picture_of[content] = pictures
+            heads.push(PictureHead { id, print: [], needs_reading, picture: pictures, version: at })
+            pictures += 1
+        }
+    }
+    if pictures > 1 || found.unprinted || !found.awaiting.is_empty() { .Some(found) } else { .None }
+}
+
+/// What comparing these versions, in this order, finds: each is compared with the best version of
+/// each picture before it. `.None` when there is nothing to compare.
+priv fn pictures_found(set: SetFiles, versions: [SetVersion], facts: SetFacts, spot_variants: bool) -> Option<PicturesFound> {
+    if versions.len < 2 { return .None }
+    if !spot_variants { return read_pictures(set, versions, facts) }
+    if footage_of(set, versions, facts.dismissals) is .Some(found) { return .Some(found) }
+    pictures_of(set, versions, facts)
+}
+
+/// The folder holding the most of the set's pictures, where every picture's copy is best kept so
+/// the set stays together; the best-ranked file's folder breaks a tie. `.None` when no folder
+/// holds two pictures, since then there is nothing to keep together.
+priv fn home_folder(set: SetFiles, versions: [SetVersion], picture_of: [i64]) -> Option<RootFolder> {
+    let folders: Map<RootFolder, u64> = Map.new()
+    let counted: Map<(u64, i64), bool> = Map.new()
+    let pictures: Vec<u64> = []
+    // Folders come in ranked order, so the first with the most is the best-ranked file's.
+    for version in versions {
+        for file in version.files {
+            let record = set.files[file]
+            let folder = RootFolder { root_id: record.root_id, dir: record.dir.clone() }
+            let at = folders.get_cloned(folder) ?? folders.len()
+            if at == pictures.len() { folders.insert(folder, at); pictures.push(0) }
+            let picture = picture_of[set.content[file]]
+            if counted.contains((at, picture)) { continue }
+            counted.insert((at, picture), true)
+            pictures[at] += 1
+        }
+    }
+    let best: u64 = 0
+    for at in 0..pictures.len() { if pictures[at] > pictures[best] { best = at } }
+    if pictures.is_empty() || pictures[best] < 2 { return .None }
+    .Some(folders.keys_view()[best].clone())
+}
+
+/// A set's versions in order, and what comparing them has found.
+struct GroupedPictures {
+    versions: Vec<SetVersion>
+    /// Each version's picture, when they were compared.
+    pictures: Option<Vec<i64>> = .None
+    awaiting: Vec<(i64, i64)> = []
+    /// A still has no print yet, not even a failed one.
+    unprinted: bool = false
+}
+
+priv fn same_versions(left: [SetVersion], right: [SetVersion]) -> bool {
+    if left.len != right.len { return false }
+    for at in 0..left.len { if left[at].files != right[at].files { return false } }
+    true
+}
+
+/// Versions grouped into pictures, picture by picture with each one's best version first, and the
+/// home folder ranking copies, which it marks in `candidates`; versions alone when there is
+/// nothing to compare.
+///
+/// The home folder is found from a first sorting, and changes which version is best. Pictures are
+/// then worked out again in the new order, so each version going has been compared with the one
+/// staying: thresholds do not chain, so a copy of a copy may not be a copy. This is two sortings,
+/// never more, so it cannot go round; each pair either asks for is one a closer look answers once.
+priv fn group_pictures(set: SetFiles, mut candidates: Vec<KeeperCandidate>, facts: SetFacts, spot_variants: bool) -> GroupedPictures needs { oriel.domain.Unicode } {
+    let versions = versions_of(set, rank_keepers(candidates))
+    let .Some(found) = pictures_found(set, versions, facts, spot_variants) else { return GroupedPictures { versions } }
+    if home_folder(set, versions, found.picture_of) is .Some(home) {
+        for at in 0..candidates.len() {
+            candidates[at].in_home_folder = set.files[at].root_id == home.root_id && set.files[at].dir == home.dir
+        }
+        let reranked = versions_of(set, rank_keepers(candidates))
+        if !same_versions(reranked, versions) {
+            let again = pictures_found(set, reranked, facts, spot_variants)
+            versions = reranked
+            // The versions all show one picture, seen from the version that stays.
+            let .Some(second) = again else {
+                return GroupedPictures { versions, awaiting: found.awaiting, unprinted: found.unprinted }
+            }
+            found.picture_of = second.picture_of
+            found.awaiting.append_copy(second.awaiting)
+            found.unprinted = found.unprinted || second.unprinted
+        }
+    }
+    found.awaiting.sort()
+    found.awaiting.dedup()
+
+    // Pictures are numbered by their best version, and a picture's versions sit together.
+    let order: Vec<i64> = []
+    for version in versions {
+        let picture = found.picture_of[set.content[version.files[0]]]
+        if !order.contains(picture) { order.push(picture) }
+    }
+    let grouped_versions: Vec<SetVersion> = []
+    let pictures: Vec<i64> = []
+    for number in 0..order.len() {
+        for version in versions {
+            if found.picture_of[set.content[version.files[0]]] != order[number] { continue }
+            grouped_versions.push(SetVersion { files: version.files.clone() })
+            pictures.push(number.to_i64())
+        }
+    }
+    GroupedPictures { versions: grouped_versions, pictures: .Some(pictures), awaiting: found.awaiting, unprinted: found.unprinted }
+}

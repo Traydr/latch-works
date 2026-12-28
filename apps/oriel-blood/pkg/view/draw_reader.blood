@@ -1,0 +1,51 @@
+/// The comic reader: every page of a comic under the last, over the whole window.
+namespace oriel.view
+
+pub fn draw_reader(s: State, cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>) {
+    let r = s.reader
+    let width = page_width(cx.w)
+    let count = r.pages.len()
+    let ground = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0x09090b, 1.0)) })
+    v.stack("comic-reader", ui.Box { style: ground, w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+        let id = v.scope_id().child(PAGES)
+        cx.mark(PAGES, id)
+        let end = r.y_of(count, width) + PAGE_GAP
+        let top = std.num.min<f32>(cx.scrolled(id), ui.nonneg_f32(end - cx.h))
+        std.hot.with_box_mut<Seen, ()>(s.seen) { mut b => b.reader_top = top }
+        let at = r.page_at(top, width)
+        // Drawn again when another page comes to the top, for the count and the pages to decode.
+        let starts = r.y_of(at, width) - PAGE_GAP - 1.0
+        cx.holds(id, if at == 0 { -1.0e9 } else { starts }, if at + 1 >= count { 1.0e9 } else { starts + r.pages[at].aspect * width + PAGE_GAP })
+        let first = if at > PAGES_BEHIND { at - PAGES_BEHIND } else { 0 }
+        let last = std.num.min<u64>(at + PAGES_AHEAD + 1, count)
+        let pixels = device_side(width) / 2 * 2
+        // The decoders take the last asked for first: the one being read, then on down.
+        let i = last
+        while i > at { i -= 1; let _ = cx.picture(picture_key(.Page, pixels, r.pages[i].id)) }
+        v.scroll(PAGES, ui.Box { w: .Fixed { pt: cx.w }, h: .Fixed { pt: cx.h } }) { mut v =>
+            v.spacer("above", .Fill, .Fixed { pt: r.y_of(first, width) })
+            for i in first..last { draw_comic_page(cx, mut v, r.pages[i], i, width, pixels) }
+            v.spacer("below", .Fill, .Fixed { pt: ui.nonneg_f32(end - r.y_of(last, width)) })
+        }
+        if s.fade.shown {
+            draw_heading(s, cx, mut v, r.name, "${std.num.min<u64>(at + 1, count)}/$count pages") { mut v =>
+                stage_button(mut v, cx, "top", .ArrowUp, "Scroll to top", .View(.ReaderTop))
+                stage_button(mut v, cx, "reveal", .FolderOpen, "Reveal in folder", .View(.Viewer(.Reveal)))
+                stage_button(mut v, cx, "close", .Close, "Close", .View(.Viewer(.Close)))
+            }
+        }
+    }
+    stir_on(s, mut v, false)
+}
+
+priv fn draw_comic_page(cx: oriel.kit.Look, mut v: ui.View<oriel.msg.Msg>, page: Page, at: u64, width: f32, pixels: u32) {
+    let height = page.aspect * width
+    v.row_ix(at, ui.Box { h: .Fixed { pt: height + PAGE_GAP }, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x18181b, 1.0)), border_w: 1.0, border: .Some(pale(0.1)) })
+        v.row("page", ui.Box { style: st, w: .Fixed { pt: width }, h: .Fixed { pt: height }, align: .Center, justify: .Center }) { mut v =>
+            v.describe(0u8, page.name)
+            if page.failed { oriel.kit.text(mut v, "failed", "${page.name} cannot be shown here.", oriel.kit.regular(oriel.kit.BODY), pale(0.7)); return }
+            if cx.picture(picture_key(.Page, pixels, page.id)) is .Some(pic) { v.image_styled("picture", ui.Size { w: width, h: height }, pic.id, ui.StyleId.none()) }
+        }
+    }
+}

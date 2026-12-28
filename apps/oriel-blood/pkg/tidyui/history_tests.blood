@@ -1,0 +1,56 @@
+/// What History joins, how the arrows cross Holding, and whose order a folder group's is.
+namespace oriel.tidyui
+
+priv fn decided(id: i64, minutes: i64, status: oriel.tidy.PlanStatus, done: i64, undone: i64) -> oriel.tidy.PlanSummary {
+    oriel.tidy.PlanSummary {
+        id, kind: .ResolveDuplicates, created_at: minutes * 60_000, status, title: "Resolved 1 duplicate set", count: 1
+        steps: 3, done, skipped: 3 - done - undone, skipped_for_kept_file: 0, failed: 0, undone
+        bytes_before: 0, bytes_after: 0, held: oriel.tidy.HeldCount { files: done, bytes: done * 100 }
+    }
+}
+
+priv fn grouped(plans: [oriel.tidy.PlanSummary], wanted: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for e in group_decisions(plans, [], wanted) { out.push([d.key() for d in e.decisions]) }
+    out
+}
+
+test "one sitting's duplicate decisions are one entry" {
+    let sitting = [decided(9, 100, .Applied, 3, 0), decided(8, 95, .Applied, 3, 0), decided(7, 84, .Applied, 3, 0)]
+    std.r#test.assert_eq("a gap of ten minutes ends it", grouped(sitting, 50), [["9", "8"], ["7"]])
+    let undone = [decided(3, 20, .Applied, 3, 0), decided(2, 19, .Undone, 0, 3), decided(1, 18, .Undone, 0, 3)]
+    std.r#test.assert_eq("what was undone stands apart", grouped(undone, 50), [["3"], ["2", "1"]])
+    assert group_decisions(undone, [], 50)[1].title() == "Resolved 2 duplicate sets"
+    assert group_decisions(undone, [], 50)[1].detail() == "undone"
+    let nothing = [decided(2, 20, .Applied, 0, 0), decided(1, 19, .Applied, 0, 0)]
+    std.r#test.assert_eq("one that moved nothing is not counted", grouped(nothing, 50), [["2"], ["1"]])
+}
+
+test "sets marked as not duplicates wait for the plans of their time" {
+    let plans = [decided(5, 100, .Applied, 3, 0), decided(4, 50, .Applied, 3, 0)]
+    let old = oriel.tidy.DuplicateDismissal { id: 1, created_at: 10 * 60_000, exact: false, files: [] }
+    assert group_decisions(plans, [old.clone()], 2).len() == 2
+    assert group_decisions(plans, [old], 3).len() == 3
+}
+
+test "up and down go through holding's changes line by line" {
+    // Seven files in lines of three, then two of the next change.
+    let groups = [HeldGroup { title: "", first: 0, count: 7 }, HeldGroup { title: "", first: 7, count: 2 }]
+    std.r#test.assert_eq("a line down", line_step(groups, 1, 3, true), 4u64)
+    std.r#test.assert_eq("to a short line's last", line_step(groups, 5, 3, true), 6u64)
+    std.r#test.assert_eq("into the next change", line_step(groups, 6, 3, true), 7u64)
+    std.r#test.assert_eq("no further", line_step(groups, 8, 3, true), 8u64)
+    std.r#test.assert_eq("back into the last line", line_step(groups, 8, 3, false), 6u64)
+    std.r#test.assert_eq("up a line", line_step(groups, 4, 3, false), 1u64)
+}
+
+priv fn order(root: i64, depth: u64, dir: str) -> oriel.tidy.FolderOrder { oriel.tidy.FolderOrder { root_id: root, depth, folders: [dir.clone()] } }
+
+test "a group's order replaces only its own" {
+    let orders = [order(1, 2, "pages/pixiv"), order(1, 1, "pages/pixiv"), order(2, 2, "pages/pixiv"), order(1, 2, "strips/a")]
+    let group = oriel.tidy.FolderGroup { depth: 2, ordered: true, folders: [oriel.tidy.RankedFolder { dir: "pages/pixiv", won: 1, lost: 0 }, oriel.tidy.RankedFolder { dir: "pages/fanbox", won: 0, lost: 1 }] }
+    assert with_group_order(orders, 1, group, .None).len() == 3
+    let now = with_group_order(orders, 1, group, .Some(["pages/fanbox", "pages/pixiv"]))
+    assert now.len() == 4
+    std.r#test.assert_eq("it goes last", now[3].folders.clone(), ["pages/fanbox", "pages/pixiv"])
+}

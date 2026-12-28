@@ -1,0 +1,310 @@
+/// Similar groups: files whose fingerprints say they show the same picture or the same footage,
+/// however they were encoded.
+///
+/// The thresholds were measured on the owner's library and are Electron Oriel's exactly. Which
+/// file becomes a group's first member and which link sets its distance follow the order
+/// Electron Oriel walked its JavaScript `Map`s in, insertion order, so the groups here equal its
+/// groups member for member.
+namespace oriel.tidy
+
+/// Two prints can match only when their aspect ratios differ by less than about 3%.
+const GROUP_ASPECT_TOLERANCE: f64 = 0.03
+
+/// Two motion prints can match only when their durations differ by less than this…
+const GROUP_DURATION_TOLERANCE_MS: f64 = 1500.0
+
+/// …or this share of the longer one, whichever is larger.
+const GROUP_DURATION_TOLERANCE_RATIO: f64 = 0.03
+
+/// The largest bit distance (of 64) that still counts as the same picture. Recompression and
+/// resizing land well under 8; a different crop or an overlay lands past 12.
+pub fn still_threshold(level: SimilarityLevel) -> u64 {
+    match level {
+        .Strict => 4
+        .Balanced => 8
+        .Loose => 12
+    }
+}
+
+/// For motion, the median of the five frame distances must be under this.
+pub fn motion_threshold(level: SimilarityLevel) -> u64 {
+    match level {
+        .Strict => 5
+        .Balanced => 9
+        .Loose => 13
+    }
+}
+
+/// A file with a print, and the shape of its picture.
+pub struct FingerprintedFile {
+    pub id: i64
+    /// Display width over height.
+    pub aspect: f64
+    pub fingerprint: Fingerprint
+}
+
+/// Whether a group is of stills or of anything that moves.
+@derive(Copy, Eq, Show)
+pub enum ClusterKind { Image, Video }
+
+/// Files that show one picture or one piece of footage.
+@derive(Eq)
+pub struct SimilarCluster {
+    pub kind: ClusterKind
+    /// The largest distance on a link that joined this group.
+    pub distance: u64
+    pub ids: Vec<i64>
+}
+
+/// Groups files whose prints say they show the same picture or the same footage. Stills only
+/// meet stills and motion only motion. Candidates are binned by aspect ratio so most pairs are
+/// never compared.
+pub fn group_similar_files(files: [FingerprintedFile], level: SimilarityLevel) -> Vec<SimilarCluster> {
+    let stills = GroupStills.new()
+    let motions = GroupMotions.new()
+    for file in files {
+        // NaN is no aspect either.
+        if !(file.aspect > 0.0) || !file.aspect.is_finite() { continue }
+        let log_aspect = oriel.domain.number.v8_log(file.aspect)
+        match file.fingerprint {
+            .Still { hash } => stills.push(file.id, log_aspect, hash)
+            .Motion { duration_ms, frames } => {
+                if frames.len() > 0 { motions.push(file.id, log_aspect, duration_ms, frames) }
+            }
+        }
+    }
+    let out: Vec<SimilarCluster> = []
+    for set in move stills.clusters(still_threshold(level)) {
+        out.push(SimilarCluster { kind: .Image, distance: set.distance, ids: set.ids })
+    }
+    for set in move motions.clusters(motion_threshold(level)) {
+        out.push(SimilarCluster { kind: .Video, distance: set.distance, ids: set.ids })
+    }
+    out
+}
+
+priv fn group_bin_key(log_aspect: f64) -> i64 {
+    oriel.domain.number.js_round(log_aspect / GROUP_ASPECT_TOLERANCE).to_i64()
+}
+
+/// How many hashes one still is compared with at a time.
+const GROUP_SCAN_BLOCK: u64 = 32
+
+/// Stills by aspect bin, in the order each bin was first seen. A bin's hashes lie side by side, for
+/// the scan that takes nearly all of this: a library's stills share a few shapes, so most of them
+/// meet most of a bin. Each hash is kept as two halves, since the vector popcounts are of 32 bits.
+struct GroupStills { index: Map<i64, u64>, bins: Vec<GroupStillBin> }
+
+struct GroupStillBin {
+    key: i64
+    high: Vec<u32>
+    low: Vec<u32>
+    log_aspects: Vec<f64>
+    ids: Vec<i64>
+}
+
+fn GroupStills.new() -> GroupStills { GroupStills { index: Map.new(), bins: [] } }
+
+fn GroupStills.push(mut stills: GroupStills, id: i64, log_aspect: f64, hash: Hash64) {
+    let key = group_bin_key(log_aspect)
+    let at: u64 = match stills.index.get_cloned(key) {
+        .Some(at) => at
+        .None => {
+            let at = stills.bins.len()
+            stills.index.insert(key, at)
+            stills.bins.push(GroupStillBin { key, high: [], low: [], log_aspects: [], ids: [] })
+            at
+        }
+    }
+    stills.bins[at].high.push((hash.bits >> 32).to_u32())
+    stills.bins[at].low.push((hash.bits & 0xffffffff).to_u32())
+    stills.bins[at].log_aspects.push(log_aspect)
+    stills.bins[at].ids.push(id)
+}
+
+/// Each still meets the rest of its bin and all of the next one up, in that order, so links
+/// are made in the order a walk over pairs would make them.
+fn GroupStills.clusters(stills: GroupStills, limit: u64) -> Vec<LinkedSet> {
+    let sets = DisjointSets.new()
+    for bin in stills.bins {
+        let neighbours = stills.index.get_cloned(bin.key + 1)
+        for left in 0..bin.ids.len() {
+            group_meet(bin, left, bin, left + 1, limit, mut sets)
+            if neighbours is .Some(at) { group_meet(bin, left, stills.bins[at], 0, limit, mut sets) }
+        }
+    }
+    sets.clusters()
+}
+
+/// Links a still with those of `others` from `from` on that are within `limit` bits. A match is
+/// rare, so a whole block is asked at once; a block with one goes through in order, so links keep
+/// their order.
+priv fn group_meet(bin: GroupStillBin, left: u64, others: GroupStillBin, from: u64, limit: u64, mut sets: DisjointSets) {
+    let high = std.simd.u32x4.splat(bin.high[left])
+    let low = std.simd.u32x4.splat(bin.low[left])
+    let most = std.simd.u32x4.splat(limit.to_u32())
+    let highs: [u32] = others.high
+    let lows: [u32] = others.low
+    let count = highs.len()
+    let at = from
+    while at + GROUP_SCAN_BLOCK <= count {
+        let closest = group_distances(high, low, highs, lows, at)
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 4))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 8))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 12))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 16))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 20))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 24))
+        closest = group_least(closest, group_distances(high, low, highs, lows, at + 28))
+        if (closest <= most).any() { group_link(bin, left, others, at, at + GROUP_SCAN_BLOCK, limit, mut sets) }
+        at += GROUP_SCAN_BLOCK
+    }
+    if at < count { group_link(bin, left, others, at, count, limit, mut sets) }
+}
+
+@inline priv fn group_distances(high: simd<u32, 4>, low: simd<u32, 4>, highs: [u32], lows: [u32], at: u64) -> simd<u32, 4> {
+    std.simd.u32x4.popcount(high ^ std.simd.u32x4.load_slice(highs, at)) + std.simd.u32x4.popcount(low ^ std.simd.u32x4.load_slice(lows, at))
+}
+
+@inline priv fn group_least(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> { std.simd.u32x4.select(a < b, a, b) }
+
+priv fn group_link(bin: GroupStillBin, left: u64, others: GroupStillBin, from: u64, to: u64, limit: u64, mut sets: DisjointSets) {
+    let high = bin.high[left]
+    let low = bin.low[left]
+    for at in from..to {
+        let distance = ((high ^ others.high[at]).popcount() + (low ^ others.low[at]).popcount()).to_u64()
+        if distance <= limit && std.f64.abs(bin.log_aspects[left] - others.log_aspects[at]) <= GROUP_ASPECT_TOLERANCE {
+            sets.union(bin.ids[left], others.ids[at], distance)
+        }
+    }
+}
+
+/// Moving pictures by aspect bin, in the order each bin was first seen.
+struct GroupMotions { index: Map<i64, u64>, bins: Vec<GroupMotionBin> }
+
+struct GroupMotionBin { key: i64, log_aspects: Vec<f64>, durations: Vec<f64>, frames: Vec<Vec<Hash64>>, ids: Vec<i64> }
+
+fn GroupMotions.new() -> GroupMotions { GroupMotions { index: Map.new(), bins: [] } }
+
+fn GroupMotions.push(mut motions: GroupMotions, id: i64, log_aspect: f64, duration_ms: f64, frames: Vec<Hash64>) {
+    let key = group_bin_key(log_aspect)
+    let at: u64 = match motions.index.get_cloned(key) {
+        .Some(at) => at
+        .None => {
+            let at = motions.bins.len()
+            motions.index.insert(key, at)
+            motions.bins.push(GroupMotionBin { key, log_aspects: [], durations: [], frames: [], ids: [] })
+            at
+        }
+    }
+    motions.bins[at].log_aspects.push(log_aspect)
+    motions.bins[at].durations.push(duration_ms)
+    motions.bins[at].frames.push(frames.clone())
+    motions.bins[at].ids.push(id)
+}
+
+/// Each bin meets itself and the next one up, so every neighbouring pair is seen once.
+fn GroupMotions.clusters(motions: GroupMotions, limit: u64) -> Vec<LinkedSet> {
+    let sets = DisjointSets.new()
+    let distances: Vec<u64> = []
+    for bin in motions.bins {
+        let neighbours = motions.index.get_cloned(bin.key + 1)
+        for left in 0..bin.ids.len() {
+            group_meet_motion(bin, left, bin, left + 1, limit, mut distances, mut sets)
+            if neighbours is .Some(at) { group_meet_motion(bin, left, motions.bins[at], 0, limit, mut distances, mut sets) }
+        }
+    }
+    sets.clusters()
+}
+
+priv fn group_meet_motion(bin: GroupMotionBin, left: u64, others: GroupMotionBin, from: u64, limit: u64, mut distances: Vec<u64>, mut sets: DisjointSets) {
+    let duration = bin.durations[left]
+    let lengths: [f64] = others.durations
+    for at in from..lengths.len() {
+        let longer = std.f64.max(duration, lengths[at])
+        let tolerance = std.f64.max(GROUP_DURATION_TOLERANCE_MS, longer * GROUP_DURATION_TOLERANCE_RATIO)
+        if std.f64.abs(duration - lengths[at]) > tolerance { continue }
+        if std.f64.abs(bin.log_aspects[left] - others.log_aspects[at]) > GROUP_ASPECT_TOLERANCE { continue }
+        frame_distances(bin.frames[left], others.frames[at], mut distances)
+        if distances.len() == 0 { continue }
+        distances.sort()
+        let median = distances[distances.len() / 2]
+        if median <= limit { sets.union(bin.ids[left], others.ids[at], median) }
+    }
+}
+
+/// The bits between each pair of two prints' sample frames, into `distances`.
+fn frame_distances(left: [Hash64], right: [Hash64], mut distances: Vec<u64>) {
+    distances.clear()
+    for i in 0..std.num.min(left.len(), right.len()) { distances.push(left[i].distance(right[i])) }
+}
+
+/// A set `DisjointSets` found: its members in the order first seen, and its largest link distance.
+@derive(Eq)
+pub struct LinkedSet { pub distance: u64, pub ids: Vec<i64> }
+
+/// Union–find over ids, tracking the largest link distance in each set. It keeps Electron Oriel's
+/// order: ids in the order first seen, and each set's root the one its first union named.
+pub struct DisjointSets {
+    /// An id's place in the lists below, which is the order it was first seen in.
+    slots: Map<i64, u64>
+    ids: Vec<i64>
+    parent: Vec<u64>
+    distance: Vec<u64>
+}
+
+pub fn DisjointSets.new() -> DisjointSets { DisjointSets { slots: Map.new(), ids: [], parent: [], distance: [] } }
+
+pub fn DisjointSets.union(mut sets: DisjointSets, left: i64, right: i64, link_distance: u64) {
+    let left_slot = sets.slot(left)
+    let left_root = sets.root(left_slot)
+    let right_slot = sets.slot(right)
+    let right_root = sets.root(right_slot)
+    let distance = std.num.max(link_distance, std.num.max(sets.distance[left_root], sets.distance[right_root]))
+    if left_root != right_root { sets.parent[right_root] = left_root }
+    sets.distance[left_root] = distance
+}
+
+/// Each set of two or more, in the order its first member was seen, with its largest link
+/// distance.
+pub fn DisjointSets.clusters(mut sets: DisjointSets) -> Vec<LinkedSet> {
+    let places: Map<u64, u64> = Map.new()
+    let found: Vec<LinkedSet> = []
+    for slot in 0..sets.ids.len() {
+        let root = sets.root(slot)
+        let at: u64 = match places.get_cloned(root) {
+            .Some(at) => at
+            .None => {
+                places.insert(root, found.len())
+                found.push(LinkedSet { distance: sets.distance[root], ids: [] })
+                found.len() - 1
+            }
+        }
+        found[at].ids.push(sets.ids[slot])
+    }
+    found.retain { set => set.ids.len() > 1 }
+    found
+}
+
+priv fn DisjointSets.slot(mut sets: DisjointSets, id: i64) -> u64 {
+    if sets.slots.get_cloned(id) is .Some(slot) { return slot }
+    let slot = sets.ids.len()
+    sets.slots.insert(id, slot)
+    sets.ids.push(id)
+    sets.parent.push(slot)
+    sets.distance.push(0)
+    slot
+}
+
+priv fn DisjointSets.root(mut sets: DisjointSets, slot: u64) -> u64 {
+    let root = slot
+    while sets.parent[root] != root { root = sets.parent[root] }
+    // Path compression keeps later finds short.
+    let current = slot
+    while current != root {
+        let next = sets.parent[current]
+        sets.parent[current] = root
+        current = next
+    }
+    root
+}

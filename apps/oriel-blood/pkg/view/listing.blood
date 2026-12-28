@@ -1,0 +1,71 @@
+/// The items the gallery shows and the viewer steps through, as View's scan finds them.
+namespace oriel.view
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind { Image, Gif, Video }
+
+/// One file the gallery shows. Its id, `path:size:mtimeMs`, holds its path and name, so 20,000 items
+/// are 20,000 strings and no more.
+@derive(Eq, Show)
+pub struct MediaEntry {
+    pub id: str
+    priv path_len: u32
+    priv name_at: u32
+    pub kind: MediaKind
+    pub size: u64
+    pub mtime_ms: f64
+}
+
+/// The item for the file `name` in `folder`, an absolute path, with its `fs.stat` `mtimeMs`.
+pub fn MediaEntry.new(folder: str, name: str, kind: MediaKind, size: u64, mtime_ms: f64) -> MediaEntry {
+    let id = str.with_capacity(folder.len() + name.len() + 32)
+    id.push(folder)
+    if !folder.ends_with("/") { id.push("/") }
+    let name_at = id.len().to_u32()
+    id.push(name)
+    let path_len = id.len().to_u32()
+    id.push(":$size:${js_text(mtime_ms)}")
+    MediaEntry { id, path_len, name_at, kind, size, mtime_ms }
+}
+
+/// A number as JavaScript writes it: a whole one without its fraction.
+pub fn js_text(n: f64) -> str { if n.floor() == n && n.abs() < 9.0e15 { "${n.to_i64()}" } else { "$n" } }
+
+pub fn MediaEntry.path(m: MediaEntry) -> view str { m.id[0..m.path_len.to_u64()] }
+pub fn MediaEntry.name(m: MediaEntry) -> view str { m.id[m.name_at.to_u64()..m.path_len.to_u64()] }
+pub fn MediaEntry.is_video(m: MediaEntry) -> bool { m.kind is .Video }
+
+/// The canonical extension, in capitals, for the viewer's line of facts.
+pub fn MediaEntry.extension(m: MediaEntry) -> str { oriel.domain.get_extension(m.name()) }
+
+pub impl oriel.domain.NamedPath for MediaEntry {
+    fn name(item: MediaEntry) -> view str { item.id[item.name_at.to_u64()..item.path_len.to_u64()] }
+    fn path(item: MediaEntry) -> view str { item.id[0..item.path_len.to_u64()] }
+}
+
+pub impl oriel.domain.SortableMediaItem for MediaEntry { fn mtime_ms(item: MediaEntry) -> f64 { item.mtime_ms } }
+
+pub impl oriel.domain.ComicMediaItem for MediaEntry {
+    fn id(item: MediaEntry) -> view str { item.id }
+    fn media_type(item: MediaEntry) -> oriel.domain.MediaType { match item.kind { .Image => .Image, .Gif => .Gif, .Video => .Video } }
+}
+
+/// The path in an item's id: what comes before its size and its time.
+pub fn path_of_id(id: str) -> str {
+    let end = id.len()
+    for _ in 0..2 { if std.bytes.rfind_byte(id[0..end], ':') is .Some(at) { end = at } }
+    id[0..end].clone()
+}
+
+/// What kind of file a name is under `filters`, or none for junk and for what they leave out. A
+/// video wins over an image when a list has both. HEIC and HEIF are shown beside the lists, which
+/// the settings file shares with the other apps.
+pub fn Filters.classify(f: Filters, name: str) -> Option<MediaKind> {
+    if oriel.domain.is_system_junk_file(name) { return .None }
+    let extension = oriel.domain.get_extension(name)
+    if f.show_videos && f.video_extensions.contains(extension) { return .Some(.Video) }
+    if !f.show_images { return .None }
+    if extension == "heic" || extension == "heif" { return .Some(.Image) }
+    if !f.image_extensions.contains(extension) { return .None }
+    .Some(if extension == "gif" { .Gif } else { .Image })
+}

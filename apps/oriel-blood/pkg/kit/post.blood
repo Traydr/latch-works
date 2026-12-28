@@ -1,0 +1,31 @@
+/// How a worker answers: it queues an event and wakes the window, which sleeps otherwise.
+namespace oriel.kit
+
+/// The kind of host event that only wakes the loop. `ui` gives unknown kinds no meaning.
+pub const WAKE_EVENT: u32 = 900
+
+/// `ui.WindowHost` can't be reached from a worker, since Blood lends threads only `shareable`
+/// services. This is its one call that is safe from any thread: it locks the window's queue.
+pub shareable extern service Waker {
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+}
+
+/// Wakes the window `host` belongs to.
+pub fn wake(host: u64) needs { Waker } { if host != 0 { let _ = Waker.post_event(host, WAKE_EVENT.to_u64(), 0, 0, 0) } }
+
+/// Where a mode's `run` sends its events.
+pub linear struct Post<E> { priv sink: std.sync.Sink<E>, priv host: u64 }
+
+pub fn Post.new<E: std.Portable>(ch: std.sync.Channel<E>, host: u64) -> Post<E> { Post { sink: ch.sink(), host } }
+
+/// Hands one event to the window, in order. False once the app is quitting, when nobody listens.
+pub fn Post.send<E: std.Portable>(p: Post<E>, move event: E) -> bool needs { Waker } {
+    let sent = p.sink.send(move event) is .Ok(_)
+    wake(p.host)
+    sent
+}
+
+pub fn Post.release<E: std.Portable>(move p: Post<E>) {
+    let Post { sink, host: _ } = move p
+    std.sync.Sink.release(move sink)
+}

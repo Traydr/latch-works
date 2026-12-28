@@ -1,0 +1,272 @@
+/// Sending one file to the storage URL Pane View signed. Blood's `http.Client` takes a request's
+/// body as one buffer, so this writes the request itself and streams the file through
+/// `http.Socket`, hashing each chunk as it goes out.
+namespace oriel.sync
+
+/// What an upload needs of its caller.
+priv bundle Sending = {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, oriel.runtime.Sys,
+}
+
+/// How often an upload or a hash reports its bytes.
+priv const PROGRESS_INTERVAL_NS: u64 = 100_000_000
+
+/// How long one address may take to accept a connection.
+priv const CONNECT_TIMEOUT: std.os.Timespec = std.os.Timespec { sec: 30, nsec: 0 }
+
+/// The largest answer kept from the store: its errors are short XML.
+priv const MAX_STORE_ANSWER: u64 = 1 << 20
+
+/// The system's certificate authorities, read once a push, on its first `https` upload.
+linear struct TrustedRoots { store: std.sync.Mutex<Option<tls.TrustStore>> }
+
+pub fn TrustedRoots.new() -> TrustedRoots { TrustedRoots { store: std.sync.Mutex.new<Option<tls.TrustStore>>(.None) } }
+
+pub fn TrustedRoots.finish(move r: TrustedRoots) {
+    let TrustedRoots { store } = move r
+    let _ = std.sync.Mutex.into_inner(move store)
+}
+
+pub fn TrustedRoots.get(r: TrustedRoots) -> tls.TrustStore needs { std.sys.TlsRoots } fails { tls.Error } {
+    if r.store.with({ mut held => held.clone() }) is .Some(store) { return store }
+    let store = tls.TrustStore.system()?
+    r.store.with { mut held => held = .Some(store.clone()) }
+    store
+}
+
+/// What goes up, and what it was promised to be.
+struct Upload {
+    file_path: str
+    content_type: str
+    sha256: str
+    size: u64
+}
+
+/// `uploadFile`: PUTs the file to the signed URL with the headers Pane View signed (its length and
+/// its SHA-256, plan 026), hashing the bytes as they go out. The upload fails if the file's size
+/// changed, if a different number of bytes went out, or if they hash to anything but its SHA-256.
+/// `on_progress` hears the bytes sent, at most every 100 ms, and the full size once it is done.
+priv fn upload_file(target: UploadTarget, upload: Upload, roots: TrustedRoots, on_progress: u64 -> ()) needs { Sending } fails { SyncError } {
+    let url = try { http.parse_url(target.upload_url)? } catch { http.BadUrl { .. } => fail failed("Pane View signed an upload URL that is not a URL.") }
+    let now = try { oriel.runtime.facts_followed(upload.file_path)? } catch { std.sys.IoError { kind, .. } => fail cannot("stat", upload.file_path, kind) }
+    if now.size != upload.size { fail failed("File changed during sync; retry this item.") }
+    let file = try { std.sys.Fs.open(upload.file_path, .Read)? } catch { std.sys.IoError { kind, .. } => fail cannot("open", upload.file_path, kind) }
+    defer std.sys.Fs.close_quiet(move file)
+
+    let head = request_head(url, target, upload)?
+    let socket = try { open_socket(url, roots)? } catch { e => fail send_failure(e) }
+    defer http.Socket.close(move socket)
+    let digest = std.crypto.Sha256.new()
+    let sent = try send_file(mut socket, head, file, upload, mut digest, on_progress)
+    // A file that could not be read (a drive unplugged) is what the user sees, not the request it broke.
+    if sent is .Err(.Read { error }) { fail error.clone() }
+    // A store that refuses an upload may answer and hang up before it has read all of it.
+    let answer = try read_answer(mut socket)
+    if std.tasks.scope_cancelled() { fail SyncError.Cancelled }
+    let (code, text) = match move answer {
+        .Ok(answer) => move answer,
+        .Err(e) => match move sent {
+            .Err(.Send { cause }) => fail send_failure(cause),
+            _ => fail send_failure(e),
+        },
+    }
+    if code < 200 || code > 299 { fail status_failure(code, "Upload failed with ${code}: ${text}") }
+    let bytes = match move sent {
+        .Ok(bytes) => bytes,
+        .Err(.Send { cause }) => fail send_failure(cause),
+        .Err(.Read { error }) => fail error,
+    }
+    if bytes != upload.size { fail failed("Uploaded byte count does not match declared size.") }
+    let sum = digest.finish()
+    if std.enc.hex_str(sum) != std.text.lower(upload.sha256) { fail failed("Uploaded bytes do not match declared sha256.") }
+    on_progress(upload.size)
+}
+
+/// Why a connection failed, in words.
+struct SendCause { message: str }
+
+priv fn send_failure(cause: SendCause) -> SyncError {
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    .Failed { failure: Failure { message: "Upload failed", cause: .Some(cause.message.clone()), overload: true } }
+}
+
+/// What stopped the file going out: the file, or the connection.
+enum SendStop { Read { error: SyncError }, Send { cause: SendCause } }
+
+/// The request's first lines: the signed headers, and the type when Pane View signed none. The
+/// length is the declared one, which the store checks against its signature.
+priv fn request_head(url: http.Url, target: UploadTarget, upload: Upload) -> str fails { SyncError } {
+    let lines = ""
+    let has_type = false
+    if target.headers is .Some(headers) {
+        for (name, value) in headers.entries() {
+            if name.eq_ignore_ascii_case("content-length") {
+                if value != "${upload.size}" { fail failed("Pane View signed a length of ${value} for a file of ${upload.size} bytes.") }
+                continue
+            }
+            if name.eq_ignore_ascii_case("content-type") { has_type = true }
+            if !is_header(name, value) { fail failed("Pane View signed a bad header ${name}.") }
+            lines.push("${name}: ${value}\r\n")
+        }
+    }
+    if !has_type { lines.push("Content-Type: ${upload.content_type}\r\n") }
+    try { http.format_request_head(.Put, url, "*/*", lines, upload.size, false)? } catch {
+        http.BadUrl { .. } => fail failed("Pane View signed an upload this client can't send."),
+    }
+}
+
+priv fn is_header(name: str, value: str) -> bool {
+    for byte in std.bytes.of_str(value) { if byte < 32 && byte != 9 || byte == 127 { return false } }
+    for byte in std.bytes.of_str(name) { if byte <= 32 || byte >= 127 || byte == ':' { return false } }
+    !name.is_empty()
+}
+
+/// Connects to the first of the host's addresses that answers, over TLS for an `https` URL.
+priv fn open_socket(url: http.Url, roots: TrustedRoots) -> http.Socket needs { Sending } fails { SendCause } {
+    let port = url_port(url)
+    let host = bare_host(url)
+    let addresses = try { std.sys.SocketAddr.from_dns(addresses_of(host)?, port)? } catch {
+        std.Malformed { .. } => fail SendCause { message: "could not find ${host}" },
+        SendCause { message } => fail SendCause { message },
+    }
+    let fault = SendCause { message: "could not find ${host}" }
+    for address in addresses {
+        let fd = try { std.sys.Net.connect(address, .Some(CONNECT_TIMEOUT))? } catch {
+            std.sys.IoError { kind, .. } => {
+                fault = dial_cause(kind, url)
+                if std.tasks.scope_cancelled() { fail fault }
+                continue
+            },
+        }
+        return try { if url.scheme is .Https { shake_hands(move fd, host, roots)? } else { http.Socket.from_fd(move fd)? } } catch {
+            std.sys.IoError { kind, .. } => fail io_cause(kind),
+            e => fail tls_cause(e),
+        }
+    }
+    fail fault
+}
+
+priv fn addresses_of(host: str) -> Vec<str> needs { std.sys.Dns } fails { SendCause } {
+    if http.parse_ip(host) is .Some(_) { return [host.clone()] }
+    std.sys.Dns.resolve(host) catch { _ => fail SendCause { message: "could not find ${host}" } }
+}
+
+/// The start of a TLS 1.3 session. Blood's TLS is unaudited.
+priv fn shake_hands(move fd: std.os.Fd, host: str, roots: TrustedRoots) -> http.Socket needs { Sending } fails { std.sys.IoError, tls.Error } {
+    let ready = try { tls_client(host, roots)? } catch {
+        e => {
+            let _ = try std.sys.Net.close(move fd)
+            fail e
+        },
+    }
+    let (client, seed) = move ready
+    let handshake = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    http.Socket.handshake(move handshake, std.u64.MAX)?
+}
+
+priv fn tls_client(host: str, roots: TrustedRoots) -> (tls.Client, [u8; 32]) needs { std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, tls.Error } {
+    let server_name = try { tls.ServerName.parse(host)? } catch { tls.BadServerName {} => fail std.sys.io(.Invalid, host) }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail std.sys.io(.Invalid, "random") }
+    let store = roots.get()?
+    (tls.Client.from_config(tls.ClientConfig { server_name, roots: store, alpn: ["http/1.1"] }), tls.array32(seed))
+}
+
+priv fn dial_cause(kind: std.sys.IoKind, url: http.Url) -> SendCause {
+    if kind is .Other { code } && code == std.os.ECONNREFUSED { return SendCause { message: "connect ECONNREFUSED ${socket_address(url)}" } }
+    io_cause(kind)
+}
+
+priv fn io_cause(kind: std.sys.IoKind) -> SendCause { SendCause { message: kind.message() } }
+
+priv fn tls_cause(e: tls.Error) -> SendCause { SendCause { message: "TLS: ${std.text.show(e)}" } }
+
+/// Writes the head, then the file up to the size it was declared with; a file that has grown since
+/// breaks the hash, and one that shrank ends the request short. Returns the bytes sent.
+priv fn send_file(mut socket: http.Socket, head: str, file: std.os.Fd, upload: Upload, mut digest: std.crypto.Sha256, on_progress: u64 -> ()) -> u64 needs { Sending } fails { SendStop } {
+    write(mut socket, std.bytes.of_str(head))?
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let sent: u64 = 0
+    let reported = std.sys.Clock.now()
+    while sent < upload.size {
+        chunk.clear()
+        let read = try { std.sys.Fs.read_at(file, sent, std.num.min(READ_CHUNK, upload.size - sent), mut chunk)? } catch {
+            std.sys.IoError { kind, .. } => fail SendStop.Read { error: cannot("read", upload.file_path, kind) },
+        }
+        if read == 0 { fail SendStop.Read { error: failed("File changed during sync; retry this item.") } }
+        digest.update(chunk.view_of())
+        write(mut socket, chunk.view_of())?
+        sent += read
+        let now = std.sys.Clock.now()
+        if now - reported >= PROGRESS_INTERVAL_NS {
+            reported = now
+            on_progress(sent)
+        }
+    }
+    sent
+}
+
+priv fn write(mut socket: http.Socket, bytes: [u8]) needs { Sending } fails { SendStop } {
+    try { socket.write_all(bytes, std.u64.MAX)? } catch {
+        std.sys.IoError { kind, .. } => fail SendStop.Send { cause: io_cause(kind) },
+        e => fail SendStop.Send { cause: tls_cause(e) },
+    }
+}
+
+/// The store's status and text, past any `100 Continue`.
+priv fn read_answer(mut socket: http.Socket) -> (u16, str) needs { Sending } fails { SendCause } {
+    let head = ""
+    loop {
+        let line = try { socket.read_line_str(http.MAX_REPLY_HEAD, std.u64.MAX)? } catch {
+            std.io.TooLong { .. } | std.Malformed { .. } => fail SendCause { message: "the store's answer is not HTTP" },
+            std.sys.IoError { kind, .. } => fail io_cause(kind),
+            e => fail tls_cause(e),
+        }
+        let .Some(line) = move line else { fail SendCause { message: "the store closed the connection without answering" } }
+        head.push(line)
+        head.push("\r\n")
+        if head.len() > http.MAX_REPLY_HEAD { fail SendCause { message: "the store's answer is not HTTP" } }
+        if !line.is_empty() { continue }
+        let reply = try { http.parse_reply_head(std.bytes.of_str(head), false)? } catch { _ => fail SendCause { message: "the store's answer is not HTTP" } }
+        if reply.status >= 200 { return (reply.status, read_body(mut socket, reply.framing)) }
+        head = ""
+    }
+}
+
+/// As much of the answer's body as arrives: it only ever words an error.
+priv fn read_body(mut socket: http.Socket, framing: http.BodyFraming) -> str needs { Sending } {
+    let body = std.bytes.Bytes.new()
+    match framing {
+        .Empty => (),
+        .Sized { len } => read_up_to(mut socket, mut body, std.num.min(len, MAX_STORE_ANSWER)),
+        .UntilClose => read_up_to(mut socket, mut body, MAX_STORE_ANSWER),
+        .Chunked => while body.len() < MAX_STORE_ANSWER {
+            let size = chunk_size(mut socket)
+            if size == 0 { break }
+            read_up_to(mut socket, mut body, std.num.min(size, MAX_STORE_ANSWER))
+            let _ = chunk_size(mut socket)
+        },
+    }
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+priv fn read_up_to(mut socket: http.Socket, mut body: std.bytes.Bytes, count: u64) needs { Sending } {
+    let left = count
+    while left > 0 {
+        let read = socket.read(mut body, left, std.u64.MAX) catch { _ => 0 }
+        if read == 0 { return }
+        left -= read
+    }
+}
+
+/// The size a chunk's first line gives, 0 for the last one and for a line that is not one.
+priv fn chunk_size(mut socket: http.Socket) -> u64 needs { Sending } {
+    let line = (socket.read_line_str(1024, std.u64.MAX) catch { _ => .None }) ?? ""
+    let size: u64 = 0
+    for byte in std.bytes.of_str(line) {
+        let .Some(digit) = std.enc.hex_nibble(byte) else { break }
+        size = size * 16 + digit.to_u64()
+        if size > MAX_STORE_ANSWER { break }
+    }
+    size
+}

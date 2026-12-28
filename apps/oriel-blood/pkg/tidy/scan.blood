@@ -1,0 +1,110 @@
+/// Walking a root.
+namespace oriel.tidy
+
+/// A regular file the walk found, with what tells later scans it changed.
+@derive(Eq, Show)
+pub struct WalkedFile {
+    /// Path inside the root with forward slashes.
+    rel_path: str
+    dir: str
+    name: str
+    /// Lowercased, without the dot; "" when the name has none.
+    ext: str
+    size: i64
+    mtime_ms: i64
+    ctime_ms: i64
+    /// Device and inode as decimal strings: hard links to one file share both.
+    dev: str
+    ino: str
+    /// `._*` files a Mac leaves on other disks: recorded so they can be cleaned up.
+    junk: bool
+}
+
+/// What a walk found besides its files.
+@derive(Eq, Show)
+pub struct WalkSummary {
+    files: u64 = 0
+    /// Folders holding no files and no folders, relative to the root, in the order walked.
+    empty_folders: Vec<str> = []
+    /// Symlinks and other non-regular entries, which Tidy never follows or touches.
+    skipped_entries: u64 = 0
+}
+
+/// Files go to the catalog in batches of about this many.
+priv const WALK_BATCH: u64 = 500
+
+/// Whole milliseconds of a timestamp, computed exactly: a float can round across a millisecond,
+/// and then two reads of one untouched file would disagree about whether it changed.
+pub fn whole_ms(nanoseconds: i64) -> i64 { nanoseconds / 1_000_000 }
+
+/// Walks a root breadth-first. It stays inside the root: symlinks are never followed and
+/// non-regular files are skipped. System junk folders (which include old holding folders) are not
+/// entered, and Finder's and Explorer's folder files are left out.
+///
+/// Each folder's entries are taken in byte order of their names, so files get the same catalog
+/// ids as Oriel gives them and every query without an `ORDER BY` returns them in the same order.
+/// `on_folder` runs before each folder, with the files found so far: it reports, waits while the
+/// work is paused and fails to stop it.
+pub fn walk_root(
+    root: str,
+    on_batch: ([WalkedFile]) -> () from { on_batch } fails E,
+    on_folder: (u64, str) -> () from { on_folder } fails E,
+) -> WalkSummary needs { std.sys.Fs, oriel.runtime.Sys } fails E {
+    let queue: Vec<str> = [""]
+    let summary = WalkSummary {}
+    let batch: Vec<WalkedFile> = Vec.with_capacity(WALK_BATCH)
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let rel_dir = queue[cursor].clone()
+        cursor += 1
+        on_folder(summary.files, rel_dir)?
+        // A folder that vanished or cannot be read is skipped; the rest of the root still scans.
+        let read = try oriel.runtime.read_folder(to_absolute_path(root, rel_dir))
+        let .Ok(listing) = move read else { continue }
+        summary.skipped_entries += listing.skipped
+        listing.entries.sort_by({ a, b => a.name.cmp(b.name) })
+
+        let content: u64 = 0
+        for entry in listing.entries {
+            if entry.facts.is_folder() {
+                if !oriel.domain.is_system_junk_directory(entry.name) {
+                    queue.push(join_rel(rel_dir, entry.name))
+                    content += 1
+                }
+                continue
+            }
+            if !entry.facts.is_file() {
+                summary.skipped_entries += 1
+                continue
+            }
+            // The system writes these again, so they leave only with their empty folder.
+            if oriel.domain.is_folder_system_file(entry.name) { continue }
+            let junk = oriel.domain.is_system_junk_file(entry.name)
+            if !junk { content += 1 }
+            batch.push(WalkedFile {
+                rel_path: join_rel(rel_dir, entry.name)
+                dir: rel_dir.clone()
+                name: entry.name.clone()
+                ext: extension_of(entry.name)
+                size: entry.facts.size.to_i64()
+                mtime_ms: whole_ms(entry.facts.mtime_ns)
+                ctime_ms: whole_ms(entry.facts.ctime_ns)
+                dev: "${entry.facts.dev}"
+                ino: "${entry.facts.ino}"
+                junk
+            })
+            summary.files += 1
+            if batch.len() >= WALK_BATCH {
+                on_batch(batch)?
+                batch.clear()
+            }
+        }
+        if content == 0 && !rel_dir.is_empty() { summary.empty_folders.push(move rel_dir) }
+    }
+    if !batch.is_empty() { on_batch(batch)? }
+    summary
+}
+
+priv fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}

@@ -1,0 +1,270 @@
+/// What stands beside and under the versions: the queue with its scopes, the set's folders, and the
+/// Matching choices.
+namespace oriel.tidyui
+
+/// The letters a narrow queue's row holds on its second line.
+const NARROW_QUEUE_LETTERS: u64 = 19
+
+fn draw_queue(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, q: SetQueue, high: f32) {
+    let d = s.duplicates
+    let p = cx.p
+    let w = queue_width(cx)
+    let narrow = cx.w < oriel.kit.NARROW_WINDOW
+    let rule = v.style(ui.Style { bg: .Some(p.border) })
+    v.row("queue", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high } }) { mut v =>
+        v.col("column", ui.Box { w: .Fixed { pt: w - 1.0 }, h: .Fixed { pt: high } }) { mut v =>
+            let spots = if s.settings is .Some(now) { now.spot_variants } else { false }
+            let count: u64 = if spots { 3 } else { 2 }
+            let head = 16.0 + count.to_f32() * SCOPE_HEIGHT + (count - 1).to_f32() * 2.0
+            v.col("scopes", ui.Box { h: .Fixed { pt: head }, gap: 2.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+                scope_row(mut v, s, cx, "Similar", .Images, .Similar, 0, q.counts.similar, w)
+                if spots { scope_row(mut v, s, cx, "Variants", .Library, .Variants, 1, q.counts.variants, w) }
+                scope_row(mut v, s, cx, "Identical", .Equal, .Exact, 2, q.counts.exact, w)
+            }
+            if d.shown.is_empty() { return }
+            v.rect("line", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+            // One list says it one way: if any row's words would be cut, all are terse.
+            let terse = false
+            if narrow { for i in d.shown { if letters(narrow_caption(q.sets[i].set, false)) > NARROW_QUEUE_LETTERS { terse = true; break } } }
+            oriel.kit.long_list(mut v, cx, SET_LIST, d.rows, w - 1.0, high - head - 1.0, 8.0, 6.0) { mut v, move row =>
+                for at in row.first.to_u64()..(row.first + row.count).to_u64() { queue_row(mut v, s, cx, q.sets[d.shown[at]], at, w - 17.0, narrow, terse) }
+            }
+        }
+        v.rect("edge", ui.Box { style: rule, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: high } })
+    }
+}
+
+priv const SCOPE_HEIGHT: f32 = 30.0
+
+/// A scope as a row like the sidebar's. One with nothing in it is quiet, but stays where it is.
+priv fn scope_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, label: str, icon: oriel.kit.Icon, scope: oriel.tidy.DuplicateScope, tab: u8, count: i64, w: f32) {
+    let p = cx.p
+    let current = s.duplicates_scope() == scope
+    let st = v.style(ui.Style {
+        radius: oriel.kit.RADIUS, bg: .Some(if current { p.sidebar_active } else { ui.Color.clear() }), hover_bg: .Some(if current { p.sidebar_active } else { p.sidebar_hover }), pressed_bg: .Some(p.sidebar_active)
+    })
+    v.row(label, ui.Box { style: st, w: .Fixed { pt: w - 17.0 }, h: .Fixed { pt: SCOPE_HEIGHT }, gap: 8.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
+        v.on_click(duplicates_msg(.Tab { tab }))
+        v.describe(if current { ui.SELECTED } else { 0u8 }, "$label ${oriel.domain.format.count(count)}")
+        oriel.kit.icon(mut v, "icon", icon, 16.0, if current { p.foreground } else { p.muted })
+        let ink = if current { p.foreground } else if count == 0 { p.muted } else { p.sidebar_ink }
+        oriel.kit.text(mut v, "name", label, if current { oriel.kit.medium(oriel.kit.BODY) } else { oriel.kit.regular(oriel.kit.BODY) }, ink)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        caption(mut v, cx, "count", oriel.domain.format.count(count))
+    }
+}
+
+/// What a set is counted by: identical copies by their files, the others by their versions.
+priv fn count_of(set: oriel.tidy.DuplicateSet) -> u64 {
+    if !(set.kind is .Exact) { return set.versions.len() }
+    let n: u64 = 0
+    for version in set.versions { n += version.files.len() }
+    n
+}
+
+/// "7 versions · 955 KB", or "7 · 955 KB".
+fn narrow_caption(set: oriel.tidy.DuplicateSet, terse: bool) -> str {
+    let count = count_of(set)
+    let size = size_label(set.reclaimable_bytes)
+    if set.reclaimable_bytes <= 0 { return count_versions(set, count) }
+    if terse { "$count · $size" } else { "${count_versions(set, count)} · $size" }
+}
+
+priv fn queue_caption(set: oriel.tidy.DuplicateSet) -> str {
+    let count = count_versions(set, count_of(set))
+    // A set whose decision frees nothing, as variants' does, does not say so on every row.
+    if set.reclaimable_bytes > 0 { "$count · frees ${size_label(set.reclaimable_bytes)}" } else { count }
+}
+
+/// The keeper's picture and name, and what deciding the set frees. A close call says so with an
+/// amber dot, and a skipped set is dimmed.
+priv fn queue_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, view: SetView, at: u64, w: f32, narrow: bool, terse: bool) {
+    let d = s.duplicates
+    let p = cx.p
+    let active = at == d.at
+    let skipped = d.skipped.contains(view.set.key)
+    let kept = d.kept(view)
+    let keeper = view.rows.find_index({ r => kept.contains(r.file.id) }) ?? 0
+    if keeper >= view.rows.len() { return }
+    let file = view.rows[keeper].file
+    let ground = if active { p.active } else { ui.Color.clear() }
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(ground), hover_bg: .Some(if active { p.active } else { p.hover }) })
+    v.row_ix(at, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: QUEUE_ROW }, gap: 9.0, align: .Center, pad: insets(7.0, 0.0) }) { mut v =>
+        v.on_click(duplicates_msg(.Set { at }))
+        v.describe(if active { ui.SELECTED } else { 0u8 }, file.name)
+        // A skipped set steps back by its picture; its words stay readable.
+        let dim = v.style(ui.Style { opacity: if skipped { 0.55 } else { 1.0 } })
+        v.stack("cover", ui.Box { style: dim, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 } }) { mut v =>
+            thumb(mut v, cx, "picture", file, STACK_THUMB, 34.0, 34.0, 4.0)
+            if view.close_call && !skipped && !d.chosen.contains(view.set.key) {
+                v.row("dot-place", ui.Box { pad: ui.Insets.all(3.0) }) { mut v =>
+                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.warning), border_w: 1.0, border: .Some(ui.Color.over_srgb(p.warning, ui.Color.from_rgb(0x000000, 1.0), 0.6)) })
+                    v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 } })
+                }
+            }
+        }
+        let room = w - 14.0 - 34.0 - 9.0
+        v.col("words", ui.Box { w: .Fixed { pt: room }, gap: 0.0 }) { mut v =>
+            let font = oriel.kit.medium(oriel.kit.SMALL)
+            let small = oriel.kit.regular(oriel.kit.CAPTION)
+            oriel.kit.text(mut v, "name", oriel.kit.fit(mut v, file.name, font, room, .End), font, if skipped { p.muted } else { p.foreground })
+            let words = if skipped { "Skipped" } else if narrow { narrow_caption(view.set, terse) } else { queue_caption(view.set) }
+            oriel.kit.text(mut v, "caption", oriel.kit.fit(mut v, words, small, room, .End), small, p.muted)
+        }
+    }
+}
+
+// The folders.
+
+/// How high the folders under the versions are: their heading and a row of them.
+const FOLDERS_UNDER: f32 = 86.0
+const FOLDER_ROW: f32 = 38.0
+const FOLDERS_BUTTON: str = "tidy-set-folders"
+
+/// Whether the set's folders stand under its versions: few versions in few folders, on a stage high
+/// enough. Else they are in a menu.
+fn folders_fit_under(view: SetView, stage: Stage) -> bool {
+    let n = view.set.folders.len()
+    n > 1 && n <= 3 && view.rows.len() <= 3 && stage.h >= 560.0 && stage.w >= n.to_f32() * 260.0
+}
+
+/// The set's folders side by side, what each holds, and how the owner chose between it and the first
+/// before. A press keeps its copies.
+fn draw_folders_under(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, view: SetView, kept: [i64], w: f32) {
+    let p = cx.p
+    let n = view.folders.len()
+    let chosen = chosen_folder(view.set, view.rows, kept)
+    let each = std.f32.floor((w - GRID_SIDE * 2.0 - GRID_GAP * (n - 1).to_f32()) / n.to_f32())
+    v.col("folders", ui.Box { h: .Fixed { pt: FOLDERS_UNDER }, pad: insets(GRID_SIDE, 0.0) }) { mut v =>
+        let rule = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("line", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.row("head", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v => oriel.kit.text(mut v, "title", "Keep from a folder", oriel.kit.medium(oriel.kit.SMALL), p.foreground) }
+        v.row("rows", ui.Box { h: .Fixed { pt: FOLDER_ROW }, gap: GRID_GAP }) { mut v =>
+            for i in 0..n {
+                let on = chosen == .Some(i)
+                let st = v.style(ui.Style { radius: oriel.kit.RADIUS, bg: .Some(if on { p.card } else { ui.Color.clear() }), border_w: 1.0, border: .Some(if on { p.outline } else { p.border }), hover_bg: .Some(if on { p.card } else { p.hover }) })
+                v.row_ix(i, ui.Box { style: st, w: .Fixed { pt: each }, h: .Fixed { pt: FOLDER_ROW }, gap: 8.0, align: .Center, pad: insets(10.0, 0.0) }) { mut v =>
+                    v.on_click(duplicates_msg(.Folder { at: i }))
+                    v.describe(if on { ui.SELECTED } else { 0u8 }, "Folder ${i + 1}, ${view.folders[i]}")
+                    folder_words(mut v, cx, view, i, each - 20.0)
+                }
+                cx.tip(v.scope_id().index(i), view.set.folders[i].dir)
+            }
+        }
+    }
+}
+
+/// A folder's name, its note and its key, in `room` points.
+priv fn folder_words(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, view: SetView, at: u64, room: f32) {
+    let p = cx.p
+    let (font, small) = (oriel.kit.medium(oriel.kit.SMALL), oriel.kit.regular(oriel.kit.CAPTION))
+    let key = if at < 9 { oriel.kit.display("alt-${at + 1}") } else { "" }
+    // Windows writes the key out, which takes more than the 38 a Mac's needs.
+    let left = room - 24.0 - (if key == "" { 0.0 } else { std.num.max<f32>(38.0, v.measure_text(key, small) + 22.0) })
+    let name = oriel.kit.fit(mut v, view.folders[at], font, left * 0.55, .Start)
+    let note = oriel.kit.fit(mut v, view.notes[at], small, left - v.measure_text(name, font) - 12.0, .End)
+    oriel.kit.icon(mut v, "icon", .Folder, 16.0, p.muted)
+    oriel.kit.text(mut v, "name", name, font, p.foreground)
+    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+    oriel.kit.text(mut v, "note", note, small, p.muted)
+    if key != "" { key_cap(mut v, cx, "key", key) }
+}
+
+/// The folders' menu, for a set of more versions or folders than fit under it.
+fn draw_folders_menu(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let .Some(view) = s.duplicates.view() else { return }
+    let kept = s.duplicates.kept(view)
+    let chosen = chosen_folder(view.set, view.rows, kept)
+    oriel.kit.hanging(mut v, cx, "set-folders", FOLDERS_BUTTON, 380.0, true, 4.0, duplicates_msg(.Folders { open: false })) { mut v =>
+        v.scroll("rows", ui.Box { max_h: std.num.max<f32>(160.0, cx.h - 260.0) }) { mut v =>
+            for i in 0..view.folders.len() {
+                let on = chosen == .Some(i)
+                let st = v.style(ui.Style { radius: 5.0, bg: .Some(if on { cx.p.active } else { ui.Color.clear() }), hover_bg: .Some(cx.p.popover_hover) })
+                v.row_ix(i, ui.Box { style: st, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: insets(9.0, 0.0) }) { mut v =>
+                    v.on_click(duplicates_msg(.Folder { at: i }))
+                    v.describe(if on { ui.CHECKED } else { 0u8 }, "Folder ${i + 1}, ${view.folders[i]}")
+                    folder_words(mut v, cx, view, i, 380.0 - 8.0 - 18.0)
+                }
+                cx.tip(v.scope_id().index(i), view.set.folders[i].dir)
+            }
+        }
+    }
+}
+
+/// A key in a small frame.
+fn key_cap(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, key: str, words: str) {
+    let st = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(cx.p.outline_edge) })
+    v.row(key, ui.Box { style: st, w: .Hug, min_w: 19.0, h: .Fixed { pt: 19.0 }, align: .Center, justify: .Center, pad: insets(5.0, 0.0) }) { mut v => caption(mut v, cx, "words", words) }
+}
+
+/// Words on up to two lines `room` wide: the first breaks where a path or a name does, not in the
+/// middle of a word, and what is too long for both loses its start, since the end tells folders
+/// apart.
+fn two_lines(mut v: ui.View<oriel.msg.Msg>, words: str, font: ui.Font, room: f32) -> (str, str) {
+    if v.measure_text(words, font) <= room { return (words.clone(), "") }
+    let cut: u64 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        let next = i + std.text.decode_char(words, i).len
+        // The last line holds as much as it can, from a break.
+        if next < words.len() && (words.byte(i) == '/' || words.byte(i) == '-' || words.byte(i) == '_' || words.byte(i) == ' ') && v.measure_text(words[next..words.len()], font) <= room { cut = next; break }
+        if last == 0 && v.measure_text(words[next..words.len()], font) <= room { last = next }
+        i = next
+    }
+    let at = if cut > 0 { cut } else { last }
+    let head: str = words[0..at].clone()
+    let tail: str = words[at..words.len()].clone()
+    (oriel.kit.fit(mut v, head, font, room, .Start), tail)
+}
+
+// Matching.
+
+/// What counts as a duplicate: Settings › Tidy's own choices, where their effect shows.
+fn draw_matching(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look) {
+    let .Some(now) = s.settings else { return }
+    let p = cx.p
+    let small = oriel.kit.regular(oriel.kit.SMALL)
+    oriel.kit.hanging(mut v, cx, "matching", MATCHING_BUTTON, 340.0, true, 14.0, duplicates_msg(.Matching { open: false })) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: 312.0 }, gap: 10.0 }) { mut v =>
+            v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+                oriel.kit.text(mut v, "title", "Matching", oriel.kit.semibold(oriel.kit.HEADING), p.foreground)
+                oriel.kit.text(mut v, "note", "What counts as a duplicate", small, p.muted)
+            }
+            v.col("levels", ui.Box { gap: 4.0 }) { mut v =>
+                oriel.kit.text(mut v, "title", "Similar versions", oriel.kit.medium(oriel.kit.BODY), p.foreground)
+                for n in 0u8..3 { level_row(mut v, cx, n, level_index(now.similarity) == n.to_u64()) }
+            }
+            let rule = v.style(ui.Style { bg: .Some(p.border) })
+            v.rect("line", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+            v.row("spots", ui.Box { gap: 16.0 }) { mut v =>
+                v.col("words", ui.Box { w: .Fixed { pt: 264.0 }, gap: 2.0 }) { mut v =>
+                    oriel.kit.text(mut v, "title", "Spot variants", oriel.kit.medium(oriel.kit.BODY), p.foreground)
+                    oriel.kit.paragraph(mut v, "note", SPOT_WORDS, small, p.muted, 264.0)
+                }
+                oriel.kit.switch(mut v, cx, "switch", "Spot variants", now.spot_variants, duplicates_msg(.Variants { on: !now.spot_variants }))
+            }
+        }
+    }
+}
+
+priv fn level_row(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, level: u8, on: bool) {
+    let p = cx.p
+    let words = match level {
+        0 => "Only near-exact copies, like a picture saved again"
+        2 => "Also heavier compression and small edits"
+        _ => "Also copies that were resized or recompressed"
+    }
+    let label = level_label(level_at(level))
+    let st = v.style(ui.Style { radius: oriel.kit.RADIUS, hover_bg: .Some(p.popover_hover), bg: .Some(ui.Color.clear()) })
+    v.row_ix(level.to_u64(), ui.Box { style: st, w: .Fill, h: .Hug, gap: 10.0, pad: insets(4.0, 6.0) }) { mut v =>
+        v.on_click(duplicates_msg(.Level { level }))
+        v.describe(if on { ui.CHECKED } else { 0u8 }, label)
+        let mark = v.style(ui.Style { corners: .Circle, border_w: if on { 4.0 } else { 1.0 }, border: .Some(if on { p.primary } else { p.input_border }), bg: .Some(if on { oriel.kit.white() } else { ui.Color.clear() }) })
+        v.col("mark-place", ui.Box { w: .Fixed { pt: 14.0 }, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("mark", ui.Box { style: mark, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } }) }
+        v.col("words", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+            oriel.kit.text(mut v, "label", label, oriel.kit.regular(oriel.kit.BODY), p.foreground)
+            oriel.kit.text(mut v, "note", words, oriel.kit.regular(oriel.kit.SMALL), p.muted)
+        }
+    }
+}

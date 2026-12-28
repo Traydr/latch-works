@@ -1,0 +1,232 @@
+/// Which copy of a picture or video to keep.
+namespace oriel.tidy
+
+/// What the keeper rules compare about each copy in a group.
+@derive(Eq, Show)
+pub struct KeeperCandidate {
+    id: i64
+    rel_path: str
+    kind: FileKind
+    format: Option<FileFormat>
+    /// Lowercased, without the dot.
+    ext: str
+    /// The extension names a different format than the bytes hold.
+    extension_mismatch: bool = false
+    video_codec: Option<str> = .None
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+    duration_ms: Option<f64> = .None
+    audio_state: Option<AudioState> = .None
+    size: i64
+    mtime_ms: f64
+    /// Inside a folder the owner prefers to keep copies in.
+    is_preferred: bool = false
+    /// With Spot variants, inside the folder that holds the most of the set's pictures, so a
+    /// picture's copies stay together with the rest of the set.
+    in_home_folder: bool = false
+    /// How the owner's past resolutions rank this copy's folder among the set's: higher is the
+    /// folder they usually keep from (see `FolderHistory.scores`).
+    folder_score: i64 = 0
+    sha256: Option<str> = .None
+    /// The hash of the original of a re-encode Tidy made to save space, while that original is
+    /// still in holding.
+    reencoded_from: Option<str> = .None
+}
+
+/// The keeper rules, in order: anything in a preferred folder; for video, the copy you can hear;
+/// the folder the owner usually keeps from; more pixels; a longer video (to half a second, so a
+/// trimmed re-upload loses); with Spot variants, the copy in the set's home folder; the archive
+/// format; the extension the format is named with; the copy Tidy already re-encoded, since the
+/// owner asked for it and its original is in holding, where more bytes would only undo the saving;
+/// more bytes, which at equal pixels is otherwise more detail; the name without a copy suffix; the
+/// oldest file; the shortest path; and finally natural name order, so the choice never depends on
+/// scan order.
+priv const KEEPER_RULES: [KeepReason; 14] = [
+    .PreferredFolder, .HasSound, .FolderPriority, .MorePixels, .Longer, .HomeFolder, .ArchiveFormat,
+    .RightExtension, .AlreadyReencoded, .LargerFile, .OriginalName, .Oldest, .ShorterPath, .NameOrder,
+]
+
+/// Hearing something beats not knowing, which beats a silent track, which beats no track.
+priv fn audio_rank(state: Option<AudioState>) -> i64 {
+    match state {
+        .Some(.Sound) => 3
+        .Some(.Unmeasured) => 2
+        .Some(.Silent) => 1
+        _ => 0
+    }
+}
+
+/// Already in the archive format: an AVIF still, or a video the archive keeps as it is.
+priv fn is_archive_format(candidate: KeeperCandidate) -> bool {
+    if candidate.kind == .Image { return candidate.format == .Some(.Avif) }
+    let .Some(container) = video_container(candidate.format) else { return false }
+    let .Some(codec) = candidate.video_codec else { return false }
+    oriel.format.is_archive_video(container, .Some(oriel.format.VideoCodec.from_ffprobe(codec)))
+}
+
+/// 2 for the format's own extension (`.mp4`), 1 for another it accepts (`.m4v`), 0 for a wrong
+/// one.
+priv fn extension_rank(candidate: KeeperCandidate) -> i64 {
+    if candidate.extension_mismatch { return 0 }
+    let .Some(format) = candidate.format else { return 1 }
+    let .Some(preferred) = preferred_extension(format) else { return 1 }
+    if preferred == candidate.ext { 2 } else { 1 }
+}
+
+/// The stem of a path's file name, lowercased.
+priv fn keeper_stem(rel_path: str) -> str {
+    let name = name_of(rel_path)
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    // `dot` is just past the last one; a leading dot starts no extension.
+    oriel.domain.lowercase(if dot > 1 { name[0..dot - 1] } else { name[..] })
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+/// ` (1)`, ` copy`, ` copy 2`, `-copy`, `_copy`, ` 2`: what systems append to a copy's name.
+/// `/^(?: \(\d+\)| copy(?: \d+)?|[-_]copy(?:[-_ ]?\d+)?| \d+)$/`, by hand, on a lowercased stem.
+priv fn is_copy_suffix(suffix: str) -> bool {
+    if suffix.starts_with(" (") && suffix.ends_with(")") { return all_digits(suffix[2..suffix.len() - 1]) }
+    if suffix.starts_with(" copy") {
+        return suffix.len() == 5 || (suffix.byte(5) == ' ' && all_digits(suffix[6..]))
+    }
+    if suffix.starts_with(" ") { return all_digits(suffix[1..]) }
+    if !suffix.starts_with("-copy") && !suffix.starts_with("_copy") { return false }
+    if suffix.len() == 5 || all_digits(suffix[5..]) { return true }
+    let next = suffix.byte(5)
+    (next == '-' || next == '_' || next == ' ') && all_digits(suffix[6..])
+}
+
+/// True when `copy` is named like `original` plus a copy suffix: `sunset (1)` beside `sunset`.
+priv fn is_copy_name_of(copy: KeeperCandidate, original: KeeperCandidate) -> bool {
+    let copy_stem = keeper_stem(copy.rel_path)
+    let original_stem = keeper_stem(original.rel_path)
+    copy_stem.len() > original_stem.len() && copy_stem.starts_with(original_stem) &&
+        is_copy_suffix(copy_stem[original_stem.len()..])
+}
+
+/// A JavaScript string's `length`: its UTF-16 code units.
+priv fn js_length(text: str) -> u64 {
+    let units: u64 = 0
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte < 0x80 || byte >= 0xc0 { units += if byte >= 0xf0 { 2 } else { 1 } }
+    }
+    units
+}
+
+priv fn keeper_pixels(candidate: KeeperCandidate) -> i64 {
+    (candidate.width ?? 0) * (candidate.height ?? 0)
+}
+
+priv fn half_seconds(candidate: KeeperCandidate) -> f64 {
+    oriel.domain.number.js_round((candidate.duration_ms ?? 0.0) / 500.0)
+}
+
+/// Two numbers as an order; a NaN ties with anything.
+priv fn by_number(left: f64, right: f64) -> std.Ordering {
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+priv fn by_flag(left: bool, right: bool) -> std.Ordering {
+    if left == right { .Equal } else if left { .Greater } else { .Less }
+}
+
+priv fn is_reencode_of(file: KeeperCandidate, source: KeeperCandidate) -> bool {
+    file.reencoded_from.is_some() && file.reencoded_from == source.sha256
+}
+
+/// What one rule says of two copies: `Greater` when the first is the better one to keep.
+priv fn keeper_rule(rule: KeepReason, left: KeeperCandidate, right: KeeperCandidate) -> std.Ordering needs { oriel.domain.Unicode } {
+    match rule {
+        .PreferredFolder => by_flag(left.is_preferred, right.is_preferred)
+        .HasSound => audio_rank(left.audio_state).cmp(audio_rank(right.audio_state))
+        .FolderPriority => left.folder_score.cmp(right.folder_score)
+        .MorePixels => keeper_pixels(left).cmp(keeper_pixels(right))
+        .Longer => by_number(half_seconds(left), half_seconds(right))
+        .HomeFolder => by_flag(left.in_home_folder, right.in_home_folder)
+        .ArchiveFormat => by_flag(is_archive_format(left), is_archive_format(right))
+        .RightExtension => extension_rank(left).cmp(extension_rank(right))
+        // Only against the very bytes it was made from, with those still in holding: the saving is
+        // worth nothing against the last full-quality copy.
+        .AlreadyReencoded => by_flag(is_reencode_of(left, right), is_reencode_of(right, left))
+        .LargerFile => left.size.cmp(right.size)
+        .OriginalName => by_flag(is_copy_name_of(right, left), is_copy_name_of(left, right))
+        .Oldest => by_number(right.mtime_ms.trunc(), left.mtime_ms.trunc())
+        .ShorterPath => js_length(right.rel_path).cmp(js_length(left.rel_path))
+        .NameOrder => oriel.domain.Collation.Natural.compare(right.rel_path, left.rel_path)
+        .DifferentPictures => .Equal
+    }
+}
+
+/// The first rule that tells two copies apart, which is why the winner is kept. Copies no rule
+/// separates (the same path in two roots) are told apart by name order.
+pub fn keep_reason(winner: KeeperCandidate, loser: KeeperCandidate) -> KeepReason needs { oriel.domain.Unicode } {
+    for rule in KEEPER_RULES {
+        if keeper_rule(rule, winner, loser) != .Equal { return rule }
+    }
+    .NameOrder
+}
+
+/// `Greater` when `left` is the better copy by every rule but the re-encode's.
+priv fn compare_but_reencode(left: KeeperCandidate, right: KeeperCandidate) -> std.Ordering needs { oriel.domain.Unicode } {
+    for rule in KEEPER_RULES {
+        if rule == .AlreadyReencoded { continue }
+        let order = keeper_rule(rule, left, right)
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn ties_until_reencode(left: KeeperCandidate, right: KeeperCandidate) -> bool needs { oriel.domain.Unicode } {
+    for rule in KEEPER_RULES {
+        if rule == .AlreadyReencoded { break }
+        if keeper_rule(rule, left, right) != .Equal { return false }
+    }
+    true
+}
+
+/// The candidates' indices, best keeper first. The sort is stable, so copies no rule separates
+/// keep their order; `ranked_reason` says which rule put the first ahead of the second.
+pub fn rank_keepers(candidates: [KeeperCandidate]) -> Vec<u64> needs { oriel.domain.Unicode } {
+    let ranked: Vec<u64> = Vec.from_fn(candidates.len()) { index => index }
+    ranked.sort_by { left, right => compare_but_reencode(candidates[right], candidates[left]) }
+    // "A re-encode beats its source" holds only between those two, so it cannot be part of a sort,
+    // which needs one consistent order over every pair: each goes ahead of its source afterwards,
+    // past copies of the source only. Any other file between them beats the re-encode, which would
+    // otherwise stay while that file went.
+    for index in 0..ranked.len() {
+        let file = ranked[index]
+        if candidates[file].reencoded_from.is_none() { continue }
+        let source = index
+        for at in 0..index {
+            let earlier = candidates[ranked[at]]
+            if is_reencode_of(candidates[file], earlier) && ties_until_reencode(candidates[file], earlier) {
+                source = at
+                break
+            }
+        }
+        let only_copies = source < index
+        for at in source..index {
+            if candidates[ranked[at]].sha256 != candidates[ranked[source]].sha256 { only_copies = false }
+        }
+        if !only_copies { continue }
+        for at in 0..index - source { ranked[index - at] = ranked[index - at - 1] }
+        ranked[source] = file
+    }
+    ranked
+}
+
+/// The rule that put the first of `ranked` ahead of the second; `.None` for one copy alone.
+pub fn ranked_reason(candidates: [KeeperCandidate], ranked: [u64]) -> Option<KeepReason> needs { oriel.domain.Unicode } {
+    if ranked.len() < 2 { return .None }
+    .Some(keep_reason(candidates[ranked[0]], candidates[ranked[1]]))
+}

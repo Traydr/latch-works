@@ -1,0 +1,112 @@
+/// What Spot variants compares, measured on the owner's decisions (plan 061): a detail print of
+/// each still, kept in the catalog, and a closer look at the pairs the prints call copies.
+///
+/// A detail print is a still as 64×64 grey: twice the fingerprint's side, so a changed face, an
+/// outfit or a caption in another language still shows, where the 64-bit fingerprint calls the
+/// pictures the same. A closer look (`similarity_look.blood`) holds the still at 512×512 with its
+/// colour, too large to keep for every still, so it is made only when a pair needs it and only its
+/// answer is kept.
+namespace oriel.tidy
+
+/// The print's side.
+pub const DETAIL_SIZE: u64 = 64
+
+/// Bumped when prints or closer looks are made differently; older ones are made again.
+pub const DETAIL_VERSION: i64 = 2
+
+/// Prints are compared in 4×4 blocks, a 16×16 grid.
+const DETAIL_BLOCK: u64 = 4
+
+const DETAIL_GRID: u64 = 16
+
+/// Each print is scaled to zero mean and this spread, so a re-encode's shifted tones cancel out.
+const DETAIL_SPREAD: f64 = 48.0
+
+/// How far the most changed block may stand above the typical one for two prints to still show
+/// one picture. A closer look catches what stands under it between files of one size, so this
+/// favours copies: past 5, more of them stayed copies and no more versions were lost.
+const DETAIL_VARIANT_LOCAL: f64 = 5.0
+
+/// The bits the typical sample frame's fingerprint may differ by between two videos of one size
+/// and length, whose frames line up, for them still to be one piece of footage. Re-encodes of the
+/// owner's videos at Shrink's settings stayed at 0 and those of drawn test clips at 4, while
+/// copies at another frame rate or a frame's trim rarely passed it.
+const DETAIL_FRAME_BITS: u64 = 4
+
+/// Whether the frames of two videos of one size and length show variants, by the bits between
+/// each pair of sample frames: another cut or overlay moves most of them, a re-encode next to
+/// none. Videos that differ in size or length do not line up, so this says nothing about them.
+pub fn frames_show_variant(distances: [u64]) -> bool {
+    if distances.len() == 0 { return false }
+    let sorted = distances.to_vec()
+    sorted.sort()
+    sorted[sorted.len() / 2] > DETAIL_FRAME_BITS
+}
+
+/// A print scaled for comparing; make it once per print, not once per pair.
+///
+/// A set's rebuild scales every print of the catalog, so this counts them once by value. The sums
+/// stay whole numbers, so the mean and spread are the very floats Electron Oriel's running sums
+/// gave: a print is 4096 bytes, so scaled by its length each offset fits 20 bits, its square 40
+/// and their sum 52, which a double holds exactly at every step in either order.
+pub fn normalize_detail(print: [u8]) -> Vec<f32> {
+    let length = print.len().to_i64()
+    let counts: Vec<i64> = Vec.filled(256, 0)
+    for value in print { counts[value.to_u64()] += 1 }
+    let total: i64 = 0
+    for value in 0..256 { total += value.to_i64() * counts[value] }
+    let mean = total.to_f64() / length.to_f64()
+    let squares: i64 = 0
+    for value in 0..256 {
+        let offset = value.to_i64() * length - total
+        squares += offset * offset * counts[value]
+    }
+    // `length` is a power of two at every print's size, so these divisions are exact too.
+    let variance = squares.to_f64() / (length * length).to_f64()
+    let deviation = (variance / length.to_f64()).sqrt()
+    // A flat print (or an empty one, NaN) is not scaled.
+    if deviation == 0.0 || deviation.is_nan() { deviation = 1.0 }
+
+    let scaled: Vec<f32> = Vec.with_capacity(256)
+    for value in 0..256 {
+        scaled.push(((value.to_f64() - mean) / deviation * DETAIL_SPREAD).to_f32())
+    }
+    let out: Vec<f32> = Vec.with_capacity(print.len())
+    for value in print { out.push(scaled[value.to_u64()]) }
+    out
+}
+
+/// How two prints differ: the typical block, and how far the most changed one stands above it.
+@derive(Copy, Eq, Show)
+pub struct DetailDifference { pub typical: f64, pub local: f64 }
+
+/// Compares two normalized prints block by block. Both must be 64×64.
+pub fn detail_difference(left: [f32], right: [f32]) -> DetailDifference {
+    let blocks: Vec<f32> = Vec.with_capacity(DETAIL_GRID * DETAIL_GRID)
+    let largest: f32 = 0.0
+    for row in 0..DETAIL_GRID {
+        for column in 0..DETAIL_GRID {
+            let sum: f64 = 0.0
+            for y in 0..DETAIL_BLOCK {
+                let start = (row * DETAIL_BLOCK + y) * DETAIL_SIZE + column * DETAIL_BLOCK
+                for x in start..start + DETAIL_BLOCK {
+                    sum += std.f64.abs(left[x].to_f64() - right[x].to_f64())
+                }
+            }
+            let block = (sum / 16.0).to_f32()
+            if block > largest { largest = block }
+            blocks.push(block)
+        }
+    }
+    std.slice.sort_f32(mut blocks)
+    let typical = blocks[blocks.len() / 2].to_f64()
+    DetailDifference { typical, local: largest.to_f64() - typical }
+}
+
+/// Whether two prints show variants, different pictures that share most of their pixels (another
+/// face or outfit, a caption's language), rather than copies of one picture, which differ a little
+/// everywhere when one was resized or recompressed. Prints that call a pair copies are not the
+/// last word: see `look_shows_variant`.
+pub fn is_variant(left: [f32], right: [f32]) -> bool {
+    detail_difference(left, right).local > DETAIL_VARIANT_LOCAL
+}
