@@ -2,12 +2,13 @@
 namespace oriel.app
 
 /// The Objective-C runtime, and what reads the keyboard's layout (`number_keys.blood`). A message here
-/// takes no argument, or for `tell` one, and answers a word. The main thread, which is the window's, may do all of it.
+/// takes no argument, or for `tell` one and for `begin` two, and answers a word. The main thread, which is the window's, may do all of it.
 pub extern service ObjC {
     priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
     priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
     priv fn send(object: u64, selector: u64) -> u64 = "objc_msgSend";
     priv fn tell(object: u64, selector: u64, about: u64) -> u64 = "objc_msgSend";
+    priv fn begin(object: u64, selector: u64, options: u64, reason: u64) -> u64 = "objc_msgSend";
     priv fn input_source() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource";
     priv fn input_property(source: u64, name: u64) -> u64 = "TISGetInputSourceProperty";
     priv fn keyboard_kind() -> u8 = "LMGetKbdType";
@@ -86,4 +87,27 @@ const APPS_LIGHT: u32 = 1
 fn windows_is_dark() -> bool needs { ObjC } {
     let flags = 0u32
     ObjC.windows_appearance(mut flags, 1) > 0 && flags & APPS_LIGHT == 0
+}
+
+/// `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`. Without the second a hidden
+/// app's threads still come after every other app's. Neither keeps the Mac or its display from sleeping.
+priv const WORK: u64 = 0xFF_00EF_FFFF
+
+/// Tells a Mac when work begins and when it ends. Not told, it takes an app whose window has been hidden or
+/// covered for half a minute or more for an idle one (App Nap), and gives its threads and its disk only what
+/// other apps leave.
+/// `held` is the system's word for the work under way, or 0. It forgets the word with the process.
+fn hold_awake(working: bool, mut held: u64) needs { ObjC } {
+    if !(std.os.target() is .MacOs) || working == (held != 0) { return }
+    let process = ObjC.send(ObjC.class(c"NSProcessInfo"), ObjC.selector(c"processInfo"))
+    if working {
+        let reason = ObjC.string(0, c"Work under way", UTF8)
+        if reason == 0 { return }
+        defer ObjC.release(reason)
+        held = ObjC.send(ObjC.begin(process, ObjC.selector(c"beginActivityWithOptions:reason:"), WORK, reason), ObjC.selector(c"retain"))
+    } else {
+        let _ = ObjC.tell(process, ObjC.selector(c"endActivity:"), held)
+        ObjC.release(held)
+        held = 0
+    }
 }

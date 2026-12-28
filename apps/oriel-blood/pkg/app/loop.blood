@@ -21,6 +21,8 @@ struct Loop {
     normal: Option<SavedBounds> = .None
     main_h: f32 = 900.0
     done: bool = false
+    /// The system's word for the work it was told of: see `hold_awake`.
+    awake: u64 = 0
     /// The header's controls as Windows last heard of them: see `titlebar.blood`.
     title_bar: Vec<f32> = []
     dark_window: Option<bool> = .None
@@ -60,6 +62,7 @@ pub fn run_loop(
         let typing = w.field_route(w.focused()) is .Some(_)
         if typing != a.typing { a.typing = typing; a.dirty = true }
         if !a.todo.is_empty() { continue }
+        hold_awake(s.crew.works(oriel.tidyui.is_at_rest(a.tidy)), mut s.awake)
         next = s.own_deadlines(mut a, w, sh, next)
         let wait = play_step(mut a, mut s, mut sh, w, next)
         if s.meter.due != "" { s.meter.print() }
