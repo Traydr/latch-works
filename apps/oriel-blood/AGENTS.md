@@ -58,7 +58,8 @@ One thread owns the window, all UI state and the textures. Workers own blocking 
   - `on(mut s: State, move m: oriel.msg.<Mode>Msg, mut out: Out)`: pure, does no I/O. `Out` holds
     `jobs: Vec<Job>` and `shell: Vec<oriel.kit.Request>` (toasts, preferences, hand-offs, commands);
   - `on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost }`,
-    which uploads pixels;
+    which uploads pixels (View's needs `ui.MacUnsafeHost` too: on a Mac a video larger than the window reaches
+    it in an IOSurface, see `media/surfaces.blood`);
   - `run(job, ...)`, called on a worker, sending any number of `Event`s and checking its cancel token.
 - `app` sends jobs to workers, and each worker calls `Window.post_event` after queueing an event, so
   the loop sleeps until there is input or an answer. It never polls on a short timer.

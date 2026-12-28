@@ -249,7 +249,7 @@ priv fn State.want_picture(s: State, key: str, video: bool, share: oriel.kit.Sha
 }
 
 /// Takes a worker's answer in, on the window's thread, which alone may touch the textures.
-pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost } {
+pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Textures, mut sh: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost } {
     match move e {
         .Loaded { settings, broken } => {
             if broken { out.shell.push(.Toast(oriel.kit.Toast.fault("View's settings could not be read", "It starts with the defaults, keeps the file as it is and saves no changes."))) }
@@ -289,7 +289,7 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
             tex.fail(key)
         }
         .Learned { id, facts } => s.facts.insert(id, facts)
-        .Frame { link } => s.show_frame(link, mut sh)
+        .Frame { link } => s.show_frame(link, mut out, mut sh)
         .Playing { link, state } => s.playing(link, move state, mut out)
         .Cleared { gone } => {
             s.cached = .Some(0)
@@ -299,9 +299,18 @@ pub fn on_event(mut s: State, move e: Event, mut out: Out, mut tex: oriel.kit.Te
 }
 
 /// Uploads a player's newest frame to the texture that is not on screen, and shows that one.
-priv fn State.show_frame(mut s: State, link: u64, mut sh: ui.Window) needs { ui.WindowHost } {
-    let .Some(frame) = take_frame(link) else { return }
+priv fn State.show_frame(mut s: State, link: u64, mut out: Out, mut sh: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost } {
     let in_viewer = s.viewer.video.link == link
+    if std.os.target() is .MacOs {
+        if in_viewer {
+            let slot = next_slot(s.viewer.video.slot)
+            let shown = show_surface(link, ui.ExternalSlot { raw: slot.to_u32() }, mut sh)
+            if shown == .Some(true) { s.viewer.video.slot = slot }
+            if shown == .Some(false) { s.command(.NoSurfaces, mut out) }
+            if shown is .Some(_) { return }
+        }
+    }
+    let .Some(frame) = take_frame(link) else { return }
     let in_tile = if s.preview is .Some(p) { p.link == link } else { false }
     let was: u8 = if in_viewer { s.viewer.video.slot } else if s.preview is .Some(p) { p.slot } else { 0 }
     if in_viewer || in_tile {

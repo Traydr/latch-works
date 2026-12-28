@@ -28,6 +28,9 @@ pub struct PlayOptions {
     rate: f64 = 1.0
     /// The longest side to draw frames at, in pixels.
     max_side: u32 = 0
+    /// The room it is shown in, in pixels of the display, where the window can show frames from surfaces.
+    stage_w: u32 = 0
+    stage_h: u32 = 0
 }
 
 pub fn Link.open() -> u64 { std.hot.box_new_shared<Link>(Link {}) }
@@ -57,6 +60,19 @@ pub fn steer(link: u64, command: oriel.media.VideoCommand) {
 /// The newest frame, if the window has not had it.
 pub fn take_frame(link: u64) -> Option<oriel.media.VideoFrame> {
     with_link<Option<oriel.media.VideoFrame>>(link) { mut l => std.mem.take(mut l.latest) } ?? .None
+}
+
+/// Shows the newest frame in the window's texture place `to` if it lies in a surface, and says whether the
+/// window could; none if it is in memory, and still there to take. The link is held meanwhile, so the player
+/// can't close and let the surface go before the window keeps it by itself.
+pub fn show_surface(link: u64, to: ui.ExternalSlot, mut sh: ui.Window) -> Option<bool> needs { ui.WindowHost, ui.MacUnsafeHost } {
+    with_link<Option<bool>>(link) { mut l =>
+        let surface = if l.latest is .Some(frame) { frame.surface } else { 0 }
+        if surface == 0 { .None } else {
+            l.latest = .None
+            .Some(sh.bind_external(to, .Surface, surface, false))
+        }
+    } ?? .None
 }
 
 /// Gives an uploaded frame's buffer back to be drawn into again.
@@ -98,9 +114,11 @@ priv fn play_loop(
     if has_close(link) { return }
     let player = oriel.media.Player.open(mpv, path, oriel.media.VideoOptions {
         sound: options.sound, autoplay: options.autoplay, looping: options.looping, muted: options.muted
-        volume: options.volume, rate: options.rate, max_side: options.max_side
+        volume: options.volume, rate: options.rate, max_side: options.max_side, stage_w: options.stage_w, stage_h: options.stage_h
     }, wake)?
     let run = try { drive(mut player, link, post, cancel)? }
+    // Its surface goes with the player.
+    let _ = with_link<()>(link) { mut l => l.latest = .None }
     player.close()
     if run is .Err(e) { fail e }
 }

@@ -83,6 +83,7 @@ pub fn State.start_video(mut s: State, mut out: Out) {
         sound: !gif, autoplay: gif || s.settings.autoplay_videos, looping: gif || s.settings.loop_videos, muted: gif || s.muted
         volume: s.volume, rate: if gif { 1.0 } else { s.viewer.speed }, max_side: device_side(std.num.max<f32>(seen.w, seen.h))
     }
+    if std.os.target() is .MacOs { let (w, h) = s.stage(seen.w, seen.h); options.stage_w = w; options.stage_h = h }
     let path = item.path().to_owned()
     let video = Video { on: true, state: blank_state(options), silent: gif }
     match s.kit.mpv {
@@ -97,6 +98,19 @@ pub fn State.start_video(mut s: State, mut out: Out) {
         }
     }
     s.viewer.video = move video
+}
+
+/// The room for the viewer's picture in a window this large, in the display's pixels.
+priv fn State.stage(s: State, w: f32, h: f32) -> (u32, u32) {
+    (std.f32.floor(ui.nonneg_f32(w - 2.0 * STAGE_INSET) * s.scale).to_u32(), std.f32.floor(ui.nonneg_f32(h - 2.0 * STAGE_INSET) * s.scale).to_u32())
+}
+
+/// The window is this large now, or on a display of another scale: the viewer's video may have to be drawn
+/// another way.
+pub fn restage(mut s: State, w: f32, h: f32, scale: f32, mut out: Out) {
+    s.scale = scale
+    let room = s.stage(w, h)
+    s.command(.Stage { w: room.0, h: room.1 }, mut out)
 }
 
 /// `points` in the pixels of a 2× display.
@@ -162,7 +176,7 @@ pub fn State.stir(mut s: State, ns: u64, mut out: Out) {
 }
 
 /// Sends the viewer's video a command.
-priv fn State.command(s: State, command: oriel.media.VideoCommand, mut out: Out) {
+fn State.command(s: State, command: oriel.media.VideoCommand, mut out: Out) {
     let link = s.viewer.video.link
     if link == 0 { return }
     steer(link, command)

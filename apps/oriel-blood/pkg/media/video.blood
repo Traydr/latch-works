@@ -36,6 +36,10 @@ pub enum VideoCommand {
     SubtitleTrack(i64),
     /// Draw frames no larger than this on their longer side; 0 for the picture's own size.
     MaxSide(u32),
+    /// The window has this much room for a frame now, in pixels: see [[VideoOptions]]'s `stage_w`.
+    Stage { w: u32, h: u32 },
+    /// Draw no more frames into surfaces: the window can't show one.
+    NoSurfaces,
     Close,
 }
 
@@ -85,6 +89,9 @@ pub struct VideoFrame {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
+    /// Not 0: the IOSurface that holds the frame instead, for `ui.Window.bind_external(.., .Surface)`. It is
+    /// the player's, and may be bound only while this is the newest frame and the player is open.
+    surface: u64 = 0,
 }
 
 @derive(Copy)
@@ -98,6 +105,10 @@ pub struct VideoOptions {
     volume: f64 = 1.0,
     rate: f64 = 1.0,
     max_side: u32 = 0,
+    /// The room the window has for a frame, in pixels of its display, if it can show one from an IOSurface: a
+    /// large video is then drawn at its own size and the graphics card shrinks it. 0 for frames in memory only.
+    stage_w: u32 = 0,
+    stage_h: u32 = 0,
 }
 
 /// What [[play_video]] tells its caller, on the worker's thread.
