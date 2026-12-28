@@ -89,7 +89,9 @@ pub fn record_comparisons(mut db: bsqlite.Database, answers: [Compared]) needs {
 /// Forgets a file's prints and closer looks, whose bytes are no longer the ones they describe.
 pub fn forget_details_of(mut db: bsqlite.Database, file_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params("DELETE FROM file_details WHERE file_id = ?1", [.Int(file_id)])?
-    let _ = db.exec_params("DELETE FROM file_comparisons WHERE left_id = ?1 OR right_id = ?1", [.Int(file_id)])?
+    // Apart, so each is looked up: `bsqlite` reads the whole table for an `OR`.
+    let _ = db.exec_params("DELETE FROM file_comparisons WHERE left_id = ?1", [.Int(file_id)])?
+    let _ = db.exec_params("DELETE FROM file_comparisons WHERE right_id = ?1", [.Int(file_id)])?
 }
 
 /// Forgets a root's prints and comparisons from before the current version, which cannot be
