@@ -146,7 +146,7 @@ pub fn Player.open(mpv: Libmpv, path: str, options: VideoOptions, wake: Wake) ->
 /// Sets the core's options, starts it and its renderer, and returns the render context.
 priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u64 needs { Native } fails { Error } {
     let set = symbol(mpv.library, "mpv_set_option_string")?
-    let settings: [(str, str); 25] = [
+    let settings: [(str, str); 26] = [
         // Frames go to this process's render context, never a window of mpv's.
         ("vo", "libmpv"),
         // Not the owner's mpv.conf, scripts or key bindings: this is an embedded player.
@@ -171,6 +171,9 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
         ("speed", "${options.rate}"),
         ("loop-file", if options.looping { "inf" } else { "no" }),
         ("sws-scaler", "bilinear"), ("sws-fast", "yes"),
+        // The software renderer reads a picture still to be turned as if it were turned already, past its
+        // end. [[Player.turn]] has it turned before that.
+        ("video-rotate", "no"),
     ]
     for i in 0..settings.len() {
         let status = Native.i_p_text_text(set, handle, c_bytes(settings[i].0)?, c_bytes(settings[i].1)?)
@@ -182,6 +185,8 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
     let status = Native.i_1(symbol(mpv.library, "mpv_initialize")?, handle)
     if status < 0 { fail Error { message: "mpv could not start: ${mpv_describe(mpv, status)?}" } }
     let _ = Native.i_p_text(symbol(mpv.library, "mpv_request_log_messages")?, handle, b"error\0")
+    let hooked = Native.i_p_u_text_int(symbol(mpv.library, "mpv_hook_add")?, handle, 0, b"on_preloaded\0", 0)
+    if hooked < 0 { fail Error { message: "mpv could not start: ${mpv_describe(mpv, hooked)?}" } }
 
     let observe = symbol(mpv.library, "mpv_observe_property")?
     let observed: [(str, i32); 11] = [
@@ -344,6 +349,12 @@ priv fn Player.on_event(mut p: Player, id: i32, error: i32, reply: u64, data: u6
         // mpv starts the seek queued last, and restarts once the one it started has its first
         // frame drawn, so the newest seek answered when one starts is the one that restart is of.
         EVENT_SEEK => p.seek_under_way = p.seek_queued,
+        // mpv waits here, with the file open and nothing decoded.
+        EVENT_HOOK => {
+            let turned = try p.turn()
+            mpv_go_on(p.mpv, p.handle, data)?
+            if turned is .Err(e) { fail e }
+        },
         EVENT_PLAYBACK_RESTART => p.seek_landed = std.num.max(p.seek_landed, p.seek_under_way),
         EVENT_END_FILE => { if read_i32(data) == END_FILE_ERROR { p.failed(read_i32(data + 4))? } },
         EVENT_LOG_MESSAGE => {
@@ -372,6 +383,26 @@ priv fn Player.on_property(mut p: Player, id: u64, format: i32, data: u64) needs
         _ => return,
     }
     p.changed = true
+}
+
+/// Has mpv turn the video upright, if its file says to, as phones write for one held upright, and not
+/// otherwise.
+priv fn Player.turn(p: Player) needs { Native } fails { Error } {
+    let i: u64 = 0
+    while mpv_text(p.mpv, p.handle, "track-list/$i/type")? is .Some(kind) {
+        if kind == "video" && mpv_text(p.mpv, p.handle, "track-list/$i/image")? != .Some("yes") {
+            let filter = match mpv_text(p.mpv, p.handle, "track-list/$i/demux-rotation")? ?? "" {
+                "90" => "lavfi=[transpose=clock]",
+                "180" => "lavfi=[hflip,vflip]",
+                "270" => "lavfi=[transpose=cclock]",
+                // The file before this one in a playlist may have had a filter.
+                _ => "",
+            }
+            let _ = Native.i_p_text_text(symbol(p.mpv.library, "mpv_set_property_string")?, p.handle, b"vf\0", c_bytes(filter)?)
+            return
+        }
+        i += 1
+    }
 }
 
 /// A failure in mpv's words, with its newest error lines when it logged any.

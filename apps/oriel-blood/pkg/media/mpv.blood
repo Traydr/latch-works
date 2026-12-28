@@ -30,6 +30,7 @@ priv const EVENT_FILE_LOADED: i32 = 8
 priv const EVENT_SEEK: i32 = 20
 priv const EVENT_PLAYBACK_RESTART: i32 = 21
 priv const EVENT_PROPERTY_CHANGE: i32 = 22
+priv const EVENT_HOOK: i32 = 25
 
 /// `MPV_END_FILE_REASON_ERROR`.
 priv const END_FILE_ERROR: i32 = 4
@@ -96,6 +97,20 @@ priv fn mpv_set(m: Libmpv, handle: u64, name: str, kind: i32, value: u64) needs 
     defer Native.free(block)
     put_u64(block, value)
     let _ = Native.i_p_u_text_int_p(symbol(m.library, "mpv_set_property_async")?, handle, 0, c_bytes(name)?, kind, block)
+}
+
+/// Lets mpv go on from the hook an `EVENT_HOOK` with this `data` told of.
+priv fn mpv_go_on(m: Libmpv, handle: u64, data: u64) needs { Native } fails { Error } {
+    let _ = Native.i_2(symbol(m.library, "mpv_hook_continue")?, handle, read_u64(data + 8))
+}
+
+/// A property as text, or none if the file does not have it. It waits for mpv's core.
+priv fn mpv_text(m: Libmpv, handle: u64, name: str) -> Option<str> needs { Native } fails { Error } {
+    let at = Native.u_p_text(symbol(m.library, "mpv_get_property_string")?, handle, c_bytes(name)?)
+    if at == 0 { return .None }
+    let text = read_text(at)
+    Native.v_1(symbol(m.library, "mpv_free")?, at)
+    .Some(text)
 }
 
 /// The tracks an `mpv_node` of the `track-list` property lists.
