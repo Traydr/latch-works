@@ -70,7 +70,7 @@ pub enum TidyStep {
 pub struct SettingsUpdate { settings: Settings, analyze: bool }
 
 /// Work a change leaves for the engine: scans of roots whose files changed under the plan (or came
-/// back with an undo), and the analysis new files need. The caller asks for it as an operation of
+/// back with an undo, unless the catalog had kept their rows), and the analysis new files need. The caller asks for it as an operation of
 /// its own, so the change ends when the change does.
 @derive(Eq, Show)
 pub struct FollowUp { rescan: Vec<i64> = [], analyze: Vec<i64> = [] }
@@ -110,7 +110,7 @@ pub struct TidiedUp { plans: Vec<PlanSummary> = [], notes: Vec<str> = [], follow
 pub fn TidiedUp.undoable(tidied: TidiedUp) -> Vec<i64> { [plan.id for plan in tidied.plans if plan.can_undo()] }
 
 /// What restoring held files did: how many came back, why the others did not, and the scans of the
-/// roots they came back into.
+/// roots they came back into, where one is needed.
 @derive(Eq, Show)
 pub struct Restored { restored: i64 = 0, failed: Vec<str> = [], follow_up: FollowUp = FollowUp {} }
 

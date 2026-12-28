@@ -133,11 +133,20 @@ pub fn folder_labels(dirs: [str]) -> Vec<str> {
     out
 }
 
-/// What the folder panel says under a folder: how many tiles it holds, and how the owner chose
+/// How many tiles each of the set's folders holds.
+pub fn tiles_by_folder(set: oriel.tidy.DuplicateSet, rows: [SetRow]) -> Vec<u64> {
+    let places: Map<oriel.tidy.RootFolder, u64> = Map.new()
+    for i in 0..set.folders.len() { places.insert(oriel.tidy.RootFolder { root_id: set.folders[i].root_id, dir: set.folders[i].dir.clone() }, i) }
+    let held: Vec<u64> = Vec.filled(set.folders.len(), 0)
+    for r in rows {
+        if places.get_cloned(oriel.tidy.RootFolder { root_id: r.file.root_id, dir: r.file.dir.clone() }) is .Some(at) { held[at] += 1 }
+    }
+    held
+}
+
+/// What the folder panel says under a folder: that it holds `held` tiles, and how the owner chose
 /// between it and the first folder before.
-pub fn folder_note(set: oriel.tidy.DuplicateSet, rows: [SetRow], folder: u64) -> str {
-    let held: u64 = 0
-    for r in rows { if folder_index(set, r.file) == .Some(folder) { held += 1 } }
+pub fn folder_note(set: oriel.tidy.DuplicateSet, held: u64, folder: u64) -> str {
     let noun = count_versions(set, held)
     if folder == 0 { return "$noun · suggested" }
     let record = match set.folders[folder].standing {

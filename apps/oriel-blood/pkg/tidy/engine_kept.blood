@@ -12,7 +12,10 @@ struct KeptSets { state: CatalogState, root_id: Option<i64>, level: SimilarityLe
 /// when sets are built. This is not only speed: a set a Convert is rewriting stays one set through
 /// the change, its files' prints being gone until the analysis after it, where clusters made afresh
 /// would break it up under the owner.
-struct KeptClusters { prints: i64, root_id: Option<i64>, level: SimilarityLevel, clusters: Vec<SimilarCluster> }
+///
+/// `holding` is the newest holding row there was when they were made: of the files that come back, they
+/// have those held after it, and lack the others.
+struct KeptClusters { prints: i64, holding: i64, root_id: Option<i64>, level: SimilarityLevel, clusters: Vec<SimilarCluster> }
 
 /// An estimate kept while its category holds the same files at the same video quality.
 @derive(Eq, Show)
@@ -42,7 +45,7 @@ priv fn keep_clusters(mut db: bsqlite.Database, mut caches: EngineCaches, root_i
             return
         }
     }
-    caches.clusters.push(KeptClusters { prints, root_id, level, clusters: compute_similar_clusters(mut db, root_id, level)? })
+    caches.clusters.push(KeptClusters { prints, holding: newest_holding(mut db)?, root_id, level, clusters: compute_similar_clusters(mut db, root_id, level)? })
 }
 
 /// Makes sure `caches.sets` holds the duplicate sets under a root at a level, before dismissals.

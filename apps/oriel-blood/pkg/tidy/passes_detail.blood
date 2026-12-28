@@ -40,22 +40,144 @@ pub fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64]) needs { 
 @derive(Eq)
 priv struct LookedAt { path: str, state: ComparedFile }
 
-/// Takes a closer look at these pairs, smaller id first, and stores each answer. Files are read
-/// once a group of pairs that share them, since decoding is nearly all the cost. Without libvips it
-/// stores nothing, and the pairs wait for it.
-pub fn run_comparison_pass(catalog: Catalog, media: Media, pairs: [(i64, i64)]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+/// A look kept from one round to the next, which counts only while its file is as it was read.
+priv struct KeptLook { file: LookedAt, look: StillLook }
+
+/// How many looks the comparison pass keeps at once, a megabyte each. Beside those, each core holds
+/// at most two more while it compares.
+priv const LOOKS_KEPT: u64 = 256
+
+/// How many answers are stored together: a write for each would hold every core up, taking about as
+/// long as comparing two kept looks. A crash loses these at most, and the next analysis asks again.
+priv const STORED_TOGETHER: u64 = 32
+
+/// Takes the closer looks these sets wait for and stores each answer, until none of them waits.
+/// Each answer can make a version join a picture rather than head one, which changes what the
+/// versions after it meet, so this goes round by round. Decoding is nearly all the cost, so a look
+/// is kept for the rounds after it, and sets are taken so many at a time that theirs fit. Without
+/// libvips it stores nothing, and the sets wait for it.
+pub fn run_comparison_pass(catalog: Catalog, media: Media, sets: [WaitingSet]) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let .Some(vips) = media.vips else { return }
-    let ids: Vec<i64> = []
-    for pair in pairs {
-        ids.push(pair.0)
-        ids.push(pair.1)
+    settle_sets(catalog, vips, sets, LOOKS_KEPT)?
+}
+
+/// `run_comparison_pass`, keeping at most `room` looks.
+fn settle_sets(catalog: Catalog, vips: oriel.media.Vips, sets: [WaitingSet], room: u64) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    Progress.phase("Looking closer at similar versions", files_waiting(sets))
+    let looked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let next: u64 = 0
+    let ended: u64 = 0
+    while next < sets.len {
+        let batch: Vec<LinkedSet> = []
+        let from = next
+        let wanted: u64 = 0
+        while next < sets.len {
+            // One pair is one round, which needs nothing kept.
+            let looks = if sets[next].pairs.len() == 1 { 0 } else { sets[next].files.ids.len() }
+            if next > from && wanted + looks > room { break }
+            wanted += looks
+            batch.push(sets[next].files.clone())
+            next += 1
+        }
+        let files = files_waiting(sets[from..next])
+        settle_batch(catalog, vips, move batch, room, looked, ended, files)?
+        ended += files
+        looked.store(ended, .Release)
+        Progress.done(ended)
     }
-    let files = catalog.ask { mut db => try looked_at_files(mut db, ids) }?
-    let groups = pairs_by_group(pairs)
-    for_each_concurrent(groups.len(), per_core(), 1, "Looking closer at similar versions") { index, _ => try {
-        let answers = compare_group(vips, groups[index], files)
-        catalog.ask { mut db => try record_comparisons(mut db, answers) }?
-    } }?
+}
+
+/// Settles sets whose looks are kept together. They are the pass's files from `ended` up to
+/// `ended + files`: a file is done once its look is kept, its set's only pair is answered, or its set
+/// waits for it no more.
+priv fn settle_batch(
+    catalog: Catalog, vips: oriel.media.Vips, move linked: Vec<LinkedSet>, room: u64,
+    looked: std.sync.Atomic<u64>, ended: u64, files: u64,
+) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.domain.Unicode, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let kept: Map<i64, KeptLook> = Map.new()
+    let asked: Vec<(i64, i64)> = []
+    loop {
+        // The sets as the catalog has them now, worked out again without the root's other sets.
+        let (sets, states) = catalog.ask { mut db => try waiting_now(mut db, linked) }?
+        let pairs = pairs_to_compare(sets)
+        if pairs.is_empty() || pairs == asked { return }
+        let settled = ended + files - std.num.min(files_waiting(sets), files)
+        if settled > looked.load(.Acquire) {
+            looked.store(settled, .Release)
+            Progress.done(settled)
+        }
+
+        let wanted = looks_to_keep(sets, kept, room)
+        kept.retain { id, held =>
+            wanted.contains(id) && (if states.get_view(id) is .Some(now) { now == held.file } else { true })
+        }
+        let missing: Vec<i64> = [id for id in wanted.keys_view() if !kept.contains(id)]
+        let taken: std.sync.Mutex<Vec<KeptLook>> = std.sync.Mutex.new([])
+        let taking = try run_concurrently(missing.len(), per_core(), 1, { index, _ =>
+            if states.get_cloned(missing[index]) is .Some(file) {
+                if (try look_at_still(vips, file.path)) is .Ok(look) {
+                    taken.with { mut looks => looks.push(KeptLook { file, look }) }
+                }
+            }
+            Progress.done(std.num.min(looked.fetch_add(1, .AcqRel) + 1, ended + files))
+            .Ok(())
+        })
+        let looks = std.sync.Mutex.into_inner(move taken)
+        for look in move looks {
+            let id = look.file.state.id
+            kept.insert(id, move look)
+        }
+        taking?
+
+        let groups = pairs_by_look(pairs, kept)
+        let pending: std.sync.Mutex<Vec<Compared>> = std.sync.Mutex.new([])
+        let comparing = try run_concurrently(groups.len(), per_core(), 1, { index, _ => try {
+            let answers = compare_group(vips, groups[index], states, kept)
+            let full = pending.with { mut held =>
+                held.append_copy(answers)
+                if held.len() < STORED_TOGETHER { [] } else { std.mem.take(mut held) }
+            }
+            if !full.is_empty() { catalog.ask { mut db => try record_comparisons(mut db, full) }? }
+            // A set's only pair, as in a set of two: its answer nearly always settles the set.
+            let pair = groups[index].pairs[0]
+            if !kept.contains(pair.0) && !kept.contains(pair.1) {
+                Progress.done(std.num.min(looked.fetch_add(2, .AcqRel) + 2, ended + files))
+            }
+        } })
+        // Stopped or not, what was answered is kept.
+        let rest = std.sync.Mutex.into_inner(move pending)
+        catalog.ask { mut db => try record_comparisons(mut db, rest) }?
+        comparing?
+        linked = [set.files.clone() for set in sets]
+        asked = move pairs
+    }
+}
+
+/// How many files the pairs these sets wait for name.
+priv fn files_waiting(sets: [WaitingSet]) -> u64 {
+    let ids: Map<i64, bool> = Map.new()
+    for set in sets {
+        for pair in set.pairs {
+            ids.insert(pair.0, true)
+            ids.insert(pair.1, true)
+        }
+    }
+    ids.len()
+}
+
+/// Those of these sets that wait for closer looks now, and the files their pairs name.
+priv fn waiting_now(mut db: bsqlite.Database, linked: [LinkedSet]) -> (Vec<WaitingSet>, Map<i64, LookedAt>) needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let settings = read_settings(mut db)?
+    let ids: Vec<i64> = []
+    for link in linked { ids.append_copy(link.ids) }
+    let facts = load_set_facts(mut db, ids, settings)?
+    let sets = sets_to_compare(duplicate_sets(linked, facts, settings), facts.dismissals)
+    let named: Vec<i64> = []
+    for pair in pairs_to_compare(sets) {
+        named.push(pair.0)
+        named.push(pair.1)
+    }
+    (sets, looked_at_files(mut db, named)?)
 }
 
 priv fn looked_at_files(mut db: bsqlite.Database, ids: [i64]) -> Map<i64, LookedAt> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -70,45 +192,88 @@ priv fn looked_at_files(mut db: bsqlite.Database, ids: [i64]) -> Map<i64, Looked
     files
 }
 
-/// The pairs, together with every pair they are linked to through a file.
-priv fn pairs_by_group(pairs: [(i64, i64)]) -> Vec<Vec<(i64, i64)>> {
-    let links = DisjointSets.new()
-    for pair in pairs { links.union(pair.0, pair.1, 0) }
-    let group_of: Map<i64, u64> = Map.new()
-    let groups: Vec<Vec<(i64, i64)>> = []
-    for set in links.clusters() {
-        for id in set.ids { group_of.insert(id, groups.len()) }
-        groups.push([])
+/// Which looks to have in hand for this round, at most `room`: those in the most pairs first, since
+/// one still heads a round and every later version meets it, then those kept already. A set that
+/// waits for a single pair has none read ahead for it, as this round is nearly always its last.
+priv fn looks_to_keep(sets: [WaitingSet], kept: Map<i64, KeptLook>, room: u64) -> Map<i64, bool> {
+    let pairs_of: Map<i64, u64> = Map.new()
+    for id in kept.keys_view() { pairs_of.insert(id, 0) }
+    for set in sets {
+        for pair in set.pairs {
+            for id in [pair.0, pair.1] {
+                if set.pairs.len() > 1 || kept.contains(id) { pairs_of.insert(id, (pairs_of.get_cloned(id) ?? 0) + 1) }
+            }
+        }
     }
+    let ids = pairs_of.keys()
+    ids.sort_by { one, other =>
+        (pairs_of.get_cloned(other) ?? 0).cmp(pairs_of.get_cloned(one) ?? 0)
+            .then(kept.contains(other).cmp(kept.contains(one)))
+            .then(one.cmp(other))
+    }
+    ids.truncate(room)
+    let wanted: Map<i64, bool> = Map.new()
+    for id in ids { wanted.insert(id, true) }
+    wanted
+}
+
+/// Pairs that share the file `still`.
+priv struct PairGroup { still: i64, pairs: Vec<(i64, i64)> }
+
+/// The pairs as pieces of work. Those of a still whose look is not kept go together, so that it is
+/// read once a round.
+priv fn pairs_by_look(pairs: [(i64, i64)], kept: Map<i64, KeptLook>) -> Vec<PairGroup> {
+    let group_of: Map<i64, u64> = Map.new()
+    let groups: Vec<PairGroup> = []
     for pair in pairs {
-        if group_of.get_cloned(pair.0) is .Some(group) { groups[group].push(pair) }
+        let still = if kept.contains(pair.0) { pair.1 } else { pair.0 }
+        if kept.contains(still) {
+            groups.push(PairGroup { still, pairs: [pair] })
+        } else if group_of.get_cloned(still) is .Some(group) {
+            groups[group].pairs.push(pair)
+        } else {
+            group_of.insert(still, groups.len())
+            groups.push(PairGroup { still, pairs: [pair] })
+        }
     }
     groups
 }
 
-/// A pair that cannot be read keeps both files, until the next analysis asks again.
-priv fn compare_group(vips: oriel.media.Vips, pairs: [(i64, i64)], files: Map<i64, LookedAt>) -> Vec<Compared> needs { oriel.media.Native } {
-    // Each file's place in `states` and `looks`; one the catalog has dropped has none.
-    let places: Map<i64, u64> = Map.new()
-    let states: Vec<ComparedFile> = []
-    let looks: Vec<Option<StillLook>> = []
+/// Compares a group's pairs, reading here whatever look is not kept. A pair that cannot be read
+/// keeps both files, until the next analysis asks again.
+priv fn compare_group(vips: oriel.media.Vips, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { oriel.media.Native } {
+    if kept.get_view(group.still) is .Some(held) { return compare_with(vips, held.look, group, files, kept) }
+    let .Some(file) = files.get_view(group.still) else { return [] }
+    if (try look_at_still(vips, file.path)) is .Ok(look) { return compare_with(vips, look, group, files, kept) }
     let answers: Vec<Compared> = []
-    for pair in pairs {
-        for id in [pair.0, pair.1] {
-            if places.contains(id) { continue }
-            if files.get_cloned(id) is .Some(file) {
-                places.insert(id, looks.len())
-                states.push(file.state)
-                looks.push((try look_at_still(vips, file.path)).ok())
-            }
+    for pair in group.pairs { if answered(pair, files, .Unreadable) is .Some(answer) { answers.push(answer) } }
+    answers
+}
+
+/// Compares a look with those of the files its group pairs it with.
+priv fn compare_with(vips: oriel.media.Vips, look: StillLook, group: PairGroup, files: Map<i64, LookedAt>, kept: Map<i64, KeptLook>) -> Vec<Compared> needs { oriel.media.Native } {
+    let answers: Vec<Compared> = []
+    for pair in group.pairs {
+        let id = if pair.0 == group.still { pair.1 } else { pair.0 }
+        let found: CloserLook = .Unreadable
+        if kept.get_view(id) is .Some(held) {
+            found = closer_look(look, held.look)
+        } else if files.get_view(id) is .Some(file) {
+            if (try look_at_still(vips, file.path)) is .Ok(other) { found = closer_look(look, other) }
         }
-        let .Some(left) = places.get_cloned(pair.0) else { continue }
-        let .Some(right) = places.get_cloned(pair.1) else { continue }
-        let answer: CloserLook = .Unreadable
-        if looks[left] is .Some(left_look) && looks[right] is .Some(right_look) {
-            answer = if look_shows_variant(left_look, right_look) { .Different } else { .Copies }
-        }
-        answers.push(Compared { left: states[left], right: states[right], answer })
+        if answered(pair, files, found) is .Some(answer) { answers.push(answer) }
     }
     answers
+}
+
+/// What two looks show, whichever of the two comes first.
+priv fn closer_look(one: StillLook, other: StillLook) -> CloserLook {
+    if look_shows_variant(one, other) { .Different } else { .Copies }
+}
+
+/// A pair's answer with the states it holds for, or `.None` when the catalog has dropped a file.
+priv fn answered(pair: (i64, i64), files: Map<i64, LookedAt>, answer: CloserLook) -> Option<Compared> {
+    let .Some(left) = files.get_view(pair.0) else { return .None }
+    let .Some(right) = files.get_view(pair.1) else { return .None }
+    .Some(Compared { left: left.state, right: right.state, answer })
 }

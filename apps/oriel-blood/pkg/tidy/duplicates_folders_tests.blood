@@ -64,3 +64,43 @@ test "settings lists groups best first and the owner's order wins" {
     // Folders the order leaves out still go by what the owner did.
     assert history.standing_between(in_root("art/twitter/x"), in_root("art/danbooru/y")) == .Some(.Record { won: 2, lost: 0 })
 }
+
+priv fn drawn_folder(mut state: u64) -> str {
+    let parts: Vec<str> = ["${random_below(mut state, 3)}" for _ in 0..random_below(mut state, 5)]
+    std.text.join(parts, "/")
+}
+
+test "a folder's score is how it stands against each other folder" {
+    let state: u64 = 0x9e3779b97f4a7c15
+    let ordered: u64 = 0
+    let decided: u64 = 0
+    for _ in 0..2000 {
+        let orders: Vec<FolderOrder> = []
+        for _ in 0..random_below(mut state, 4) {
+            let folders: Vec<str> = [drawn_folder(mut state) for _ in 0..random_below(mut state, 8)]
+            orders.push(FolderOrder { root_id: random_below(mut state, 2).to_i64(), depth: random_below(mut state, 5), folders })
+        }
+        let history = FolderHistory.new(orders)
+        for _ in 0..random_below(mut state, 30) {
+            let root = random_below(mut state, 2).to_i64()
+            let kept = drawn_folder(mut state)
+            history.record(root, kept, drawn_folder(mut state))
+        }
+        let folders: Vec<RootFolder> = []
+        for _ in 0..random_below(mut state, 20) { folders.push(RootFolder { root_id: random_below(mut state, 2).to_i64(), dir: drawn_folder(mut state) }) }
+        let expected: Vec<i64> = []
+        for folder in folders {
+            let score: i64 = 0
+            for other in folders {
+                match history.standing_between(folder, other) {
+                    .Some(.Ordered { first }) => { ordered += 1; score += if first { 1 } else { -1 } }
+                    .Some(.Record { won, lost }) => { decided += 1; score += sign_of(won - lost) }
+                    .None => {}
+                }
+            }
+            expected.push(score)
+        }
+        assert history.scores(folders) == expected
+    }
+    assert ordered > 1000 && decided > 1000
+}

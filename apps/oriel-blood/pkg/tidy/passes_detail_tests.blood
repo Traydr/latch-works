@@ -1,0 +1,119 @@
+/// Closer looks on real pictures: what is kept between rounds never shows in the answers.
+namespace oriel.tidy
+
+/// Draws one picture with a small lighter spot at `spot`, which a print misses and a closer look
+/// finds, or none at 0.
+priv fn draw_picture(media: Media, source: str, spot: u64, path: str) needs { Works } fails { oriel.tools.ToolError } {
+    let box = if spot == 0 { "null" } else { "drawbox=x=${spot * 90}:y=${spot * 60}:w=14:h=14:color=white@0.35:t=fill" }
+    run_tool(media.ffmpeg.clone() ?? "", ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "$source=s=800x600", "-vf", box, "-frames:v", "1", "-q:v", "3", path.clone()])?
+}
+
+/// Every stored answer, and the sets they make.
+priv fn answers_and_sets(core: EngineCore, root_id: i64) -> (Vec<str>, str) needs { std.sys.Fs, oriel.domain.Unicode } fails { TidyError } {
+    core.read { mut db, mut caches => try {
+        let rows = db.query("SELECT left_id, right_id, variant, left_size, right_size FROM file_comparisons ORDER BY left_id, right_id")?
+        let answers: Vec<str> = []
+        for row in rows.rows { answers.push("${cell_int(row, 0)?} ${cell_int(row, 1)?} ${cell_int(row, 2)?} ${cell_int(row, 3)?} ${cell_int(row, 4)?}") }
+        keep_root_sets(mut db, mut caches, root_id)?
+        (answers, "${caches.sets}")
+    } }?
+}
+
+/// Settles a root's sets the plain way: every pair of every round reads both its files.
+priv fn settle_afresh(core: EngineCore, vips: oriel.media.Vips, root_id: i64) needs { Works } fails { TidyError, oriel.media.Error } {
+    loop {
+        let sets = core.read { mut db, mut caches => try sets_waiting(mut db, mut caches, root_id) }?
+        let pairs = pairs_to_compare(sets)
+        if pairs.is_empty() { return }
+        for pair in pairs {
+            let files = core.catalog.ask { mut db => try looked_at_files(mut db, [pair.0, pair.1]) }?
+            let .Some(left) = files.get_cloned(pair.0) else { return }
+            let .Some(right) = files.get_cloned(pair.1) else { return }
+            let answer = closer_look(look_at_still(vips, left.path)?, look_at_still(vips, right.path)?)
+            core.catalog.ask { mut db => try record_comparisons(mut db, [Compared { left: left.state, right: right.state, answer }]) }?
+        }
+    }
+}
+
+priv fn forget_answers(core: EngineCore) needs { std.sys.Fs } fails { TidyError } {
+    core.catalog.ask { mut db => try { let _ = db.exec("DELETE FROM file_comparisons")? } }?
+}
+
+/// When `at` files are done, puts a picture in another's place, or cancels when given none.
+priv layer Interrupted(at: u64, engine: TidyEngine, swapped: (str, str), pause: oriel.runtime.PauseToken): Progress needs { Progress, std.sys.Fs, oriel.runtime.Sys } {
+    fn done(count: u64) {
+        if count == at {
+            if swapped.0.is_empty() { pause.cancel_token().cancel() } else { swap_picture(engine, swapped.0, swapped.1) }
+        }
+        Progress.done(count)
+    }
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+    ..
+}
+
+/// Puts another picture in a file's place and has the catalog know, as a scan and its analysis would.
+priv fn swap_picture(engine: TidyEngine, path: str, other: str) needs { std.sys.Fs, oriel.runtime.Sys } {
+    let _: Option<()> = try {
+        let picture = std.sys.Fs.read(other)?
+        // Once: the last count is reported again as the pass ends.
+        if std.sys.Fs.read(path)? == picture { return }
+        std.sys.Fs.write(path, picture)?
+        let facts = oriel.runtime.facts(path)?
+        let id = "(SELECT id FROM files WHERE name = '${base_name(path)}')"
+        engine.query { mut db => try {
+            let _ = db.exec("UPDATE file_details SET size = ${facts.size}, mtime_ms = mtime_ms + 1000 WHERE file_id = $id")?
+            let _ = db.exec("UPDATE files SET size = ${facts.size}, mtime_ms = mtime_ms + 1000 WHERE id = $id")?
+        } }?
+    }
+}
+
+test "closer looks answer alike whatever is kept, stopped or changed on the way" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-closer")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let media = Media.locate()
+        let .Some(vips) = media.vips else { fail TidyError.NothingToDo }
+        let folder = temp.join("archive")?
+        std.sys.Fs.make_dir_all(folder)?
+        for spot in 0..5 { draw_picture(media, "testsrc2", spot, "$folder/scene-$spot.png")? }
+        for spot in [0u64, 3] { draw_picture(media, "testsrc2", spot, "$folder/copy-$spot.jpg")? }
+        for spot in 0..3 { draw_picture(media, "mandelbrot", spot, "$folder/other-$spot.png")? }
+        let engine = open_engine(temp.path(), media)?
+        defer engine.close()
+        let _ = engine.update_settings(Settings { spot_variants: true })?
+        let root = engine.add_root(folder)?
+        let _ = engine.run(engine.ask(.Scan { root_id: root.id }))?
+        let _ = engine.run(engine.ask(.Analyze { root_id: root.id, kind: .AskedFor }))?
+        let core = engine.lend()?
+        defer close_core(move core)
+
+        forget_answers(core)?
+        settle_afresh(core, vips, root.id)?
+        let expected = answers_and_sets(core, root.id)?
+        assert expected.0.len() > 20
+        for room in [1u64, 3, 256] {
+            forget_answers(core)?
+            let sets = core.read { mut db, mut caches => try sets_waiting(mut db, mut caches, root.id) }?
+            settle_sets(core.catalog, vips, sets, room)?
+            assert answers_and_sets(core, root.id)? == expected
+        }
+
+        // Stopped part way, the next analysis goes on from there.
+        forget_answers(core)?
+        let stopped = provide { Interrupted(9, engine, ("", ""), unwatched()) } { try compare_closer(core, root.id) }
+        assert stopped.err() == .Some(.Cancelled)
+        compare_closer(core, root.id)?
+        assert answers_and_sets(core, root.id)? == expected
+
+        // A file that turns into a copy of another once its look is kept is looked at again.
+        forget_answers(core)?
+        let copy = temp.join("copy.jpg")?
+        draw_picture(media, "testsrc2", 0, copy)?
+        provide { Interrupted(10, engine, ("$folder/scene-4.png", copy), unwatched()) } { compare_closer(core, root.id)? }
+        let changed = answers_and_sets(core, root.id)?
+        assert changed != expected
+        forget_answers(core)?
+        settle_afresh(core, vips, root.id)?
+        assert answers_and_sets(core, root.id)? == changed
+    } }
+}

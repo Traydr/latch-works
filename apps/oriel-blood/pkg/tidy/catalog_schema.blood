@@ -250,6 +250,77 @@ pub fn catalog_migrations() -> Vec<str> {
     DELETE FROM file_comparisons WHERE right_id = NEW.id;
   END;
         "
+        // What is kept of files in holding (`catalog_held.blood`). A file's new bytes end the closer looks
+        // kept with the files it was compared with, as they end its own.
+        r"
+  CREATE TABLE held_files (
+    holding_id INTEGER PRIMARY KEY REFERENCES holding(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL,
+    held_ctime_ms REAL NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ms REAL NOT NULL,
+    ctime_ms REAL NOT NULL,
+    dev TEXT NOT NULL,
+    ino TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    format TEXT,
+    ext_mismatch INTEGER NOT NULL,
+    probe_version INTEGER NOT NULL,
+    probe_error TEXT,
+    width INTEGER,
+    height INTEGER,
+    frames INTEGER,
+    has_alpha INTEGER,
+    duration_ms REAL,
+    video_codec TEXT,
+    audio_codec TEXT,
+    audio_streams INTEGER,
+    bitrate REAL,
+    head_hash TEXT,
+    sha256 TEXT,
+    fingerprint_version INTEGER NOT NULL,
+    fingerprint TEXT,
+    fingerprint_error TEXT,
+    loudness_version INTEGER NOT NULL,
+    loudness_max_db REAL,
+    optimize_not_smaller INTEGER NOT NULL,
+    shrink_not_smaller INTEGER NOT NULL,
+    reencoded INTEGER NOT NULL,
+    print_version INTEGER,
+    print BLOB,
+    print_error TEXT
+  ) WITHOUT ROWID;
+  CREATE TABLE held_comparisons (
+    holding_id INTEGER NOT NULL REFERENCES held_files(holding_id) ON DELETE CASCADE,
+    other_id INTEGER NOT NULL,
+    left_id INTEGER NOT NULL,
+    right_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    left_size INTEGER NOT NULL,
+    left_mtime_ms REAL NOT NULL,
+    right_size INTEGER NOT NULL,
+    right_mtime_ms REAL NOT NULL,
+    variant INTEGER NOT NULL,
+    PRIMARY KEY (holding_id, other_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX held_comparisons_other ON held_comparisons (other_id);
+  CREATE TRIGGER held_file_left
+    AFTER UPDATE OF state ON holding
+    WHEN NEW.state NOT IN ('moving', 'held', 'restoring')
+  BEGIN
+    DELETE FROM held_files WHERE holding_id = NEW.id;
+  END;
+  DROP TRIGGER file_changed_forget_details;
+  CREATE TRIGGER file_changed_forget_details
+    AFTER UPDATE OF fingerprint ON files
+    WHEN OLD.fingerprint IS NOT NULL AND NEW.fingerprint IS NULL
+  BEGIN
+    DELETE FROM file_details WHERE file_id = NEW.id;
+    DELETE FROM file_comparisons WHERE left_id = NEW.id;
+    DELETE FROM file_comparisons WHERE right_id = NEW.id;
+    DELETE FROM held_comparisons WHERE other_id = NEW.id;
+  END;
+        "
     ]
 }
 
