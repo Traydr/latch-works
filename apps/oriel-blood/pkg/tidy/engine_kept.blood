@@ -1,7 +1,12 @@
-/// What the engine keeps while the catalog stays as it is: duplicate sets, similar clusters,
-/// Overview's numbers, the Library's convertible files, and Convert's estimates.
+/// What the engine keeps while the catalog stays as it is: duplicate sets, similar clusters, Overview's
+/// numbers, the Library's order, counts and convertible files, and Convert's samples and estimates.
 ///
-/// Whoever holds the caches holds the catalog too, so nothing changes under a result being made.
+/// One rule ends them: each is kept with the `CatalogState` it was read at, and given only while the
+/// catalog still stands there, which no write leaves as it was. Two go by a rule of their own: the
+/// clusters by the prints' generation, and the estimates by the files they were made for. Whoever holds
+/// the caches holds the catalog too, so nothing changes under an answer being made.
+///
+/// Of the Library and the samples only the last asked for are kept: a number a file, and a few files.
 namespace oriel.tidy
 
 /// What the kept duplicate sets were computed from; they stand while nothing in the catalog changed.
@@ -21,6 +26,26 @@ struct KeptClusters { prints: i64, holding: i64, root_id: Option<i64>, level: Si
 @derive(Eq, Show)
 struct KeptEstimate { root_id: i64, files: i64, bytes: i64, stamp: i64, quality: VideoQuality, estimate: OptimizeEstimate }
 
+/// What Convert's estimates are made from: each category's count and the files to sample.
+struct KeptSamples { state: CatalogState, root_id: i64, categories: Vec<(CategoryCount, Vec<OptimizeCandidate>)> }
+
+/// Makes sure `caches.samples` is a root's. Its categories' estimates are asked for one by one, and each
+/// would read the whole root.
+priv fn keep_samples(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = catalog_state(db, caches.scratch)
+    if caches.samples is .Some(kept) && kept.state == state && kept.root_id == root_id { return }
+    let scan = find_optimize_candidates(mut db, root_id)?
+    let none: [i64] = []
+    let categories: Vec<(CategoryCount, Vec<OptimizeCandidate>)> = []
+    for count in summarize_candidates(scan, none).categories {
+        let pool: Vec<(i64, u64)> = [(scan.candidates[at].record.size, at) for at in 0..scan.candidates.len() if scan.candidates[at].change.category == count.category]
+        // Equal sizes stay in the candidates' order.
+        pool.sort()
+        categories.push((count.clone(), [scan.candidates[pool[at].1].clone() for at in sample_places(count.category, pool.len())]))
+    }
+    caches.samples = .Some(KeptSamples { state, root_id, categories })
+}
+
 struct EngineCaches {
     /// The writes that change nothing in the catalog: its scratch table's and the estimates'.
     scratch: ScratchWrites = ScratchWrites {}
@@ -28,7 +53,12 @@ struct EngineCaches {
     sets: Vec<ComputedSet> = []
     clusters: Vec<KeptClusters> = []
     overviews: Map<i64, (CatalogState, Tidy)> = Map.new()
+    /// Of each root, when `convertible_files` was last made right.
     convertible: Map<i64, CatalogState> = Map.new()
+    /// The Library's order as last scrolled, and its counts as last asked for.
+    order: Option<(CatalogState, LibraryOrder)> = .None
+    facets: Option<(CatalogState, FileFilter, FileFacets)> = .None
+    samples: Option<KeptSamples> = .None
     capabilities: Option<EncoderCapabilities> = .None
     /// Those of earlier runs with them, read as the engine opens.
     estimates: Vec<KeptEstimate> = []
@@ -70,23 +100,40 @@ priv fn duplicate_page(mut db: bsqlite.Database, mut caches: EngineCaches, reque
     page
 }
 
-/// Convert's candidates under a root, recorded as the Library's convertible files.
-priv fn convert_candidates(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> CandidateScan needs { std.sys.Fs } fails { bsqlite.Error } {
-    let scan = find_optimize_candidates(mut db, root_id)?
-    let files: Vec<(i64, OptimizeCategory)> = [(candidate.record.id, candidate.change.category) for candidate in scan.candidates]
-    record_convertible(mut db, mut caches.scratch, root_id, files)?
-    // The Library's convertible files are these until the catalog changes.
-    caches.convertible.insert(root_id, catalog_state(db, caches.scratch))
-    scan
-}
-
-/// Records the convertible files of a root (or every root) for Library queries.
+/// Records the convertible files of a root (or every root) for Library queries. Only they read them, so
+/// only they have them written.
 priv fn prepare_convertible(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let roots: Vec<i64> = if root_id is .Some(id) { [id] } else { [root.id for root in list_roots(mut db)?] }
     for id in roots {
         if caches.convertible.get_cloned(id) == .Some(catalog_state(db, caches.scratch)) { continue }
-        let _ = convert_candidates(mut db, mut caches, id)?
+        let files: Vec<(i64, OptimizeCategory)> = [(candidate.record.id, candidate.change.category) for candidate in find_optimize_candidates(mut db, id)?.candidates]
+        record_convertible(mut db, mut caches.scratch, id, files)?
+        caches.convertible.insert(id, catalog_state(db, caches.scratch))
     }
+}
+
+/// A page of the Library. The first alone is quicker than the order of every file; one further down has
+/// that kept, for those after it. A filter by convertible files needs them recorded first.
+priv fn library_page(mut db: bsqlite.Database, mut caches: EngineCaches, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = catalog_state(db, caches.scratch)
+    if caches.order is .Some(kept) && kept.0 == state && kept.1.answers(query) { return kept.1.page(mut db, query)? }
+    caches.order = .None
+    if query.offset == 0 { return list_files(mut db, query)? }
+    // Too many long paths to order at once: the page alone may still do.
+    let .Ok(order) = try library_order(mut db, query) else { return list_files(mut db, query)? }
+    let page = order.page(mut db, query)?
+    caches.order = .Some((state, order))
+    page
+}
+
+/// The Library's counts for a filter. A new sort asks for them again too.
+priv fn library_facets(mut db: bsqlite.Database, mut caches: EngineCaches, filter: FileFilter) -> FileFacets needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = catalog_state(db, caches.scratch)
+    if caches.facets is .Some(kept) && kept.0 == state && kept.1 == filter { return kept.2.clone() }
+    prepare_convertible(mut db, mut caches, filter.root_id)?
+    let facets = file_facets(mut db, filter)?
+    caches.facets = .Some((state, filter.clone(), facets.clone()))
+    facets
 }
 
 /// The files the open duplicate sets' suggestions would remove. Convert and Shrink would save on
@@ -102,7 +149,7 @@ priv fn removable_copies(mut db: bsqlite.Database, mut caches: EngineCaches, roo
 
 priv fn optimize_summary(mut db: bsqlite.Database, mut caches: EngineCaches, root_id: i64) -> OptimizeSummary needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
     let removable = removable_copies(mut db, mut caches, root_id)?
-    let summary = summarize_candidates(convert_candidates(mut db, mut caches, root_id)?, removable)
+    let summary = summarize_candidates(find_optimize_candidates(mut db, root_id)?, removable)
     caches.attach_estimates(root_id, read_settings(mut db)?.reencode_quality, mut summary)
     summary
 }
@@ -144,7 +191,7 @@ priv fn make_overview(mut db: bsqlite.Database, mut caches: EngineCaches, root_i
     let exact: Vec<u64> = [index for index in open if caches.sets[index].set.kind == .Exact]
     let similar: Vec<u64> = [index for index in open if caches.sets[index].set.kind == .Similar]
     let duplicates = DuplicateTotalsByKind { exact: duplicate_totals(caches.sets, exact), similar: duplicate_totals(caches.sets, similar) }
-    let scan = convert_candidates(mut db, mut caches, root_id)?
+    let scan = find_optimize_candidates(mut db, root_id)?
     let from_convert: Map<i64, OptimizeCategory> = Map.new()
     for candidate in scan.candidates {
         if candidate.change.category is .VideoRemux | .VideoConvert { from_convert.insert(candidate.record.id, candidate.change.category) }

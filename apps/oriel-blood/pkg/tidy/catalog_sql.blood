@@ -182,19 +182,30 @@ pub fn texts_of(rows: bsqlite.RowSet) -> Vec<str> fails { bsqlite.Error } {
 /// Runs one write `count` times as a prepared statement, with the values `row` gives for each
 /// index in `?1`, `?2`, ... order.
 pub fn run_each(mut db: bsqlite.Database, sql: str, count: u64, row: (u64) -> Vec<bsqlite.OwnedVal> from { row }) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if count == 0 { return }
+    let _ = query_each(mut db, sql, count, row)?
+}
+
+/// `run_each` for a SELECT, whose text would otherwise be read each time: all it finds, in that order.
+pub fn query_each(mut db: bsqlite.Database, sql: str, count: u64, row: (u64) -> Vec<bsqlite.OwnedVal> from { row }) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<bsqlite.OutRow> = []
+    if count == 0 { return found }
     let statement = db.prepare(sql)?
     let result = try {
         for index in 0..count {
             let values = row(index)
             for column in 0..values.len() { statement.bind((column + 1).to_u32(), values[column])? }
-            while statement.step(mut db)? is .Row {}
+            while statement.step(mut db)? is .Row {
+                let cells: Vec<bsqlite.OwnedVal> = Vec.with_capacity(statement.column_count().to_u64())
+                for column in 0..statement.column_count() { cells.push(statement.column(column)?.to_owned()) }
+                found.push(bsqlite.OutRow { vals: cells, keys: [], ord: 0, bytes: 0 })
+            }
             statement.reset(mut db)?
         }
     }
     let end = finish_statement(move statement, mut db)
     result?
     end?
+    found
 }
 
 /// How many ids one query of `each_row` and `each_row_of` covers. `bsqlite` keeps at most 128 MB for a
@@ -253,8 +264,8 @@ pub fn FileSlices.each(slices: FileSlices, mut db: bsqlite.Database, sql: str, m
     for row in query_named(mut db, sql, params)?.rows { each(row)? }
 }
 
-/// `each_row` for the rows of these ids, each once, in the order of their ids. The SELECT also has
-/// `IN (SELECT value FROM json_each(:ids))`.
+/// `each_row` for the rows of these ids, each once, the lowest slice first. The SELECT also has
+/// `IN (SELECT value FROM json_each(:ids))`, and says the order within a slice.
 pub fn each_row_of(mut db: bsqlite.Database, ids: [i64], sql: str, mut params: SqlParams, each: (bsqlite.OutRow) -> () from { each } fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
     let sorted = ids.to_vec()
     sorted.sort()

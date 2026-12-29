@@ -211,9 +211,8 @@ priv fn few_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileR
     ids.sort()
     ids.dedup()
     let records: Vec<FileRecord> = Vec.with_capacity(ids.len())
-    for id in ids {
-        for row in db.query_params("SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id = ?1", [.Int(id)])?.rows { records.push(FileRecord.from_row(row)?) }
-    }
+    let rows = query_each(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id = ?1", ids.len()) { index => [.Int(ids[index])] }?
+    for row in rows { records.push(FileRecord.from_row(row)?) }
     records
 }
 
@@ -251,7 +250,7 @@ pub struct FileIdentity { ctime_ms: i64, dev: str, ino: str }
 pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str, identity: FileIdentity) needs { std.sys.Fs } fails { bsqlite.Error } {
     let name = name_of(rel_path)
     let ext = extension_of(name)
-    let rows = db.query_params("SELECT format FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
+    let rows = db.query_params("SELECT format, id FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
     let mismatch = false
     if !rows.is_empty() && cell_format(rows.rows[0], 0)? is .Some(format) { mismatch = is_extension_mismatch(format, ext) }
     let params = SqlParams.new()
@@ -266,6 +265,11 @@ pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root
     params.flag("mismatch", mismatch)
     params.int("root_id", root_id)
     params.text("from", from)
+    // Its old root's list would keep it, and the Library's filter asks for no root.
+    if new_root != root_id && !rows.is_empty() {
+        // By its id: asked for with a subquery, every convertible file is read for each one moved.
+        let _ = db.exec_params("DELETE FROM convertible_files WHERE id = ?1", [.Int(cell_int(rows.rows[0], 1)?)])?
+    }
     let _ = execute_named(mut db, "UPDATE files SET root_id = :new_root, rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
       ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
       ext_mismatch = CASE WHEN format IS NULL THEN 0 ELSE :mismatch END
