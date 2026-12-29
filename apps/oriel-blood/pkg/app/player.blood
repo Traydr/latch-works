@@ -4,7 +4,7 @@ namespace oriel.app
 
 /// The pause before a step that is input, so the last one's effect is on screen.
 priv const BEFORE_INPUT_MS: u64 = 120
-/// The longest a shot waits for motion to end: a spinner never does.
+/// The longest a shot waits for motion to end.
 priv const SETTLES_MS: u64 = 900
 
 struct Player {
@@ -23,6 +23,9 @@ struct Player {
 }
 
 fn Player.new(move steps: Vec<Step>) -> Player { Player { steps } }
+
+/// Whether a shot is next, which is of what the window last showed.
+fn Player.takes_shot(p: Player) -> bool { p.at < p.steps.len() && p.steps[p.at] is .Shot { .. } }
 
 /// Runs the next step if it is time, and says how long the loop may sleep.
 fn play_step(mut a: App, mut s: Loop, mut sh: ui.Window, w: ui.Scene<oriel.msg.Msg>, next: Option<u64>) -> u64 needs {

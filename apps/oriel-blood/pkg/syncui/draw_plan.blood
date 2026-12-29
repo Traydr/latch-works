@@ -253,7 +253,7 @@ fn file_cells(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, item: oriel.syn
     let caption = oriel.kit.regular(oriel.kit.CAPTION)
     v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v =>
         match state {
-            .Active => oriel.kit.spinner(mut v, "mark", 16.0, p.primary)
+            .Active => oriel.kit.spinner(mut v, cx, "mark", 16.0, p.primary)
             .Done | .Skipped { .. } => oriel.kit.icon(mut v, "mark", .Check, 16.0, p.success)
             .Failed { .. } => oriel.kit.icon(mut v, "mark", .Close, 16.0, p.danger)
             .Waiting => {}

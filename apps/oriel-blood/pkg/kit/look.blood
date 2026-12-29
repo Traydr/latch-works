@@ -37,6 +37,8 @@ pub struct Book {
     /// See `scrollbars.blood`.
     priv bars: Vec<Bar> = []
     priv bars_moved: bool = false
+    /// See `spinner.blood`.
+    priv turn: Turn = Turn {}
     textures: Textures
 }
 
@@ -160,6 +162,7 @@ pub fn Look.holds(cx: Look, id: ui.Id, lo: f32, hi: f32) {
 pub fn Look.begin(cx: Look) {
     std.hot.with_box_mut<Book, ()>(cx.book) { mut b =>
         b.textures.begin_draw()
+        b.turn.begin(cx.now_ms)
         b.listings.clear()
         b.tip_text = ""
         for i in 0..b.anchors.len() { b.anchors[i].asked = false }

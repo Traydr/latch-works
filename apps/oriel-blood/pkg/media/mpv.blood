@@ -25,8 +25,11 @@ priv const MPV_NODE: i32 = 6
 priv const EVENT_NONE: i32 = 0
 priv const EVENT_LOG_MESSAGE: i32 = 2
 priv const EVENT_COMMAND_REPLY: i32 = 5
+priv const EVENT_START_FILE: i32 = 6
 priv const EVENT_END_FILE: i32 = 7
 priv const EVENT_FILE_LOADED: i32 = 8
+/// Nothing is left to play, and the video output is down. It comes at the start too.
+priv const EVENT_IDLE: i32 = 11
 priv const EVENT_SEEK: i32 = 20
 priv const EVENT_PLAYBACK_RESTART: i32 = 21
 priv const EVENT_PROPERTY_CHANGE: i32 = 22
