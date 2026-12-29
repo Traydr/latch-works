@@ -53,13 +53,14 @@ pub fn run_loudness_pass(catalog: Catalog, media: Media, root_id: Option<i64>) n
         let entry = pending[index]
         let wanted = catalog.ask { mut db => try still_wants(mut db, entry.file, "loudness_version", LOUDNESS_VERSION) }?
         if wanted {
+            let before = seen_at(entry.path)
             let measured = try measure_peak_volume(ffmpeg, entry.path, .Some(cancel))
             if measured is .Err(.Cancelled) { fail TidyError.Cancelled }
             // Stopped from outside: left for a later analysis, since it says nothing about the sound.
             if !(measured is .Err(.Killed)) {
                 let peak = measured.ok()
-                let found = found_at(entry.path)
-                catalog.ask { mut db => try { if peak.is_none() || is_its_file(mut db, entry.file.id, found)? { record_loudness(mut db, entry.file, LOUDNESS_VERSION, peak)? } } }?
+                let found = found_after(entry.path, before)
+                catalog.ask { mut db => try { if is_its_file(mut db, entry.file.id, found)? { record_loudness(mut db, entry.file, LOUDNESS_VERSION, peak)? } } }?
             }
         }
     } }?

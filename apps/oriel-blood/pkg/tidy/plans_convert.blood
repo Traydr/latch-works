@@ -54,6 +54,9 @@ struct SourceFacts {
 
 /// How one conversion runs and what it records.
 struct ConvertJob {
+    /// The original as `read_by_folder` has it: a folder that changes names with its own, and maybe back,
+    /// must not have the result be another file's.
+    original: str
     conversion: Conversion
     expected: SourceFacts
     /// Keep the result only when it saves at least `MINIMUM_SAVING`.
@@ -67,22 +70,23 @@ struct ConvertJob {
     stages: bool
 }
 
-priv fn convert_job(core: EngineCore, run: ChangeRun, step: StepRecord) -> ConvertJob needs { std.sys.Fs } fails { TidyError } {
-    let expected = SourceFacts {}
+priv fn convert_job(core: EngineCore, run: ChangeRun, step: StepRecord) -> ConvertJob needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let (original, expected) = (read_by_folder(step.source_path()), SourceFacts {})
     if catalogued_record(core, step)? is .Some(record) {
         expected = SourceFacts { width: record.width, height: record.height, duration_ms: record.duration_ms, audio_streams: record.audio_streams }
     }
     match step.spec {
         // An animation is converted only to save space.
-        .ConvertAnimation { .. } => ConvertJob { conversion: .Transcode { job: .Animation }, expected, require_smaller: true, stages: true }
+        .ConvertAnimation { .. } => ConvertJob { original, conversion: .Transcode { job: .Animation }, expected, require_smaller: true, stages: true }
         .ConvertVideo { video, audio, quality, require_smaller } => ConvertJob {
+            original
             conversion: .Transcode { job: .Video { video, audio, quality } }
             expected, require_smaller
             keep_loudness: audio == .Copy
             svt: run.svt_av1 && video == .Encode { codec: .Av1 }
             stages: true
         }
-        _ => ConvertJob { conversion: .Still, expected, require_smaller: true, stages: false }
+        _ => ConvertJob { original, conversion: .Still, expected, require_smaller: true, stages: false }
     }
 }
 
@@ -119,32 +123,31 @@ priv fn convert_step(core: EngineCore, run: ChangeRun, step: StepRecord, source:
     if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
     let made_temp = make_temp(core.catalog, target)?
     defer drop_temp(core.catalog, made_temp)
-    let temp = made_temp.path.clone()
+    let temp = made_temp.by_id.clone()
+    // Both by one folder's id, or the result would go beside another file of that name.
+    if !is_unchanged_at(job.original, source) || !is_beside(job.original, temp) { fail stale_skip(CHANGED_SINCE_SCAN) }
     let made = make_result(core, run, step, job, source, temp)?
 
     // A source another program changed meanwhile: the result is not of the bytes that were read, so
     // it neither replaces them nor is offered to their other copies. A scan catches up.
-    if !is_same_state(step.source_path(), source) { fail stale_skip(CHANGED_SINCE_SCAN) }
+    if !is_unchanged_at(step.source_path(), source) { fail stale_skip(CHANGED_SINCE_SCAN) }
     let written = oriel.runtime.facts(temp)?.size
     if job.require_smaller && written.to_f64() > source.size.to_f64() * (1.0 - MINIMUM_SAVING) {
         mark_kept(core, run, step)?
         let why = if written > source.size { "the result was larger" } else { "it saved less than 5%" }
         fail StepSkip { message: "$KEPT_THE_ORIGINAL$why (${oriel.domain.format.bytes(source.size)} → ${oriel.domain.format.bytes(written)})" }
     }
-    replace_original(core, run, step, job, source, temp, target, made)?
-    .Done { bytes_after: written.to_i64(), message: made.note.clone(), output_sha256: made.sha256.clone() }
+    let astray = replace_original(core, run, step, job, source, made_temp, target, made)?
+    .Done { bytes_after: written.to_i64(), message: if astray.is_some() { astray.clone() } else { made.note.clone() }, output_sha256: made.sha256.clone(), astray: astray.is_some() }
+}
+
+/// Whether a conversion's temp file is in its original's own folder, as far as folders have ids.
+priv fn is_beside(original: str, temp: str) -> bool {
+    !original.starts_with("/.vol/") || !temp.starts_with("/.vol/") || (std.path.parent(original) ?? "") == (std.path.parent(temp) ?? "")
 }
 
 /// A result in the temp file, checked.
 struct MadeResult { facts: OutputFacts, note: Option<str>, sha256: Option<str> }
-
-/// Whether `path` is still the file it was when `before` was read, with the size and mtime it had.
-/// Its ctime may have moved: a sync client tags a file it sees arrive seconds later, which can be
-/// while the file is being encoded.
-priv fn is_same_state(path: str, before: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
-    let found = try oriel.runtime.facts(path)
-    found is .Ok(now) && now.is_file() && now.size == before.size && now.mtime_ns == before.mtime_ns && now.same_file(before)
-}
 
 /// Writes the result to `temp` and checks it: an earlier step's of the same bytes when one passes
 /// the checks, otherwise a new one.
@@ -155,7 +158,7 @@ priv fn make_result(core: EngineCore, run: ChangeRun, step: StepRecord, job: Con
     // given another file's result, or offer theirs to another.
     let confirmed: Option<str> = .None
     if step.source_sha256 is .Some(sha256) {
-        let read = content_hash(step.source_path(), job, "Reading the original")?
+        let read = content_hash(job.original, job, "Reading the original")?
         if read is .Some(found) && found == sha256 { confirmed = .Some(sha256.clone()) }
     }
     let spec = step.spec.to_text()
@@ -198,7 +201,7 @@ priv fn produce(core: EngineCore, step: StepRecord, job: ConvertJob, temp: str) 
     if job.stages { Progress.stage(.Some(ProgressPart { name: encoding.clone(), share: if length > 0.0 { .Some(0.0) } else { .None } })) }
     let started = oriel.runtime.uptime_ns()
     // Encoding a video can take minutes, so it says how far along it is.
-    core.convert(job.conversion, encode_bytes(job.expected.width, job.expected.height), step.source_path(), temp) { seconds =>
+    core.convert(job.conversion, encode_bytes(job.expected.width, job.expected.height), job.original, temp) { seconds =>
         let share: Option<f64> = if length > 0.0 { .Some(std.f64.max(std.f64.min(seconds * 1000.0 / length, 1.0), 0.0)) } else { .None }
         // The item's share moves the bar; the part's says the percentage.
         Progress.item(.Some(ProgressPart { name: step.from_rel.clone(), share }))
@@ -214,10 +217,12 @@ priv fn produce(core: EngineCore, step: StepRecord, job: ConvertJob, temp: str) 
 }
 
 /// Puts a checked result in the original's place and the original in holding, and rewrites the
-/// catalog's row. When it fails, the original is where it was and the result is gone.
-priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job: ConvertJob, source: oriel.runtime.Facts, temp: str, target: str, made: MadeResult) needs {
+/// catalog's row. When it fails, the original is where it was and the result is gone. Answers as
+/// `move_known_file` does.
+priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job: ConvertJob, source: oriel.runtime.Facts, temp_file: TempFile, target: str, made: MadeResult) -> Option<str> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
 } fails { std.sys.IoError, TidyError } {
+    let temp = temp_file.by_id.clone()
     job.stage("Moving the original to holding")
     // Across volumes the move is a copy, which runs on through a pause.
     if job.stages { Progress.runs_through_pause(true) }
@@ -232,11 +237,13 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
     // The flush above can take a while, and only the file converted may make way for its result.
     let request = hold_request(run, step, step.from_rel, "Replaced by ${name_of(target)}")
     request.before = .Some(source)
+    let astray: Option<str> = .None
     if same_path {
-        let held = hold_file(core.catalog, run.places, request)?
+        let (held, another) = hold_file(core.catalog, run.places, request)?
+        astray = another
         try {
             spot(target).check()?
-            oriel.runtime.rename_new(temp, target)?
+            let _ = put_temp(temp_file, target)?
         } catch {
             std.sys.IoError { kind, path } => {
                 let _ = restore_held(core.catalog, run.places, held)?
@@ -249,21 +256,22 @@ priv fn replace_original(core: EngineCore, run: ChangeRun, step: StepRecord, job
         }
     } else {
         spot(target).check()?
-        oriel.runtime.rename_new(temp, target)?
+        let place = put_temp(temp_file, target)?
         // The original could not be held: take the new file back out, which nothing was at before,
         // so the step leaves things as it found them.
-        errdefer if path_exists(step.source_path()) && output_at(target, output).is_some() { discard(target) }
-        let _ = hold_file(core.catalog, run.places, request)?
+        errdefer if path_exists(job.original) { discard_made(place, output) }
+        astray = hold_file(core.catalog, run.places, request)?.1
     }
     // Should another file have the target's name by now, the row stays the result's, and a scan reads that one.
     let placed = output_at(target, output) ?? output
     core.catalog.ask { mut db => try replace_row(mut db, run, step, job, target, placed, head_hash, made) }?
+    astray
 }
 
 /// The file at `path`, if it is the one a conversion wrote.
 priv fn output_at(path: str, output: oriel.runtime.Facts) -> Option<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } {
-    let found = try oriel.runtime.facts(path)
-    if found is .Ok(now) && now.same_file(output) && now.size == output.size && now.mtime_ns == output.mtime_ns { .Some(now) } else { .None }
+    if !is_unchanged_at(path, output) { return .None }
+    (try oriel.runtime.facts(path)).ok()
 }
 
 /// Records which file a conversion is about to put in place.

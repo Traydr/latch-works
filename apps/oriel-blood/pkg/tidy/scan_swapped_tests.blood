@@ -1,0 +1,118 @@
+/// Folders that change places while Tidy reads or moves what is in them: no reading and no removal may
+/// go by the path alone.
+namespace oriel.tidy
+
+/// Has the folders `one` and `other` change names.
+priv fn swap_folders(one: str, other: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(one, "$one~")?
+    std.sys.Fs.rename(other, one)?
+    std.sys.Fs.rename("$one~", other)?
+}
+
+/// Has two folders changed over whenever the file `at` in one of them is opened, and back at once.
+priv layer SwappedAsOpened(one: str, other: str, at: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path != at { return std.sys.Fs.open(path, how)? }
+        swap_folders(one, other)?
+        let opened = try std.sys.Fs.open(path, how)
+        let _ = try swap_folders(one, other)
+        (move opened)?
+    }
+    ..
+}
+
+/// Has two folders change names once, as the folder in holding is made for a file from one of them.
+/// `swapped` is a file that says it is done.
+priv layer SwappedAsHeld(one: str, other: str, swapped: str): std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(path)?
+        if path.contains("-manual") || path.contains("-plan-") {
+            if std.sys.Fs.exists(swapped)? { return }
+            std.sys.Fs.write(swapped, [])?
+            swap_folders(one, other)?
+        }
+    }
+    ..
+}
+
+test "a hash is of the file the row names, whatever its path led to for a moment" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        // A small file is read whole at once, and a long one once its two ends are those of another.
+        for size in [9u64, 200_000] {
+            let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-swapped")?
+            defer oriel.paths.TempFolder.close(move temp)?
+            for folder in ["a", "b", "c"] {
+                // The only one of its bytes is in `a`.
+                let bytes: Vec<u8> = Vec.filled(size, 7)
+                bytes[size / 2] = if folder == "a" { 1 } else { 2 }
+                std.sys.Fs.make_dir_all(temp.join("archive/$folder")?)?
+                std.sys.Fs.write(temp.join("archive/$folder/x.txt")?, bytes)?
+            }
+            let bench = Bench.over(temp.path(), Media {})?
+            defer bench.engine.close()
+            for unread in ["head_hash = NULL, sha256 = NULL", "sha256 = NULL"] {
+                bench.sql("UPDATE files SET $unread")?
+                provide { SwappedAsOpened("${bench.archive}/a", "${bench.archive}/b", "${bench.archive}/a/x.txt") } { bench.scan()? }
+                for record in bench.engine.query({ mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.sha256 IS NOT NULL", SqlParams.new()) })? {
+                    std.test.assert_eq("$size $unread ${record.rel_path}", record.sha256, .Some(bench.before.file(record.rel_path).sha256))
+                }
+                bench.scan()?
+                assert bench.number("SELECT COUNT(*) FROM files WHERE sha256 IS NOT NULL")? == if size > 9 || unread.starts_with("head") { 3 } else { 2 }
+            }
+        }
+    } }
+}
+
+test "a file that took another's place since it was checked is not held in its stead" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-stead")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        for entry in [("a/x.txt", "copy"), ("b/x.txt", "the only one"), ("c/x.txt", "copy")] {
+            std.sys.Fs.make_dir_all(temp.join("archive/${dir_of(entry.0)}")?)?
+            std.sys.Fs.write(temp.join("archive/${entry.0}")?, std.bytes.of_str(entry.1))?
+        }
+        let bench = Bench.over(temp.path(), Media {})?
+        defer bench.engine.close()
+        let (one, other) = ("${bench.archive}/a", "${bench.archive}/b")
+        let swapped = temp.join("swapped")?
+        let applied = provide { SwappedAsHeld(one, other, swapped) } { bench.change(.Hold { file_ids: [bench.id("a/x.txt")?] })? }
+        assert std.sys.Fs.exists(swapped)?
+        assert (applied.plan.done, applied.plan.failed) == (0, 1)
+        assert bench.held()?.is_empty()
+        swap_folders(one, other)?
+        bench.check_tree(bench.before)?
+    } }
+}
+
+/// Refuses what goes by a folder's id, as the system may for a folder it protects. `files_only` leaves
+/// the folder itself open.
+priv layer IdsRefused(files_only: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.starts_with("/.vol/") && !(files_only && path.split("/").len() == 4) { fail std.sys.IoError { kind: .NotPermitted, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if (path.to_str() ?? "").starts_with("/.vol/") { fail std.sys.IoError { kind: .NotPermitted, path: "" } }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+@target(os: "macos")
+test "where a folder may not be opened by its id, files convert, go to holding and come back by their paths" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        for files_only in [false, true] {
+            let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-refused")?
+            defer oriel.paths.TempFolder.close(move temp)?
+            let bench = Bench.open(temp.path(), .Full)?
+            defer bench.engine.close()
+            provide { IdsRefused(files_only) } {
+                assert !read_by_folder("${bench.archive}/photos/forest.png").starts_with("/.vol/")
+                let made = bench.perform(.Optimize { root_id: bench.root.id, categories: [.StillToAvif, .VideoRemux], file_ids: .None })?
+                assert made.done > 2 && made.skipped == 0
+                let gone = bench.perform(.Hold { file_ids: [bench.id("clips/old.mp4")?] })?
+                bench.undo_and_check([made.id, gone.id])?
+            }
+        }
+    } }
+}

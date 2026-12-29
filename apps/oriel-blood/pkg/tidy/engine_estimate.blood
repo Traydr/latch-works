@@ -114,8 +114,13 @@ priv fn sample_ratio(core: EngineCore, candidate: OptimizeCandidate, quality: Vi
         }
     }
     defer discard(out)
-    let converted = try core.convert(conversion, encode_bytes(record.width, record.height), to_absolute_path(record.root_path, record.rel_path), out) { _ => () }
+    let path = to_absolute_path(record.root_path, record.rel_path)
+    let before = seen_at(path)
+    let converted = try core.convert(conversion, encode_bytes(record.width, record.height), path, out) { _ => () }
     if converted.is_err() { return .None }
+    // Of another file, the size would say nothing of this one.
+    let found = found_after(path, before)
+    if (try core.catalog.ask { mut db => try is_its_file(mut db, record.id, found) }) != .Ok(true) { return .None }
     let written = try oriel.runtime.facts(out)
     if written is .Ok(facts) { .Some(facts.size.to_f64() / std.num.max(record.size, 1).to_f64()) } else { .None }
 }

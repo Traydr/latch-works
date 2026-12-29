@@ -32,16 +32,42 @@ priv struct Move { id: i64, made_id: i64, rel_path: str, readable: bool }
 /// has it go on from the last id, where an index of the root's would be gone through for each page.
 priv const MOVE_PAGE: u64 = 50_000
 
-/// Ends a walk: a row the walk did not see goes to where the walk met its file, and is dropped when
-/// it met it nowhere. Says how many were dropped. With every file where it was, it only reads the
-/// rows once.
-pub fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+/// How many rows are settled in one go. Pages that read the catalog wait for that long: some 30 ms.
+const SETTLED_TOGETHER: u64 = 500
+
+/// What becomes of the rows a walk did not see: each goes to where the walk met its file, or is dropped
+/// when it met it nowhere.
+struct Unseen { scan_id: i64, moves: Vec<Move>, dropped: Vec<i64> }
+
+/// The rows a walk that has ended did not see. With every file where it was, it only reads the rows once.
+fn unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> Unseen needs { std.sys.Fs } fails { bsqlite.Error } {
     let ends = move_ends(mut db, root_id, scan_id, true)?
-    if ends.is_empty() { return 0 }
+    if ends.is_empty() { return Unseen { scan_id, moves: [], dropped: [] } }
+    let dropped = [end.id for end in ends]
     let inodes: Set<str> = Set.with_capacity(ends.len())
     for end in ends { inodes.insert(end.ino.clone()) }
     std.Vec.drain_with(move_ends(mut db, root_id, scan_id, false)?) { move end => if inodes.contains(end.ino) { ends.push(move end) } }
     let moves = moves_among(mut db, root_id, scan_id, mut ends)?
+    let moved: Set<i64> = Set.with_capacity(moves.len())
+    for each in moves { moved.insert(each.id) }
+    dropped.retain { id => !moved.contains(id) }
+    Unseen { scan_id, moves, dropped }
+}
+
+fn Unseen.parts(unseen: Unseen) -> u64 { (unseen.moves.len() + SETTLED_TOGETHER - 1) / SETTLED_TOGETHER + (unseen.dropped.len() + SETTLED_TOGETHER - 1) / SETTLED_TOGETHER }
+
+/// Settles one of the parts, the moves before the drops. Stopped or killed between two, the rows left
+/// are as a walk leaves them, and the next scan settles those. It holds as long as no file's row changes
+/// meanwhile, which the scan's turn sees to.
+fn Unseen.settle(unseen: Unseen, mut db: bsqlite.Database, part: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from = part * SETTLED_TOGETHER
+    let of_moves = (unseen.moves.len() + SETTLED_TOGETHER - 1) / SETTLED_TOGETHER * SETTLED_TOGETHER
+    if from < of_moves { return settle_moves(mut db, unseen.scan_id, unseen.moves[from..std.num.min(from + SETTLED_TOGETHER, unseen.moves.len())])? }
+    let dropped = unseen.dropped[from - of_moves..std.num.min(from - of_moves + SETTLED_TOGETHER, unseen.dropped.len())]
+    db.transaction_immediate { mut db => run_each(mut db, "DELETE FROM files WHERE id = ?1", dropped.len()) { index => [.Int(dropped[index])] }? }?
+}
+
+priv fn settle_moves(mut db: bsqlite.Database, scan_id: i64, moves: [Move]) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut db =>
         // The made row first: it has the path the old one takes.
         run_each(mut db, "DELETE FROM files WHERE id = ?1", moves.len()) { index => [.Int(moves[index].made_id)] }?
@@ -51,7 +77,6 @@ pub fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64)
         let unread = [it.id for it in moves if !it.readable]
         run_each(mut db, "UPDATE files SET ${derived_resets(tidy_marks())} WHERE id = ?1", unread.len()) { index => [.Int(unread[index])] }?
         run_each(mut db, "DELETE FROM file_details WHERE file_id = ?1", unread.len()) { index => [.Int(unread[index])] }?
-        delete_unseen_files(mut db, root_id, scan_id)?
     }?
 }
 

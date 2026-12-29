@@ -203,6 +203,9 @@ pub fn facts_followed(path: str) -> Facts needs { Sys, std.sys.Fs } fails { std.
     path_facts(path, 0) ?? facts_of_stat(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
 }
 
+/// The facts of an open file, wherever its path leads by now.
+pub fn facts_of_open(fd: std.os.Fd) -> Facts needs { std.sys.Fs } fails { std.sys.IoError } { facts_of_stat(std.sys.Fs.stat_fd(fd)?) }
+
 /// `None` for any failure: `stat` is then asked, and says why in `std`'s own words.
 priv fn path_facts(path: str, follow: u32) -> Option<Facts> needs { Sys } {
     if std.os.target() is .Windows { return .None }

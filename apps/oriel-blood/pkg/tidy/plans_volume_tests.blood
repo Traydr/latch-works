@@ -221,3 +221,30 @@ test "an undo to a full disk leaves the files held, and works once there is room
         bench.check_tree(bench.before)?
     } }
 }
+
+/// Changes the source once the copy has its name, and saves the owner's own file over that.
+priv layer SavedOver(source: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.write(source, std.bytes.of_str("edited"))?
+        std.sys.Fs.write("$target.new", std.bytes.of_str("saved there"))?
+        std.sys.Fs.rename("$target.new", target)?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a copy that is taken back leaves what the owner has saved in its place" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-over")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let catalog = temps_catalog()?
+        defer Catalog.close(move catalog)
+        let (source, target) = (temp.join("a.bin")?, temp.join("b.bin")?)
+        std.sys.Fs.write(source, Vec.filled(200_000, 7u8))?
+        let why = provide { SavedOver(source, target) } { why_not_across(catalog, source, target) }
+        assert why == CHANGED_SINCE_SCAN || why == ELSEWHERE_NOW
+        assert std.sys.Fs.read_text(source)? == "edited"
+        assert std.sys.Fs.read_text(target)? == "saved there"
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+    }
+}
