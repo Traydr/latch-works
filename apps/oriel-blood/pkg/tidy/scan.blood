@@ -47,22 +47,24 @@ pub fn whole_ms(nanoseconds: i64) -> i64 { nanoseconds / 1_000_000 }
 /// Each folder's entries are taken in byte order of their names, so files get the same catalog
 /// ids as Oriel gives them and every query without an `ORDER BY` returns them in the same order.
 /// `on_folder` runs before each folder, with the files found so far: it reports, waits while the
-/// work is paused and fails to stop it.
+/// work is paused and fails to stop it. On a slow disk a folder may have been read a little before
+/// that, though never more than a second (`FoldersAhead`), so what a pause outlasts is read again.
 pub fn walk_root(
     root: str,
-    on_batch: ([WalkedFile]) -> () from { on_batch } fails E,
-    on_folder: (u64, str) -> () from { on_folder } fails E,
-) -> WalkSummary needs { std.sys.Fs, oriel.runtime.Sys } fails E {
+    on_batch: ([WalkedFile]) -> Result<(), TidyError> from {},
+    on_folder: (u64, str) -> Result<(), TidyError> from {},
+) -> WalkSummary needs { std.sys.Fs, std.tasks.Tasks, oriel.runtime.Sys } fails { TidyError } {
     let queue: Vec<str> = [""]
     let summary = WalkSummary {}
     let batch: Vec<WalkedFile> = Vec.with_capacity(WALK_BATCH)
     let cursor: u64 = 0
+    let ahead = oriel.runtime.FoldersAhead.new()
     while cursor < queue.len() {
         let rel_dir = queue[cursor].clone()
-        cursor += 1
         on_folder(summary.files, rel_dir)?
         // A folder that vanished or cannot be read is skipped; the rest of the root still scans.
-        let read = try oriel.runtime.read_folder(to_absolute_path(root, rel_dir))
+        let read = try ahead.read(queue.len() - cursor) { next => to_absolute_path(root, queue[cursor + next]) }
+        cursor += 1
         let .Ok(listing) = move read else {
             summary.unlisted.push(move rel_dir)
             continue

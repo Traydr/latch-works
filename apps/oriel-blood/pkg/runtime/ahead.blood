@@ -1,0 +1,64 @@
+/// Reading a walk's next folders before their turn, on a disk that keeps it waiting.
+namespace oriel.runtime
+
+/// How many folders are read at once. A network share or a USB disk answers this many together about
+/// as soon as one.
+priv const FOLDERS_AT_ONCE: u64 = 16
+
+/// A read that takes longer than this, and what its entries take on a slow processor, waited for the
+/// disk or for a busy processor.
+priv const SLOW_READ_NS: u64 = 2_000_000
+priv const SLOW_ENTRY_NS: u64 = 10_000
+
+/// Whether a folder's read, begun at `from`, waited.
+pub fn Listing.was_slow(l: Listing, from: u64) -> bool needs { Sys } { uptime_ns() - from > SLOW_READ_NS + l.entries.len() * SLOW_ENTRY_NS }
+
+/// This many slow reads in a row are the disk's doing: a busy processor holds one up now and then. On a
+/// fast disk several at once are hardly sooner, and take many times the processor time.
+priv const SLOW_IN_A_ROW: u64 = 4
+
+/// After this many read ahead, one is read alone, to see that the disk is still slow.
+priv const LOOK_AGAIN_AFTER: u64 = 256
+
+/// A folder with more entries waits for its turn, so what is held stays under some 30 MB.
+priv const MOST_AHEAD: u64 = 10_000
+
+/// What was read longer ago is read again, as after a pause, a sleep or a slow folder.
+priv const FRESH_NS: u64 = 1_000_000_000
+
+/// A walk's folder reads: `read` gives each folder in the walk's own order, as `read_folder` would.
+pub struct FoldersAhead {
+    /// The next folder's last, each with when it was read. `None` for one to read on its turn: it was too
+    /// big, or its read failed, and by its turn it may not.
+    priv held: Vec<Option<(Listing, u64)>> = [],
+    priv slow_in_a_row: u64 = 0,
+    priv ahead: u64 = 0,
+}
+
+pub fn FoldersAhead.new() -> FoldersAhead { FoldersAhead {} }
+
+/// Reads the walk's next folder. `left` is how many the walk knows of, this one among them, and `path`
+/// gives the path of each, counted from this one.
+pub fn FoldersAhead.read(mut a: FoldersAhead, left: u64, path: (u64) -> str from {}) -> Listing needs { Sys, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if a.held.is_empty() && a.slow_in_a_row >= SLOW_IN_A_ROW && left > 1 { a.read_ahead([path(next) for next in 0..std.num.min(left, FOLDERS_AT_ONCE)]) }
+    let held = a.held.try_pop() ?? .None
+    // One that lacks entries may have them by now.
+    if held is .Some((listing, read_at)) && listing.skipped == 0 && uptime_and_sleep_ns() - read_at < FRESH_NS { return listing }
+    let from = uptime_ns()
+    let listing = read_folder(path(0))?
+    a.slow_in_a_row = if listing.was_slow(from) { a.slow_in_a_row + 1 } else { 0 }
+    listing
+}
+
+priv fn FoldersAhead.read_ahead(mut a: FoldersAhead, folders: [str]) needs { Sys, std.sys.Fs, std.tasks.Tasks } {
+    a.held = std.tasks.for_n_bounded(folders.len(), FOLDERS_AT_ONCE) { at =>
+        let listing = read_folder_within(folders[at], MOST_AHEAD) ?? .None
+        if listing is .Some(read) { .Some((read, uptime_and_sleep_ns())) } else { .None }
+    }
+    a.held.reverse()
+    a.ahead += folders.len()
+    if a.ahead >= LOOK_AGAIN_AFTER {
+        a.ahead = 0
+        a.slow_in_a_row = SLOW_IN_A_ROW - 1
+    }
+}

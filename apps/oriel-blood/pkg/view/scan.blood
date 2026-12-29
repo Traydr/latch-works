@@ -40,7 +40,7 @@ pub struct Around {
 
 /// Runs a scan to its end, or its cancel, which fails.
 pub fn scan(ask: ScanAsk, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken) -> Listed needs {
-    oriel.runtime.Sys, oriel.kit.Waker, std.sys.Fs, oriel.domain.Unicode
+    oriel.runtime.Sys, oriel.kit.Waker, std.sys.Fs, std.tasks.Tasks, oriel.domain.Unicode
 } fails { oriel.runtime.Cancelled } {
     let round = ask.round
     let found: Vec<MediaEntry> = []
@@ -48,15 +48,16 @@ pub fn scan(ask: ScanAsk, post: oriel.kit.Post<Event>, cancel: oriel.runtime.Can
     let folders: Vec<str> = [ask.root.clone()]
     let told: u64 = 0
     let at: u64 = 0
+    let ahead = oriel.runtime.FoldersAhead.new()
     while at < folders.len() {
         cancel.check()?
+        let read = try ahead.read(folders.len() - at) { next => folders[at + next].clone() }
         let folder = std.mem.take(mut folders[at])
         at += 1
-        let listing = oriel.runtime.read_folder(folder) catch { e => {
+        let .Ok(listing) = move read else {
             let _ = post.send(.ScanProblem { round, message: "Unable to access directory: ${oriel.domain.shown_path(folder)}" })
-            let _ = e
             continue
-        } }
+        }
         for entry in listing.entries {
             if entry.facts.is_folder() {
                 if !ask.recursive || oriel.domain.is_system_junk_directory(entry.name) { continue }

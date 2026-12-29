@@ -62,7 +62,7 @@ pub fn scan_root(catalog: Catalog, media: Media, data: oriel.paths.DataRoot, roo
 }
 
 /// Walks a root and brings its rows up to what is on disk.
-priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
     let facts = try oriel.runtime.facts_followed(root.path)
     if !(facts is .Ok(found) && found.is_folder()) {
         fail not_available(root)
@@ -74,19 +74,19 @@ priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.
     match walked { .Ok(report) => report, .Err(error) => fail error.clone() }
 }
 
-priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
+priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
     let scan_id = catalog.ask { mut db => try next_scan_id(mut db) }?
     let .Ok(began_in) = try oriel.runtime.facts_followed(root.path) else { fail not_available(root) }
     let root_id = root.id
     let walked_before = catalog.ask { mut db => try { !db.query_params("SELECT 1 FROM files WHERE root_id = ?1 LIMIT 1", [.Int(root_id)])?.is_empty() } }?
     let summary = walk_root(root.path, { files =>
-        catalog.ask { mut db => try {
+        try catalog.ask { mut db => try {
             if walked_before { forget_swapped_files(mut db, root_id, files)? }
             upsert_walked_files(mut db, root_id, scan_id, files)?
-        } }?
+        } }
     }, { files, _ =>
         Progress.done(files)
-        progress_checkpoint()?
+        try progress_checkpoint()
     })?
     check_walked(catalog, root, scan_id, began_in)?
     let unseen = catalog.ask { mut db => try unseen_files(mut db, root_id, scan_id, summary.unlisted) }?
