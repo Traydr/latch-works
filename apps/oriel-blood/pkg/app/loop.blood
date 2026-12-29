@@ -167,7 +167,8 @@ priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
         if !s.seen && (!(kind is .Idle) || active || a.look().spins_at() is .Some(_)) { s.owed_at = .Some(s.owed_at ?? a.now_ms + UNSEEN_MS) }
         return
     }
-    s.owed_at = .None
+    // What still moves is owed the next one, or it would wait for an event.
+    s.owed_at = if !s.seen && (active || a.look().spins_at() is .Some(_)) { .Some(a.now_ms + UNSEEN_MS) } else { .None }
     s.beating = active && s.seen
     let _ = sh.present(mut w, kind, s.beating)
     s.player.drawn += 1
