@@ -48,7 +48,7 @@ priv fn overview_bar(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look
             label: if tight { "" } else { "Sync this folder" }, icon: .Some(.FolderUp), kind: .Ghost, tip: "Push this folder to Pane View with Sync"
         }, .Tidy(.SyncFolder))
         if scanning {
-            v.row("rescanning", ui.Box { w: .Fixed { pt: oriel.kit.BAR_BUTTON }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, "ring", 14.0, cx.p.muted) }
+            v.row("rescanning", ui.Box { w: .Fixed { pt: oriel.kit.BAR_BUTTON }, h: .Fixed { pt: oriel.kit.BAR_BUTTON }, align: .Center, justify: .Center }) { mut v => oriel.kit.spinner(mut v, cx, "ring", 14.0, cx.p.muted) }
         } else {
             oriel.kit.button(mut v, cx, "rescan", oriel.kit.Button { icon: .Some(.RefreshCw), kind: .Ghost, tip: oriel.kit.labelled("Rescan", "cmd-r") }, .Tidy(.Rescan))
         }
@@ -106,7 +106,7 @@ priv fn hero(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look, input:
                 oriel.kit.text(mut v, "heading", heading, oriel.kit.regular(oriel.kit.SMALL), p.muted)
                 v.row("figure", ui.Box { h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center }) { mut v =>
                     oriel.kit.text(mut v, "words", figure, oriel.kit.semibold(26.0), p.foreground)
-                    if !tidying && t.pending { oriel.kit.spinner(mut v, "pending", 14.0, p.muted) }
+                    if !tidying && t.pending { oriel.kit.spinner(mut v, cx, "pending", 14.0, p.muted) }
                 }
             }
             v.col("action", ui.Box { w: .Hug, gap: 5.0, align: .End }) { mut v =>
@@ -222,7 +222,7 @@ priv fn similar_row(mut v: ui.View<oriel.msg.Msg>, s: State, cx: oriel.kit.Look,
         let room = w - 30.0 - 12.0 - buttons - (if stack > 0 { 37.0 * stack.to_f32() + 12.0 } else { 0.0 })
         v.col("words", ui.Box { w: .Fill }) { mut v =>
             v.row("title", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-                if looking && at_it { oriel.kit.spinner(mut v, "looking", 14.0, cx.p.muted) }
+                if looking && at_it { oriel.kit.spinner(mut v, cx, "looking", 14.0, cx.p.muted) }
                 oriel.kit.text(mut v, "words", oriel.kit.fit(mut v, title, oriel.kit.medium(oriel.kit.BODY), room, .End), oriel.kit.medium(oriel.kit.BODY), cx.p.foreground)
             }
             if note != "" { caption(mut v, cx, "note", note) }

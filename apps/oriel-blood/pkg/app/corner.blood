@@ -103,7 +103,7 @@ priv fn state_mark(mut v: ui.View<oriel.msg.Msg>, cx: oriel.kit.Look, s: oriel.k
     match s {
         .Paused => oriel.kit.icon(mut v, "mark", .Pause, 16.0, cx.p.muted)
         .Queued => oriel.kit.icon(mut v, "mark", .Clock, 16.0, cx.p.muted)
-        _ => oriel.kit.spinner(mut v, "mark", 16.0, cx.p.primary)
+        _ => oriel.kit.spinner(mut v, cx, "mark", 16.0, cx.p.primary)
     }
 }
 

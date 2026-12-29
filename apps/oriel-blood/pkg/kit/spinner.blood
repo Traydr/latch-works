@@ -1,0 +1,47 @@
+/// The mark that turns while work of unknown length runs. `ui` can turn a stroke by itself, but then draws
+/// the whole window at every refresh of the display, even one that is covered. This one turns in steps, as
+/// the system's own does: each is a draw like any other, and the loop makes it when `spins_at` says.
+namespace oriel.kit
+
+priv const SPOKES: u64 = 8
+/// A draw this long after the last step makes the next one, and at the latter the loop draws for it alone.
+/// What Tidy says ten times a second of its work falls between the two, so that one draw does for both.
+priv const STEP_SOONEST_MS: u64 = 90
+priv const STEP_LATEST_MS: u64 = 110
+
+/// How far every spinner has turned, and whether the last draw had one.
+@derive(Copy)
+struct Turn { spoke: u64 = 0, since_ms: u64 = 0, asked: bool = false }
+
+/// Starts a draw at `now_ms`.
+fn Turn.begin(mut t: Turn, now_ms: u64) {
+    t.asked = false
+    if now_ms < t.since_ms + STEP_SOONEST_MS { return }
+    t.spoke = (t.spoke + 1) % SPOKES
+    t.since_ms = now_ms
+}
+
+/// When the spinner on screen is to be drawn again.
+pub fn Look.spins_at(cx: Look) -> Option<u64> {
+    if cx.book == 0 { return .None }
+    std.hot.with_box<Book, Option<u64>>(cx.book) { b => if b.turn.asked { .Some(b.turn.since_ms + STEP_LATEST_MS) } else { .None } }
+}
+
+/// Spokes in a `size`-point square, the brightest of which goes round.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, size: f32, ink: ui.Color) {
+    let lit: u64 = if cx.book == 0 { 0 } else { std.hot.with_box_mut<Book, u64>(cx.book) { mut b => b.turn.asked = true; b.turn.spoke } }
+    let mid = size / 2.0
+    let width = size / 8.0
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        for i in 0..SPOKES {
+            let share = 1.0 - ((lit + SPOKES - i) % SPOKES).to_f32() / SPOKES.to_f32()
+            let st = ui.canvas.StrokeStyle { width, ink: ui.Color.scale_alpha(ink, 0.18 + 0.82 * share * share), caps: ui.CAP_ROUND }
+            // From the top, clockwise.
+            let turned = i.to_f32() * 6.2831855 / SPOKES.to_f32() - 1.5707964
+            let (x, y) = (std.f32.cos(turned), std.f32.sin(turned))
+            let (from, to) = (mid * 0.5, mid - width / 2.0)
+            c.line(ui.canvas.Pt.new(mid + x * from, mid + y * from), ui.canvas.Pt.new(mid + x * to, mid + y * to), st)
+        }
+    }
+    v.decorative()
+}

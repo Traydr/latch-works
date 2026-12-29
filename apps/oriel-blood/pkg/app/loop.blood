@@ -26,6 +26,11 @@ struct Loop {
     /// The header's controls as Windows last heard of them: see `titlebar.blood`.
     title_bar: Vec<f32> = []
     dark_window: Option<bool> = .None
+    /// Whether any of the window can be seen, and whether the display still beats time for it.
+    seen: bool = true
+    beating: bool = false
+    /// When what changed out of sight is shown all the same.
+    owed_at: Option<u64> = .None
     /// When and where a Mac's header was last pressed, until a second press.
     pressed: Option<(u64, f32, f32)> = .None
 }
@@ -55,6 +60,7 @@ pub fn run_loop(
         if a.quitting && !a.holds_quit() { s.done = true }
         if s.done { break }
         s.crew.feed(l, a.look(), mut sh)
+        if !a.launch.headless { note_seen(mut a, mut s) }
         draw_frame(mut a, mut s, mut sh, mut w)
         note_title_bar(a, mut s, mut sh)
         if s.player.drawn > shown { s.meter.frames.push((ui.WindowHost.now_ns() - began) / 1000) }
@@ -83,6 +89,19 @@ pub fn run_loop(
 priv fn note_full_screen(mut a: App) needs { ObjC } {
     let full = is_full_screen()
     if full != a.view.full { a.view.full = full; a.dirty = true }
+}
+
+/// How long a change waits while the window can't be seen. It is then shown all the same, so that a wrong
+/// word on that from the system slows the window down and never stops it.
+priv const UNSEEN_MS: u64 = 1000
+
+/// Notes whether the window can be seen. Its first frame is shown in any case, since it has no window before
+/// that, and so is one for a shot, or for a change that has waited long enough.
+priv fn note_seen(mut a: App, mut s: Loop) needs { ObjC } {
+    let waited = if s.owed_at is .Some(at) { a.now_ms >= at } else { false }
+    let seen = s.player.drawn == 0 || s.player.takes_shot() || waited || can_be_seen()
+    if seen && !s.seen { a.dirty = true }
+    s.seen = seen
 }
 
 /// Every answer the workers have queued, in order.
@@ -125,8 +144,13 @@ priv fn take_answers(
 }
 
 /// Draws the state if it changed, and again when the layout says so: a menu's button moved, or a
-/// list scrolled past what was drawn of it. Only the last of these is shown.
+/// list scrolled past what was drawn of it. Only the last of these is shown, and while the window
+/// can't be seen no more than one a second: the rest are laid out alone, so the page still asks for the
+/// pictures it is to show.
 priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>) needs { ui.WindowHost } {
+    // Time passes for `ui` only with its events, few of which come beside a spinner: what fades in with this
+    // draw is to start from now.
+    if a.dirty && a.look().spins_at() is .Some(_) { pass_time(mut a, sh, mut w) }
     if a.dirty { redraw(a, mut w); a.dirty = false }
     let kind = w.step_host_with(a, mut sh) { a, mut v => draw(a, mut v) }
     for _ in 0..4 {
@@ -138,10 +162,25 @@ priv fn draw_frame(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
     let active = w.wants_frame()
     if a.launch.headless {
         if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, active); s.player.drawn += 1 }
-    } else if !(kind is .Idle) || sh.has_pending_submit() || active {
-        let _ = sh.present(mut w, kind, active)
-        s.player.drawn += 1
+        return
     }
+    // One last frame stops the display's beat.
+    let due = if s.seen { !(kind is .Idle) || sh.has_pending_submit() || active } else { s.beating }
+    if !due {
+        if !s.seen && (!(kind is .Idle) || active || a.look().spins_at() is .Some(_)) { s.owed_at = .Some(s.owed_at ?? a.now_ms + UNSEEN_MS) }
+        return
+    }
+    // What still moves is owed the next one, or it would wait for an event.
+    s.owed_at = if !s.seen && (active || a.look().spins_at() is .Some(_)) { .Some(a.now_ms + UNSEEN_MS) } else { .None }
+    s.beating = active && s.seen
+    let _ = sh.present(mut w, kind, s.beating)
+    s.player.drawn += 1
+}
+
+/// Tells `ui` what time it is, which it takes from any event later than the last.
+priv fn pass_time(mut a: App, sh: ui.Window, mut w: ui.Scene<oriel.msg.Msg>) needs { ui.WindowHost } {
+    let now = ui.engine.HostEvent { kind: oriel.kit.WAKE_EVENT, mods: 0, a: 0, b: 0, t_ns: ui.WindowHost.now_ns() }
+    let _ = sh.route_event_with(now, mut w, mut a, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => a.on(move m, move c) })
 }
 
 /// Has the next step draw anew. Not the draw's own to say: `ui` also runs it, in part, to find what
@@ -179,6 +218,8 @@ priv fn Loop.own_deadlines(mut s: Loop, mut a: App, w: ui.Scene<oriel.msg.Msg>, 
         if now >= at { cx.set_tip(over); a.dirty = true; s.tip_at = .None } else { next = sooner(next, at) }
     }
     if cx.bars_until() is .Some(at) { if now >= at { a.dirty = true } else { next = sooner(next, at) } }
+    if s.seen && cx.spins_at() is .Some(at) { if now >= at { a.dirty = true } else { next = sooner(next, at) } }
+    if s.owed_at is .Some(at) { next = sooner(next, at) }
     if s.save_at is .Some(at) { if now >= at { save_window(a, mut s, sh) } else { next = sooner(next, at) } }
     if a.dirty { sooner(next, now) } else { next }
 }
