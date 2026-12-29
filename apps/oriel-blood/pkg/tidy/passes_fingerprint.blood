@@ -10,6 +10,8 @@ priv struct Unprinted {
     frames: i64
     duration_ms: Option<f64>
     pixels: f64
+    /// Whether a reader is asked for it, when there are readers.
+    for_reader: bool
 }
 
 /// How many files of a root the pass would fingerprint now.
@@ -41,10 +43,15 @@ priv fn fingerprint_pending(catalog: Catalog, media: Media, root_id: Option<i64>
 
     // A still is one libvips decode on one thread, so one still per core.
     if media.vips is .Some(vips) {
-        run_concurrently(pictures, per_core(), 1) { index, _ => try {
-            fingerprint_picture(catalog, vips, pending[index], printed)?
+        let small: u64 = 0
+        for index in 0..pictures { if pending[index].for_reader { small += 1 } }
+        let readers = Readers.open(media.reader, small)
+        let made = try run_concurrently(pictures, per_core(), 1, { index, _ => try {
+            fingerprint_picture(catalog, vips, readers, pending[index], printed)?
             Progress.done(finished.fetch_add(1, .AcqRel) + 1)
-        } }?
+        } })
+        Readers.end(move readers)
+        made?
     } else {
         // They wait for a later analysis.
         Progress.done(finished.fetch_add(pictures, .AcqRel) + pictures)
@@ -61,7 +68,7 @@ priv fn unprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<U
     let roots = RootPaths.read(mut db)?
     let pending: Vec<Unprinted> = []
     let videos: Vec<Unprinted> = []
-    slices.each(mut db, "SELECT $LOCATED_COLUMNS, f.kind, f.frames, f.duration_ms, f.width, f.height
+    slices.each(mut db, "SELECT $LOCATED_COLUMNS, f.kind, f.frames, f.duration_ms, f.width, f.height, $FOR_READER_SQL
       FROM files f
       WHERE f.fingerprint_version < :version AND $FINGERPRINTABLE_SQL
         ${slices.condition()}
@@ -73,6 +80,7 @@ priv fn unprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<U
             frames: cell_opt_int(row, 6)? ?? 1
             duration_ms: cell_opt_real(row, 7)?
             pixels: (cell_opt_int(row, 8)? ?? 0).to_f64() * (cell_opt_int(row, 9)? ?? 0).to_f64()
+            for_reader: cell_opt_int(row, 10)? == .Some(1)
         }
         if file.is_image { pending.push(move file) } else { videos.push(move file) }
     }?
@@ -86,12 +94,14 @@ priv fn wants_print(catalog: Catalog, file: SelectedFile) -> bool needs { std.sy
 }
 
 /// Prints a still or an animation.
-priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, readers: Readers, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     if !wants_print(catalog, pending.file)? { return }
     let before = seen_at(pending.path)
-    // A libvips decode runs in this process, and a pause lets it finish.
+    // A pause lets a libvips decode finish, here or in a reader. A stop ends only a reader's.
     Progress.runs_through_pause(true)
-    let made = if pending.frames > 1 { try print_of_animation(vips, pending.path) } else { try fingerprint_still(vips, pending.path) }
+    let made = if pending.for_reader { try readers.print(vips, pending.path, progress_cancel_token()) }
+        else if pending.frames > 1 { try print_of_animation(vips, pending.path) }
+        else { try fingerprint_still(vips, pending.path) }
     Progress.runs_through_pause(false)
     record_print(catalog, pending.file, found_after(pending.path, before), made, printed)?
 }
