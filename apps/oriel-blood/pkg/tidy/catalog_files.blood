@@ -93,10 +93,54 @@ pub fn upsert_walked_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64,
     }?
 }
 
-/// Drops files the latest walk of a root did not see, once `settle_unseen_files` has moved those it
-/// met elsewhere: they were deleted, moved out of the root, or changed as they moved.
-pub fn delete_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.exec_params("DELETE FROM files WHERE root_id = ?1 AND last_seen_scan != ?2", [.Int(root_id), .Int(scan_id)])?
+/// Forgets what was read of files whose places others with their sizes and times have taken, before
+/// `upsert_walked_files` records those there. A root's first walk has none.
+fn forget_swapped_files(mut db: bsqlite.Database, root_id: i64, files: [WalkedFile]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if files.is_empty() { return }
+    let keeps = keeps_inodes(files[0].dev)
+    // A lookup for each file would slow every scan. Where a rename gives a file a new change time, it
+    // keeps its times only when a folder above it was renamed, so one file in its place answers for its
+    // folder. exFAT gives none, and on HFS+ it can be the same second: there each file is asked.
+    let in_place: Option<str> = .None
+    db.transaction_immediate { mut db =>
+        for file in files {
+            let known = in_place is .Some(dir) && dir == file.dir
+            if known && file.ctime_ms % 1000 != 0 && (keeps || file.ctime_ms != file.mtime_ms) { continue }
+            if is_in_place(mut db, root_id, file)? { in_place = .Some(file.dir.clone()) }
+        }
+    }?
+}
+
+/// Whether the row at a file's path is of that very file. Otherwise forgets what was read of one whose
+/// place another file with its size and times has taken, as when two folders copied together change
+/// names. Only the inode tells: see `inode_tells`.
+priv fn is_in_place(mut db: bsqlite.Database, root_id: i64, file: WalkedFile) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id, ino = ?3 FROM files WHERE root_id = ?1 AND rel_path = ?2 AND size = ?4
+      AND CAST(mtime_ms AS INTEGER) = ?5 AND CAST(ctime_ms AS INTEGER) = ?6", [
+        .Int(root_id), bsqlite.OwnedVal.text(file.rel_path), bsqlite.OwnedVal.text(file.ino), .Int(file.size), .Int(file.mtime_ms), .Int(file.ctime_ms)
+    ])?
+    if rows.is_empty() { return false }
+    if cell_flag(rows.rows[0], 1)? { return true }
+    let id = cell_int(rows.rows[0], 0)?
+    if inode_tells(mut db, id, file.dev, file.size, file.mtime_ms, file.ctime_ms)? { let _ = db.exec_params("UPDATE files SET ${derived_resets([])} WHERE id = ?1", [.Int(id)])? }
+    false
+}
+
+/// Whether another inode than its row's says that the file at a path is another one, though it has the
+/// row's size and times. It does where the volume keeps them. Others may give a new one each time, and every file would be read again: there it does only while
+/// the catalog has another file of that size and those times.
+fn inode_tells(mut db: bsqlite.Database, id: i64, dev: str, size: i64, mtime_ms: i64, ctime_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if size == 0 { return false }
+    keeps_inodes(dev) || !db.query_params("SELECT 1 FROM files WHERE size = ?2 AND CAST(mtime_ms AS INTEGER) = ?3 AND CAST(ctime_ms AS INTEGER) = ?4 AND id != ?1 LIMIT 1", [
+        .Int(id), .Int(size), .Int(mtime_ms), .Int(ctime_ms)
+    ])?.is_empty()
+}
+
+/// Whether a volume can find a file by its inode, and so keeps it, as a Mac's own do. The top folder of
+/// one is 2.
+priv fn keeps_inodes(dev: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return std.sys.Fs.exists("/.vol/$dev/2") ?? false }
+    false
 }
 
 pub fn replace_empty_folders(mut db: bsqlite.Database, root_id: i64, folders: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {

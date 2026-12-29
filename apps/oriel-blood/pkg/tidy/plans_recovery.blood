@@ -154,16 +154,13 @@ priv fn take_back_conversion(catalog: Catalog, run: ChangeRun, left: Interrupted
     let held: Option<i64> = .None
     if step.holding_id is .Some(id) { if holding_state(catalog, id)? == "held" { held = .Some(id) } }
     if held is .Some(id) {
-        if same_path && left.is_output(source) {
-            // The original is known to be there before what replaced it goes.
-            let there = restorable_now(catalog, run.places, id)
-            if there { discard(source) }
-        }
+        // The original is known to be there before what replaced it goes.
+        if same_path && restorable_now(catalog, run.places, id) { left.discard_output(source) }
         if !put_back(catalog, run.places, id) {
             return .Some(.Failed { message: "Tidy was stopped during this step. The original is in holding." })
         }
     }
-    if !same_path && path_exists(source) && left.is_output(target) { discard(target) }
+    if !same_path && path_exists(source) { left.discard_output(target) }
     // The row may already say what the result was.
     let located = locate(run.roots, target)
     if located is .Some(place) {
@@ -178,11 +175,12 @@ priv fn restorable_now(catalog: Catalog, places: HoldingPlaces, id: i64) -> bool
     (try restorable(catalog, places, id)).is_ok()
 }
 
-/// Whether the file at `path` is the one this step's conversion wrote.
-fn InterruptedStep.is_output(left: InterruptedStep, path: str) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+/// Removes the file at `path` if it is the one this step's conversion wrote. Directly, where
+/// `discard_made` has a name between: stopped there, a second recovery would not know the file.
+fn InterruptedStep.discard_output(left: InterruptedStep, path: str) needs { std.sys.Fs, oriel.runtime.Sys } {
     let found = try oriel.runtime.facts(path)
-    let .Ok(facts) = found else { return false }
-    left.output_inode == .Some(inode_text(facts)) && left.step.bytes_after == .Some(facts.size.to_i64()) && left.output_mtime_ms == .Some(whole_ms(facts.mtime_ns).to_f64())
+    let .Ok(facts) = found else { return }
+    if left.output_inode == .Some(inode_text(facts)) && left.step.bytes_after == .Some(facts.size.to_i64()) && left.output_mtime_ms == .Some(whole_ms(facts.mtime_ns).to_f64()) { discard(path) }
 }
 
 /// Finishes an undo that had begun to change the disk, and forgets one that had not.

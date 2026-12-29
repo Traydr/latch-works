@@ -117,3 +117,55 @@ test "a file moves by a rename or a checked copy and never over another" {
         assert std.sys.Fs.list(temp.join("there")?)?.len() == 1
     }
 }
+
+test "a file moved in another's stead goes back, under a free name if need be, and is told of when it can't" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-stray")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let (own, held) = (temp.join("own")?, temp.join("held.txt")?)
+        std.sys.Fs.make_dir_all(own)?
+        let from = by_folder("$own/x.txt")
+        std.sys.Fs.write("$own/x.txt", std.bytes.of_str("the one asked for"))?
+        let before = oriel.runtime.facts(from)?
+        // Its folder is held by its id where the system can: another name makes no difference.
+        if std.os.target() is .MacOs { std.sys.Fs.rename(own, "$own-renamed")?; own = "$own-renamed" }
+        assert std.sys.Fs.read_text(from)? == "the one asked for"
+
+        for place in ["x.txt", "x (2).txt"] {
+            // At first its name is free, and then another has it.
+            if place == "x.txt" { std.sys.Fs.remove(from)? } else { std.sys.Fs.write(from, std.bytes.of_str("a third"))? }
+            std.sys.Fs.write(held, std.bytes.of_str("another"))?
+            let back = try take_back_another(from, held, before)
+            assert back.err() == .Some(.Refused { reason: CHANGED_SINCE_SCAN })
+            assert !path_exists(held) && std.sys.Fs.read_text("$own/$place")? == "another"
+        }
+        std.sys.Fs.remove_tree(own)?
+        std.sys.Fs.write(held, std.bytes.of_str("another"))?
+        assert (take_back_another(from, held, before)? ?? "").contains("“x.txt”")
+        assert std.sys.Fs.read_text(held)? == "another"
+    }
+}
+
+test "what Tidy made is removed from a name of the owner's, and nothing else is" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-made")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let (path, folder) = (temp.join("x.txt")?, temp.join("empty")?)
+        std.sys.Fs.write(path, std.bytes.of_str("ours"))?
+        let ours = oriel.runtime.facts(path)?
+        std.sys.Fs.write(temp.join("theirs")?, std.bytes.of_str("saved"))?
+        std.sys.Fs.rename(temp.join("theirs")?, path)?
+        discard_made(path, ours)
+        assert std.sys.Fs.read_text(path)? == "saved"
+        discard_made(path, oriel.runtime.facts(path)?)
+        assert !path_exists(path) && std.sys.Fs.list(temp.path())?.is_empty()
+        // A path with a slash at its end is a folder or nothing.
+        if std.os.target() is .MacOs {
+            std.sys.Fs.write(path, std.bytes.of_str("a file now"))?
+            std.sys.Fs.make_dir_all(folder)?
+            assert (try std.sys.Fs.remove("$path/")).is_err() && path_exists(path)
+            std.sys.Fs.remove("$folder/")?
+            assert !path_exists(folder)
+        }
+    }
+}

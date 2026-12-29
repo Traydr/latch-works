@@ -18,7 +18,9 @@ pub fn run_sniff_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs
     let pending = catalog.ask { mut db => try unidentified_files(mut db, root_id) }?
     for_each_concurrent(pending.len(), 16, SNIFF_CHUNK, "Identifying formats") { from, to => try {
         let found: Vec<(SniffedFormat, Option<oriel.runtime.Facts>)> = []
-        for index in from..to { found.push((identify(pending[index]), found_at(pending[index].path))) }
+        for index in from..to {
+            found.push(identify(pending[index]))
+        }
         catalog.ask { mut db => try {
             let formats: Vec<SniffedFormat> = []
             for entry in found { if is_its_file(mut db, entry.0.id, entry.1)? { formats.push(entry.0) } }
@@ -47,8 +49,18 @@ priv fn unidentified_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Ve
     pending
 }
 
-priv fn identify(file: Unidentified) -> SniffedFormat needs { std.sys.Fs } {
-    let format = sniff_file(file.path, file.size) ?? .Unknown
+/// A file's format, and which file that is of: the one it opened.
+priv fn identify(file: Unidentified) -> (SniffedFormat, Option<oriel.runtime.Facts>) needs { std.sys.Fs, oriel.runtime.Sys } {
+    let read = try sniff_file(file.path, file.size)
+    if read is .Ok(told) { return (sniffed_as(file, told.0), .Some(told.1)) }
+    // One that is there and can't be read is of no known format; one that has gone is left.
+    let before = seen_at(file.path)
+    let again = try sniff_file(file.path, file.size)
+    if again is .Ok(told) { return (sniffed_as(file, told.0), .Some(told.1)) }
+    (sniffed_as(file, if file.size == 0 { .Empty } else { .Unknown }), found_after(file.path, before))
+}
+
+priv fn sniffed_as(file: Unidentified, format: FileFormat) -> SniffedFormat {
     let kind = if file.junk || format is .Unknown | .Empty { initial_kind(file.name, file.junk) } else { kind_for_format(format) }
     SniffedFormat { id: file.id, format, kind, mismatch: !file.junk && is_extension_mismatch(format, file.ext) }
 }

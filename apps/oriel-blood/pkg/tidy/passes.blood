@@ -174,20 +174,58 @@ pub fn Media.locate() -> Media needs { oriel.media.Native, std.sys.Env, std.sys.
     media
 }
 
-/// What is at a path just after a pass has read it, for `is_its_file`.
-fn found_at(path: str) -> Option<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } { (try oriel.runtime.facts_followed(path)).ok() }
+/// What was at a path just before a pass read there, with the folders above, for `found_after`.
+priv struct Seen { file: oriel.runtime.Facts, folders: Vec<oriel.runtime.Facts> }
+
+fn seen_at(path: str) -> Option<Seen> needs { std.sys.Fs, oriel.runtime.Sys } {
+    let file = (try oriel.runtime.facts_followed(path)).ok()?
+    .Some(Seen { file, folders: folders_above(path) })
+}
+
+priv fn folders_above(path: str) -> Vec<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } {
+    let folders: Vec<oriel.runtime.Facts> = []
+    let at = path.clone()
+    while (try oriel.domain.parent_folder(at)) is .Ok(folder) {
+        folders.push(oriel.runtime.facts_followed(folder) ?? oriel.runtime.Facts { kind: .Other })
+        at = folder.clone()
+    }
+    folders
+}
+
+/// What a pass read at a path, for `is_its_file`, or `.None` when that is not known: another file is
+/// there now, or a folder above was renamed and named back, which moves its change time alone. A read
+/// that failed then says nothing of the file either, and is not recorded.
+fn found_after(path: str, before: Option<Seen>) -> Option<oriel.runtime.Facts> needs { std.sys.Fs, oriel.runtime.Sys } {
+    let .Some(was) = before else { return .None }
+    let .Some(now) = seen_at(path) else { return .None }
+    if !is_unchanged(was.file, now.file) || now.folders.len() != was.folders.len() { return .None }
+    for at in 0..now.folders.len() {
+        let (old, new) = (was.folders[at], now.folders[at])
+        if old.ino != new.ino || (old.ctime_ns != new.ctime_ns && old.mtime_ns == new.mtime_ns) { return .None }
+    }
+    .Some(now.file)
+}
+
+/// Whether two looks at a path met one file with the same bytes. Its change time may have moved, as when
+/// a sync client tags it.
+fn is_unchanged(before: oriel.runtime.Facts, now: oriel.runtime.Facts) -> bool {
+    now.dev == before.dev && now.ino == before.ino && now.size == before.size && now.mtime_ns == before.mtime_ns
+}
 
 /// Whether what a pass found where it read is still the file of the row it read for, by the walk's
 /// own test (`REPLACED`). A folder renamed meanwhile can have put another file there. What was read
 /// is then not recorded, and a later pass reads the right file: a row takes all it says along when
-/// a scan moves it (`settle_unseen_files`), so nothing would put it right.
+/// a scan moves it (`unseen_files`), so nothing would put it right.
 fn is_its_file(mut db: bsqlite.Database, id: i64, found: Option<oriel.runtime.Facts>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(facts) = found else { return false }
-    !db.query_params("SELECT 1 FROM files WHERE id = ?1 AND size = ?2 AND CAST(mtime_ms AS INTEGER) = ?3
-      AND (CAST(ctime_ms AS INTEGER) = ?4 OR (dev = ?5 AND ino = ?6))", [
-        .Int(id), .Int(facts.size.to_i64()), .Int(whole_ms(facts.mtime_ns)), .Int(whole_ms(facts.ctime_ns))
-        bsqlite.OwnedVal.text("${facts.dev}"), bsqlite.OwnedVal.text("${facts.ino}")
-    ])?.is_empty()
+    let (size, mtime_ms, ctime_ms) = (facts.size.to_i64(), whole_ms(facts.mtime_ns), whole_ms(facts.ctime_ns))
+    let rows = db.query_params("SELECT dev = ?4 AND ino = ?5, ino = ?5, CAST(ctime_ms AS INTEGER) FROM files
+      WHERE id = ?1 AND size = ?2 AND CAST(mtime_ms AS INTEGER) = ?3", [
+        .Int(id), .Int(size), .Int(mtime_ms), bsqlite.OwnedVal.text("${facts.dev}"), bsqlite.OwnedVal.text("${facts.ino}")
+    ])?
+    if rows.is_empty() { return false }
+    if cell_flag(rows.rows[0], 0)? { return true }
+    cell_int(rows.rows[0], 2)? == ctime_ms && (cell_flag(rows.rows[0], 1)? || !inode_tells(mut db, id, "${facts.dev}", size, mtime_ms, ctime_ms)?)
 }
 
 /// How many files a pass that keeps one core busy per file (a libvips decode, an ffmpeg run with

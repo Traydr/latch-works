@@ -48,7 +48,7 @@ test "a walk resets what new bytes make stale and nothing else" {
         let _ = db.exec("UPDATE files SET format = 'jpeg', kind = 'image', width = 7, sha256 = 'aa', shrink_not_smaller = 1")?
         let again = [walked("same.png", 9, 5, "1"), walked("tagged.png", 9, 6, "2"), walked("moved.png", 9, 6, "33"), walked("grown.png", 10, 5, "4")]
         upsert_walked_files(mut db, 1, 2, again)?
-        assert delete_unseen_files(mut db, 1, 2)? == 1
+        assert settle_unseen_files(mut db, 1, 2)? == 1
 
         let seen: Vec<str> = []
         for file in query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.id", SqlParams.new())? {

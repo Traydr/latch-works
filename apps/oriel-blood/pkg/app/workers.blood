@@ -269,3 +269,16 @@ pub fn Crew.is_still(c: Crew) -> bool {
     for each in c.active { if each.lane is .Decode | .General | .Open | .Upkeep | .Scan { return false } }
     c.waiting.is_empty() && c.later.is_empty()
 }
+
+/// Whether a worker has work in hand. A video is none, however long it plays, and nor is Tidy's own job when it
+/// is `at_rest`, paused by the owner, unless it was cancelled since and has that left to do.
+pub fn Crew.works(c: Crew, at_rest: bool) -> bool needs { oriel.runtime.Sys } {
+    for each in c.active {
+        match each.lane {
+            .Play | .TidyPlay => {}
+            .Tidy => if !at_rest || each.cancel.is_cancelled() { return true }
+            _ => return true
+        }
+    }
+    false
+}

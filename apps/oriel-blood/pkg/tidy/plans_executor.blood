@@ -6,7 +6,8 @@
 /// - each file is read again just before it is touched, and one that changed since the scan (its
 ///   size, its mtime, or its ctime unless its bytes still hash the same) is skipped, never acted on
 ///   from stale facts. A conversion, which keeps its original and checks its result, takes a file
-///   the catalog has no hash of when only its ctime moved and it is still the same inode;
+///   the catalog has no hash of when only its ctime moved and it is still the same inode. Once moved
+///   it is looked at again, as another can have taken its place meanwhile, and that one goes back;
 /// - nothing is deleted: what a step takes out of a root goes to holding, outside the root, and a
 ///   conversion's original goes there only once the new file has been checked;
 /// - no folder above a file, or above where it goes, may be a link: each is looked at again just
@@ -62,6 +63,9 @@ enum StepOutcome {
         message: Option<str>
         /// The result's SHA-256, for a conversion whose source's bytes were confirmed.
         output_sha256: Option<str>
+        /// `message` says that another file went to holding than the step's. It counts as done, so Holding
+        /// lists the file and Undo returns it, but the run ends there and tells the owner.
+        astray: bool = false
     }
     Skipped { skip: StepSkip }
     Failed { message: str }
@@ -149,10 +153,10 @@ priv fn check_source(core: EngineCore, step: StepRecord) -> oriel.runtime.Facts 
     if !current.is_file() || current.size.to_i64() != step.expected_size || whole_ms(current.mtime_ns) != step.expected_mtime_ms.to_i64() {
         fail stale_skip(CHANGED_SINCE_SCAN)
     }
-    if whole_ms(current.ctime_ns) != step.expected_ctime_ms.to_i64() && !is_planned_file(core, step, current)? { fail stale_skip(CHANGED_SINCE_SCAN) }
-    let again = try oriel.runtime.facts(source)
-    if again is .Ok(now) && now.same_file(current) && now.size == current.size && now.mtime_ns == current.mtime_ns { return now }
-    fail stale_skip(CHANGED_SINCE_SCAN)
+    let is_told = whole_ms(current.ctime_ns) == step.expected_ctime_ms.to_i64() && !is_taken_by_twin(core, step, current)?
+    if !is_told && !is_planned_file(core, step, current)? { fail stale_skip(CHANGED_SINCE_SCAN) }
+    if !is_unchanged_at(source, current) { fail stale_skip(CHANGED_SINCE_SCAN) }
+    current
 }
 
 /// Re-reads what a duplicate goes in favour of, just before it goes, as `check_source` does the
@@ -180,6 +184,14 @@ priv fn is_planned_file(core: EngineCore, step: StepRecord, current: oriel.runti
     let .Some(record) = found else { return false }
     if record.sha256.is_some() { return hashes_to(step.source_path(), current, record.sha256)? }
     step.spec.converts() && current.ino != 0 && record.inode() == inode_text(current)
+}
+
+/// Whether the file at a step's path is another with its size and times, which came there when two
+/// folders changed names: its inode is not the one the scan saw, and that tells.
+priv fn is_taken_by_twin(core: EngineCore, step: StepRecord, current: oriel.runtime.Facts) -> bool needs { std.sys.Fs } fails { TidyError } {
+    let .Some(record) = catalogued_record(core, step)? else { return false }
+    if record.ino == "${current.ino}" { return false }
+    core.catalog.ask { mut db => try inode_tells(mut db, record.id, "${current.dev}", record.size, record.mtime_ms.to_i64(), record.ctime_ms.to_i64()) }?
 }
 
 /// Whether a file's bytes hash to `sha256`; false without one, or unread.
@@ -221,16 +233,16 @@ priv fn execute_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> Step
             // Reading what is kept can take minutes.
             let request = hold_request(run, step, step.from_rel, reason)
             request.before = .Some(source)
-            let id = hold_file(core.catalog, run.places, request)?
+            let (id, astray) = hold_file(core.catalog, run.places, request)?
             row_follows_to_holding(core.catalog, id)?
-            done_with(0)
+            .Done { bytes_after: 0, message: astray.clone(), output_sha256: .None, astray: astray.is_some() }
         }
         .Move | .Rename => {
             let .Some(target) = step.to_abs else { return .Failed { message: "The step has no target." } }
             if resolved_by_name(target) == resolved_by_name(step.source_path()) { return done_with(source.size.to_i64()) }
             if path_exists(target) { fail StepSkip { message: "${name_of(target)} already exists there." } }
             if !spot(target).is_in_place() { fail StepSkip { message: ELSEWHERE } }
-            move_known_file(core.catalog, spot(step.source_path()), spot(target), source)?
+            let _ = move_known_file(core.catalog, spot(step.source_path()), spot(target), source)?
             relocate_row(core.catalog, run.roots, step.root_id, step.from_rel, target)?
             done_with(source.size.to_i64())
         }
@@ -267,11 +279,11 @@ priv fn remove_folder(core: EngineCore, run: ChangeRun, step: StepRecord) -> Ste
         for name in names {
             let request = hold_request(run, step, "${step.from_rel}/$name", FOLDER_FILES_REASON)
             request.step_id = .None
-            held.push(hold_file(core.catalog, run.places, request)?)
+            held.push(hold_file(core.catalog, run.places, request)?.0)
         }
         spot(folder).check()?
-        // Only an empty folder goes this way.
-        std.sys.Fs.remove(folder)?
+        // Only an empty folder goes this way, and with the slash no file that has its name by now.
+        std.sys.Fs.remove(if std.os.target() is .Windows { folder } else { "$folder/" })?
     } catch {
         std.sys.IoError { kind, path } => {
             bring_back(core.catalog, run.places, held)
@@ -308,7 +320,7 @@ priv fn begin_step(catalog: Catalog, step_id: i64) needs { std.sys.Clock, std.sy
 
 priv fn record_step_outcome(mut db: bsqlite.Database, step_id: i64, outcome: StepOutcome) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     match outcome {
-        .Done { bytes_after, message, output_sha256 } => {
+        .Done { bytes_after, message, output_sha256, .. } => {
             let _ = db.exec_params("UPDATE plan_steps SET status = 'done', message = ?1, bytes_after = ?2, done_at = ?3, output_sha256 = ?4 WHERE id = ?5",
                 [sql_opt_text(message), .Int(bytes_after), .Int(catalog_now_ms()), sql_opt_text(output_sha256), .Int(step_id)])?
         }
@@ -370,6 +382,7 @@ priv fn run_step(core: EngineCore, run: ChangeRun, step: StepRecord) -> bool nee
     // A stop makes the tools a step runs fail; such a step was not tried.
     if !(outcome is .Done { .. }) && is_stopped() { fail TidyError.Cancelled }
     core.catalog.ask { mut db => try record_step_outcome(mut db, step.id, outcome) }?
+    if outcome is .Done { message, astray, .. } && astray { fail TidyError.Refused { reason: message.clone() ?? "" } }
     outcome is .Skipped { skip } && skip.stale
 }
 

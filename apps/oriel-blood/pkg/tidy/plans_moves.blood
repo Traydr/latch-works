@@ -20,8 +20,19 @@ priv fn same_file_at(left: str, right: str) -> bool needs { std.sys.Fs, oriel.ru
     one is .Ok(a) && other is .Ok(b) && a.same_file(b)
 }
 
-/// Removes a file that may not be there. Only for files Tidy wrote itself.
+/// Removes a file that may not be there. Only for files under a name that is Tidy's alone; one with a
+/// name of the owner's goes by `discard_made`.
 priv fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Removes a file Tidy made that has a name of the owner's by now, and only that: a program may save its
+/// own there at any moment. So it is removed under a name nobody else knows, once it is seen to be
+/// `ours`, and anything else goes back. Stopped between, nothing is lost: it is there under that name.
+priv fn discard_made(path: str, ours: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } {
+    if !is_unchanged_at(path, ours) { return }
+    let aside = free_path(path)
+    if (try oriel.runtime.rename_new(path, aside)).is_err() { return }
+    if is_unchanged_at(aside, ours) { discard(aside) } else { let _ = try oriel.runtime.rename_new(aside, path) }
+}
 
 /// A free name for `target`: itself, or `name (2).ext`, `name (3).ext`, … beside it.
 priv fn free_path(target: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
@@ -64,16 +75,70 @@ fn Spot.check(s: Spot) needs { std.sys.Fs } fails { TidyError } {
     if !s.is_in_place() { fail TidyError.Refused { reason: "${name_of(s.path)} is reached through a link now, so Tidy left it alone." } }
 }
 
-/// Moves a file to a place nothing is at: one rename on the same volume, and otherwise a copy
-/// checked byte for byte before the original goes. When it fails the original is where it was and
-/// nothing is left at `target`.
-priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    move_known_file(catalog, source, target, oriel.runtime.facts(source.path)?)?
+/// The same path by its folder's own id, on a Mac: it leads into that very folder wherever it is
+/// renamed to, and not into another that takes the name. The system looks the folder's path up at each
+/// use, so a rename in that instant can still mislead it: what matters is checked afterwards too. A
+/// volume that finds no folder by its id (exFAT, a network's), a folder the system does not let the app
+/// open that way, and Windows have the path as it is.
+priv fn by_folder(path: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
+    if std.os.target() is .MacOs {
+        let found = try oriel.runtime.facts_followed(oriel.domain.parent_folder(path) ?? "/")
+        if found is .Ok(folder) {
+            let own = "/.vol/${folder.dev}/${folder.ino}"
+            if opens(own) { return "$own/${name_of(path)}" }
+        }
+    }
+    path.clone()
 }
 
-/// `move_file` for the file that was `before` when it was checked, and no other: since then its folder
-/// may have been renamed and another have taken the name, or a program have saved a new version.
-priv fn move_known_file(catalog: Catalog, source: Spot, target: Spot, before: oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+/// `by_folder` for a file that is to be read, if it can be read so.
+priv fn read_by_folder(path: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } {
+    let own = by_folder(path)
+    if own == path || opens(own) { own } else { path.clone() }
+}
+
+priv fn opens(path: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+/// Whether the system did not allow something, which by the file's own path it may.
+priv fn is_refusal(kind: std.sys.IoKind) -> bool { kind is .Denied | .NotPermitted }
+
+/// The one rule for a file being the one that was checked, as it was then: the same inode, size and
+/// date. Its change time may have moved: a sync client tags a file it sees arrive seconds later, which
+/// can be while the file is being encoded.
+priv fn is_same_version(now: oriel.runtime.Facts, before: oriel.runtime.Facts) -> bool { now.is_file() && now.same_file(before) && has_size_and_date(now, before) }
+
+priv fn is_unchanged_at(path: str, before: oriel.runtime.Facts) -> bool needs { std.sys.Fs, oriel.runtime.Sys } {
+    let found = try oriel.runtime.facts(path)
+    found is .Ok(now) && is_same_version(now, before)
+}
+
+/// The part of `is_same_version` that a file keeps through a rename on every volume; some give it another
+/// inode then.
+priv fn has_size_and_date(now: oriel.runtime.Facts, before: oriel.runtime.Facts) -> bool { now.size == before.size && now.mtime_ns == before.mtime_ns }
+
+/// Fails unless the file at `path` is the one that was `before`, as it was.
+priv fn check_unchanged(path: str, before: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    if !is_same_version(oriel.runtime.facts(path)?, before) { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+}
+
+/// Moves a file back to where it came from; see `move_known_file`.
+priv fn move_file(catalog: Catalog, source: Spot, target: Spot) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
+    let _ = move_known_file(catalog, source, target, oriel.runtime.facts(source.path)?)?
+}
+
+/// Moves the file that was `before` when it was checked, and no other, to a place nothing is at: one
+/// rename on the same volume, and otherwise a copy checked byte for byte before the original goes. When
+/// it fails the original is where it was and nothing is left at `target`.
+///
+/// Since the check its folder may have been renamed and another have taken the name, or a program have
+/// saved a new version. So the file is looked at just before the move, in a folder held by its id. One
+/// that went into holding is looked at just after too, and another that had its name in between goes back.
+/// If even that fails, that one is held, and the answer says so for the owner. In the owner's own folders
+/// a file saved over it since looks the same, and is where it belongs.
+priv fn move_known_file(catalog: Catalog, source: Spot, target: Spot, before: oriel.runtime.Facts) -> Option<str> needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     source.check()?
     target.check()?
     let folder = std.path.parent(target.path) ?? ""
@@ -81,72 +146,102 @@ priv fn move_known_file(catalog: Catalog, source: Spot, target: Spot, before: or
     // Making folders took a moment, and followed any link there was.
     source.check()?
     target.check()?
+    let from = by_folder(source.path)
     // A file whose id Windows can't say is told by its size and date alone, below.
-    if before.ino != 0 { check_unchanged(source.path, before)? }
-    let refused = try {
-        oriel.runtime.rename_new(source.path, target.path)?
-        // The name can have passed to another file between the look and the rename. That one goes back;
-        // if it can't, it is where the catalog says. Only what went into holding: in the owner's own
-        // folders a file saved over it since looks the same, and is where it belongs.
-        let moved = try oriel.runtime.facts(target.path)
-        if !target.base.is_empty() && moved is .Ok(now) && (now.size != before.size || now.mtime_ns != before.mtime_ns) {
-            if (try oriel.runtime.rename_new(target.path, source.path)).is_ok() { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
-        }
-        return
-    } catch {
-        std.sys.IoError { kind, path } => std.sys.IoError { kind, path }
-        error => fail error
+    if before.ino != 0 { check_unchanged(from, before)? }
+    let renamed = try oriel.runtime.rename_new(from, target.path)
+    if renamed is .Err(error) && is_refusal(error.kind) && from != source.path {
+        from = source.path.clone()
+        if before.ino != 0 { check_unchanged(from, before)? }
+        renamed = try oriel.runtime.rename_new(from, target.path)
     }
+    let .Err(refused) = renamed else { return if target.base.is_empty() { .None } else { take_back_another(from, target.path, before)? } }
     if !oriel.runtime.can_copy_instead(refused) { fail refused }
     try { move_across(catalog, source, target, before)? } catch {
         // The owner knows the file by its own name, not by its copy's.
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: if is_temp(path) { source.path.clone() } else { path } }
         error => fail error
     }
+    .None
 }
 
-/// Fails unless the file at `path` is the one that was `before`, as it was.
-priv fn check_unchanged(path: str, before: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
-    let now = oriel.runtime.facts(path)?
-    if now.size != before.size || now.mtime_ns != before.mtime_ns || !now.same_file(before) { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+/// Puts a file that a rename took to `target` back when it is not the one that was `before`, under a free
+/// name if its own is taken again, and fails. When it can't go back it stays, and the answer names it.
+priv fn take_back_another(from: str, target: str, before: oriel.runtime.Facts) -> Option<str> needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let moved = try oriel.runtime.facts(target)
+    // One that can't be looked at stays, as the one it was a moment ago.
+    if !(moved is .Ok(now)) || has_size_and_date(now, before) { return .None }
+    if (try oriel.runtime.rename_new(target, free_path(from))).is_ok() { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+    .Some("Another file took the name “${name_of(from)}” just then. It was moved instead and could not go back. Undo returns it.")
 }
 
-/// The copy half of `move_file`, and the only step that removes an original. The copy is made under
+/// The copy half of `move_known_file`, and the only step that removes an original. The copy is made under
 /// a temp name, so what stands at `target` is always whole.
 priv fn move_across(catalog: Catalog, source: Spot, target: Spot, before: oriel.runtime.Facts) needs { std.sys.Fs, std.sys.Process, oriel.runtime.Sys } fails { std.sys.IoError, TidyError } {
     if !before.is_file() { fail TidyError.Refused { reason: "${source.path} is not a file, so it is not copied to another disk." } }
+    let from = read_by_folder(source.path)
     let made = make_temp(catalog, target.path)?
     defer drop_temp(catalog, made)
-    let temp = made.path.clone()
+    let temp = made.by_id.clone()
     if std.os.target() is .Windows {
         // Windows' own copy keeps the dates, attributes and named streams, and makes the file itself.
         discard(temp)
-        oriel.runtime.copy_new(source.path, temp)?
+        oriel.runtime.copy_new(from, temp)?
     } else {
     // `cp -p` keeps the dates, flags, tags and other attributes, which std's copy does not.
-    let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", source.path.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
+    let ran = try oriel.tools.ToolRun.new("/bin/cp", ["-p", from.clone(), temp.clone()], COPY_TIMEOUT_NS).run()
     if !(ran is .Ok(output) && output.success()) { fail TidyError.Refused { reason: "${source.path} could not be copied to another disk." } }
     }
-    let read = oriel.runtime.facts(source.path)?
+    let read = oriel.runtime.facts(from)?
     let copied = digest_of(temp)?
-    if copied != digest_of(source.path)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
+    if copied != digest_of(from)? { fail TidyError.Refused { reason: "The copy of ${source.path} came out different." } }
     date_and_flush(temp, before.mtime_ns)?
     // Written to while it was copied, it stays, and the copy goes.
-    check_unchanged(source.path, before)?
+    check_unchanged(from, before)?
     target.check()?
-    oriel.runtime.rename_new(temp, target.path)?
-    errdefer discard(target.path)
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(oriel.domain.parent_folder(target.path) ?? "/"))?
+    let copy = oriel.runtime.facts(temp)?
+    let place = put_temp(made, target.path)?
+    errdefer discard_made(place, copy)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(oriel.domain.parent_folder(place) ?? "/"))?
     source.check()?
-    // The flush can take a while on a busy disk, and this removes for good. An edit can keep the size and
-    // the date but not the change time, which a tag moves too: only then are the bytes read again.
+    // It went into the temp file's own folder, which must still be the target's before the original goes.
+    if !same_file_at(place, target.path) { fail TidyError.Refused { reason: ELSEWHERE_NOW } }
+    // The flush can take a while on a busy disk, and this removes for good. By its path too: a file
+    // whose folder was renamed is not where the owner agreed to.
     check_unchanged(source.path, before)?
-    let last = oriel.runtime.facts(source.path)?
-    if last.ctime_ns != read.ctime_ns {
-        if digest_of(source.path)? != copied || oriel.runtime.facts(source.path)?.ctime_ns != last.ctime_ns { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+    // An edit can keep the size and the date but not the change time, which a tag moves too: only then are
+    // the bytes read again. The last look is the last thing before the removal.
+    loop {
+        let now = oriel.runtime.facts(from)?
+        if !is_same_version(now, before) { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+        if now.ctime_ns == read.ctime_ns { break }
+        if digest_of(from)? != copied { fail TidyError.Refused { reason: CHANGED_SINCE_SCAN } }
+        read = now
     }
-    std.sys.Fs.remove(source.path)?
+    let removed = try std.sys.Fs.remove(from)
+    if removed is .Err(error) && is_refusal(error.kind) && from != source.path {
+        check_unchanged(source.path, before)?
+        std.sys.Fs.remove(source.path)?
+        return
+    }
+    removed?
 }
+
+/// Gives a temp file its target's name, where nothing is, in the folder it was made in, wherever that is
+/// by now. Answers its path there.
+priv fn put_temp(temp: TempFile, target: str) -> str needs { std.sys.Fs, oriel.runtime.Sys } fails { std.sys.IoError } {
+    let place = "${temp.by_id[0..temp.by_id.len() - name_of(temp.by_id).len()]}${name_of(target)}"
+    let put = try oriel.runtime.rename_new(temp.by_id, place)
+    if put is .Err(error) && is_refusal(error.kind) && temp.by_id != temp.path {
+        oriel.runtime.rename_new(temp.path, target)?
+        return target.clone()
+    }
+    put?
+    place
+}
+
+/// Why a copy goes again when the folder it was for has been renamed.
+priv const ELSEWHERE_NOW: str = "The folder it was going to was renamed meanwhile."
 
 /// Dates a file Tidy wrote and puts its bytes on the disk itself, so a power cut cannot lose them after
 /// what they replace has gone. Windows' copy of a read-only file is read-only too, and flushes only

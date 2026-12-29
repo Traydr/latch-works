@@ -42,6 +42,7 @@ fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64], memory: std.
         let entry = pending[index]
         let current = catalog.ask { mut db => try still_selected(mut db, entry.file) }?
         if current {
+            let before = seen_at(entry.path)
             // Recorded either way, so a file that fails is not tried again.
             let print: Option<Vec<u8>> = .None
             let error: Option<str> = .Some(NO_DECODER)
@@ -51,8 +52,8 @@ fn run_detail_pass(catalog: Catalog, media: Media, file_ids: [i64], memory: std.
                     .Err(why) => { error = .Some(why.message.clone()) }
                 }
             }
-            let found = found_at(entry.path)
-            catalog.ask { mut db => try { if error.is_some() || is_its_file(mut db, entry.file.id, found)? { record_detail(mut db, entry.file, print, error)? } } }?
+            let found = found_after(entry.path, before)
+            catalog.ask { mut db => try { if is_its_file(mut db, entry.file.id, found)? { record_detail(mut db, entry.file, print, error)? } } }?
         }
     } }?
 }
@@ -302,8 +303,9 @@ priv fn compare_with(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.
 
 /// A look at a file, or `.None` when it cannot be read or is no longer at its path.
 priv fn look_at_file(catalog: Catalog, vips: oriel.media.Vips, memory: std.sync.Shared<std.sync.Mutex<EncodeMemory>>, file: LookedAt) -> Option<StillLook> needs { std.sys.Fs, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    let before = seen_at(file.path)
     let looked = look_in_turn(catalog, vips, memory, file.state.id, file.path)?
-    let found = found_at(file.path)
+    let found = found_after(file.path, before)
     if looked is .Ok(look) { if catalog.ask({ mut db => try is_its_file(mut db, file.state.id, found) })? { return .Some(look) } }
     .None
 }

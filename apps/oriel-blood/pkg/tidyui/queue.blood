@@ -339,6 +339,11 @@ fn Item.is_pausing(i: Item) -> bool {
     i.paused && !i.stopping && !p.rests && !p.waiting && (p.background || p.runs_on > 0)
 }
 
+pub fn Queue.is_at_rest(q: Queue) -> bool {
+    let .Some(at) = q.running() else { return false }
+    q.items[at].paused && !q.items[at].stopping && !q.items[at].is_pausing()
+}
+
 priv fn Item.pausing_after(i: Item) -> str {
     let p = i.progress
     if p.item == "" { "Pausing once the work in hand is done" } else if p.item_share >= 0.0 { "Pausing after this file · ${percent(p.item_share)}%" } else { "Pausing after this file" }
