@@ -235,10 +235,10 @@ pub fn Player.close(move p: Player) needs { Native } {
 /// Ends the file, taking the frames mpv still hands over as drawn. While one waits, so does mpv's video
 /// thread, for up to 0.2 s, and freeing the renderer waits for that thread.
 priv fn Player.stop(p: Player) needs { Native } {
-    // One that failed has no file, and would never say that it ended.
+    // One that failed may have no file, and would never say that it ended.
     if p.state.status is .Failed { .. } || (try mpv_command(p.mpv, p.handle, STOP_REPLY, ["stop"])) is .Err(_) { return }
     let end = p.now() + SECOND / 5
-    let (started, ended) = (p.started, false)
+    let (started, over, ended) = (p.started, false, false)
     loop {
         // All that is there, before the wait: mpv signals no more events while some are left.
         loop {
@@ -247,7 +247,9 @@ priv fn Player.stop(p: Player) needs { Native } {
             match read_i32(event) {
                 EVENT_NONE => break,
                 EVENT_START_FILE => started = true,
-                EVENT_END_FILE => ended = true,
+                // The file is over before its video output is, which can still hand over a frame.
+                EVENT_END_FILE => over = true,
+                EVENT_IDLE => ended = ended || over,
                 // Stopped before it began on the file, it never will.
                 EVENT_COMMAND_REPLY if reply == STOP_REPLY => ended = ended || !started,
                 EVENT_HOOK => { let _ = try mpv_go_on(p.mpv, p.handle, read_u64(event + 16)) },
