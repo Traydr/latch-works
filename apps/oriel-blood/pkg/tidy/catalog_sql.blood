@@ -264,8 +264,8 @@ pub fn FileSlices.each(slices: FileSlices, mut db: bsqlite.Database, sql: str, m
     for row in query_named(mut db, sql, params)?.rows { each(row)? }
 }
 
-/// `each_row` for the rows of these ids, each once, in the order of their ids. The SELECT also has
-/// `IN (SELECT value FROM json_each(:ids))`.
+/// `each_row` for the rows of these ids, each once, the lowest slice first. The SELECT also has
+/// `IN (SELECT value FROM json_each(:ids))`, and says the order within a slice.
 pub fn each_row_of(mut db: bsqlite.Database, ids: [i64], sql: str, mut params: SqlParams, each: (bsqlite.OutRow) -> () from { each } fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
     let sorted = ids.to_vec()
     sorted.sort()
