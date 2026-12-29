@@ -65,6 +65,7 @@ export default defineRailway(() => {
       sleepApplication: true,
     },
     domains: ["pane-view.traydr.dev"],
+    cdn: { enabled: true },
     networking: { privateNetworkEndpoint: "latch-works" },
     env: {
       BETTER_AUTH_SECRET: preserve(),
@@ -102,6 +103,7 @@ export default defineRailway(() => {
       sleepApplication: true,
     },
     domains: ["latch-works.traydr.dev"],
+    cdn: { enabled: true },
     networking: { privateNetworkEndpoint: "latch-works-1797" },
   });
 
