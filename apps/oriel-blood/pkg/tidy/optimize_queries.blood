@@ -3,9 +3,12 @@ namespace oriel.tidy
 
 /// The lowercased paths of every file under a root, which a conversion's target must not take.
 pub fn taken_paths(mut db: bsqlite.Database, root_id: i64) -> Map<str, bool> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT rel_path FROM files WHERE root_id = ?1", [.Int(root_id)])?
-    let taken: Map<str, bool> = Map.with_capacity(rows.len())
-    for row in rows.rows { taken.insert(oriel.domain.lowercase(cell_text(row, 0)?), true) }
+    let params = SqlParams.new()
+    let slices = FileSlices.of(mut db, .Some(root_id))?
+    let taken: Map<str, bool> = Map.new()
+    slices.each(mut db, "SELECT f.rel_path FROM files f WHERE 1 ${slices.condition()}", mut params) { row =>
+        taken.insert(oriel.domain.lowercase(cell_text(row, 0)?), true)
+    }?
     taken
 }
 
@@ -29,13 +32,14 @@ pub fn find_optimize_candidates(mut db: bsqlite.Database, root_id: i64) -> Candi
 }
 
 priv fn policy_rows(mut db: bsqlite.Database, root_id: i64) -> Vec<PolicyRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let found = db.query_params("SELECT f.id, f.kind, f.format, f.name, f.frames, f.probe_error IS NOT NULL, f.video_codec,
+    let params = SqlParams.new()
+    let slices = FileSlices.of(mut db, .Some(root_id))?
+    let rows: Vec<PolicyRow> = []
+    slices.each(mut db, "SELECT f.id, f.kind, f.format, f.name, f.frames, f.probe_error IS NOT NULL, f.video_codec,
         f.audio_streams, f.audio_codec, f.optimize_not_smaller, f.dir, f.rel_path
-      FROM $FILES_FROM
-      WHERE f.root_id = ?1 AND f.is_junk = 0 AND f.size > 0 AND f.kind IN ('image', 'video')
-        AND f.probe_version > 0", [.Int(root_id)])?
-    let rows: Vec<PolicyRow> = Vec.with_capacity(found.len())
-    for row in found.rows {
+      FROM files f
+      WHERE f.is_junk = 0 AND f.size > 0 AND f.kind IN ('image', 'video')
+        AND f.probe_version > 0 ${slices.condition()}", mut params) { row =>
         rows.push(PolicyRow {
             id: cell_int(row, 0)?
             kind: cell_kind(row, 1)?
@@ -50,17 +54,16 @@ priv fn policy_rows(mut db: bsqlite.Database, root_id: i64) -> Vec<PolicyRow> ne
             dir: cell_text(row, 10)?
             rel_path: cell_text(row, 11)?
         })
-    }
+    }?
+    // The first by path gets a name two of them want.
+    rows.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
     rows
 }
 
 /// The extensions Clean up would fix under a root, by id after Convert's own renames; see
 /// `plan_extension_fixes`.
 pub fn extension_fixes(mut db: bsqlite.Database, root_id: i64, candidates: [OptimizeCandidate]) -> Vec<ExtensionFix> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params = SqlParams.new()
-    params.int("root", root_id)
-    let mismatched = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
-      WHERE f.root_id = :root AND f.ext_mismatch = 1 AND f.is_junk = 0 ORDER BY f.id", params)?
+    let mismatched = records_of_root(mut db, root_id, "f.ext_mismatch = 1 AND f.is_junk = 0")?
     plan_extension_fixes(candidates, mismatched)
 }
 
@@ -71,11 +74,7 @@ pub fn encode_speed(mut db: bsqlite.Database) -> EncodeSpeed needs { std.sys.Fs 
 
 /// Every video under a root that an AV1 re-encode should shrink; see `plan_shrink`.
 pub fn find_shrink_candidates(mut db: bsqlite.Database, root_id: i64) -> ShrinkScan needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
-    let params = SqlParams.new()
-    params.int("root", root_id)
-    let records = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
-      WHERE f.root_id = :root AND f.kind = 'video' AND f.is_junk = 0 AND f.size > 0
-        AND f.probe_version > 0", params)?
+    let records = records_of_root(mut db, root_id, "f.kind = 'video' AND f.is_junk = 0 AND f.size > 0 AND f.probe_version > 0")?
     let speed = encode_speed(mut db)?
     plan_shrink(records, taken_paths(mut db, root_id)?, speed)
 }

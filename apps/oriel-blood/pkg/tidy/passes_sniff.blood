@@ -31,21 +31,21 @@ pub fn run_sniff_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs
 
 priv fn unidentified_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unidentified> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
-    let within = root_clause(mut params, root_id)
-    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.name, f.ext, f.size, f.is_junk
-      FROM files f JOIN roots r ON r.id = f.root_id
-      WHERE f.format IS NULL $within", params)?
-    let pending: Vec<Unidentified> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
+    let slices = FileSlices.of(mut db, root_id)?
+    let roots = RootPaths.read(mut db)?
+    let pending: Vec<Unidentified> = []
+    slices.each(mut db, "SELECT f.id, f.root_id, f.rel_path, f.name, f.ext, f.size, f.is_junk
+      FROM files f
+      WHERE f.format IS NULL ${slices.condition()}", mut params) { row =>
         pending.push(Unidentified {
             id: cell_int(row, 0)?
-            path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?)
+            path: roots.path_of(cell_int(row, 1)?, cell_text(row, 2)?)?
             name: cell_text(row, 3)?
             ext: cell_text(row, 4)?
             size: cell_int(row, 5)?
             junk: cell_flag(row, 6)?
         })
-    }
+    }?
     pending
 }
 

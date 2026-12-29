@@ -12,13 +12,23 @@ priv fn root_condition(mut params: SqlParams, root_id: Option<i64>) -> str {
 /// The files whose bytes more than one file on disk holds, under a root or in all of them.
 pub fn identical_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<IdenticalFile> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
-    let in_root = root_condition(mut params, root_id)
-    let groups = exact_copies_sql(if root_id.is_some() { .Some(":root") } else { .None })
-    let rows = query_named(mut db, "SELECT f.id, f.sha256 FROM files f
-      WHERE f.sha256 IN ($groups) AND f.is_junk = 0 AND f.size > 0 $in_root", params)?
-    let files: Vec<IdenticalFile> = Vec.with_capacity(rows.len())
-    for row in rows.rows { files.push(IdenticalFile { id: cell_int(row, 0)?, sha256: cell_text(row, 1)? }) }
-    files
+    let slices = FileSlices.of(mut db, root_id)?
+    let hashed: Vec<IdenticalFile> = []
+    let inodes: Map<str, str> = Map.new()
+    let copied: Set<str> = Set.new()
+    slices.each(mut db, "SELECT f.id, f.sha256, f.dev || ':' || f.ino FROM files f
+      WHERE f.sha256 IS NOT NULL AND f.is_junk = 0 AND f.size > 0 ${slices.condition()} ORDER BY f.id", mut params) { row =>
+        let file = IdenticalFile { id: cell_int(row, 0)?, sha256: cell_text(row, 1)? }
+        let inode = cell_text(row, 2)?
+        // Hard links to one file are one file on disk.
+        match inodes.get_view(file.sha256) {
+            .Some(first) => if first != inode { let _ = copied.insert(file.sha256.clone()) }
+            .None => inodes.insert(file.sha256.clone(), move inode)
+        }
+        hashed.push(move file)
+    }?
+    hashed.retain { file => copied.contains(file.sha256) }
+    hashed
 }
 
 /// How many files can be fingerprinted, and how many have been (or failed).
@@ -37,16 +47,15 @@ pub fn fingerprint_coverage(mut db: bsqlite.Database, root_id: Option<i64>) -> F
 /// malformed stored print is skipped; the next fingerprint version rewrites it.
 pub fn fingerprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<FingerprintedFile> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
-    let in_root = root_condition(mut params, root_id)
-    let rows = query_named(mut db, "SELECT f.id, f.width, f.height, f.fingerprint FROM files f
-      WHERE f.fingerprint IS NOT NULL AND $FINGERPRINTABLE_SQL $in_root", params)?
-    let files: Vec<FingerprintedFile> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
+    let slices = FileSlices.of(mut db, root_id)?
+    let files: Vec<FingerprintedFile> = []
+    slices.each(mut db, "SELECT f.id, f.width, f.height, f.fingerprint FROM files f
+      WHERE f.fingerprint IS NOT NULL AND $FINGERPRINTABLE_SQL ${slices.condition()} ORDER BY f.id", mut params) { row =>
         let height = cell_real(row, 2)?
-        if height == 0.0 { continue }
-        let .Some(fingerprint) = Fingerprint.parse(cell_text(row, 3)?) else { continue }
-        files.push(FingerprintedFile { id: cell_int(row, 0)?, aspect: cell_real(row, 1)? / height, fingerprint })
-    }
+        if height != 0.0 && Fingerprint.parse(cell_text(row, 3)?) is .Some(fingerprint) {
+            files.push(FingerprintedFile { id: cell_int(row, 0)?, aspect: cell_real(row, 1)? / height, fingerprint: fingerprint.clone() })
+        }
+    }?
     files
 }
 
@@ -100,16 +109,15 @@ priv fn held_sources(mut db: bsqlite.Database) -> Map<str, HeldSource> needs { s
 
 /// The decisions of every resolution still in effect, and the owner's `orders`.
 pub fn load_folder_history(mut db: bsqlite.Database, orders: Vec<FolderOrder>) -> FolderHistory needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT s.root_id, s.from_rel, s.spec FROM plan_steps s
+    let history = FolderHistory.new(orders)
+    each_row(mut db, "plan_steps", "SELECT s.root_id, s.from_rel, s.spec FROM plan_steps s
               JOIN plans p ON p.id = s.plan_id
               WHERE p.kind = 'resolve-duplicates' AND s.action = 'hold' AND s.status = 'done'
-                AND s.undone_at IS NULL")?
-    let history = FolderHistory.new(orders)
-    for row in rows.rows {
-        let .Some(reason) = json_text(std.json.Cursor.new(cell_text(row, 2)?), "reason") else { continue }
-        let .Some(kept) = kept_rel_path_of(reason) else { continue }
+                AND s.undone_at IS NULL AND s.id BETWEEN :from AND :to", mut SqlParams.new()) { row =>
+        let .Some(reason) = json_text(std.json.Cursor.new(cell_text(row, 2)?), "reason") else { return }
+        let .Some(kept) = kept_rel_path_of(reason) else { return }
         history.record(cell_int(row, 0)?, dir_of(kept), dir_of(cell_text(row, 1)?))
-    }
+    }?
     history
 }
 

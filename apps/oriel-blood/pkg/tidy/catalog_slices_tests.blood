@@ -1,0 +1,87 @@
+/// What is read a slice of ids at a time (`each_row`) is what one query would give: nothing at an edge
+/// between two slices is missed or read twice, and files alike are found alike though slices apart.
+namespace oriel.tidy
+
+/// Files under two roots, at the edges of slices and in slices of their own.
+priv fn sliced_catalog() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_memory_catalog()?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (1, '/one', 0), (2, '/two', 0)")?
+    // Id, root, path, size, inode, edge hash and SHA-256.
+    let files: Vec<(i64, i64, str, i64, str, str, str)> = [
+        (1, 1, "z/first.png", 7, "1", "NULL", "NULL")
+        (9_999, 1, "b.png", 8, "2", "'edge'", "'same'")
+        (10_000, 1, "C.png", 8, "3", "'edge'", "NULL")
+        (10_001, 1, "a.png", 9, "4", "NULL", "NULL")
+        (20_000, 1, "link.png", 8, "2", "'edge'", "'same'")
+        (20_001, 2, "b.png", 7, "6", "NULL", "'lone'")
+        (35_000, 1, "last.png", 8, "7", "'other'", "'same'")
+    ]
+    for file in files {
+        let _ = db.exec("INSERT INTO files (id, root_id, rel_path, dir, name, ext, size, mtime_ms, ctime_ms, dev, ino, is_junk, last_seen_scan,
+          kind, format, probe_version, width, height, head_hash, sha256)
+          VALUES (${file.0}, ${file.1}, '${file.2}', '${dir_of(file.2)}', '${name_of(file.2)}', 'png', ${file.3}, 0, 0, '1', '${file.4}', 0, 0,
+            'image', 'png', 1, 4, 4, ${file.5}, ${file.6})")?
+    }
+    let _ = db.exec("UPDATE files SET kind = 'video', format = 'mp4' WHERE id IN (1, 20001)")?
+    db
+}
+
+test "files alike are found alike though they are slices apart" {
+    provide { std.sys.Host } {
+        let db = sliced_catalog()?
+        defer bsqlite.Database.close(move db)
+        // The other file of its size is under another root.
+        assert [it.id for it in files_without_edges(mut db, .Some(1))?] == [1i64]
+        assert [it.path.clone() for it in files_without_edges(mut db, .None)?] == ["/one/z/first.png", "/two/b.png"]
+        assert [it.id for it in files_without_sha256(mut db, .Some(1))?] == [10_000i64]
+        assert files_without_sha256(mut db, .Some(2))?.is_empty()
+        assert [it.id for it in identical_files(mut db, .Some(1))?] == [9_999i64, 20_000, 35_000]
+        assert identical_files(mut db, .Some(2))?.is_empty()
+        // Names go to the first by path, not by id.
+        assert [it.rel_path.clone() for it in policy_rows(mut db, 1)?] == ["C.png", "a.png", "b.png", "last.png", "link.png", "z/first.png"]
+        // More than are looked up one by one, most of them no file's.
+        let ids: Vec<i64> = []
+        for id in 1i64..35_001 { ids.push(id) }
+        assert [it.id for it in get_file_records(mut db, ids)?] == [1i64, 9_999, 10_000, 10_001, 20_000, 20_001, 35_000]
+    }
+}
+
+test "a large root read in slices gives what one query gives" {
+    provide { std.sys.Host } {
+        let db = sliced_catalog()?
+        defer bsqlite.Database.close(move db)
+        for root_id in [Option.Some(1i64), .None] {
+            let whole = FileSlices.of(mut db, root_id)?
+            assert whole.one_query
+            let read: Vec<Vec<i64>> = []
+            for slices in [whole, FileSlices { one_query: false, ..whole }] {
+                let ids: Vec<i64> = []
+                slices.each(mut db, "SELECT f.id FROM files f WHERE f.is_junk = 0 ${slices.condition()} ORDER BY f.id", mut SqlParams.new()) { row => ids.push(cell_int(row, 0)?) }?
+                read.push(ids)
+            }
+            assert read[0].len() == (if root_id.is_some() { 6u64 } else { 7u64 })
+            assert read[1] == read[0]
+        }
+    }
+}
+
+test "the Library's pages are pieces of one list, from whichever end they are found" {
+    provide { std.sys.Host } {
+        let db = sliced_catalog()?
+        defer bsqlite.Database.close(move db)
+        for sort in [FileSortColumn.Name, .Path, .Size, .Mtime, .Kind, .Duration] {
+            for descending in [false, true] {
+                let all = list_files(mut db, FileQuery { filter: FileFilter {}, sort, descending, offset: 0, limit: 50 })?.rows
+                assert all.len() == 7
+                for offset in 0u64..9 {
+                    let page = list_files(mut db, FileQuery { filter: FileFilter {}, sort, descending, offset, limit: 2 })?
+                    assert page.total == 7
+                    assert page.rows == all[std.num.min(offset, 7)..std.num.min(offset + 2, 7)].to_vec()
+                }
+            }
+        }
+        let by_path = list_files(mut db, FileQuery { filter: FileFilter.root(.Some(1)), sort: .Path, descending: false, offset: 3, limit: 9 })?
+        assert [it.name.clone() for it in by_path.rows] == ["last.png", "link.png", "first.png"]
+    }
+}

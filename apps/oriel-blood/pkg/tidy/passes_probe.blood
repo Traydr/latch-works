@@ -41,15 +41,15 @@ pub fn run_probe_pass(catalog: Catalog, media: Media, root_id: Option<i64>) need
 priv fn unprobed_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unprobed> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
     params.int("version", PROBE_VERSION)
-    let within = root_clause(mut params, root_id)
-    let rows = query_named(mut db, "SELECT f.id, r.path AS root_path, f.rel_path, f.kind
-      FROM files f JOIN roots r ON r.id = f.root_id
+    let slices = FileSlices.of(mut db, root_id)?
+    let roots = RootPaths.read(mut db)?
+    let pending: Vec<Unprobed> = []
+    slices.each(mut db, "SELECT f.id, f.root_id, f.rel_path, f.kind
+      FROM files f
       WHERE $UNPROBED_SQL
-        $within", params)?
-    let pending: Vec<Unprobed> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
-        pending.push(Unprobed { id: cell_int(row, 0)?, path: to_absolute_path(cell_text(row, 1)?, cell_text(row, 2)?), is_image: cell_kind(row, 3)? == .Image })
-    }
+        ${slices.condition()}", mut params) { row =>
+        pending.push(Unprobed { id: cell_int(row, 0)?, path: roots.path_of(cell_int(row, 1)?, cell_text(row, 2)?)?, is_image: cell_kind(row, 3)? == .Image })
+    }?
     pending
 }
 

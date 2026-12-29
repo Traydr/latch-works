@@ -1,6 +1,8 @@
 /// A reader's failure never shows in a print, and a stop does not wait for one.
 namespace oriel.tidy
 
+// The readers here are shell scripts.
+@target(os: "macos")
 test "a still is printed here when its reader does not start, dies or answers wrongly" {
     provide { std.sys.Host, oriel.runtime.Sys, std.Unsafe } {
         provide { oriel.media.Native, std.sys.Env.Snapshot } {

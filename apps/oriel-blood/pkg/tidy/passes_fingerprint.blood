@@ -60,29 +60,31 @@ priv fn fingerprint_pending(catalog: Catalog, media: Media, root_id: Option<i64>
     fingerprint_videos(catalog, media, videos, printed, finished)?
 }
 
+/// Pictures first, each kind in id order.
 priv fn unprinted_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unprinted> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
     params.int("version", FINGERPRINT_VERSION)
-    let within = root_clause(mut params, root_id)
-    let rows = query_named(mut db, "SELECT f.id, f.root_id, r.path AS root_path, f.rel_path, f.size, f.mtime_ms, f.kind,
-        f.frames, f.duration_ms, f.width, f.height, $FOR_READER_SQL
-      FROM files f JOIN roots r ON r.id = f.root_id
+    let slices = FileSlices.of(mut db, root_id)?
+    let roots = RootPaths.read(mut db)?
+    let pending: Vec<Unprinted> = []
+    let videos: Vec<Unprinted> = []
+    slices.each(mut db, "SELECT $LOCATED_COLUMNS, f.kind, f.frames, f.duration_ms, f.width, f.height, $FOR_READER_SQL
+      FROM files f
       WHERE f.fingerprint_version < :version AND $FINGERPRINTABLE_SQL
-        $within
-      ORDER BY f.kind, f.id", params)?
-    let pending: Vec<Unprinted> = Vec.with_capacity(rows.len())
-    for row in rows.rows {
-        let rel_path = cell_text(row, 3)?
-        pending.push(Unprinted {
-            path: to_absolute_path(cell_text(row, 2)?, rel_path)
-            file: SelectedFile { id: cell_int(row, 0)?, root_id: cell_int(row, 1)?, rel_path, size: cell_int(row, 4)?, mtime_ms: cell_real(row, 5)? }
-            is_image: cell_kind(row, 6)? == .Image
-            frames: cell_opt_int(row, 7)? ?? 1
-            duration_ms: cell_opt_real(row, 8)?
-            pixels: (cell_opt_int(row, 9)? ?? 0).to_f64() * (cell_opt_int(row, 10)? ?? 0).to_f64()
-            for_reader: cell_opt_int(row, 11)? == .Some(1)
-        })
-    }
+        ${slices.condition()}
+      ORDER BY f.id", mut params) { row =>
+        let LocatedFile { file: selected, path } = located_file(roots, row)?
+        let file = Unprinted {
+            path, file: selected
+            is_image: cell_kind(row, 5)? == .Image
+            frames: cell_opt_int(row, 6)? ?? 1
+            duration_ms: cell_opt_real(row, 7)?
+            pixels: (cell_opt_int(row, 8)? ?? 0).to_f64() * (cell_opt_int(row, 9)? ?? 0).to_f64()
+            for_reader: cell_opt_int(row, 10)? == .Some(1)
+        }
+        if file.is_image { pending.push(move file) } else { videos.push(move file) }
+    }?
+    std.Vec.drain_with(move videos) { move file => pending.push(move file) }
     pending
 }
 
