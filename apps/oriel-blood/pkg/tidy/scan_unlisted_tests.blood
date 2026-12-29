@@ -1,0 +1,165 @@
+/// A file is gone only when its folder was listed without it. A folder that can't be read, or a drive
+/// that goes in the middle of a scan, costs the catalog nothing.
+namespace oriel.tidy
+
+/// Quiet, and makes these renames once the walk has met a file.
+layer Progress.Leaves(pause: oriel.runtime.PauseToken, moves: Vec<(str, str)>): Progress needs { std.sys.Fs } {
+    fn phase(_label: str, _total: u64) {}
+    fn done(count: u64) { if count > 0 { for entry in moves { let _ = try std.sys.Fs.rename(entry.0, entry.1) } } }
+    fn item(_part: Option<ProgressPart>) {}
+    fn stage(_part: Option<ProgressPart>) {}
+    fn paused_here(_here: bool) {}
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(_on: bool) {}
+    fn background(_on: bool) {}
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+/// Each file's id and all that is read or known of it.
+priv fn all_known(catalog: Catalog) -> str needs { std.sys.Fs } fails { TidyError } {
+    let records = catalog.ask { mut db => try query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM ORDER BY f.id", SqlParams.new()) }?
+    std.text.join([ "$record" for record in records], "\n")
+}
+
+priv fn scan_refusal(scanned: Result<ScanReport, TidyError>) -> str {
+    match scanned { .Err(.Refused { reason }) => reason.clone(), other => "$other" }
+}
+
+test "a scan whose drive goes away under it, or whose root is empty, drops nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys, std.Unsafe } { provide { oriel.media.Native } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-unplugged")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let folder = std.sys.Fs.resolve(temp.path())?
+        let archive = "$folder/archive"
+        for file in ["top.pdf", "a/x.pdf", "a/deep/y.pdf", "b/z.pdf"] {
+            std.sys.Fs.make_dir_all(dir_of("$archive/$file"))?
+            std.sys.Fs.write("$archive/$file", std.bytes.of_str("%PDF-one"))?
+        }
+        std.sys.Fs.make_dir_all("$folder/bare")?
+        std.sys.Fs.make_dir_all("$folder/other/a")?
+        std.sys.Fs.write("$folder/other/new.pdf", std.bytes.of_str("%PDF-other"))?
+        let data = oriel.paths.DataRoot.at("$folder/data")?
+        std.sys.Fs.make_dir_all(data.tidy())?
+        let catalog = Catalog.open(data.tidy_catalog())?
+        defer Catalog.close(move catalog)
+        let id = add_root_folder(catalog, data, archive)?.id
+        let pause = oriel.runtime.PauseToken.new(oriel.runtime.CancelToken.new())
+        provide { Progress.Quiet(pause) } { assert scan_root(catalog, Media {}, data, id)? == ScanReport { files: 4 } }
+        let _ = catalog.ask { mut db => try db.exec("UPDATE files SET reencoded = 1") }?
+        let before = all_known(catalog)?
+
+        let away = "$folder/away"
+        // Its place gone, left as an empty folder, or taken by another one.
+        for place in ["", "$folder/bare", "$folder/other"] {
+            let moves: Vec<(str, str)> = [(archive.clone(), away.clone())]
+            if place != "" { moves.push((place.clone(), archive.clone())) }
+            provide { Progress.Leaves(pause, moves) } {
+                std.test.assert_eq(place, scan_refusal(try scan_root(catalog, Media {}, data, id)), "$archive is not available. Is its drive connected?")
+            }
+            std.test.assert_eq(place, all_known(catalog)?, before)
+            if place != "" { std.sys.Fs.rename(archive, place)? }
+            std.sys.Fs.rename(away, archive)?
+        }
+        provide { Progress.Quiet(pause) } {
+            // Gone before the scan began.
+            std.sys.Fs.rename(archive, away)?
+            std.sys.Fs.rename("$folder/bare", archive)?
+            assert scan_refusal(try scan_root(catalog, Media {}, data, id)).starts_with("$archive is empty")
+            assert all_known(catalog)? == before
+            std.sys.Fs.rename(archive, "$folder/bare")?
+            std.sys.Fs.rename(away, archive)?
+            assert scan_root(catalog, Media {}, data, id)? == ScanReport { files: 4 }
+            assert all_known(catalog)? == before
+
+            // One renamed only by case, and closed: nothing says that its files are gone.
+            if std.os.target() is .MacOs {
+                std.sys.Fs.rename("$archive/a", "$archive/A")?
+                run_tool("/bin/chmod", ["000", "$archive/A"])?
+                let scanned = try scan_root(catalog, Media {}, data, id)
+                run_tool("/bin/chmod", ["755", "$archive/A"])?
+                assert scanned == .Ok(ScanReport { files: 2, unlisted: 1 })
+                assert all_known(catalog)? == before
+                std.sys.Fs.rename("$archive/A", "$archive/a")?
+            }
+
+            // A folder that went from one that was listed is gone, and so is one a file took the place of.
+            std.sys.Fs.rename("$archive/a", away)?
+            std.sys.Fs.rename("$archive/b", "$folder/b")?
+            std.sys.Fs.write("$archive/b", std.bytes.of_str("a file"))?
+            assert scan_root(catalog, Media {}, data, id)? == ScanReport { files: 2, removed: 3 }
+        }
+    } }
+}
+
+@target(os: "macos")
+test "a folder that can't be read keeps its rows, and no copy goes in favour of a file in it" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-closed")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let group = bench.exact_set()?.suggestion()
+        let photos = "${bench.archive}/photos"
+        let ids = bench.number("SELECT SUM(id) FROM files")?
+        let empty = bench.engine.list_empty_folders(bench.root.id)?
+        run_tool("/bin/chmod", ["000", photos.clone()])?
+        defer { let _ = try run_tool("/bin/chmod", ["755", photos.clone()]) }
+        for _ in 0..2u64 {
+            let .Scanned(report) = bench.run(.Scan { root_id: bench.root.id })? else { assert false; return }
+            assert (report.unlisted, report.removed) == (1, 0)
+            assert bench.number("SELECT SUM(id) FROM files")? == ids
+            assert !bench.engine.list_empty_folders(bench.root.id)?.contains("photos")
+        }
+        let applied = bench.change(.ResolveDuplicates { groups: [group] })?
+        assert applied.plan.done == 0
+        assert bench.held()?.is_empty()
+        run_tool("/bin/chmod", ["755", photos.clone()])?
+        let .Scanned(report) = bench.run(.Scan { root_id: bench.root.id })? else { assert false; return }
+        assert (report.unlisted, report.removed) == (0, 0)
+        assert bench.engine.list_empty_folders(bench.root.id)? == empty
+        assert Tree.of(bench.archive)?.files.len() == bench.before.files.len()
+    } }
+}
+
+/// Files with a failure on record, of any reading.
+priv fn failures(bench: Bench) -> i64 needs { std.sys.Fs } fails { TidyError } {
+    bench.number("SELECT COUNT(*) FROM files WHERE probe_error IS NOT NULL OR fingerprint_error IS NOT NULL OR format = 'unknown'
+      OR (loudness_version > 0 AND loudness_max_db IS NULL) OR id IN (SELECT file_id FROM file_details WHERE print IS NULL)")?
+}
+
+/// Has a scan and its analysis read the files again, as after a first scan that was stopped.
+priv fn forget_readings(bench: Bench) needs { std.sys.Fs } fails { TidyError } {
+    bench.sql("UPDATE files SET probe_version = 0, fingerprint_version = 0, fingerprint = NULL, loudness_version = 0, loudness_max_db = NULL")?
+    bench.sql("DELETE FROM file_details")?
+}
+
+// A failure stays until the file changes, so one for a file that was only out of reach would be for good.
+@target(os: "macos")
+test "readings still to come wait for a closed folder or a drive that went" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-waiting")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let bench = Bench.open(temp.path(), .Full)?
+        defer bench.engine.close()
+        let failed = failures(bench)?
+        let printed = bench.number("SELECT COUNT(*) FROM files WHERE fingerprint IS NOT NULL")?
+        for name in ["photos", "clips"] {
+            forget_readings(bench)?
+            let closed = "${bench.archive}/$name"
+            run_tool("/bin/chmod", ["000", closed.clone()])?
+            let scanned = try bench.scan()
+            run_tool("/bin/chmod", ["755", closed])?
+            scanned?
+            assert failures(bench)? <= failed
+            bench.scan()?
+            std.test.assert_eq(name, (failures(bench)?, bench.number("SELECT COUNT(*) FROM files WHERE fingerprint IS NOT NULL")?), (failed, printed))
+        }
+        forget_readings(bench)?
+        std.sys.Fs.rename(bench.archive, "${bench.archive}-away")?
+        let _ = bench.run(.Analyze { root_id: bench.root.id, kind: .CatchingUp })?
+        assert failures(bench)? <= failed
+        std.sys.Fs.rename("${bench.archive}-away", bench.archive)?
+        bench.scan()?
+        assert (failures(bench)?, bench.number("SELECT COUNT(*) FROM files WHERE fingerprint IS NOT NULL")?) == (failed, printed)
+    } }
+}

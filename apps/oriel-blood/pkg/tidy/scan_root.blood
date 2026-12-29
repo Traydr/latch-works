@@ -11,6 +11,8 @@ pub struct ScanReport {
     skipped_entries: u64 = 0
     /// Files the catalog had that the walk did not see again, at their path or at another.
     removed: u64 = 0
+    /// Folders and entries that could not be read. What the catalog had of files there stays.
+    unlisted: u64 = 0
     /// Background analysis is due after the scan, for the caller to run as `Operation.Analyze` with
     /// `AnalysisKind.CatchingUp`. Set by `TidyEngine.run`.
     analysis_due: bool = false
@@ -63,7 +65,7 @@ pub fn scan_root(catalog: Catalog, media: Media, data: oriel.paths.DataRoot, roo
 priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
     let facts = try oriel.runtime.facts_followed(root.path)
     if !(facts is .Ok(found) && found.is_folder()) {
-        fail TidyError.Refused { reason: "${root.path} is not available. Is its drive connected?" }
+        fail not_available(root)
     }
     Progress.phase("Walking ${root.name}", 0)
     let walked = try walk_into_catalog(catalog, root)
@@ -74,6 +76,7 @@ priv fn record_walk(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.
 
 priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { std.sys.Clock, std.sys.Fs, Progress, oriel.runtime.Sys } fails { TidyError } {
     let scan_id = catalog.ask { mut db => try next_scan_id(mut db) }?
+    let .Ok(began_in) = try oriel.runtime.facts_followed(root.path) else { fail not_available(root) }
     let root_id = root.id
     let walked_before = catalog.ask { mut db => try { !db.query_params("SELECT 1 FROM files WHERE root_id = ?1 LIMIT 1", [.Int(root_id)])?.is_empty() } }?
     let summary = walk_root(root.path, { files =>
@@ -85,13 +88,28 @@ priv fn walk_into_catalog(catalog: Catalog, root: Root) -> ScanReport needs { st
         Progress.done(files)
         progress_checkpoint()?
     })?
-    let unseen = catalog.ask { mut db => try unseen_files(mut db, root_id, scan_id) }?
+    check_walked(catalog, root, scan_id, began_in)?
+    let unseen = catalog.ask { mut db => try unseen_files(mut db, root_id, scan_id, summary.unlisted) }?
     for part in 0..unseen.parts() {
         progress_checkpoint()?
         catalog.ask { mut db => try unseen.settle(mut db, part) }?
     }
     catalog.ask { mut db => try replace_empty_folders(mut db, root_id, summary.empty_folders) }?
-    ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: unseen.dropped.len() }
+    ScanReport { files: summary.files, empty_folders: summary.empty_folders.len(), skipped_entries: summary.skipped_entries, removed: unseen.dropped.len(), unlisted: summary.unlisted.len() }
+}
+
+priv fn not_available(root: Root) -> TidyError { .Refused { reason: "${root.path} is not available. Is its drive connected?" } }
+
+/// Refuses to end a walk when its root is no longer the folder it began in. With rows it did not see,
+/// the root is listed once more: a share that dropped can list as empty, and so does the place where a
+/// drive was.
+priv fn check_walked(catalog: Catalog, root: Root, scan_id: i64, began_in: oriel.runtime.Facts) needs { std.sys.Fs, oriel.runtime.Sys } fails { TidyError } {
+    let .Ok(now) = try oriel.runtime.facts_followed(root.path) else { fail not_available(root) }
+    if !now.is_folder() || now.dev != began_in.dev || now.ino != began_in.ino { fail not_available(root) }
+    let unseen = catalog.ask { mut db => try db.query_params("SELECT 1 FROM files WHERE root_id = ?1 AND last_seen_scan != ?2 LIMIT 1", [.Int(root.id), .Int(scan_id)]) }?
+    if unseen.is_empty() { return }
+    let .Ok(listing) = try oriel.runtime.read_folder(root.path) else { fail TidyError.Refused { reason: "${root.path} could not be read." } }
+    if listing.entries.is_empty() { fail TidyError.Refused { reason: "${root.path} is empty, so Tidy keeps what it knew of its files. Is its drive connected?" } }
 }
 
 /// The time, or more than every scan before it when the clock has gone back, so no row from an

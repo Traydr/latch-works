@@ -245,6 +245,14 @@ pub fn forget_empty_folder(mut db: bsqlite.Database, root_id: i64, rel_path: str
 @derive(Eq, Show)
 pub struct FileIdentity { ctime_ms: i64, dev: str, ino: str }
 
+/// Forgets the row at a place a file has come to, if that file has a row to go there. Nothing was at the
+/// place on the disk, so the row is of a file that is gone: a scan that can't read a folder keeps those in it.
+priv fn clear_place(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if new_root == root_id && rel_path == from { return }
+    let coming = db.query_params("SELECT 1 FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
+    if !coming.is_empty() { forget_file(mut db, new_root, rel_path)? }
+}
+
 /// Points a file's row at its new place after a move or a rename, which leaves its bytes, and so
 /// all that was read from them, as they were.
 pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str, identity: FileIdentity) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -265,6 +273,7 @@ pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root
     params.flag("mismatch", mismatch)
     params.int("root_id", root_id)
     params.text("from", from)
+    clear_place(mut db, root_id, from, new_root, rel_path)?
     // Its old root's list would keep it, and the Library's filter asks for no root.
     if new_root != root_id && !rows.is_empty() {
         // By its id: asked for with a subquery, every convertible file is read for each one moved.
@@ -344,6 +353,7 @@ pub fn replace_converted_file(mut db: bsqlite.Database, root_id: i64, from: str,
     params.flag("reencoded", file.reencoded)
     params.int("root_id", root_id)
     params.text("from", from)
+    clear_place(mut db, root_id, from, root_id, file.rel_path)?
     let _ = execute_named(mut db, "UPDATE files SET rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
           size = :size, mtime_ms = :mtime_ms, ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
           kind = :kind, $resets, $assignments

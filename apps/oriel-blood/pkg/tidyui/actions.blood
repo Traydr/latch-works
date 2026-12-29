@@ -55,7 +55,8 @@ pub enum Outcome {
     /// A folder forgotten, unless some of what was held for it was refused.
     Forgot { refused: Vec<str> }
     Restored { files: i64, refused: Vec<str>, follow: oriel.tidy.FollowUp }
-    Scanned { analysis_due: bool }
+    /// `unlisted` folders and entries could not be read.
+    Scanned { analysis_due: bool, unlisted: u64 }
     Analysed
 }
 
@@ -152,7 +153,13 @@ pub fn State.report(mut s: State, move item: Item, move outcome: Outcome, mut ou
     if outcome is .Stopped | .Failed { .. } { s.not_resolved(item.options, mut out) }
     match move outcome {
         .Stopped | .Analysed | .Undone { .. } | .Forgot { .. } | .Emptied { .. } | .Restored { .. } => {}
-        .Scanned { analysis_due } => if analysis_due { s.start_analysis(item.root, .CatchingUp, mut out) }
+        .Scanned { analysis_due, unlisted } => {
+            // Once, not at every scan, until that number changes.
+            let told = s.unlisted.get_cloned(item.root) ?? 0
+            s.unlisted.insert(item.root, unlisted)
+            if unlisted > 0 && unlisted != told { out.shell.push(.Toast(oriel.kit.Toast.fault("${oriel.domain.format.plural(unlisted.to_i64(), "item")} could not be read", "What Tidy knew of the files there stays."))) }
+            if analysis_due { s.start_analysis(item.root, .CatchingUp, mut out) }
+        }
         .Performed { plan, warnings, follow } => {
             s.follow_up(follow, mut out)
             if !s.resolved(plan, item.options, mut out) { s.announce(plan, warnings, item.options, mut out) }

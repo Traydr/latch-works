@@ -46,6 +46,9 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     /// Entries that could not be read: a name that is not UTF-8, or one whose facts failed.
     pub skipped: u64 = 0,
+    /// The names of those that may be files all the same, as their facts failed; "" for one that came
+    /// without a name.
+    pub unknown: Vec<str> = [],
 }
 
 pub fn Facts.is_file(f: Facts) -> bool { f.kind is .File }
@@ -260,6 +263,8 @@ priv fn take_record(folder: str, move record: Record, mut listing: Listing) need
     let Record { name, facts, .. } = move record
     let .Some(name) = move name else {
         listing.skipped += 1
+        // With facts, all that is wrong is a name that is not UTF-8.
+        if facts is .None { listing.unknown.push("") }
         return
     }
     if name == "." || name == ".." { return }
@@ -274,7 +279,10 @@ priv fn add_by_stat(folder: str, move name: str, mut listing: Listing) needs { s
     try {
         let facts = facts_of_stat(std.sys.Fs.stat(std.path.join(folder, name))?)
         listing.entries.push(Entry { name, facts })
-    } catch { std.sys.IoError { .. } => { listing.skipped += 1 } }
+    } catch { std.sys.IoError { .. } => {
+        listing.skipped += 1
+        listing.unknown.push(move name)
+    } }
 }
 
 priv fn stat_folder(folder: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {

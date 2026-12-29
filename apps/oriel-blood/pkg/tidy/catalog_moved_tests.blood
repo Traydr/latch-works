@@ -10,7 +10,7 @@ priv fn on_disk(rel_path: str, ino: i64) -> WalkedFile {
 
 /// Ends a walk, and says how many rows it dropped.
 fn settle_unseen_files(mut db: bsqlite.Database, root_id: i64, scan_id: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let unseen = unseen_files(mut db, root_id, scan_id)?
+    let unseen = unseen_files(mut db, root_id, scan_id, [])?
     for part in 0..unseen.parts() { unseen.settle(mut db, part)? }
     unseen.dropped.len()
 }
@@ -135,7 +135,7 @@ test "a scan stopped among the moves leaves the rest to the next one" {
         upsert_walked_files(mut db, 1, 1, [on_disk("gone.png", 10)])?
         read_rows(mut db)?
         upsert_walked_files(mut db, 1, 2, moved)?
-        let unseen = unseen_files(mut db, 1, 2)?
+        let unseen = unseen_files(mut db, 1, 2, [])?
         assert unseen.parts() == 3
         unseen.settle(mut db, 0)?
         // Stopped here.

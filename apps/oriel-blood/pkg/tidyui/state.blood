@@ -104,6 +104,8 @@ pub struct State {
     estimating: Vec<oriel.tidy.OptimizeCategory> = []
     failed: Vec<oriel.tidy.OptimizeCategory> = []
     queue: Queue = Queue {}
+    /// What the last scan of each root could not read, as far as the owner was told.
+    unlisted: Map<i64, u64> = Map.new()
     undo: Undo = Undo {}
     tidied: Option<Tidied> = .None
     /// The most duplicate sets seen while an analysis runs; see `duplicate_sets_shown`.
