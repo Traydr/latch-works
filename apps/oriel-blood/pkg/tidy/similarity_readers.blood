@@ -1,0 +1,165 @@
+/// Stills read for their fingerprints by processes of their own, one still at a time each.
+///
+/// libvips takes one process-wide lock thousands of times for each picture, to look up its operations'
+/// arguments. macOS puts a thread that finds a lock taken to sleep, so with a thread for each core small
+/// pictures took longer than on one, and ten times the CPU. A process has the lock to itself.
+///
+/// A reader is this program, started with [[READER_ARGUMENT]]. It is asked for a path, ended by a NUL,
+/// and answers with the grey pixels the same call here gives, or that it has none. Then the still is read
+/// here too, so an error that is recorded is always this process' own. A reader opens nothing else of the
+/// owner's. It is killed when the pass ends or is stopped, and kills itself when its input ends, as it does
+/// however this program ends, even in the middle of a still that never ends.
+namespace oriel.tidy
+
+/// Starts the program as a reader; the version of its prints follows, so that a program that was
+/// replaced while this one ran does not answer for it.
+pub const READER_ARGUMENT: str = "--read-pictures"
+
+/// The fewest stills worth starting readers for: each takes about 25 ms of a core to start.
+priv const READERS_FROM: u64 = 64
+
+/// Whether the file `f` is a still a reader is asked for: up to 4 megapixels, so a page of a comic or
+/// nearly any picture from the web. This process reads the others as before: decoding is most of what a
+/// larger one costs, and each reader would keep memory of its size; and an AVIF mostly waits for the
+/// Mac's one decoder.
+const FOR_READER_SQL: str = "(f.format IN ('jpeg', 'png', 'webp') AND COALESCE(f.frames, 1) = 1 AND f.width * f.height <= 4000000)"
+
+/// What starts an answer: the pixels follow, or nothing does.
+priv const PIXELS: u8 = 1
+priv const REFUSAL: u8 = 2
+
+/// The program to start readers from, when this is the app: a test's own program is not one.
+fn reader_program() -> Option<str> needs { std.sys.Process } {
+    // Only macOS was seen to gain from them.
+    if std.os.target() is .Windows { return .None }
+    let program = oriel.paths.program_path()
+    if program.ends_with("/${oriel.paths.MAC_EXECUTABLE}") { .Some(program) } else { .None }
+}
+
+/// A pass's readers. Lanes take one for each still, so there are never more than lanes.
+struct Readers {
+    /// None when this process reads for itself.
+    program: Option<str>
+    idle: std.sync.Mutex<Vec<std.sys.IoChild>>
+    /// Set once a reader failed. No other is asked then.
+    failed: std.sync.Atomic<bool>
+}
+
+/// Readers for `stills` stills. None is started until a still wants one; `end` must follow.
+fn Readers.open(program: Option<str>, stills: u64) -> Readers {
+    Readers { program: if stills >= READERS_FROM { program } else { .None }, idle: std.sync.Mutex.new([]), failed: std.sync.Atomic.new(false) }
+}
+
+/// Ends every reader. Each waits for a path by then.
+fn Readers.end(move readers: Readers) needs { std.sys.Process } {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move readers.idle)) { move child => std.sys.IoChild.abort(move child) }
+}
+
+/// [[fingerprint_still]] through a reader, or in this process when none gives the pixels. Once the
+/// work is stopped it fails with `Cancelled`, soon, whatever its reader is doing.
+fn Readers.print(readers: Readers, vips: oriel.media.Vips, path: str, cancel: oriel.runtime.CancelToken) -> Fingerprint needs { std.sys.Process, oriel.runtime.Sys, oriel.media.Native } fails { FingerprintError } {
+    if readers.grey(path, cancel) is .Some(pixels) { return .Still { hash: hash_of(pixels)? } }
+    if cancel.is_cancelled() { fail FingerprintError.Cancelled }
+    fingerprint_still(vips, path)?
+}
+
+/// The still's grey pixels from a reader.
+priv fn Readers.grey(readers: Readers, path: str, cancel: oriel.runtime.CancelToken) -> Option<Vec<u8>> needs { std.sys.Process, oriel.runtime.Sys } {
+    let .Some(program) = readers.program else { return .None }
+    if readers.failed.load(.Acquire) { return .None }
+    let taken = readers.idle.with { mut idle => idle.try_pop() }
+    let child = match move taken {
+        .Some(waiting) => waiting
+        .None => start_reader(program) catch { std.sys.IoError { .. } => {
+            readers.failed.store(true, .Release)
+            return .None
+        } }
+    }
+    match try ask_reader(mut child, path, cancel) {
+        .Ok(answer) => {
+            readers.idle.with { mut idle => idle.push(move child) }
+            answer
+        }
+        .Err(_) => {
+            readers.failed.store(true, .Release)
+            std.sys.IoChild.abort(move child)
+            .None
+        }
+    }
+}
+
+priv fn start_reader(program: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = [READER_ARGUMENT, "$FINGERPRINT_VERSION"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    std.sys.spawn_io(command, options)?
+}
+
+/// How long a wait for an answer lasts before the token is looked at.
+priv const ANSWER_SLICE_NS: u64 = 100_000_000
+
+/// A reader's answer for one path. It fails unless the answer is whole and nothing else, and once the work
+/// is stopped.
+priv fn ask_reader(mut child: std.sys.IoChild, path: str, cancel: oriel.runtime.CancelToken) -> Option<Vec<u8>> needs { oriel.runtime.Sys } fails { std.sys.IoError } {
+    let asked = std.bytes.of_str(path)
+    asked.push(0)
+    child.write_all(asked)?
+    let whole = 1 + PHASH_INPUT_SIZE * PHASH_INPUT_SIZE
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let read = child.read_stdout_within(mut heard, ANSWER_SLICE_NS) catch {
+            error => {
+                if (error.kind is .TimedOut || error.is_interrupted()) && !cancel.is_cancelled() { continue }
+                fail error
+            }
+        }
+        if read == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "reader" } }
+        let answer = heard.view_of()
+        if answer[0] == REFUSAL && answer.len() == 1 { return .None }
+        if answer[0] != PIXELS || answer.len() > whole { fail std.sys.IoError { kind: .Invalid, path: "reader" } }
+        if answer.len() == whole { return .Some(answer[1..whole].to_vec()) }
+    }
+}
+
+/// A reader's whole life. `arguments` are the program's, [[READER_ARGUMENT]] the first. It returns only
+/// when it can't start.
+pub fn be_picture_reader(arguments: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, oriel.media.Native } {
+    if arguments.len() != 2 || arguments[1] != "$FINGERPRINT_VERSION" { return }
+    let opened = try oriel.media.open_libvips()
+    let .Ok(vips) = opened else { return }
+    let asked = std.sync.Channel.unbounded<str>()
+    scope {
+        // On a thread of its own, so that the end of the input is heard whatever the still does.
+        let listener = fork { hear_paths(asked) }
+        loop {
+            let path = asked.recv() catch { std.sync.ChannelClosed {} => break }
+            let answer: Vec<u8> = []
+            match try vips.grey_pixels(path, PHASH_INPUT_SIZE.to_u32(), .None) {
+                .Ok(pixels) => { answer.push(PIXELS); answer.append_copy(pixels) }
+                .Err(_) => answer.push(REFUSAL)
+            }
+            // Nobody reads it once the app has ended, and then the listener ends this too.
+            let _ = try std.sys.Stdio.write_out_no_sigpipe(answer)
+        }
+        listener.join_ok()
+    }
+    std.sync.Channel.release(move asked)
+}
+
+/// Hands on each path asked for, and ends this process with the input.
+priv fn hear_paths(asked: std.sync.Channel<str>) needs { std.sys.Stdio, std.sys.Process } {
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let more = try std.sys.Stdio.read_in(mut heard)
+        // Killed, as an exit would first run what the libraries do then, under the decode.
+        if more is .Ok(0) | .Err(_) {
+            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)
+            return
+        }
+        let line = heard.view_of()
+        if line.len() == 0 || line[line.len() - 1] != 0 { continue }
+        let _ = asked.send(std.text.from_utf8_lossy(line[0..line.len() - 1]))
+        heard.clear()
+    }
+}

@@ -62,6 +62,9 @@ One thread owns the window, all UI state and the textures. Workers own blocking 
   - `run(job, ...)`, called on a worker, sending any number of `Event`s and checking its cancel token.
 - `app` sends jobs to workers, and each worker calls `Window.post_event` after queueing an event, so
   the loop sleeps until there is input or an answer. It never polls on a short timer.
+- Tidy prints small stills in processes of this same program, one for each lane, started with
+  `--read-pictures`: threads of one process wait on libvips' own lock (`tidy/similarity_readers.blood`).
+  `main` answers that before it takes the data folder's lock, and such a process opens nothing of the data.
 - `ORIEL_SCRIPT` plays input as in `docs/runbooks/oriel.md`, plus `shot <file.png>`, and
   `ORIEL_HEADLESS=1` opens an offscreen surface. Every screen must be reachable this way.
 

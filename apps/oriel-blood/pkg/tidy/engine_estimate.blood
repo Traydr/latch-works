@@ -15,22 +15,24 @@ pub fn TidyEngine.estimate_optimize(engine: TidyEngine, root_id: i64, category: 
 } fails { TidyError } {
     let core = engine.lend()?
     defer close_core(move core)
-    let scan = core.read { mut db, mut caches => try convert_candidates(mut db, mut caches, root_id) }?
+    let categories = core.read { mut db, mut caches => try {
+        keep_samples(mut db, mut caches, root_id)?
+        let kept: Vec<(CategoryCount, Vec<OptimizeCandidate>)> = if caches.samples is .Some(samples) { samples.categories.clone() } else { [] }
+        kept
+    } }?
     let quality = core.catalog.ask { mut db => try read_settings(mut db) }?.reencode_quality
-    let none: [i64] = []
-    for count in summarize_candidates(scan, none).categories {
+    for entry in categories {
+        let count = entry.0.clone()
         if count.category != category { continue }
         let kept = core.caches.with_mutex { mut caches => caches.estimate_for(root_id, quality, count) }
         if kept is .Some(estimate) { return estimate.clone() }
-        let pool: Vec<OptimizeCandidate> = [candidate.clone() for candidate in scan.candidates if candidate.change.category == category]
-        let pooled = pool.len()
-        let estimate = sample_estimate(core, category, pool, quality)?
-        let entry = KeptEstimate { root_id, files: count.files, bytes: count.bytes, stamp: count.stamp, quality, estimate: estimate.clone() }
-        core.caches.with_mutex { mut caches => caches.keep_estimate(entry) }
+        let estimate = sample_estimate(core, category, entry.1, quality)?
+        let made = KeptEstimate { root_id, files: count.files, bytes: count.bytes, stamp: count.stamp, quality, estimate: estimate.clone() }
+        core.caches.with_mutex { mut caches => caches.keep_estimate(made) }
         // A sample can fail for a reason that passes, such as a disk taken out, so only a whole
         // sample's is worth more than this run. One that can't be stored is made again next time.
-        if estimate.sampled == sample_size(category, pooled).to_i64() {
-            let _ = try core.read { mut db, mut caches => try store_estimate(mut db, mut caches.scratch, entry, core.makers) }
+        if estimate.sampled == entry.1.len().to_i64() {
+            let _ = try core.read { mut db, mut caches => try store_estimate(mut db, mut caches.scratch, made, core.makers) }
         }
         return estimate
     }
@@ -47,18 +49,17 @@ priv fn sample_size(category: OptimizeCategory, files: u64) -> u64 {
     std.num.min(if category is .VideoConvert | .VideoRemux { VIDEO_SAMPLES } else { STILL_SAMPLES }, files)
 }
 
-/// Converts an even spread of a category's files, smallest to largest, into a temp folder, and
-/// reads the size ratios. A sample that fails says nothing about size and is left out.
-priv fn sample_estimate(core: EngineCore, category: OptimizeCategory, move pool: Vec<OptimizeCandidate>, quality: VideoQuality) -> OptimizeEstimate needs {
+/// Which of a category's files, smallest to largest, an estimate converts: an even spread.
+fn sample_places(category: OptimizeCategory, files: u64) -> Vec<u64> {
+    let count = sample_size(category, files)
+    // The middle of each of `count` equal parts.
+    [(2 * index + 1) * files / (2 * count) for index in 0..count]
+}
+
+/// Converts a category's sample into a temp folder, and reads the size ratios. A sample that fails says nothing about size and is left out.
+priv fn sample_estimate(core: EngineCore, category: OptimizeCategory, sample: [OptimizeCandidate], quality: VideoQuality) -> OptimizeEstimate needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native
 } fails { TidyError } {
-    pool.sort_by { left, right => left.record.size.cmp(right.record.size) }
-    let count = sample_size(category, pool.len())
-    let sample: Vec<OptimizeCandidate> = []
-    for index in 0..count {
-        // The middle of each of `count` equal parts.
-        sample.push(pool[(2 * index + 1) * pool.len() / (2 * count)].clone())
-    }
     let unchanged = OptimizeEstimate { category, sampled: sample.len().to_i64(), ratio: 1.0, ratio_low: 1.0, ratio_high: 1.0 }
     if category is .RenameAvif | .RenameMp4 || sample.is_empty() { return unchanged }
 

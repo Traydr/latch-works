@@ -109,3 +109,24 @@ test "the jobs put off run oldest first, and the oldest are dropped once they ho
     }
     assert left == ["/2", "/3", "/4"] && c.later_bytes == 0
 }
+
+test "a Mac is told of work in hand, and not of a video or of a job at rest" {
+    provide { oriel.runtime.Sys } {
+        let c = Crew {}
+        let cancel = oriel.runtime.CancelToken.new()
+        let pause = oriel.runtime.PauseToken.new(cancel)
+        assert !c.works(false)
+        c.active.push(Active { id: 1, mode: .View, key: "", cancel, pause, lane: .Play, share: .Full })
+        assert !c.works(false)
+        c.active.push(Active { id: 2, mode: .Tidy, key: "change-1", cancel, pause, lane: .Tidy, share: .Full })
+        assert c.works(false) && !c.works(true)
+        c.active.push(Active { id: 3, mode: .View, key: "", cancel, pause, lane: .General, share: .Full })
+        assert c.works(true)
+        c.ended(3)
+        // Stopped while paused, it has its end to reach.
+        cancel.cancel()
+        assert c.works(true)
+        c.ended(2)
+        assert !c.works(false)
+    }
+}

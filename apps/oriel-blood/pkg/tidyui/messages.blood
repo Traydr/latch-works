@@ -284,5 +284,8 @@ pub fn folders(s: State) -> Vec<str> { [r.path.clone() for r in s.roots] }
 
 pub fn work(s: State) -> oriel.kit.Work { s.queue.work() }
 
+/// Whether the work running stands still: the owner paused it, and nothing it had in hand is left to finish.
+pub fn is_at_rest(s: State) -> bool { s.queue.is_at_rest() }
+
 /// Lets the engine go, once the workers have ended.
 pub fn close(s: State) needs { std.sys.Fs } { if s.engine is .Some(e) { e.close() } }

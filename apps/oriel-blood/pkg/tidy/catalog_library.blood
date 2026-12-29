@@ -1,27 +1,19 @@
 /// The Library's queries: filters, sorts, pages, facets and selections.
 namespace oriel.tidy
 
-priv fn sort_sql(column: FileSortColumn, direction: str) -> str {
-    match column {
-        .Name => "f.name COLLATE NOCASE $direction"
-        .Path => "f.rel_path COLLATE NOCASE $direction"
-        .Size => "f.size $direction"
-        .Mtime => "f.mtime_ms $direction"
+/// The Library's order, or with `backwards` exactly that turned round.
+priv fn order_sql(column: FileSortColumn, descending: bool, backwards: bool) -> str {
+    let direction = if descending != backwards { "DESC" } else { "ASC" }
+    let sort = match column {
+        .Name => "f.name COLLATE NOCASE"
+        .Path => "f.rel_path COLLATE NOCASE"
+        .Size => "f.size"
+        .Mtime => "f.mtime_ms"
         // As in the Rust, whose direction applies to the last column only.
-        .Kind => "f.kind, f.format $direction"
-        .Duration => "f.duration_ms $direction"
+        .Kind => if backwards { "f.kind DESC, f.format" } else { "f.kind, f.format" }
+        .Duration => "f.duration_ms"
     }
-}
-
-/// Hashes held by more than one file on disk (hard links to one file count once), leaving out
-/// junk and empty files: the identical copies Duplicates offers. A subquery over `files`
-/// yielding `sha256`, within the root the parameter `root_sql` names, or across every root.
-pub fn exact_copies_sql(root_sql: Option<str>) -> str {
-    let root = match root_sql { .Some(name) => "AND root_id = $name", .None => "" }
-    "SELECT sha256 FROM files
-    WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0 $root
-    GROUP BY sha256
-    HAVING COUNT(DISTINCT dev || ':' || ino) > 1"
+    "$sort $direction, f.id $direction"
 }
 
 /// What each Library flag matches, as a condition on `files f`. Overview's findings of the same
@@ -37,10 +29,16 @@ pub fn flag_sql(flag: FileFlag) -> str {
         // asks per root with a correlated subquery, which `bsqlite` does not run. Root and hash are
         // one text, since `bsqlite` looks a single value up in a subquery's but holds a pair against
         // each of them.
-        .Duplicate => "f.is_junk = 0 AND f.size > 0 AND f.root_id || ':' || f.sha256 IN (SELECT root_id || ':' || sha256 FROM files
-    WHERE sha256 IS NOT NULL AND is_junk = 0 AND size > 0
+        .Duplicate => {
+            // By the hash's first digit, since `bsqlite` fails past some 90,000 groups in one SELECT, and by the
+            // index it would not take, since few files have a hash.
+            let quarters: [str; 4] = ["sha256 < '4'", "sha256 >= '4' AND sha256 < '8'", "sha256 >= '8' AND sha256 < 'c'", "sha256 >= 'c'"]
+            let copies = [("SELECT root_id || ':' || sha256 FROM files INDEXED BY files_sha256
+    WHERE $quarter AND is_junk = 0 AND size > 0
     GROUP BY root_id, sha256
-    HAVING COUNT(DISTINCT dev || ':' || ino) > 1)"
+    HAVING COUNT(DISTINCT dev || ':' || ino) > 1") for quarter in quarters]
+            "f.is_junk = 0 AND f.size > 0 AND f.root_id || ':' || f.sha256 IN (${std.text.join(copies, " UNION ALL ")})"
+        }
         .Unsupported => "f.is_junk = 0 AND f.ext NOT IN (${supported_extensions_sql()})"
         // Filled per root from the engine's Convert candidates; see `record_convertible`.
         .Convertible => "f.id IN (SELECT id FROM convertible_files)"
@@ -99,21 +97,55 @@ priv fn build_file_filter(filter: FileFilter, mut params: SqlParams) -> str {
 }
 
 /// One page of the Library, and how many files and bytes match in all.
+///
+/// `bsqlite` keeps every row up to a page's last one to sort it, and fails past 128 MB of them. So a page
+/// is found as ids alone, from whichever end of the list is nearer, and without the join to `roots`,
+/// which costs several times the rest of the query.
 pub fn list_files(mut db: bsqlite.Database, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
     let clause = build_file_filter(query.filter, mut params)
-    let totals = query_named(mut db, "SELECT COUNT(*) AS total, SUM(f.size) AS bytes FROM $FILES_FROM $clause", params)?
-    let direction = if query.descending { "DESC" } else { "ASC" }
-    params.int("limit", std.num.clamp(query.limit, 1, MAX_PAGE_ROWS).to_i64())
-    params.int("offset", query.offset.to_i64())
-    let records = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM $clause
-      ORDER BY ${sort_sql(query.sort, direction)}, f.id $direction
-      LIMIT :limit OFFSET :offset", params)?
-    FilePage {
-        total: cell_int(totals.rows[0], 0)?
-        total_bytes: cell_sum(totals.rows[0], 1)?
-        rows: [record.to_file_row() for record in records]
-    }
+    let totals = query_named(mut db, "SELECT COUNT(*) AS total, SUM(f.size) AS bytes FROM files f $clause", params)?
+    let total = cell_int(totals.rows[0], 0)?
+    let from = std.num.min(query.offset.to_i64(), total)
+    let to = std.num.min(from + std.num.clamp(query.limit, 1, MAX_PAGE_ROWS).to_i64(), total)
+    let backwards = from > total - to
+    params.int("limit", to - from)
+    params.int("offset", if backwards { total - to } else { from })
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM files f $clause
+      ORDER BY ${order_sql(query.sort, query.descending, backwards)}
+      LIMIT :limit OFFSET :offset", params)?)?
+    if backwards { ids.reverse() }
+    FilePage { total, total_bytes: cell_sum(totals.rows[0], 1)?, rows: rows_in_order(mut db, ids)? }
+}
+
+/// The ids of every matching file in one order, and their bytes: what each page scrolled to asks for again.
+struct LibraryOrder { filter: FileFilter, sort: FileSortColumn, descending: bool, ids: Vec<i64>, bytes: i64 }
+
+fn library_order(mut db: bsqlite.Database, query: FileQuery) -> LibraryOrder needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let clause = build_file_filter(query.filter, mut params)
+    let bytes = cell_sum(query_named(mut db, "SELECT SUM(f.size) FROM files f $clause", params)?.rows[0], 0)?
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM files f $clause ORDER BY ${order_sql(query.sort, query.descending, false)}", params)?)?
+    LibraryOrder { filter: query.filter.clone(), sort: query.sort, descending: query.descending, ids, bytes }
+}
+
+fn LibraryOrder.answers(order: LibraryOrder, query: FileQuery) -> bool {
+    order.filter == query.filter && order.sort == query.sort && order.descending == query.descending
+}
+
+fn LibraryOrder.page(order: LibraryOrder, mut db: bsqlite.Database, query: FileQuery) -> FilePage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from = std.num.min(query.offset, order.ids.len())
+    let ids = order.ids[from..std.num.min(from + std.num.clamp(query.limit, 1, MAX_PAGE_ROWS), order.ids.len())].to_vec()
+    FilePage { total: order.ids.len().to_i64(), total_bytes: order.bytes, rows: rows_in_order(mut db, ids)? }
+}
+
+/// These files as the Library shows them, in this order.
+priv fn rows_in_order(mut db: bsqlite.Database, ids: [i64]) -> Vec<FileRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let records = get_file_records(mut db, ids)?
+    let places = positions(records)
+    let rows: Vec<FileRow> = Vec.with_capacity(ids.len())
+    for id in ids { if places.get_cloned(id) is .Some(at) { rows.push(records[at].to_file_row()) } }
+    rows
 }
 
 /// Every matching file's id in path order, up to `MAX_BULK_FILES`.
@@ -121,7 +153,7 @@ pub fn list_file_ids(mut db: bsqlite.Database, filter: FileFilter) -> FileIdList
     let params = SqlParams.new()
     let clause = build_file_filter(filter, mut params)
     params.int("limit", MAX_BULK_FILES.to_i64() + 1)
-    let ids = ids_of(query_named(mut db, "SELECT f.id FROM $FILES_FROM $clause ORDER BY ${sort_sql(.Path, "ASC")}, f.id LIMIT :limit", params)?)?
+    let ids = ids_of(query_named(mut db, "SELECT f.id FROM files f $clause ORDER BY ${order_sql(.Path, false, false)} LIMIT :limit", params)?)?
     let truncated = ids.len() > MAX_BULK_FILES
     if truncated { ids.truncate(MAX_BULK_FILES) }
     FileIdList { ids: move ids, truncated: truncated }
@@ -133,7 +165,7 @@ priv fn grouped(mut db: bsqlite.Database, others: FileFilter, value_sql: str) ->
     let params = SqlParams.new()
     let clause = build_file_filter(others, mut params)
     let rows = query_named(mut db, "SELECT * FROM (SELECT $value_sql AS value, COUNT(*) AS files, COALESCE(SUM(f.size), 0) AS bytes
-        FROM $FILES_FROM $clause GROUP BY value) ORDER BY files DESC, value", params)?
+        FROM files f $clause GROUP BY value) ORDER BY files DESC, value", params)?
     let groups: Vec<GroupedRow> = []
     for row in rows.rows { groups.push(GroupedRow { value: cell_opt_text(row, 0)?, files: cell_int(row, 1)?, bytes: cell_int(row, 2)? }) }
     groups
@@ -173,7 +205,7 @@ pub fn file_facets(mut db: bsqlite.Database, filter: FileFilter) -> FileFacets n
         let condition = flag_sql(flag)
         sums.push("SUM(CASE WHEN $condition THEN 1 ELSE 0 END), SUM(CASE WHEN $condition THEN f.size ELSE 0 END)")
     }
-    let totals = query_named(mut db, "SELECT ${std.text.join(sums, ", ")} FROM $FILES_FROM $clause", params)?
+    let totals = query_named(mut db, "SELECT ${std.text.join(sums, ", ")} FROM files f $clause", params)?
     let flags: Vec<FacetCount<FileFlag>> = []
     let all = FileFlag.all()
     for index in 0..all.len() {
