@@ -1,0 +1,53 @@
+/// A reader's failure never shows in a print, and a stop does not wait for one.
+namespace oriel.tidy
+
+// The readers here are shell scripts.
+@target(os: "macos")
+test "a still is printed here when its reader does not start, dies or answers wrongly" {
+    provide { std.sys.Host, oriel.runtime.Sys, std.Unsafe } {
+        provide { oriel.media.Native, std.sys.Env.Snapshot } {
+            let media = Media.locate()
+            let .Some(vips) = media.vips else { assert false; return }
+            let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-readers")?
+            defer oriel.paths.TempFolder.close(move temp)?
+            let still = temp.join("still.png")?
+            run_tool(media.ffmpeg.clone() ?? "", ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=300x200", "-frames:v", "1", still.clone()])?
+            let missing = temp.join("missing.png")?
+            let (print, refusal) = (fingerprint_still(vips, still)?, (try fingerprint_still(vips, missing)).err())
+
+            // One that is not there, one that hangs up, one that says nonsense, one that stops half way.
+            let nonsense = temp.join("nonsense")?
+            std.sys.Fs.write(nonsense, b"#!/bin/sh\necho nonsense\ncat > /dev/null\n")?
+            let half = temp.join("half")?
+            std.sys.Fs.write(half, b"#!/bin/sh\nprintf '\\001half'\n")?
+            run_tool("/bin/chmod", ["755", nonsense.clone(), half.clone()])?
+            for program in [temp.join("nothing")?, "/usr/bin/true", nonsense, half] {
+                let readers = Readers.open(.Some(program.clone()), READERS_FROM)
+                let cancel = oriel.runtime.CancelToken.new()
+                let (made, refused) = (try readers.print(vips, still, cancel), (try readers.print(vips, missing, cancel)).err())
+                let failed = readers.failed.load(.Acquire)
+                Readers.end(move readers)
+                assert made == .Ok(print.clone())
+                assert refused == refusal
+                assert failed
+            }
+
+            let silent = temp.join("silent")?
+            std.sys.Fs.write(silent, b"#!/bin/sh\ncat > /dev/null\n")?
+            run_tool("/bin/chmod", ["755", silent.clone()])?
+            let readers = Readers.open(.Some(silent), READERS_FROM)
+            let cancel = oriel.runtime.CancelToken.new()
+            let stopped: Option<FingerprintError> = .None
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let work = fork { (try readers.print(vips, still, cancel)).err() }
+                    let _ = cancel.sleep(200_000_000)
+                    cancel.cancel()
+                    stopped = std.tasks.Task.join_ok(move work)
+                }
+            }
+            Readers.end(move readers)
+            assert stopped == .Some(.Cancelled)
+        }
+    }
+}

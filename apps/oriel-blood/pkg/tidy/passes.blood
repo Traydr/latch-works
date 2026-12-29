@@ -158,12 +158,14 @@ pub struct Media {
     vips: Option<oriel.media.Vips> = .None
     ffmpeg: Option<str> = .None
     ffprobe: Option<str> = .None
+    /// This program, when it can be started to read stills (`similarity_readers.blood`).
+    reader: Option<str> = .None
 }
 
 /// The app's own tools: libvips (8.18.x only), and the pinned ffmpeg and ffprobe. One that cannot
 /// be found is left out and the passes that need it wait. Call it once, before any worker starts.
 pub fn Media.locate() -> Media needs { oriel.media.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let media = Media {}
+    let media = Media { reader: reader_program() }
     let vips = try oriel.media.open_libvips()
     if vips is .Ok(found) { media.vips = .Some(found) }
     let tools = try oriel.tools.MediaTools.locate()
@@ -226,13 +228,6 @@ fn is_its_file(mut db: bsqlite.Database, id: i64, found: Option<oriel.runtime.Fa
     if rows.is_empty() { return false }
     if cell_flag(rows.rows[0], 0)? { return true }
     cell_int(rows.rows[0], 2)? == ctime_ms && (cell_flag(rows.rows[0], 1)? || !inode_tells(mut db, id, "${facts.dev}", size, mtime_ms, ctime_ms)?)
-}
-
-/// `AND f.root_id = :root` when a pass has a root, setting `:root`.
-priv fn root_clause(mut params: SqlParams, root_id: Option<i64>) -> str {
-    let .Some(id) = root_id else { return "" }
-    params.int("root", id)
-    "AND f.root_id = :root"
 }
 
 /// How many files a pass that keeps one core busy per file (a libvips decode, an ffmpeg run with

@@ -6,6 +6,11 @@ pub fn main() -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots
 } {
     if std.os.target() is .Windows && is_setup_asking(std.os.args()) { return 0 }
+    // Before the data folder and its lock, which are the app's that started this one.
+    if is_reader_asked(std.os.args()) {
+        provide { std.tasks.PoolTasks, std.Unsafe } { provide { oriel.media.Native } { oriel.tidy.be_picture_reader(std.os.args()) } }
+        return 0
+    }
     let data = oriel.paths.DataRoot.of_run() catch { e => { warn("$e"); return 2 } }
     try { data.create_folders()? } catch { std.sys.IoError { .. } => { warn("The data folder can't be written."); return 2 } }
     // Before anything of this data is read, and until the process ends however it ends: a second
@@ -26,6 +31,9 @@ pub fn main() -> u8 needs {
 /// (`--veloapp-install`, `--veloapp-uninstall` and the like). It waits for the app to end, and ends it by
 /// force if it does not, so this is answered before anything of the owner's is opened.
 priv fn is_setup_asking(args: Vec<str>) -> bool { args.len() > 0 && args[0].starts_with("--veloapp-") }
+
+/// Whether another Oriel started this process to read pictures for it.
+priv fn is_reader_asked(args: Vec<str>) -> bool { args.len() > 0 && args[0] == oriel.tidy.READER_ARGUMENT }
 
 /// The size `ORIEL_WINDOW=<w>x<h>` asks for.
 priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {

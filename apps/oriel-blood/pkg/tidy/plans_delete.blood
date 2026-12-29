@@ -7,7 +7,10 @@ namespace oriel.tidy
 priv fn delete_batch(catalog: Catalog, places: HoldingPlaces, root_id: i64, batch: str, mut failed: Vec<str>) -> i64 needs {
     std.sys.Fs, Progress, oriel.runtime.Sys
 } fails { TidyError } {
-    let held = catalog.ask { mut db => try holding_records(mut db, "h.root_id = ?1 AND h.batch_path = ?2 AND h.state = 'held' ORDER BY h.id", [.Int(root_id), bsqlite.OwnedVal.text(batch)]) }?
+    let params = SqlParams.new()
+    params.int("root", root_id)
+    params.text("batch", batch)
+    let held = catalog.ask { mut db => try all_holding_records(mut db, "h.root_id = :root AND h.batch_path = :batch AND h.state = 'held'", mut params) }?
     let deleted: i64 = 0
     for record in held {
         // Stopped, what went is gone, and the rest is still held.

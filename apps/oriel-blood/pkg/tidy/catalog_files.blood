@@ -160,22 +160,36 @@ pub fn query_records(mut db: bsqlite.Database, sql: str, params: SqlParams) -> V
     records
 }
 
+/// The records of a root's files that meet a condition on `files f`, in id order.
+pub fn records_of_root(mut db: bsqlite.Database, root_id: i64, condition: str) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = SqlParams.new()
+    let slices = FileSlices.of(mut db, .Some(root_id))?
+    let records: Vec<FileRecord> = []
+    slices.each(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
+      WHERE $condition ${slices.condition()} ORDER BY f.id", mut params) { row =>
+        records.push(FileRecord.from_row(row)?)
+    }?
+    records
+}
+
 /// How many records come in id order at a time, as the Rust, which asks for them in slices, has them.
 priv const RECORD_SLICE: u64 = 500
 
-/// The most files looked up one by one: a lookup takes 20 µs, and a read of 21,000 rows 7 ms.
-priv const FEW_RECORDS: u64 = 32
+/// The most files looked up one by one, a page of the Library's among them: a lookup takes 20 µs, and a
+/// read of 21,000 rows 7 ms.
+priv const FEW_RECORDS: u64 = 200
 
 /// The records of these files; missing ids are left out. Each slice of the ids comes in id order.
-/// A few are looked up one by one. More are one query, whatever their number: `bsqlite` reads the
-/// whole table for a list of ids, and holds each row against every value of a written list, but
-/// looks it up in a subquery's.
+/// A few are looked up one by one. More are read in slices (`each_row_of`): `bsqlite` reads every row
+/// of a slice, and holds each against every value of a written list, but looks it up in a subquery's.
 pub fn get_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     if file_ids.len() <= FEW_RECORDS { return few_file_records(mut db, file_ids)? }
     let params = SqlParams.new()
-    params.text("ids", ids_param(file_ids))
-    let found = query_records(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM
-      WHERE f.id IN (SELECT value FROM json_each(:ids)) ORDER BY f.id", params)?
+    let found: Vec<FileRecord> = Vec.with_capacity(file_ids.len())
+    each_row_of(mut db, file_ids, "SELECT $FILE_COLUMNS FROM $FILES_FROM
+      WHERE f.id BETWEEN :from AND :to AND f.id IN (SELECT value FROM json_each(:ids)) ORDER BY f.id", mut params) { row =>
+        found.push(FileRecord.from_row(row)?)
+    }?
     if file_ids.len() <= RECORD_SLICE || is_rising(file_ids) { return found }
     let places: Map<i64, u64> = Map.with_capacity(found.len())
     for at in 0..found.len() { places.insert(found[at].id, at) }
@@ -197,9 +211,8 @@ priv fn few_file_records(mut db: bsqlite.Database, file_ids: [i64]) -> Vec<FileR
     ids.sort()
     ids.dedup()
     let records: Vec<FileRecord> = Vec.with_capacity(ids.len())
-    for id in ids {
-        for row in db.query_params("SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id = ?1", [.Int(id)])?.rows { records.push(FileRecord.from_row(row)?) }
-    }
+    let rows = query_each(mut db, "SELECT $FILE_COLUMNS FROM $FILES_FROM WHERE f.id = ?1", ids.len()) { index => [.Int(ids[index])] }?
+    for row in rows { records.push(FileRecord.from_row(row)?) }
     records
 }
 
@@ -245,7 +258,7 @@ priv fn clear_place(mut db: bsqlite.Database, root_id: i64, from: str, new_root:
 pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str, identity: FileIdentity) needs { std.sys.Fs } fails { bsqlite.Error } {
     let name = name_of(rel_path)
     let ext = extension_of(name)
-    let rows = db.query_params("SELECT format FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
+    let rows = db.query_params("SELECT format, id FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
     let mismatch = false
     if !rows.is_empty() && cell_format(rows.rows[0], 0)? is .Some(format) { mismatch = is_extension_mismatch(format, ext) }
     let params = SqlParams.new()
@@ -261,6 +274,11 @@ pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root
     params.int("root_id", root_id)
     params.text("from", from)
     clear_place(mut db, root_id, from, new_root, rel_path)?
+    // Its old root's list would keep it, and the Library's filter asks for no root.
+    if new_root != root_id && !rows.is_empty() {
+        // By its id: asked for with a subquery, every convertible file is read for each one moved.
+        let _ = db.exec_params("DELETE FROM convertible_files WHERE id = ?1", [.Int(cell_int(rows.rows[0], 1)?)])?
+    }
     let _ = execute_named(mut db, "UPDATE files SET root_id = :new_root, rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
       ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
       ext_mismatch = CASE WHEN format IS NULL THEN 0 ELSE :mismatch END

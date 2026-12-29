@@ -1,0 +1,297 @@
+/// What the engine keeps of the Library and of Convert's samples is what it would read afresh: after every
+/// write it makes, in any order, and while a scan, an analysis or a change is under way.
+namespace oriel.tidy
+
+/// What a check asks for: one of the Library's questions at a time, as only the last is kept.
+@derive(Eq, Show)
+priv struct Asked { query: FileQuery, sampled: i64 }
+
+/// The kept answers under test, and what was found. Workers report progress too, so it is shared.
+priv struct Watched { engine: TidyEngine, folder: str, seed: u64, asked: Option<Asked>, reports: u64 = 0, rests: u64 = 0, checks: u64 = 0, wrong: Vec<str> = [] }
+
+/// Everything the engine keeps by the catalog's state but the duplicate sets, whose clusters outlast a
+/// change on purpose.
+priv fn kept_answers(mut db: bsqlite.Database, mut caches: EngineCaches, asked: Asked) -> Vec<str> needs { std.sys.Fs, oriel.domain.Unicode } fails { bsqlite.Error } {
+    let filter = asked.query.filter.clone()
+    if filter.flags.contains(.Convertible) { prepare_convertible(mut db, mut caches, filter.root_id)? }
+    let page = library_page(mut db, mut caches, asked.query)?
+    let facets = library_facets(mut db, mut caches, filter)?
+    let convertible = FileFilter { flags: [.Convertible], root_id: filter.root_id }
+    prepare_convertible(mut db, mut caches, filter.root_id)?
+    let ids = list_file_ids(mut db, convertible)?.ids
+    let all = list_file_ids(mut db, FileFilter {})?.ids
+    for root_id in roots_of_files(mut db, all)? { prepare_convertible(mut db, mut caches, .Some(root_id))? }
+    keep_samples(mut db, mut caches, asked.sampled)?
+    let samples = if caches.samples is .Some(kept) { "${kept.categories}" } else { "" }
+    let roots = "${list_roots(mut db)?}"
+    let tidy = overview(mut db, mut caches, asked.sampled)?
+    let overview = "${tidy.files} ${tidy.bytes} ${tidy.last_scan_at} ${tidy.silent_tracks} ${tidy.cleanup} ${tidy.attention} ${tidy.analysis} ${tidy.shrink.files}"
+    ["page $page", "facets $facets", "convertible $ids", "selection ${selection_summary(mut db, all)?}", "samples $samples", "roots $roots", "overview $overview"]
+}
+
+/// Compares the kept answers with those of a copy of the catalog, opened by itself, then asks something else.
+priv fn check_kept(watched: std.sync.Shared<std.sync.Mutex<Watched>>, when: str) needs { std.sys.Fs, oriel.runtime.Sys, oriel.domain.Unicode } {
+    watched.with_mutex { mut w =>
+        w.checks += 1
+        let asked = w.asked.clone()
+        w.asked = .Some(drawn_question(mut w.seed))
+        let next = w.asked.clone()
+        let folder = w.folder.clone()
+        let result = try w.engine.read { mut db, mut caches => try {
+            let wrong: Vec<str> = []
+            if asked is .Some(before) {
+                let kept = kept_answers(mut db, mut caches, before)?
+                let copy = "$folder/copy.sqlite"
+                for part in ["", "-wal"] {
+                    let bytes = std.sys.Fs.read("$folder/data/tidy/catalog.sqlite$part") ?? []
+                    let _ = try std.sys.Fs.write("$copy$part", bytes)
+                }
+                let fresh_db = open_catalog(copy)?
+                defer bsqlite.Database.close(move fresh_db)
+                let caches_of_its_own = EngineCaches {}
+                let fresh = kept_answers(mut fresh_db, mut caches_of_its_own, before)?
+                for at in 0..fresh.len() { if kept[at] != fresh[at] { wrong.push("$before\n  kept  ${kept[at]}\n  fresh ${fresh[at]}") } }
+            }
+            if next is .Some(after) { let _ = kept_answers(mut db, mut caches, after)? }
+            wrong
+        } }
+        match result {
+            .Ok(wrong) => for line in wrong { w.wrong.push("$when: $line") }
+            .Err(error) => w.wrong.push("$when: $error")
+        }
+    }
+}
+
+priv fn drawn_question(mut seed: u64) -> Asked {
+    let root_id: Option<i64> = [Option.Some(1i64), .Some(1), .Some(2), .None][random_below(mut seed, 4)]
+    let filter = FileFilter.root(root_id)
+    match random_below(mut seed, 6) {
+        0 => { filter.flags = [.Convertible] }
+        1 => { filter.flags = [.Duplicate, .Junk] }
+        2 => { filter.search = "a" }
+        3 => { filter.kinds = [.Image] }
+        _ => {}
+    }
+    let sort = [FileSortColumn.Name, .Path, .Size, .Mtime, .Kind, .Duration][random_below(mut seed, 6)]
+    Asked { query: FileQuery { filter, sort, descending: random_below(mut seed, 2) == 0, offset: random_below(mut seed, 4) * 5, limit: 5 }, sampled: 1 + random_below(mut seed, 2).to_i64() }
+}
+
+/// Checks as work goes on, and stops it after `stop_after` reports when that is given.
+priv layer Progress.Watching(watched: std.sync.Shared<std.sync.Mutex<Watched>>, pause: oriel.runtime.PauseToken, stop_after: Option<u64>): Progress needs { std.sys.Fs, oriel.domain.Unicode, oriel.runtime.Sys } {
+    fn phase(label: str, _total: u64) { check_kept(watched, "at $label") }
+    fn done(_count: u64) {
+        let reported = watched.with_mutex { mut w => w.reports += 1; w.reports }
+        if stop_after is .Some(limit) && reported >= limit { pause.cancel_token().cancel() }
+        if reported % 7 == 0 { check_kept(watched, "under way") }
+    }
+    // Asked wherever work could rest, so between any two of its steps.
+    fn turn_wanted() -> bool {
+        let asked = watched.with_mutex { mut w => w.rests += 1; w.rests }
+        if asked % 11 == 0 { check_kept(watched, "at a rest") }
+        false
+    }
+    fn item(_part: Option<ProgressPart>) {}
+    fn stage(_part: Option<ProgressPart>) {}
+    fn paused_here(_here: bool) {}
+    fn runs_through_pause(_on: bool) {}
+    fn waiting(_on: bool) {}
+    fn background(_on: bool) {}
+    fn pause_token() -> oriel.runtime.PauseToken { pause }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Write {
+    Scan, StoppedScan, Analyze, Hold, Move, MoveToOtherRoot, Rename, Stills, Conversions, StoppedChange, StripAudio, Reencode, Shrink, FixExtension, Cleanup
+    Resolve, KeepTwo, Dismiss, Restore, Empty, DeleteHeld, Undo, Settings, Estimate, TidyUp, Draft, FileGone, AnotherRoot, SecondEngine
+}
+
+priv fn writes() -> Vec<Write> {
+    [
+        .Scan, .StoppedScan, .Analyze, .Hold, .Move, .MoveToOtherRoot, .Rename, .Stills, .Conversions, .StoppedChange, .StripAudio, .Reencode, .Shrink, .FixExtension, .Cleanup
+        .Resolve, .KeepTwo, .Dismiss, .Restore, .Empty, .DeleteHeld, .Undo, .Settings, .Estimate, .TidyUp, .Draft, .FileGone, .AnotherRoot, .SecondEngine
+    ]
+}
+
+/// Changes the archive on the disk, as its owner would.
+priv fn change_disk(bench: Bench, mut seed: u64) needs { Works } fails { TidyError, std.sys.IoError } {
+    let rows = bench.engine.list_files(FileQuery { filter: FileFilter.root(.Some(1)), sort: .Path, descending: false, offset: 0, limit: 500 })?.rows
+    for _ in 0..3 {
+        if rows.is_empty() { return }
+        let path = rows[random_below(mut seed, rows.len())].abs_path.clone()
+        if !path_exists(path) { continue }
+        match random_below(mut seed, 5) {
+            0 => std.sys.Fs.write("${bench.archive}/copy ${random_below(mut seed, 1000)} of ${name_of(path)}", std.sys.Fs.read(path)?)?
+            1 => std.sys.Fs.remove(path)?
+            2 => { let bytes = std.sys.Fs.read(path)?; bytes.push(1); std.sys.Fs.write(path, bytes)? }
+            3 => { let folder = std.path.parent(path) ?? ""; if folder != bench.archive { std.sys.Fs.rename(folder, "$folder ${random_below(mut seed, 1000)}")? } }
+            _ => std.sys.Fs.make_dir_all("${bench.archive}/new ${random_below(mut seed, 1000)}")?
+        }
+    }
+}
+
+/// Up to `count` of the files, of one kind when it is given.
+priv fn picked(rows: [FileRow], mut seed: u64, kind: Option<FileKind>, count: u64) -> Vec<i64> {
+    let fits = [row.id for row in rows if kind.is_none() || kind == .Some(row.kind)]
+    let ids: Vec<i64> = []
+    if fits.is_empty() { return ids }
+    for _ in 0..count {
+        let id = fits[random_below(mut seed, fits.len())]
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// Makes one write; says whether there was anything for it to do.
+priv fn make_write(bench: Bench, write: Write, mut seed: u64) -> bool needs { Works } fails { TidyError, std.sys.IoError } {
+    let engine = bench.engine
+    let rows = engine.list_files(FileQuery { filter: FileFilter.root(.Some(1)), sort: .Path, descending: false, offset: 0, limit: 500 })?.rows
+    let sets = bench.sets(.All)?
+    let request: Option<PlanRequest> = match write {
+        .Scan | .StoppedScan => { change_disk(bench, mut seed)?; let _ = bench.run(.Scan { root_id: 1 })?; return true }
+        .Analyze => { let _ = bench.run(.Analyze { root_id: 1, kind: .AskedFor })?; return true }
+        .Hold | .StoppedChange => .Some(.Hold { file_ids: picked(rows, mut seed, .None, 3) })
+        .FileGone => { let ids = picked(rows, mut seed, .None, 2); for row in rows { if ids.contains(row.id) { let _ = try std.sys.Fs.remove(row.abs_path) } }; .Some(.Hold { file_ids: ids }) }
+        .Move => .Some(.Move { file_ids: picked(rows, mut seed, .None, 2), target_dir: "${bench.archive}/moved ${random_below(mut seed, 3)}" })
+        .MoveToOtherRoot => .Some(.Move { file_ids: picked(rows, mut seed, .Some(.Image), 2), target_dir: "${bench.folder}/other/in" })
+        .Rename => .Some(.Rename { renames: [Rename { file_id: id, name: "renamed ${random_below(mut seed, 1000)}.png" } for id in picked(rows, mut seed, .Some(.Image), 1)] })
+        .Stills => .Some(.Optimize { root_id: 1, categories: [.StillToAvif], file_ids: .Some(picked(rows, mut seed, .Some(.Image), 4)) })
+        .Conversions => .Some(.Optimize { root_id: 1, categories: [.AnimationToMp4, .VideoRemux, .VideoConvert, .RenameAvif, .RenameMp4], file_ids: .None })
+        .StripAudio => .Some(.StripAudio { file_ids: picked(rows, mut seed, .Some(.Video), 1) })
+        .Reencode => .Some(.Reencode { file_ids: picked(rows, mut seed, .Some(.Video), 1), codec: .Avc, quality: .Medium })
+        .Shrink => .Some(.ShrinkVideos { root_id: 1, limit_bytes: .None })
+        .FixExtension => .Some(.FixExtension { file_ids: [row.id for row in rows if row.extension_mismatch] })
+        .Cleanup => .Some(.Cleanup { root_id: 1 })
+        .Resolve => if sets.is_empty() { .None } else { .Some(.ResolveDuplicates { groups: [sets[random_below(mut seed, sets.len())].suggestion()] }) }
+        .KeepTwo => {
+            let large = [set.clone() for set in sets if set.members().len() > 2]
+            if large.is_empty() { return false }
+            let set = large[random_below(mut seed, large.len())].clone()
+            let ids = set.ids()
+            .Some(.ResolveDuplicates { groups: [ResolveGroup.of_set(set, ids[0..2].to_vec(), ids[2..ids.len()].to_vec())] })
+        }
+        .Dismiss => {
+            if sets.is_empty() { return false }
+            let made = engine.dismiss_duplicate_set(sets[0].ids())?
+            if random_below(mut seed, 2) == 0 { engine.restore_duplicate_set(made)? }
+            return true
+        }
+        .Restore => {
+            let held = bench.held()?
+            if held.is_empty() { return false }
+            let .Restored(restored) = bench.run(.RestoreHolding { ids: [held[random_below(mut seed, held.len())].id] })? else { return false }
+            bench.follow_up(restored.follow_up)?
+            return restored.restored > 0
+        }
+        .Empty => return bench.empty_holding()?.emptied > 0
+        .DeleteHeld => return bench.delete_held()?.emptied > 0
+        .Undo => {
+            for plan in engine.list_plans(PlanListRequest { root_id: .Some(1), offset: 0, limit: 5 })? {
+                if !plan.can_undo() { continue }
+                bench.follow_up(bench.undo_once([plan.id])?.follow_up)?
+                return true
+            }
+            return false
+        }
+        .Settings => {
+            let settings = engine.settings()?
+            let _ = engine.update_settings(Settings {
+                spot_variants: random_below(mut seed, 2) == 0, reencode_quality: if random_below(mut seed, 2) == 0 { .Medium } else { .High }
+                similarity: if random_below(mut seed, 2) == 0 { .Strict } else { .Balanced }, ..settings
+            })?
+            return true
+        }
+        .Estimate => return engine.estimate_optimize(1 + random_below(mut seed, 2).to_i64(), if random_below(mut seed, 2) == 0 { .StillToAvif } else { .AnimationToMp4 })?.sampled > 0
+        .TidyUp => return !bench.tidy_up(TidyUpChoices { categories: [.StillToAvif, .VideoRemux], clean_up: true, silent: true, av1: false })?.plans.is_empty()
+        .Draft => { let _ = engine.preview_plan(.Hold { file_ids: picked(rows, mut seed, .None, 2) })?; return true }
+        .AnotherRoot => {
+            std.sys.Fs.make_dir_all("${bench.folder}/third/deep")?
+            for row in rows { if row.kind == .Image { std.sys.Fs.write("${bench.folder}/third/${row.name}", std.sys.Fs.read(row.abs_path) ?? [])?; break } }
+            let root = engine.add_root("${bench.folder}/third")?
+            let _ = bench.run(.Scan { root_id: root.id })?
+            let _ = engine.remove_root(root.id)?
+            return true
+        }
+        .SecondEngine => {
+            // Only one has a catalog at a time, or the other's writes would not be counted.
+            let second: Option<TidyEngine> = try open_engine(bench.folder, Media {})
+            if second is .Some(other) { other.close() }
+            return second.is_none()
+        }
+    }
+    let .Some(wanted) = request else { return false }
+    let applied = bench.change(wanted)?
+    bench.follow_up(applied.follow_up)?
+    applied.plan.done > 0
+}
+
+/// Runs every write `rounds` times in an order drawn from `seed`, and answers how many of each did something.
+fn check_kept_answers(seed: u64, rounds: u64) -> Map<str, u64> needs { Works } fails { TidyError, std.sys.IoError, oriel.tools.ToolError, oriel.media.Error, oriel.paths.RootError } {
+    let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-kept")?
+    defer oriel.paths.TempFolder.close(move temp)?
+    let bench = Bench.open(temp.path(), .Full)?
+    defer bench.engine.close()
+    std.sys.Fs.make_dir_all(temp.join("other/in")?)?
+    for name in ["sunset.png", "forest.png"] { std.sys.Fs.write(temp.join("other/$name")?, std.sys.Fs.read("${bench.archive}/photos/$name")?)? }
+    let other = bench.engine.add_root(temp.join("other")?)?
+    std.test.assert_eq("the roots' ids", (bench.root.id, other.id), (1, 2))
+    let _ = bench.run(.Scan { root_id: other.id })?
+    let watched = std.sync.Shared.new_mutex(Watched { engine: bench.engine, folder: temp.path().clone(), seed, asked: .None })
+    defer std.sync.Shared.release_mutex(move watched)
+    let did: Map<str, u64> = Map.new()
+    let state = seed
+    for _ in 0..rounds {
+        let order = writes()
+        while !order.is_empty() {
+            let .Some(write) = order.try_remove(random_below(mut state, order.len())) else { break }
+            check_kept(watched, "before $write")
+            let stop: Option<u64> = if write is .StoppedScan | .StoppedChange { .Some(1 + random_below(mut state, 12)) } else { .None }
+            let pause = unwatched()
+            watched.with_mutex { mut w => w.reports = 0 }
+            let made = provide { Progress.Watching(watched, pause, stop) } {
+                try { if make_write(bench, write, mut state)? { "done" } else { "nothing" } } catch {
+                    TidyError.Refused { reason } => "refused: $reason"
+                    TidyError.Cancelled => "stopped"
+                    std.sys.IoError { path, .. } => "failed at $path"
+                    TidyError.PlanFailed { reason, .. } => "failed: $reason"
+                    TidyError.Catalog { error } => "failed: $error"
+                    TidyError.NothingToDo => "nothing"
+                }
+            }
+            check_kept(watched, "after $write, $made")
+            let name = "$write $made"
+            did.insert(name.clone(), (did.get_cloned(name) ?? 0) + 1)
+        }
+    }
+    let (checks, wrong) = watched.with_mutex { mut w => (w.checks, w.wrong.clone()) }
+    std.test.assert_eq("seed $seed, $checks checks", std.text.join(wrong, "\n"), "")
+    did.insert("checks", checks)
+    did
+}
+
+test "what the engine keeps is what it would read afresh, whatever it writes" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let did = check_kept_answers(20_261_228, 1)?
+        // Most of it did something, or this proves little.
+        assert (did.get_cloned("checks") ?? 0) > 80
+        assert did.keys().count({ name => name.ends_with(" done") }) >= 20
+    } }
+}
+
+test "a file moved to another root leaves the convertible files of its old one" {
+    provide { std.sys.Host } {
+        let db = catalog_with_root()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO roots (id, path, added_at) VALUES (2, '/s', 0)")?
+        upsert_walked_files(mut db, 1, 1, [walked("a.png", 9, 5, "1")])?
+        upsert_walked_files(mut db, 2, 1, [walked("a.avif", 9, 5, "2")])?
+        let _ = db.exec("UPDATE files SET kind = 'image', format = ext, probe_version = 1, frames = 1")?
+        let caches = EngineCaches {}
+        prepare_convertible(mut db, mut caches, .None)?
+        let convertible = FileFilter { flags: [.Convertible] }
+        assert found(mut db, convertible)? == "a.png"
+        // Its new name there is taken, so Convert leaves it. Only the root asked about is worked out again.
+        relocate_file(mut db, 1, "a.png", 2, "a.png", FileIdentity { ctime_ms: 6, dev: "1", ino: "1" })?
+        prepare_convertible(mut db, mut caches, .Some(2))?
+        assert found(mut db, FileFilter { root_id: .Some(2), ..convertible })? == ""
+    }
+}
