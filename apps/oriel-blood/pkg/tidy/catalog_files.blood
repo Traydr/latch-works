@@ -206,7 +206,7 @@ pub struct FileIdentity { ctime_ms: i64, dev: str, ino: str }
 pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root: i64, rel_path: str, identity: FileIdentity) needs { std.sys.Fs } fails { bsqlite.Error } {
     let name = name_of(rel_path)
     let ext = extension_of(name)
-    let rows = db.query_params("SELECT format FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
+    let rows = db.query_params("SELECT format, id FROM files WHERE root_id = ?1 AND rel_path = ?2", [.Int(root_id), bsqlite.OwnedVal.text(from)])?
     let mismatch = false
     if !rows.is_empty() && cell_format(rows.rows[0], 0)? is .Some(format) { mismatch = is_extension_mismatch(format, ext) }
     let params = SqlParams.new()
@@ -222,7 +222,10 @@ pub fn relocate_file(mut db: bsqlite.Database, root_id: i64, from: str, new_root
     params.int("root_id", root_id)
     params.text("from", from)
     // Its old root's list would keep it, and the Library's filter asks for no root.
-    if new_root != root_id { let _ = execute_named(mut db, "DELETE FROM convertible_files WHERE id IN (SELECT id FROM files WHERE root_id = :root_id AND rel_path = :from)", params)? }
+    if new_root != root_id && !rows.is_empty() {
+        // By its id: asked for with a subquery, every convertible file is read for each one moved.
+        let _ = db.exec_params("DELETE FROM convertible_files WHERE id = ?1", [.Int(cell_int(rows.rows[0], 1)?)])?
+    }
     let _ = execute_named(mut db, "UPDATE files SET root_id = :new_root, rel_path = :rel_path, dir = :dir, name = :name, ext = :ext,
       ctime_ms = :ctime_ms, dev = :dev, ino = :ino,
       ext_mismatch = CASE WHEN format IS NULL THEN 0 ELSE :mismatch END
