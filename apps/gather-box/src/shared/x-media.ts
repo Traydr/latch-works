@@ -103,8 +103,7 @@ export const FALLBACK_TWEET_DETAIL_OPERATION: XOperationMetadata = {
 
 /** A guest token for anonymous requests, or the signed-in page session's CSRF token. */
 export type XRequestAuth =
-  | { kind: "guest"; guestToken: string }
-  | { kind: "session"; csrfToken: string };
+  { kind: "guest"; guestToken: string } | { kind: "session"; csrfToken: string };
 
 /** One attempt's media, or why it found none. */
 export type XMediaAttempt = { media: ResolvedXMedia[] } | { failure: string };

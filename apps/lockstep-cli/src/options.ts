@@ -54,10 +54,7 @@ Notes:
 }
 
 export type ParseArgvResult =
-  | { kind: "help" }
-  | { kind: "invalid" }
-  | { kind: "empty" }
-  | { kind: "parsed"; options: CliArgs };
+  { kind: "help" } | { kind: "invalid" } | { kind: "empty" } | { kind: "parsed"; options: CliArgs };
 
 const CommandSchema = z.enum(COMMANDS);
 
