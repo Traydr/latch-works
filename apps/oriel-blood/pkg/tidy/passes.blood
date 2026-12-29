@@ -228,13 +228,6 @@ fn is_its_file(mut db: bsqlite.Database, id: i64, found: Option<oriel.runtime.Fa
     cell_int(rows.rows[0], 2)? == ctime_ms && (cell_flag(rows.rows[0], 1)? || !inode_tells(mut db, id, "${facts.dev}", size, mtime_ms, ctime_ms)?)
 }
 
-/// `AND f.root_id = :root` when a pass has a root, setting `:root`.
-priv fn root_clause(mut params: SqlParams, root_id: Option<i64>) -> str {
-    let .Some(id) = root_id else { return "" }
-    params.int("root", id)
-    "AND f.root_id = :root"
-}
-
 /// How many files a pass that keeps one core busy per file (a libvips decode, an ffmpeg run with
 /// one thread) works on at once: one per core.
 pub fn per_core() -> u64 needs { std.tasks.Tasks } { std.num.max(std.tasks.Tasks.width(), 1) }

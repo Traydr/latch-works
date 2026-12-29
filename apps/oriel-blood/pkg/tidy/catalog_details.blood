@@ -110,12 +110,12 @@ pub fn forget_outdated_details(mut db: bsqlite.Database, root_id: i64) needs { s
 /// yet is missing.
 pub fn load_details(mut db: bsqlite.Database, file_ids: [i64]) -> Map<i64, Option<Vec<u8>>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
-    params.text("ids", ids_param(file_ids))
     params.int("version", DETAIL_VERSION)
-    let rows = query_named(mut db, "SELECT d.file_id, d.print FROM files f JOIN $CURRENT_DETAIL_JOIN
-      WHERE f.id IN (SELECT value FROM json_each(:ids))", params)?
     let prints: Map<i64, Option<Vec<u8>>> = Map.new()
-    for row in rows.rows { prints.insert(cell_int(row, 0)?, cell_opt_blob(row, 1)?) }
+    each_row_of(mut db, file_ids, "SELECT d.file_id, d.print FROM files f JOIN $CURRENT_DETAIL_JOIN AND d.file_id BETWEEN :from AND :to
+      WHERE f.id BETWEEN :from AND :to AND f.id IN (SELECT value FROM json_each(:ids))", mut params) { row =>
+        prints.insert(cell_int(row, 0)?, cell_opt_blob(row, 1)?)
+    }?
     prints
 }
 
@@ -133,13 +133,13 @@ pub fn load_readings(mut db: bsqlite.Database, file_ids: [i64]) -> Map<(i64, i64
 /// Whether each pair's stored answer is other than `than`.
 priv fn load_answers(mut db: bsqlite.Database, file_ids: [i64], than: i64) -> Map<(i64, i64), bool> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params = SqlParams.new()
-    params.text("ids", ids_param(file_ids))
     params.int("version", DETAIL_VERSION)
-    let rows = query_named(mut db, "SELECT c.left_id, c.right_id, c.variant FROM file_comparisons c
+    let answers: Map<(i64, i64), bool> = Map.new()
+    each_row_of(mut db, file_ids, "SELECT c.left_id, c.right_id, c.variant FROM file_comparisons c
       JOIN files l ON l.id = c.left_id AND l.size = c.left_size AND l.mtime_ms = c.left_mtime_ms
       JOIN files r ON r.id = c.right_id AND r.size = c.right_size AND r.mtime_ms = c.right_mtime_ms
-      WHERE c.version = :version AND c.left_id IN (SELECT value FROM json_each(:ids))", params)?
-    let answers: Map<(i64, i64), bool> = Map.new()
-    for row in rows.rows { answers.insert((cell_int(row, 0)?, cell_int(row, 1)?), cell_int(row, 2)? != than) }
+      WHERE c.version = :version AND c.left_id BETWEEN :from AND :to AND c.left_id IN (SELECT value FROM json_each(:ids))", mut params) { row =>
+        answers.insert((cell_int(row, 0)?, cell_int(row, 1)?), cell_int(row, 2)? != than)
+    }?
     answers
 }

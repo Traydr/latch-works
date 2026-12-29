@@ -63,6 +63,11 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
   `a = ? OR b = ?`, whatever the indexes: use two statements.
 - `bsqlite` may look rows up by an index on one column (`files.size`) though a unique one on others fits, once
   a query has a join and several conditions: find the row's id first, and join by that alone.
+- `bsqlite` keeps at most 128 MB for a query, what it sorts, groups and joins included, and fails with
+  `ResourceLimit` past that. What grows with the library is read a slice of ids at a time (`each_row` in
+  `tidy/catalog_sql.blood`) and grouped in Blood; a page deep in a list is found as ids alone first.
+- `bsqlite` joins slowly: `files JOIN roots` takes 2 to 10 times as long as `files` alone, and may read all of
+  `files` whatever else limits it.
 - `bsqlite` fails a commit that brings the log over 262,144 pages (1 GB) with `ResourceLimit`: split big copies.
 - `bsqlite` renames no table (`Unsupported` or `Sql`) while the database has any trigger: drop them all, rename, and
   make them again.

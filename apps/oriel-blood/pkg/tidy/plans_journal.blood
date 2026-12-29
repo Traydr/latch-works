@@ -60,11 +60,13 @@ priv fn step_record(row: bsqlite.OutRow) -> StepRecord fails { bsqlite.Error } {
 
 /// A plan's steps in one status, in the order planned, or newest first.
 priv fn load_steps(mut db: bsqlite.Database, plan_id: i64, status: StepStatus, newest_first: bool) -> Vec<StepRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let order = if newest_first { "DESC" } else { "ASC" }
-    let rows = db.query_params("SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
-      WHERE s.plan_id = ?1 AND s.status = ?2 ORDER BY s.id $order", [.Int(plan_id), bsqlite.OwnedVal.text(status.as_str())])?
+    let params = SqlParams.new()
+    params.int("plan", plan_id)
+    params.text("status", status.as_str())
     let steps: Vec<StepRecord> = []
-    for row in rows.rows { steps.push(step_record(row)?) }
+    each_row(mut db, "plan_steps WHERE plan_id = :plan", "SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
+      WHERE s.plan_id = :plan AND s.status = :status AND s.id BETWEEN :from AND :to ORDER BY s.id", mut params) { row => steps.push(step_record(row)?) }?
+    if newest_first { steps.reverse() }
     steps
 }
 
@@ -152,9 +154,12 @@ pub fn plan_subject(mut db: bsqlite.Database, plan_id: i64) -> Option<PlanSubjec
 /// One page of a plan's steps, in the order they were planned.
 pub fn list_plan_steps(mut db: bsqlite.Database, request: PlanStepsRequest) -> PlanStepPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = cell_int(db.query_params("SELECT COUNT(*) FROM plan_steps WHERE plan_id = ?1", [.Int(request.plan_id)])?.rows[0], 0)?
-    let rows = db.query_params("SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
-      WHERE s.plan_id = ?1 ORDER BY s.id LIMIT ?2 OFFSET ?3", [.Int(request.plan_id), .Int(request.limit), .Int(request.offset)])?
     let steps: Vec<PlanStep> = []
+    // Found as ids alone, since `bsqlite` keeps every row up to the page's last.
+    let ids = ids_of(db.query_params("SELECT id FROM plan_steps WHERE plan_id = ?1 ORDER BY id LIMIT ?2 OFFSET ?3", [.Int(request.plan_id), .Int(request.limit), .Int(request.offset)])?)?
+    if ids.is_empty() { return PlanStepPage { total, steps } }
+    let rows = db.query_params("SELECT $STEP_COLUMNS FROM plan_steps s JOIN roots r ON r.id = s.root_id
+      WHERE s.plan_id = ?1 AND s.id BETWEEN ?2 AND ?3 ORDER BY s.id", [.Int(request.plan_id), .Int(ids[0]), .Int(ids[ids.len() - 1])])?
     for row in rows.rows {
         let step = step_record(row)?
         steps.push(PlanStep {
