@@ -222,15 +222,6 @@ pub fn ring<Msg>(mut v: ui.View<Msg>, key: str, ratio: f32, size: f32, ink: ui.C
     }
 }
 
-/// A ring that turns while something of unknown length runs. The card turns it; no redraws.
-pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
-    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.2831855 } }
-    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
-        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 1.0, 0.0, 4.4, st)
-    }
-    v.decorative()
-}
-
 /// A bar 4 high that fills from the left.
 pub fn progress<Msg>(mut v: ui.View<Msg>, cx: Look, key: str, ratio: f32, width: f32) {
     let back = v.style(ui.Style { corners: .Capsule, bg: .Some(cx.p.secondary_active) })

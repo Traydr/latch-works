@@ -92,6 +92,10 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
   Otherwise it lays the old page out again and drops the event.
 - KeyUp goes only to the focused control. An overlay with `blocks_input` cuts off the window's keys.
 - Bare keys arrive as text without a key code, chords as key events.
+- A canvas stroke with a `drift` has `ui` draw the whole window at every refresh of the display for as long
+  as it is there, even when the window is covered. `kit`'s spinner turns in steps of its own instead.
+- `ui` does not say when its window is covered or shows again, nor does the poll return then: `app` asks
+  the window, and has the system's notice of it wake the loop.
 - Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
 - `ui` does not tell macOS that an app is at work. One hidden or covered for half a minute or more is then
   napped (App Nap), its workers with it: threads at priority 4, slow timers and disk. `hold_awake` in `app`

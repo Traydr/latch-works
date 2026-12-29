@@ -49,6 +49,8 @@ priv const LEAD: i64 = 26_000_000
 priv const DRAW_WEIGHT: f64 = 0.1
 /// `loadfile`'s reply id, so its failure is told from others'. Seeks count up from the next.
 priv const LOADFILE_REPLY: u64 = 1
+/// `stop`'s, above any seek's.
+priv const STOP_REPLY: u64 = 0xffff_ffff_ffff_ffff
 /// mpv asks for rows and pointers aligned to 64 bytes, or it copies the frame once more.
 priv const FRAME_ALIGN: u64 = 64
 
@@ -76,6 +78,8 @@ pub linear struct Player {
     /// mpv's own word on the pause, beside `state.playing`, which is what the player means.
     priv paused: bool,
     priv eof: bool,
+    /// mpv has begun on a file.
+    priv started: bool,
     /// A pause state sent to mpv and not yet seen back, with when it was sent.
     priv pause_sent: Option<(bool, i64)>,
     /// Numbers of the newest seek sent, the newest mpv answered, the one it is making and the
@@ -126,7 +130,7 @@ pub fn Player.open(mpv: Libmpv, path: str, options: VideoOptions, wake: Wake) ->
             looping: options.looping, hardware: .None, tracks: [],
         },
         max_side: options.max_side,
-        paused: !options.autoplay, eof: false, pause_sent: .None,
+        paused: !options.autoplay, eof: false, started: false, pause_sent: .None,
         seek_sent: LOADFILE_REPLY, seek_queued: LOADFILE_REPLY, seek_under_way: LOADFILE_REPLY, seek_landed: LOADFILE_REPLY,
         early_seek: .None,
         seek_at: 0, time_pos: 0.0, display: (0, 0),
@@ -212,8 +216,10 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
     context
 }
 
-/// Stops playback and frees the core. It waits for mpv's own threads, a few milliseconds.
+/// Stops playback and frees the core. It waits for mpv's own threads: a few milliseconds, or about 50 when
+/// an audio device is open.
 pub fn Player.close(move p: Player) needs { Native } {
+    p.stop()
     let Player { mpv, handle, context, block, pixels, .. } = move p
     // The symbols were all found when the player opened, or there would be no player.
     let _ = try {
@@ -224,6 +230,39 @@ pub fn Player.close(move p: Player) needs { Native } {
     }
     Native.free(block)
     free_picture(pixels)
+}
+
+/// Ends the file, taking the frames mpv still hands over as drawn. While one waits, so does mpv's video
+/// thread, for up to 0.2 s, and freeing the renderer waits for that thread.
+priv fn Player.stop(p: Player) needs { Native } {
+    // One that failed may have no file, and would never say that it ended.
+    if p.state.status is .Failed { .. } || (try mpv_command(p.mpv, p.handle, STOP_REPLY, ["stop"])) is .Err(_) { return }
+    let end = p.now() + SECOND / 5
+    let (started, over, ended) = (p.started, false, false)
+    loop {
+        // All that is there, before the wait: mpv signals no more events while some are left.
+        loop {
+            let event = Native.u_p_double(p.mpv.wait_event, p.handle, 0.0)
+            let reply = read_u64(event + 8)
+            match read_i32(event) {
+                EVENT_NONE => break,
+                EVENT_START_FILE => started = true,
+                // The file is over before its video output is, which can still hand over a frame.
+                EVENT_END_FILE => over = true,
+                EVENT_IDLE => ended = ended || over,
+                // Stopped before it began on the file, it never will.
+                EVENT_COMMAND_REPLY if reply == STOP_REPLY => ended = ended || !started,
+                EVENT_HOOK => { let _ = try mpv_go_on(p.mpv, p.handle, read_u64(event + 16)) },
+                _ => {},
+            }
+        }
+        if ended || p.now() >= end { break }
+        // Harmless when no frame waits.
+        p.skip_frame()
+        let _ = p.wake.wait(5_000_000)
+    }
+    // Other players and the window signal the same wake, and the waits above took what they sent.
+    p.wake.signal()
 }
 
 priv fn free_picture(pixels: u64) needs { Native } {
@@ -332,6 +371,7 @@ pub fn Player.update(mut p: Player) -> bool needs { Native } fails { Error } {
 priv fn Player.on_event(mut p: Player, id: i32, error: i32, reply: u64, data: u64) needs { Native } fails { Error } {
     match id {
         EVENT_PROPERTY_CHANGE => p.on_property(reply, read_i32(data + 8), read_u64(data + 16)),
+        EVENT_START_FILE => p.started = true,
         EVENT_FILE_LOADED => {
             if p.state.status is .Loading { p.state.status = .Ready }
             p.ready_at = p.now()
@@ -474,8 +514,7 @@ priv fn Player.frame_came(mut p: Player) needs { Native } {
     if p.display.0 <= 0 || p.display.1 <= 0 {
         // No size yet: take the frame as drawn at once, since mpv's core waits for it, and draw
         // it again when the size comes.
-        p.render_params([(RENDER_BLOCK_FOR_TARGET_TIME, p.block + AT_ZERO), (RENDER_SKIP, p.block + AT_ONE)])
-        let _ = Native.i_2(p.mpv.render_render, p.context, p.block + AT_PARAMS)
+        p.skip_frame()
         return
     }
     let flags = read_u64(info)
@@ -483,6 +522,12 @@ priv fn Player.frame_came(mut p: Player) needs { Native } {
     p.pending = true
     // A redraw, or a frame with no time, is drawn at once.
     p.draw_at = if flags & FRAME_PRESENT != 0 && flags & FRAME_REDRAW == 0 && due > 0 { due - LEAD - p.draw_time.to_i64() } else { 0 }
+}
+
+/// Takes the frame mpv has waiting as drawn, without drawing it.
+priv fn Player.skip_frame(p: Player) needs { Native } {
+    p.render_params([(RENDER_BLOCK_FOR_TARGET_TIME, p.block + AT_ZERO), (RENDER_SKIP, p.block + AT_ONE)])
+    let _ = Native.i_2(p.mpv.render_render, p.context, p.block + AT_PARAMS)
 }
 
 priv fn Player.render_params(p: Player, params: [(u32, u64)]) needs { Native } {
