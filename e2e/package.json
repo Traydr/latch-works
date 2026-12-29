@@ -9,17 +9,17 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1189.0",
+    "@aws-sdk/client-s3": "^3.1195.0",
     "@latch-works/media-domain": "workspace:*",
     "@latch-works/sync-protocol": "workspace:*",
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "pdf-lib": "^1.17.1",
     "postgres": "^4.3.0",
     "sharp": "^0.35.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   }
 }

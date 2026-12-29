@@ -11,8 +11,7 @@ import type {
 } from "../shared/protocol/collector";
 
 type ResolveRedgifsMediaResponse =
-  | CollectorResponses[typeof RESOLVE_REDGIFS_MEDIA_MESSAGE]
-  | FailedCollectorRequest;
+  CollectorResponses[typeof RESOLVE_REDGIFS_MEDIA_MESSAGE] | FailedCollectorRequest;
 
 const REDGIFS_TEMPORARY_AUTH_URL = "https://api.redgifs.com/v2/auth/temporary";
 

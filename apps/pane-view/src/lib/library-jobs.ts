@@ -111,8 +111,7 @@ export type MaintenanceProgressFor<Type extends MaintenanceJobType> = z.infer<
 export type MaintenanceJobProgress = MaintenanceProgressFor<MaintenanceJobType>;
 
 export type ParsedMaintenanceProgress<Type extends MaintenanceJobType> =
-  | { ok: true; progress: MaintenanceProgressFor<Type> }
-  | { ok: false; reason: string };
+  { ok: true; progress: MaintenanceProgressFor<Type> } | { ok: false; reason: string };
 
 /**
  * Parse stored progress for a job of `type`. The overload ties the result to

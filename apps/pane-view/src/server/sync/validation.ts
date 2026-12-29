@@ -234,8 +234,7 @@ export function parseUploadUrlBody(json: JsonValue): ParsedSyncBody<UploadTarget
 }
 
 export type CompleteObjectBody =
-  | ({ action: "delete" } & RemoteDeleteInput)
-  | ({ action: "upload" } & CompleteObjectInput);
+  ({ action: "delete" } & RemoteDeleteInput) | ({ action: "upload" } & CompleteObjectInput);
 
 function validateUploadedObject(
   body: z.output<typeof UploadedObjectBodySchema>,

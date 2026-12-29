@@ -254,8 +254,7 @@ async function runPrune(
 
 /** What a plan compares the local archive against, and why when it is nothing. */
 type RemoteSource =
-  | Exclude<SnapshotSource, { kind: "none" }>
-  | { fix: string; kind: "none"; reason: string };
+  Exclude<SnapshotSource, { kind: "none" }> | { fix: string; kind: "none"; reason: string };
 
 /**
  * A snapshot file wins when given; otherwise the live Pane View snapshot when both URL and token
