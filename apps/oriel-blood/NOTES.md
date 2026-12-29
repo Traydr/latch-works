@@ -88,6 +88,9 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
 - KeyUp goes only to the focused control. An overlay with `blocks_input` cuts off the window's keys.
 - Bare keys arrive as text without a key code, chords as key events.
 - Headless runs draw without a frame limit, which costs about one core: measure CPU in a window.
+- `ui` does not tell macOS that an app is at work. One hidden or covered for half a minute or more is then
+  napped (App Nap), its workers with it: threads at priority 4, slow timers and disk. `hold_awake` in `app`
+  tells it while a worker has work. Tools the app starts are not napped.
 - `WindowHost` cannot be shared with workers, so `kit.Waker` binds `blood_ui_post_event` itself.
 
 ## Windows
