@@ -114,6 +114,16 @@ test "the owner's data is known by its folder when its place is a link, in any l
                 for bad in theirs { std.test.assert_eq("$bad as a Tidy root", data.admits_tidy_root(bad), false) }
                 assert data.admits_tidy_root(temp.join("archive")?)
             }
+            // A sandbox that is a link to it.
+            for to in ["$disk/Kept", disk.clone(), "$home/.latch-works"] {
+                let run = temp.join("run")?
+                std.sys.Fs.make_dir_all(run)?
+                make_link(to, "$run/sandbox")?
+                std.sys.Env.Test.set("ORIEL_DATA_DIR", run)
+                let within = if to == "$disk/Kept" { "tidy" } else if to == disk { "Kept/tidy" } else { "oriel/tidy" }
+                std.test.assert_eq("$to as the sandbox", DataRoot.of_run()?.admits_tidy_root("$run/sandbox/$within"), false)
+                std.sys.Fs.remove("$run/sandbox")?
+            }
             // Not made yet, below a link of its own.
             std.sys.Fs.make_dir_all("$disk/works")?
             std.sys.Fs.remove("$home/.latch-works/oriel")?

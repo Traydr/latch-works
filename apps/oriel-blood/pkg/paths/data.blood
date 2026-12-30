@@ -229,6 +229,8 @@ pub fn DataRoot.admits_tidy_root(d: DataRoot, root: str) -> bool needs { std.sys
     let root = oriel.domain.full_path(root)
     if !oriel.domain.is_full_path(root) { return false }
     root = oriel.domain.normal_path(root)
+    // A sandbox can itself be a link that leads there.
+    if d.sandboxed && reaches_owner(root) { return false }
     if (reaches_owner(root) || folders_overlap(root, d.root)) && !is_inside_folder(root, d.sandbox()) { return false }
     if volume_holding_mount(root) is .Some(_) { return false }
     if !d.sandboxed { return true }
