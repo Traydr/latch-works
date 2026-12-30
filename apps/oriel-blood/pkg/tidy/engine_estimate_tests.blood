@@ -132,10 +132,11 @@ test "a long video's estimate comes near what converting it gives, whole or cut 
         // Cut off, it no longer has the parts its header promises, and all that is left is encoded.
         let bytes = std.sys.Fs.read(video)?
         std.sys.Fs.write(video, bytes[0..bytes.len() / 2].to_vec())?
+        bench.scan()?
         let _ = bench.engine.update_settings(Settings { reencode_quality: .VeryHigh, ..bench.engine.settings()? })?
         let left = bench.engine.estimate_optimize(root, .VideoConvert)?
         let _ = try transcode_with_ffmpeg(ffmpeg, .Video { video: .Encode { codec: .Avc }, audio: .Copy, quality: .VeryHigh }, video, whole, .None) { _ => () }
-        assert left.ratio == oriel.runtime.facts(whole)?.size.to_f64() / size
+        assert left.ratio == oriel.runtime.facts(whole)?.size.to_f64() / oriel.runtime.facts(video)?.size.to_f64()
         bench.engine.close()
     } }
 }
