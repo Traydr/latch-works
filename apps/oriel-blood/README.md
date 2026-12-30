@@ -85,7 +85,7 @@ blood test pkg/tidy --timeout 900     # its longest tests take a minute or two
 ```
 
 Newer SDKs do not build; [NOTES.md](NOTES.md) says why. Data goes to
-`%USERPROFILE%\.latch-works\oriel-blood`. Missing there, next to the Mac:
+`%USERPROFILE%\.latch-works\oriel`. Missing there, next to the Mac:
 
 - Holding empties into the Recycle Bin, batch by batch, but a batch stays held when it is larger than the
   bin, has a path over 260 characters, or its drive has no bin or has it off: Windows would delete it
@@ -142,16 +142,15 @@ data.
 
 ## Where data goes
 
-`~/.latch-works/oriel-blood`, or the folder `ORIEL_DATA_DIR` names. The Rust app's data, in
-`~/.latch-works/oriel`, is never opened. Sync's API token is encrypted in `sync/`, with its key in a
+`~/.latch-works/oriel`, or the folder `ORIEL_DATA_DIR` names. The Rust app kept its data there
+too, so do not start that one again: it would take this one's for its own. Sync's API token is encrypted in `sync/`, with its key in a
 file beside it that only you can read. That keeps it out of plain sight, not from programs you run.
 
 ## Safety
 
 - Tidy changes files in the folders you add to it. Adding one only scans it. What Tidy takes out goes to
-  Holding, and Undo brings it back until you empty Holding. It refuses both apps' own data, and folders
+  Holding, and Undo brings it back until you empty Holding. It refuses its own data, and folders
   that hold or lie in one you added before.
-- The Rust app and this one know nothing of each other. Do not tidy one folder in both.
 - With `ORIEL_DATA_DIR` set, as every check and test does, Tidy keeps to that folder's `sandbox/` and the
   temp folder.
 - Emptying Holding moves its files to the Trash. With Settings › Tidy › "Delete permanently" on, or after

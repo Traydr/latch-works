@@ -10,8 +10,9 @@
 `apps/oriel`, the Rust app on GPUI, is frozen: it gets no features, and a fix only when it could lose or
 damage the owner's files. It stays in the repository until the list below is done.
 
-On the owner's Mac the Blood app replaced it in Applications on 2026-12-27. The Rust app is kept as
-`~/.latch-works/Oriel-rust-1.4.1.app`, because only it can show, undo and restore what it did itself.
+On the owner's Mac the Blood app replaced it in Applications on 2026-12-27. On 2026-12-30 its
+history, decisions and settings moved over, and the Blood app took its data folder,
+`~/.latch-works/oriel`. The Rust app must not be started again: it would take that folder for its own.
 
 ## Why
 
@@ -39,7 +40,9 @@ On the owner's Mac the Blood app replaced it in Applications on 2026-12-27. The 
       app killed before and after the shell's call).
 - [x] Tidy works on the owner's own folders, by the Rust app's rule: a run with `ORIEL_DATA_DIR` set is
       sandboxed, and the owner's own is not.
-- [ ] Roots, history, holding, settings and Sync profiles move over from `~/.latch-works/oriel`.
+- [x] Roots, history, holding, settings and Sync profiles move over (the owner's Mac, 2026-12-30: 2,192
+      changes, 694 dismissals, marks and View's settings, by a script run once. Holding was empty, and Sync
+      had the same profile).
 - [ ] Sync has run against a real Pane View over HTTPS, and the owner accepts Blood's TLS or Sync uses
       the system's.
 - [x] An installer for macOS, a disk image (2026-12-28).

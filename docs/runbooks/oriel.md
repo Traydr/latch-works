@@ -2,6 +2,9 @@
 
 > The Rust app is frozen. Oriel is developed in `apps/oriel-blood`: see
 > [ADR 0003](../adr/0003-oriel-moves-to-blood.md).
+>
+> Never start the Rust app without `ORIEL_DATA_DIR` set to a scratch folder: `~/.latch-works/oriel` is the
+> new app's now, and this one would open and change it.
 
 Oriel views, tidies and syncs a local archive in one native window: Rust on GPUI with GPUI Kit,
 version 1.0.0. It began as Electron Oriel's port ([plan 063](../plans/063-oriel-rs.md), where it
@@ -66,7 +69,7 @@ cd apps/oriel && cargo run -p xtask -- fetch-media-tools
 From the repository root:
 
 ```sh
-pnpm --filter @latch-works/oriel dev   # cargo run: a debug build of the app
+ORIEL_DATA_DIR=<scratch folder> pnpm --filter @latch-works/oriel dev   # cargo run: a debug build of the app
 pnpm oriel:check                       # cargo fmt --check, clippy -D warnings, cargo test
 ```
 

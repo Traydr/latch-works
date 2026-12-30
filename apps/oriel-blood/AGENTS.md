@@ -7,8 +7,8 @@ Windows x64 works from a terminal, with the gaps `README.md` lists.
 
 ## Safety
 
-- The data root is `~/.latch-works/oriel-blood`, or `ORIEL_DATA_DIR`. Never open, read or write
-  `~/.latch-works/oriel`, which is the owner's real app data.
+- The data root is `~/.latch-works/oriel`, or `ORIEL_DATA_DIR`. The first is the owner's real app data: never
+  open, read or write it.
 - Always set `ORIEL_DATA_DIR` to a scratch folder, for the app and for every check. Such a run is
   sandboxed: Tidy only takes roots under that folder's `sandbox/` or the temp folder. Without it the app
   opens the owner's own data and Tidy takes any folder, so never start it that way.

@@ -152,7 +152,7 @@ pnpm check:all
 ```bash
 pnpm --filter @latch-works/pane-view dev       # Pane View  → http://127.0.0.1:3000
 pnpm --filter @latch-works/showcase dev        # Showcase   → http://127.0.0.1:3100
-pnpm --filter @latch-works/oriel dev           # Oriel: View, Tidy and Sync (a debug build)
+ORIEL_DATA_DIR=<scratch folder> pnpm --filter @latch-works/oriel dev   # the frozen Rust Oriel; never without the folder
 pnpm --filter @latch-works/gather-box build    # Gather Box → dist/, load unpacked in Chrome
 pnpm --filter @latch-works/oriel bundle        # Oriel.app, in apps/oriel/target/release/bundle
 ```

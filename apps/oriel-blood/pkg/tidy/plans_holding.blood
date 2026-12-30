@@ -4,7 +4,7 @@
 /// Holding is always outside the root, so nothing that syncs or indexes the root (Sync, View, a
 /// cloud drive) sees what is held. It is Tidy's data folder (`tidy/holding/<id>-<name>`), and
 /// holding a file there is a rename when the root shares the data folder's volume. A root on
-/// another volume holds at the top of that volume instead, in `.latch-works/oriel-blood/holding`,
+/// another volume holds at the top of that volume instead, in `.latch-works/oriel/holding`,
 /// unless the run is sandboxed: that writes nothing outside its data folder and its roots, so there
 /// the file is copied across and checked.
 ///
@@ -79,7 +79,7 @@ fn HoldingPlaces.on_volume(places: HoldingPlaces, root: str, name: str) -> Optio
 
 /// Whether `path` lies inside a holding folder of the kind this run hands out, the only places
 /// Restore, Undo and Empty Holding move or trash from: `<data>/tidy/holding`, or, holding on
-/// volumes, `.latch-works/oriel-blood/holding` at the top of a volume other than the data folder's.
+/// volumes, `.latch-works/oriel/holding` at the top of a volume other than the data folder's.
 /// Anything else is refused, so a catalog row that points elsewhere (an old catalog's, an edited
 /// one) never moves another app's files. A place that climbs out (`..`), or whose folders lead
 /// elsewhere through a link, is refused too.
