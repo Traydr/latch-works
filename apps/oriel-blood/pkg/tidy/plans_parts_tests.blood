@@ -47,9 +47,9 @@ test "only Tidy's holding folders are held places" {
         let data = oriel.paths.DataRoot.under_home(temp.join("home")?)?
         let batch = "${data.tidy_holding()}/1-Photos/2026-10-31_000000-manual"
         std.sys.Fs.make_dir_all(batch)?
-        let other = temp.join("home/.latch-works/oriel/tidy/holding/1-Photos/b")?
+        let other = temp.join("home/.latch-works/other/tidy/holding/1-Photos/b")?
         std.sys.Fs.make_dir_all(other)?
-        let fake = temp.join("Volumes/X/.latch-works/oriel-blood/holding/1-Photos/b")?
+        let fake = temp.join("Volumes/X/.latch-works/oriel/holding/1-Photos/b")?
         std.sys.Fs.make_dir_all(fake)?
         oriel.paths.make_link(other, "${data.tidy_holding()}/2-Linked")?
         let places = HoldingPlaces { data: data.clone() }
@@ -57,7 +57,7 @@ test "only Tidy's holding folders are held places" {
         assert places.holds("$batch/a.jpg")
         for path in [
             data.tidy_holding(), data.tidy_catalog(), "$batch/../../../catalog.sqlite", "holding/1-Photos/b", other
-            "/Volumes/Photos/.latch-works/oriel/holding/1-Photos/b", fake, "${data.tidy_holding()}/2-Linked/a.jpg"
+            "/Volumes/Photos/.latch-works/other/holding/1-Photos/b", fake, "${data.tidy_holding()}/2-Linked/a.jpg"
         ] { std.test.assert_eq(path, places.holds(path), false) }
         // The owner's Trash is for their own run alone.
         let sandboxed = HoldingPlaces { data: oriel.paths.DataRoot.at(temp.join("run")?)? }

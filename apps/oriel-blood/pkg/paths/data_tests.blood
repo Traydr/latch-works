@@ -2,20 +2,20 @@ namespace oriel.paths
 
 test "every folder stays inside the root" {
     let data = DataRoot.under_home("${drive()}/Users/someone")?
-    assert data.root() == "${drive()}/Users/someone/.latch-works/oriel-blood"
+    assert data.root() == "${drive()}/Users/someone/.latch-works/oriel"
     for folder in data.folders() { assert folder.starts_with("${data.root()}/") }
-    assert data.tidy_catalog() == "${drive()}/Users/someone/.latch-works/oriel-blood/tidy/catalog.sqlite"
+    assert data.tidy_catalog() == "${drive()}/Users/someone/.latch-works/oriel/tidy/catalog.sqlite"
 }
 
-test "the Rust app's data is never a root" {
-    for path in ["${drive()}/Users/someone/.latch-works/oriel", "${drive()}/Users/someone/.latch-works/oriel/x", "${drive()}/Users/someone/.latch-works", "${drive()}/a/../Users/someone/.Latch-Works/ORIEL/", "${drive()}/Users/someone/.latch-works/oriel-blood/../oriel"] {
+test "the owner's data is never a root chosen for a run" {
+    for path in ["${drive()}/Users/someone/.latch-works/oriel", "${drive()}/Users/someone/.latch-works/oriel/x", "${drive()}/Users/someone/.latch-works", "${drive()}/a/../Users/someone/.Latch-Works/ORIEL/", "${drive()}/Users/someone/.latch-works/other/../oriel"] {
         assert (try DataRoot.at(path)).is_err()
     }
     assert (try DataRoot.at("${drive()}/Users/someone/.latch-works/oriel-fixtures")).is_ok()
     assert (try DataRoot.at("relative/root")).err() == Option.Some(RootError.NotAbsolute { path: "relative/root" })
 }
 
-test "the variable moves the root, and a link into the Rust app's data is refused" {
+test "the variable moves the root, and a link into the owner's data is refused" {
     provide { std.sys.Host } {
         let temp = TempFolder.with_prefix("oriel-paths-run")?
         defer TempFolder.close(move temp)?
@@ -26,12 +26,12 @@ test "the variable moves the root, and a link into the Rust app's data is refuse
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set(home_variable(), home)
             let usual = DataRoot.of_run()?
-            assert usual.root() == "$home/.latch-works/oriel-blood"
-            // The owner's own run takes any folder, but neither app's data nor what holds it.
+            assert usual.root() == "$home/.latch-works/oriel"
+            // The owner's own run takes any folder, but not its own data nor what holds it.
             assert !usual.is_sandboxed()
             assert usual.admits_tidy_root("${drive()}/Users/someone/Pictures") && usual.admits_tidy_root("$home/Pictures")
             assert usual.admits_tidy_root("${usual.sandbox()}/archive")
-            for bad in ["Pictures", owners.clone(), "$link/tidy", home.clone(), "$home/.latch-works", usual.root().to_owned(), usual.tidy_holding(), "${drive()}/Volumes/Disk/.latch-works/oriel-blood/holding/1-a"] {
+            for bad in ["Pictures", owners.clone(), "$link/tidy", home.clone(), "$home/.latch-works", usual.root().to_owned(), usual.tidy_holding(), "${drive()}/Volumes/Disk/.latch-works/oriel/holding/1-a"] {
                 std.test.assert_eq("$bad as a Tidy root", usual.admits_tidy_root(bad), false)
             }
             std.sys.Env.Test.set("ORIEL_DATA_DIR", "$home/elsewhere")
@@ -65,10 +65,10 @@ test "a sandboxed run keeps Tidy roots in the sandbox or the temp folder" {
 }
 
 test "holding on another volume is known by its three folders" {
-    assert volume_holding("${drive()}/Volumes/Archive") == "${drive()}/Volumes/Archive/.latch-works/oriel-blood/holding"
-    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel-blood/holding/b/a.jpg") == Option.Some("${drive()}/Volumes/Archive")
-    assert volume_holding_mount("${drive()}/.latch-works/oriel-blood/holding") == Option.Some("${drive()}/")
-    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel-blood").is_none()
+    assert volume_holding("${drive()}/Volumes/Archive") == "${drive()}/Volumes/Archive/.latch-works/oriel/holding"
+    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel/holding/b/a.jpg") == Option.Some("${drive()}/Volumes/Archive")
+    assert volume_holding_mount("${drive()}/.latch-works/oriel/holding") == Option.Some("${drive()}/")
+    assert volume_holding_mount("${drive()}/Volumes/Archive/.latch-works/oriel").is_none()
 }
 
 test "the sandbox trash keeps both of one name" {
@@ -89,7 +89,7 @@ test "the sandbox trash keeps both of one name" {
     }
 }
 
-test "the Rust app's data is known by its folder when its place is a link, in any letter case" {
+test "the owner's data is known by its folder when its place is a link, in any letter case" {
     provide { std.sys.Host } {
         let temp = TempFolder.with_prefix("oriel-paths-linked")?
         defer TempFolder.close(move temp)?
