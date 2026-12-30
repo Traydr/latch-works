@@ -62,17 +62,20 @@ pub fn take_frame(link: u64) -> Option<oriel.media.VideoFrame> {
     with_link<Option<oriel.media.VideoFrame>>(link) { mut l => std.mem.take(mut l.latest) } ?? .None
 }
 
-/// Shows the newest frame in the window's texture place `to` if it lies in a surface, and says whether the
-/// window could; none if it is in memory, and still there to take. The link is held meanwhile, so the player
-/// can't close and let the surface go before the window keeps it by itself.
-pub fn show_surface(link: u64, to: ui.ExternalSlot, mut sh: ui.Window) -> Option<bool> needs { ui.WindowHost, ui.MacUnsafeHost } {
-    with_link<Option<bool>>(link) { mut l =>
-        let surface = if l.latest is .Some(frame) { frame.surface } else { 0 }
-        if surface == 0 { .None } else {
-            l.latest = .None
-            .Some(sh.bind_external(to, .Surface, surface, false))
+/// What became of the newest frame: it lies in a surface, which the window could show or not, or it is in
+/// memory and the caller's now.
+pub enum Newest { Nothing, Surface { shown: bool }, Memory(oriel.media.VideoFrame) }
+
+/// Shows the newest frame in the window's texture place `to` if it lies in a surface, or hands it over. The
+/// link is held meanwhile, so the player can't close and let the surface go before the window keeps it by
+/// itself, nor put another frame in its place.
+pub fn show_or_take(link: u64, to: ui.ExternalSlot, mut sh: ui.Window) -> Newest needs { ui.WindowHost, ui.MacUnsafeHost } {
+    with_link<Newest>(link) { mut l =>
+        match std.mem.take(mut l.latest) {
+            .None => Newest.Nothing
+            .Some(frame) => if frame.surface == 0 { Newest.Memory(move frame) } else { Newest.Surface { shown: sh.bind_external(to, .Surface, frame.surface, false) } }
         }
-    } ?? .None
+    } ?? .Nothing
 }
 
 /// Gives an uploaded frame's buffer back to be drawn into again.
@@ -146,7 +149,7 @@ priv fn drive(
         if player.update()? {
             // Each picture moves the position too. Told apart, the two would have the window drawn twice.
             told.position = player.state.position
-            owed = told == player.state && told.playing && oriel.runtime.uptime_ns() < shown_ns + PICTURE_WAIT_NS
+            owed = told == player.state && told.playing && !told.seeking && oriel.runtime.uptime_ns() < shown_ns + PICTURE_WAIT_NS
             if !owed { told = player.state.clone(); let _ = post.send(.Playing { link, state: told.clone() }) }
         }
         if player.frame_due() {
