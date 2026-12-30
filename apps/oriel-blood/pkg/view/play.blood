@@ -127,9 +127,15 @@ priv fn has_close(link: u64) -> bool {
     with_link<bool>(link) { mut l => l.commands.contains(.Close) } ?? true
 }
 
+/// How long after a picture the next is waited for with a new position. A slower video, and sound alone,
+/// has its positions told as they come.
+priv const PICTURE_WAIT_NS: u64 = 100_000_000
+
 priv fn drive(
     mut player: oriel.media.Player, link: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
 ) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.media.Error } {
+    let told = player.state.clone()
+    let (owed, shown_ns) = (false, 0u64)
     loop {
         let commands = with_link<Vec<oriel.media.VideoCommand>>(link) { mut l => std.mem.take(mut l.commands) } ?? [oriel.media.VideoCommand.Close]
         for each in commands {
@@ -137,11 +143,20 @@ priv fn drive(
             player.send(each)?
         }
         if cancel.is_cancelled() { return }
-        if player.update()? { let _ = post.send(.Playing { link, state: player.state.clone() }) }
+        if player.update()? {
+            // Each picture moves the position too. Told apart, the two would have the window drawn twice.
+            told.position = player.state.position
+            owed = told == player.state && told.playing && oriel.runtime.uptime_ns() < shown_ns + PICTURE_WAIT_NS
+            if !owed { told = player.state.clone(); let _ = post.send(.Playing { link, state: told.clone() }) }
+        }
         if player.frame_due() {
             let spare = with_link<Option<oriel.media.VideoFrame>>(link) { mut l => l.spare.try_pop() } ?? .None
             let frame = spare ?? oriel.media.VideoFrame { width: 0, height: 0, bgra: [] }
-            if player.render(mut frame)? && show(link, move frame) { let _ = post.send(.Frame { link }) }
+            if player.render(mut frame)? {
+                shown_ns = oriel.runtime.uptime_ns()
+                if owed { owed = false; let _ = post.send(.Playing { link, state: told.clone() }) }
+                if show(link, move frame) { let _ = post.send(.Frame { link }) }
+            }
         }
         player.wait()
     }
