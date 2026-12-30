@@ -29,15 +29,21 @@ pub enum HashError {
 
 pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, Progress, oriel.runtime.Sys } fails { TidyError } {
     let edges = catalog.ask { mut db => try files_without_edges(mut db, root_id) }?
-    for_each_concurrent(edges.len(), 8, 1, "Comparing file edges") { index, _ => try {
+    let readings: Readings<ReadEdges> = Readings.new()
+    let reading = try for_each_concurrent(edges.len(), 8, 1, "Comparing file edges", { index, _ => try {
         let file = edges[index]
         let size = std.num.max(file.expected.size, 0).to_u64()
         // A file that cannot be read stays unhashed; the next scan tries again.
         let read = try hash_ends_of(file.path, size)
         if read is .Ok(hashes) {
-            catalog.ask { mut db => try { if is_its_file(mut db, file.id, .Some(hashes.2))? { record_edge_hash(mut db, file.id, hashes.0, hashes.1)? } } }?
+            let due = readings.add(ReadEdges { id: file.id, edge: hashes.0.clone(), whole: hashes.1.clone(), found: hashes.2 })
+            if !due.is_empty() { catalog.ask { mut db => try record_edges(mut db, due) }? }
         }
-    } }?
+    } })
+    let rest = Readings.rest(move readings)
+    let kept = try catalog.ask { mut db => try record_edges(mut db, rest) }
+    reading?
+    kept?
 
     let whole = catalog.ask { mut db => try files_without_sha256(mut db, root_id) }?
     for_each_concurrent(whole.len(), 4, 1, "Hashing possible duplicates") { index, _ => try {
@@ -53,6 +59,16 @@ pub fn run_hash_pass(catalog: Catalog, root_id: Option<i64>) needs { std.sys.Fs,
             .Err(.Unreadable) => ()
         }
     } }?
+}
+
+/// The hashes of a file's two ends, and which file they are of.
+priv struct ReadEdges { id: i64, edge: str, whole: Option<str>, found: oriel.runtime.Facts }
+
+priv fn record_edges(mut db: bsqlite.Database, read: [ReadEdges]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if read.is_empty() { return }
+    db.transaction_immediate { mut db =>
+        for file in read { if is_its_file(mut db, file.id, .Some(file.found))? { record_edge_hash(mut db, file.id, file.edge, file.whole)? } }
+    }?
 }
 
 /// The files with no edge hash yet that share their size with another, under any root.

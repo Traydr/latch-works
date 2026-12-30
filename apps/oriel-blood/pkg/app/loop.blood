@@ -42,11 +42,11 @@ pub fn run_loop(
     mut sh: ui.Window, mut a: App, l: Lanes, decoders: u64, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
     from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
 ) needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
+    ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, oriel.runtime.Sys, oriel.kit.Waker, oriel.media.Native, ObjC
 } {
     let w = ui.Scene.new<oriel.msg.Msg>(a.w, a.h)
     let s = Loop { crew: Crew { decoders }, player: Player.new(std.mem.take(mut a.launch.script)), meter: Meter.new() }
-    if sh.window_display() is .Some(d) { if d.is_primary() { s.main_h = d.frame_rect().h } }
+    if sh.window_display() is .Some(d) { a.view.scale = d.scale; if d.is_primary() { s.main_h = d.frame_rect().h } }
     s.saved = WindowState.read(a.launch.data.window_state())
     // Offscreen, the host only waits for events once it has been sent one.
     oriel.kit.wake(sh.host_handle())
@@ -108,7 +108,7 @@ priv fn note_seen(mut a: App, mut s: Loop) needs { ObjC } {
 priv fn take_answers(
     mut a: App, mut s: Loop, mut sh: ui.Window, from_view: std.sync.Channel<oriel.view.Event>, from_tidy: std.sync.Channel<oriel.tidyui.Event>
     from_sync: std.sync.Channel<oriel.syncui.Event>, ended: std.sync.Channel<u64>
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, ui.MacUnsafeHost } {
     let cx = a.look()
     let any = false
     // The jobs that are over first: what they answered is then queued already, so none of them is counted
@@ -241,6 +241,12 @@ priv fn take_event(mut a: App, mut s: Loop, mut sh: ui.Window, mut w: ui.Scene<o
     if e.kind == ui.engine.EV_RESIZE {
         a.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
         s.save_at = .Some(a.now_ms + 250)
+        // It also comes when the window moves to a display of another scale.
+        if std.os.target() is .MacOs {
+            let out = oriel.view.Out {}
+            oriel.view.restage(mut a.view, a.w, a.h, if sh.window_display() is .Some(d) { d.scale } else { 2.0 }, mut out)
+            a.take_view(move out)
+        }
     }
     if e.kind == ui.engine.EV_BLUR { s.save_at = .Some(a.now_ms + 250) }
     if (e.kind == ui.engine.EV_KEY_UP || e.kind == ui.engine.EV_BLUR) && a.mode is .View {

@@ -1,0 +1,37 @@
+/// What the passes read, written several rows to a transaction. A write waits for the disk whatever is
+/// in it, so on a busy disk one for each file took longer than reading a small file.
+///
+/// Quick readings wait for others, and slow ones are written as they come. What waits at the end of a pass
+/// is written then, also when the pass was stopped or failed. A kill loses at most what waited, and the
+/// next pass reads that again, as its rows still say.
+namespace oriel.tidy
+
+/// The most readings that wait together.
+priv const READINGS_TOGETHER: u64 = 32
+
+/// How long after the last write a reading is written at once, with those that wait.
+priv const WRITE_EVERY_NS: u64 = 100_000_000
+
+/// A pass's readings that wait to be written, shared by its lanes.
+struct Readings<T: std.Portable + std.Storable> { waiting: std.sync.Mutex<Vec<T>>, written_ns: std.sync.Atomic<u64> }
+
+fn Readings.new<T: std.Portable + std.Storable>() -> Readings<T> { Readings { waiting: std.sync.Mutex.new([]), written_ns: std.sync.Atomic.new(0u64) } }
+
+/// Adds a reading, and gives those the caller must write now, if any: all that wait. `at_once` is for
+/// one that took a tool to make.
+fn Readings.add<T: std.Portable + std.Storable>(readings: Readings<T>, move reading: T, at_once: bool = false) -> Vec<T> needs { Progress, oriel.runtime.Sys } {
+    let now = oriel.runtime.uptime_ns()
+    // Asked before the lock: it may take one of its own.
+    let resting = progress_wants_checkpoint()
+    readings.waiting.with { mut waiting =>
+        waiting.push(move reading)
+        let last = readings.written_ns.load(.Acquire)
+        if at_once || resting || waiting.len() >= READINGS_TOGETHER || now >= last + WRITE_EVERY_NS {
+            readings.written_ns.store(now, .Release)
+            std.mem.take(mut waiting)
+        } else { [] }
+    }
+}
+
+/// What still waits once every lane has ended.
+fn Readings.rest<T: std.Portable + std.Storable>(move readings: Readings<T>) -> Vec<T> { std.sync.Mutex.into_inner(move readings.waiting) }

@@ -87,6 +87,14 @@ pub shareable extern service Native {
     priv fn plane_stride(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane";
     priv fn plane_address(buffer: u64, plane: u64) -> u64 = "CVPixelBufferGetBaseAddressOfPlane";
 
+    // What a player draws a large video into.
+    priv fn surface_create(properties: u64) -> u64 = "IOSurfaceCreate";
+    priv fn surface_in_use(surface: u64) -> i32 = "IOSurfaceIsInUse";
+    priv fn surface_lock(surface: u64, options: u32, seed: u64) -> i32 = "IOSurfaceLock";
+    priv fn surface_unlock(surface: u64, options: u32, seed: u64) -> i32 = "IOSurfaceUnlock";
+    priv fn surface_address(surface: u64) -> u64 = "IOSurfaceGetBaseAddress";
+    priv fn surface_stride(surface: u64) -> u64 = "IOSurfaceGetBytesPerRow";
+
     // Windows' own of the above, from `win/media_win.c`.
     priv fn win_open(@ptr path: [u8]) -> u64 = "oriel_media_win_open";
     priv fn win_error() -> u64 = "oriel_media_win_error";

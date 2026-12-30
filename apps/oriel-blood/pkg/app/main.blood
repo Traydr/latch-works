@@ -23,7 +23,7 @@ pub fn main() -> u8 needs {
     let launch = Launch.read(move data)
     provide { ui.WindowHost, ui.desktop.Host.Live, oriel.runtime.Sys, oriel.kit.Waker, std.tasks.PoolTasks, oriel.domain.Unicode.Live, std.Unsafe } {
         // The environment as it is now: the system's own may not be read from a worker.
-        provide { oriel.media.Native, ObjC, std.sys.Env.Snapshot } { start(move launch) }
+        provide { oriel.media.Native, ui.MacUnsafeHost, ObjC, std.sys.Env.Snapshot } { start(move launch) }
     }
 }
 
@@ -43,7 +43,7 @@ priv fn asked_size(launch: Launch) -> Option<(f32, f32)> {
 }
 
 priv fn start(move launch: Launch) -> u8 needs {
-    ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.kit.Waker
+    ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, oriel.runtime.Sys, oriel.kit.Waker
     oriel.media.Native, ObjC, oriel.domain.Unicode, oriel.syncui.Needs
 } {
     let prefs = oriel.kit.Prefs.open(launch.data.local_storage())
