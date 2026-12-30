@@ -30,12 +30,28 @@ priv enum ProbeOutcome {
 pub fn run_probe_pass(catalog: Catalog, media: Media, root_id: Option<i64>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
     let pending = catalog.ask { mut db => try unprobed_files(mut db, root_id) }?
     let cancel = progress_cancel_token()
-    for_each_concurrent(pending.len(), PROBES_AT_ONCE, 1, "Reading media details") { index, _ => try {
+    let readings: Readings<Probed> = Readings.new()
+    let probing = try for_each_concurrent(pending.len(), PROBES_AT_ONCE, 1, "Reading media details", { index, _ => try {
         let before = seen_at(pending[index].path)
         let outcome = probe_file(media, pending[index], cancel)?
         let found = found_after(pending[index].path, before)
-        catalog.ask { mut db => try { if is_its_file(mut db, pending[index].id, found)? { record_outcome(mut db, pending[index].id, outcome)? } } }?
-    } }?
+        let due = readings.add(Probed { id: pending[index].id, outcome, found }, !pending[index].is_image)
+        if !due.is_empty() { catalog.ask { mut db => try record_probes(mut db, due) }? }
+    } })
+    let rest = Readings.rest(move readings)
+    let kept = try catalog.ask { mut db => try record_probes(mut db, rest) }
+    probing?
+    kept?
+}
+
+/// What a probe made of a file, and what was read at its path.
+priv struct Probed { id: i64, outcome: ProbeOutcome, found: Option<oriel.runtime.Facts> }
+
+priv fn record_probes(mut db: bsqlite.Database, probed: [Probed]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if probed.is_empty() { return }
+    db.transaction_immediate { mut db =>
+        for file in probed { if is_its_file(mut db, file.id, file.found)? { record_outcome(mut db, file.id, file.outcome)? } }
+    }?
 }
 
 priv fn unprobed_files(mut db: bsqlite.Database, root_id: Option<i64>) -> Vec<Unprobed> needs { std.sys.Fs } fails { bsqlite.Error } {
