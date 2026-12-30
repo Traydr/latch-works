@@ -65,7 +65,62 @@ priv fn animation_filter() -> str {
 /// ffmpeg's arguments for a job.
 pub fn ffmpeg_args(job: TranscodeJob, src: str, out: str) -> Vec<str> {
     let args: Vec<str> = []
-    push_args(mut args, "-hide_banner -loglevel error -y -i")
+    push_args(mut args, "-hide_banner -loglevel error -y")
+    push_track_args(mut args, job, src)
+    push_args(mut args, "-map_metadata 0 -movflags +faststart -f mp4")
+    args.push(out.clone())
+    args
+}
+
+/// A stretch of a video.
+@derive(Copy, Eq, Show)
+pub struct VideoPart { from_ms: u64, length_ms: u64 }
+
+/// ffmpeg's arguments to encode a part of a video as `ffmpeg_args` would all of it, for its size only:
+/// `made` gets a list of the packets that come out, not the packets, and stdout one of those that went in.
+/// `PacketList` reads both.
+pub fn part_args(job: TranscodeJob, src: str, made: str, part: VideoPart) -> Vec<str> {
+    let args: Vec<str> = []
+    push_args(mut args, "-hide_banner -nostats -loglevel error -y -ss ${part.from_ms}ms -t ${part.length_ms}ms")
+    push_track_args(mut args, job, src)
+    push_args(mut args, "-f framecrc")
+    args.push(made.clone())
+    push_args(mut args, "-map 0:v:0 -map 0:a? -c copy -f framecrc pipe:1")
+    args
+}
+
+/// The picture's track in a packet list; the sound follows.
+priv const PICTURE: str = "0"
+
+/// A packet of a track, at a time in seconds from where the part begins.
+@derive(Eq, Show)
+pub struct Packet { track: str, at: f64, lasts: f64, bytes: f64 }
+
+/// Reads ffmpeg's `framecrc` list, line by line. Each track's unit of time, by the words
+/// that name it, comes before its packets.
+pub struct PacketList { units: Map<str, f64> = Map.new() }
+
+/// The packet on a line, which says its track, decode time, time, length, bytes and checksum:
+/// `0,  1024,  2048,  512,  9143, 0x5e4f432c`. `.None` for a line that says something else.
+pub fn PacketList.packet(mut list: PacketList, line: str) -> Option<Packet> {
+    if line.starts_with("#tb ") {
+        // `#tb 0: 1/90000`
+        let words = line.split(": ")
+        let unit = words[words.len() - 1].split("/")
+        if unit.len() == 2 { list.units.insert(words[0].clone(), number_of(unit[0])? / number_of(unit[1])?) }
+        return .None
+    }
+    let cells = line.split(",")
+    if line.starts_with("#") || cells.len() < 5 { return .None }
+    let unit = list.units.get_cloned("#tb ${cells[0]}")?
+    .Some(Packet { track: cells[0].clone(), at: number_of(cells[2])? * unit, lasts: number_of(cells[3])? * unit, bytes: number_of(cells[4])? })
+}
+
+priv fn number_of(text: str) -> Option<f64> { (try std.num.parse_f64(text.trim())).ok() }
+
+/// The arguments that say what is read and how each track of it is made.
+priv fn push_track_args(mut args: Vec<str>, job: TranscodeJob, src: str) {
+    args.push("-i")
     args.push(src.clone())
     push_args(mut args, "-map 0:v:0")
     match job {
@@ -82,9 +137,6 @@ pub fn ffmpeg_args(job: TranscodeJob, src: str, out: str) -> Vec<str> {
             push_args(mut args, "-c:v libx264 -preset medium -crf ${settings.crf} -vf ${animation_filter()} -pix_fmt yuv420p -fps_mode passthrough -force_key_frames expr:gte(t,n_forced*${settings.key_frame_interval_seconds}) -an")
         }
     }
-    push_args(mut args, "-map_metadata 0 -movflags +faststart -f mp4")
-    args.push(out.clone())
-    args
 }
 
 /// The encoders this ffmpeg was built with, by name (`libx264`, `aac`, …), as `ffmpeg -encoders`

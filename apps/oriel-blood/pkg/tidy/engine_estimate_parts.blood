@@ -1,0 +1,197 @@
+/// How large a long video would come out, judged from parts of it, since encoding an hour of video
+/// whole takes many minutes of every core.
+///
+/// - The parts are spread evenly, `ROUND` at a time. A second round falls between the first's when that
+///   leaves the answer open, and a very long video gets more of them.
+/// - Some stretches of a video take far more bytes than others, and few parts can miss them or meet too
+///   many. The source's own bytes tell: how what comes out follows what goes in, from part to part, is
+///   carried over to the whole, whose bytes are known.
+/// - A part begins with a key frame, which the whole would have only now and then, so it counts for less.
+/// - Parts that leave the answer uncertain, or that all miss what most of the bytes are for, are not gone by:
+///   all of the video is encoded then.
+/// - A saving the parts can't tell from none is given as none. One they put at a tenth or more is worth
+///   encoding all of the video to know.
+namespace oriel.tidy
+
+/// A video no longer than this is encoded whole.
+priv const WHOLE_VIDEO_MS: f64 = 240_000.0
+
+/// The run-ups of one round may come to this share of the video's length. Where key frames are so far
+/// apart that they come to more, decoding would take the time the parts save.
+priv const MOST_RUN_UP: f64 = 0.5
+
+priv const ROUND: u64 = 20
+
+/// Where each round's parts lie, as a share of the way through each of `ROUND` equal stretches. `STAGGER`
+/// moves them on from one stretch to the next, so that what comes again at even times is not met each time.
+priv const STAGGER: f64 = 0.618034
+priv const PLACES: [f64; 6] = [0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
+
+/// The rounds any video gets when it takes them; the others may take up a video's `SMALL_SHARE`th.
+priv const USUAL_ROUNDS: u64 = 2
+priv const SMALL_SHARE: f64 = 6.0
+
+priv const PART_MS: u64 = 3_000
+
+/// Left alone at the end: headers round a length up, and the sound may outlast the picture.
+priv const END_MS: f64 = 500.0
+
+/// The start of a part, whose packets count. x264 looks 40 frames ahead for what will be shown again, and
+/// spends less on a part's last frames, which nothing follows.
+priv const COUNTED_MS: u64 = 2_500
+
+/// No other round is made once the standard error of the share is this small.
+priv const SETTLED: f64 = 0.02
+
+/// Parts that leave the share this uncertain, or a video that takes so many times more bytes than the
+/// largest of them, tell too little: they missed what most of its bytes are for.
+priv const UNSURE: f64 = 0.04
+priv const BEYOND_PARTS: f64 = 1.1
+
+/// Where no part takes this many times what the video does, as at a set bit rate, its bytes don't tell of busy
+/// stretches the parts missed, so one round is never enough.
+priv const TELLING: f64 = 1.15
+
+/// The frames between two key frames where no cut asks for one: x264's default.
+priv const KEY_FRAME_EVERY: f64 = 250.0
+
+/// A share within this of the whole, beyond the parts' own error, is given as no saving. It is what a
+/// saving must come to for Tidy to call it one elsewhere (`MINIMUM_SAVING`). With it, none of 63
+/// videos of many kinds, each also encoded whole, was given a saving that it did not have.
+priv const TOO_CLOSE: f64 = 0.05
+
+/// A share below this that can't be told from the whole is a saving too large to leave out.
+priv const WORTH_KNOWING: f64 = 0.9
+
+/// What an MP4 notes of each packet, beside its bytes.
+priv const PACKET_ENTRY_BYTES: f64 = 12.0
+
+/// The bytes one part takes in the source, and would take in the result. `run_up_ms` is how long before
+/// it the key frame is that decoding had to begin at.
+@derive(Copy, Eq, Show)
+struct PartBytes { source: f64, made: f64, run_up_ms: f64 = 0.0 }
+
+/// A share of a video's size, and its standard error.
+@derive(Copy, Eq, Show)
+struct PartsShare { share: f64, error: f64 }
+
+/// Whether it is below the whole, but not by enough to say so.
+fn PartsShare.is_open(found: PartsShare) -> bool { found.share < 1.0 && found.share + 2.0 * found.error + TOO_CLOSE >= 1.0 }
+
+/// The size of a long video, at `source`, after `job`, as a share of its size now; ffmpeg's lists of packets go to `list`.
+/// `.None` for one that is short or keeps its picture. Also when a part cannot be read in full, as when a
+/// video ends before its header says, or only at too great a cost, and when the parts leave a saving worth
+/// knowing open: all of the video is encoded then.
+priv fn parts_ratio(core: EngineCore, record: FileRecord, job: TranscodeJob, source: str, list: str) -> Option<f64> needs {
+    std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} {
+    let .Video { video, .. } = job else { return .None }
+    let .Some(ffmpeg) = core.media.ffmpeg else { return .None }
+    let length = record.duration_ms ?? 0.0
+    if video == .Copy || !(length > WHOLE_VIDEO_MS) { return .None }
+    let in_counted = record.size.to_f64() * COUNTED_MS.to_f64() / length
+    let parts: Vec<PartBytes> = []
+    let run_up = 0.0f64
+    let found = PartsShare { share: 1.0, error: 0.0 }
+    let most = 0.0f64
+    for round in 0..PLACES.len() {
+        let taken_ms = ((round + 1) * ROUND * PART_MS).to_f64()
+        if round >= USUAL_ROUNDS && ((!found.is_open() && found.error <= UNSURE) || taken_ms > length / SMALL_SHARE) { break }
+        // The last part first: a video that was cut off shows at once.
+        for back in 1..=ROUND {
+            let stretch = (ROUND - back).to_f64()
+            let place = PLACES[round] + stretch * STAGGER
+            let middle = length * (stretch + place - std.f64.floor(place)) / ROUND.to_f64()
+            // Half a part in from the ends at least, and the stretches are four parts long or more.
+            let half = PART_MS.to_f64() / 2.0
+            let from_ms = (std.num.clamp(middle, half, length - half - END_MS) - half).to_u64()
+            let .Some(part) = part_bytes(ffmpeg, job, source, list, VideoPart { from_ms, length_ms: PART_MS }) else { return .None }
+            parts.push(part)
+            run_up += part.run_up_ms
+            // As the parts so far have it, so that the first of a video with one key frame is the last.
+            if run_up * ROUND.to_f64() / parts.len().to_f64() > MOST_RUN_UP * length { return .None }
+        }
+        found = share_of_parts(parts, in_counted)
+        most = [part.source for part in parts].fold(0.0f64) { most, source => std.f64.max(most, source) }
+        let enough = round + 1 >= USUAL_ROUNDS || most >= in_counted * TELLING
+        if found.error <= SETTLED && enough && in_counted <= most * BEYOND_PARTS { break }
+    }
+    if in_counted > most * BEYOND_PARTS || (found.error > UNSURE && found.share - 2.0 * found.error < 1.0) { return .None }
+    if !found.is_open() { return .Some(found.share) }
+    if found.share < WORTH_KNOWING { .None } else { .Some(1.0) }
+}
+
+/// Encodes one part and adds up its packets. `.None` when it fails, is stopped, or the source has not
+/// all of the part.
+priv fn part_bytes(ffmpeg: str, job: TranscodeJob, source: str, list: str, part: VideoPart) -> Option<PartBytes> needs {
+    std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys
+} {
+    let (counted, seconds) = (COUNTED_MS.to_f64() / 1000.0, part.length_ms.to_f64() / 1000.0)
+    let run = oriel.tools.ToolRun.new(ffmpeg, part_args(job, source, list, part), TRANSCODE_TIMEOUT_NS)
+    run.cancel = .Some(progress_cancel_token())
+    let read = PacketList {}
+    let (taken, reached) = (0.0f64, 0.0f64)
+    let begins: Option<f64> = .None
+    let ran = try run.run_lines { line =>
+        let .Some(packet) = read.packet(line) else { return }
+        if begins.is_none() && packet.track == PICTURE { begins = .Some(packet.at) }
+        // Reading begins at the key frame before the part.
+        if packet.at >= 0.0 && packet.at < counted { taken += packet.bytes }
+        reached = std.f64.max(reached, packet.at + packet.lasts)
+    }
+    let .Ok(output) = ran else { return .None }
+    // An MPEG-TS has no index, and ffmpeg can land past the key frame, with part of the picture missing.
+    if !output.success() || reached < seconds * 0.9 || (begins ?? 0.0) > 0.0 { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read(list) else { return .None }
+    let written = PacketList {}
+    let (video, first, frames) = (0.0f64, 0.0f64, 0.0f64)
+    let beside = 0.0f64
+    for line in std.text.from_utf8_lossy(bytes).lines() {
+        let .Some(packet) = written.packet(line) else { continue }
+        // Sound that is copied is there from the key frame on, before the part.
+        if packet.at < 0.0 || packet.at >= counted { continue }
+        beside += PACKET_ENTRY_BYTES
+        if packet.track != PICTURE {
+            beside += packet.bytes
+            continue
+        }
+        if frames == 0.0 { first = packet.bytes }
+        video += packet.bytes
+        frames += 1.0
+    }
+    if frames > 1.0 {
+        let usual = (video - first) / (frames - 1.0)
+        video = frames * (usual + (first - usual) / KEY_FRAME_EVERY)
+    }
+    .Some(PartBytes { source: taken, made: video + beside, run_up_ms: (begins ?? 0.0) * -1000.0 })
+}
+
+/// The share the parts' results come to for a video that takes `in_counted` bytes in the time counted: the
+/// straight line that fits the parts best, at that point.
+priv fn share_of_parts(parts: [PartBytes], in_counted: f64) -> PartsShare {
+    let count = parts.len().to_f64()
+    let (source, made, least) = (0.0f64, 0.0f64, std.f64.INFINITY)
+    for part in parts {
+        least = std.f64.min(least, part.made)
+        source += part.source / count
+        made += part.made / count
+    }
+    let (spread, together) = (0.0f64, 0.0f64)
+    for part in parts {
+        spread += (part.source - source) * (part.source - source)
+        together += (part.source - source) * (part.made - made)
+    }
+    // More bytes in never mean fewer out; parts that seem to say so say nothing.
+    let slope = if spread > 0.0 { std.f64.max(together / spread, 0.0) } else { 0.0 }
+    let missed = 0.0f64
+    for part in parts {
+        let off = part.made - made - slope * (part.source - source)
+        missed += off * off
+    }
+    PartsShare {
+        // The line can leave the parts behind, even fall below nothing, where a video is unlike them all.
+        share: std.f64.max(made + slope * (in_counted - source), least) / in_counted
+        // The further from the parts' middle the line is followed, the less it tells.
+        error: (missed / (count - 2.0) * (1.0 / count + if spread > 0.0 { (in_counted - source) * (in_counted - source) / spread } else { 0.0 })).sqrt() / in_counted
+    }
+}

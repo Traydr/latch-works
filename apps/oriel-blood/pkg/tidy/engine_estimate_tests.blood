@@ -99,3 +99,44 @@ test "storing an estimate is no change to the catalog, and a root that has gone 
         assert read_estimates(mut db, "others")?.is_empty()
     }
 }
+
+test "parts of a video are carried over to all of it by its own bytes" {
+    // Three bytes out for four in, and twenty beside: parts of quiet stretches alone tell the rest.
+    let parts = [PartBytes { source, made: source * 0.75 + 20.0 } for source in [40.0f64, 80.0, 120.0]]
+    let found = share_of_parts(parts, 400.0)
+    assert (found.share - 0.8).abs() < 0.000001 && found.error < 0.000001
+    // Parts that take less the more goes in tell only their mean.
+    let falling = share_of_parts([PartBytes { source: 100.0, made: 60.0 }, PartBytes { source: 200.0, made: 40.0 }, PartBytes { source: 300.0, made: 50.0 }], 100.0)
+    assert (falling.share - 0.5).abs() < 0.000001 && falling.error > 0.02
+}
+
+test "a long video's estimate comes near what converting it gives, whole or cut off" {
+    provide { std.Unsafe, Machine } { provide { oriel.media.Native, Progress.Quiet(unwatched()) } {
+        let temp = oriel.paths.TempFolder.with_prefix("oriel-tidy-estimate-long")?
+        defer oriel.paths.TempFolder.close(move temp)?
+        let media = Media.locate()
+        let ffmpeg = media.ffmpeg.clone() ?? "ffmpeg"
+        let (video, whole) = ("${temp.path()}/archive/long.mkv", "${temp.path()}/whole.mp4")
+        std.sys.Fs.make_dir_all("${temp.path()}/archive")?
+        // Grain that grows and goes away again, over five minutes, with sound that is copied and key frames far apart.
+        save_clip(ffmpeg, "-f lavfi -i testsrc2=s=160x120:r=10:d=300,format=yuv420p,noise=alls=20:allf=t:enable='between(mod(t,70),30,50)' -f lavfi -i sine=d=300 -c:v mpeg4 -q:v 6 -g 100 -c:a aac -b:a 64k", video)?
+        let bench = Bench.over(temp.path(), media)?
+        let root = bench.root.id
+        transcode_with_ffmpeg(ffmpeg, .Video { video: .Encode { codec: .Avc }, audio: .Copy, quality: .High }, video, whole, .None) { _ => () }?
+        let size = oriel.runtime.facts(video)?.size.to_f64()
+        let real = oriel.runtime.facts(whole)?.size.to_f64() / size
+        let made = bench.engine.estimate_optimize(root, .VideoConvert)?
+        assert made.sampled == 1 && made.ratio != real
+        std.test.assert_eq("${made.ratio} for $real", (made.ratio - real).abs() < 0.05, true)
+
+        // Cut off, it no longer has the parts its header promises, and all that is left is encoded.
+        let bytes = std.sys.Fs.read(video)?
+        std.sys.Fs.write(video, bytes[0..bytes.len() / 2].to_vec())?
+        bench.scan()?
+        let _ = bench.engine.update_settings(Settings { reencode_quality: .VeryHigh, ..bench.engine.settings()? })?
+        let left = bench.engine.estimate_optimize(root, .VideoConvert)?
+        let _ = try transcode_with_ffmpeg(ffmpeg, .Video { video: .Encode { codec: .Avc }, audio: .Copy, quality: .VeryHigh }, video, whole, .None) { _ => () }
+        assert left.ratio == oriel.runtime.facts(whole)?.size.to_f64() / oriel.runtime.facts(video)?.size.to_f64()
+        bench.engine.close()
+    } }
+}
