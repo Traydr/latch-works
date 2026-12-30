@@ -7,6 +7,8 @@
 ///   many. The source's own bytes tell: how what comes out follows what goes in, from part to part, is
 ///   carried over to the whole, whose bytes are known.
 /// - A part begins with a key frame, which the whole would have only now and then, so it counts for less.
+/// - Parts that leave the answer uncertain, or that all miss what most of the bytes are for, are not gone by:
+///   all of the video is encoded then.
 /// - A saving the parts can't tell from none is given as none. One they put at a tenth or more is worth
 ///   encoding all of the video to know.
 namespace oriel.tidy
@@ -20,7 +22,9 @@ priv const MOST_RUN_UP: f64 = 2.0
 
 priv const ROUND: u64 = 20
 
-/// Where each round's parts lie, as a share of the way through each of `ROUND` equal stretches.
+/// Where each round's parts lie, as a share of the way through each of `ROUND` equal stretches. `STAGGER`
+/// moves them on from one stretch to the next, so that what comes again at even times is not met each time.
+priv const STAGGER: f64 = 0.618034
 priv const PLACES: [f64; 6] = [0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
 
 /// The rounds any video gets when it takes them; the others may take up a video's `SMALL_SHARE`th.
@@ -29,6 +33,9 @@ priv const SMALL_SHARE: f64 = 6.0
 
 priv const PART_MS: u64 = 3_000
 
+/// Left alone at the end: headers round a length up, and the sound may outlast the picture.
+priv const END_MS: f64 = 500.0
+
 /// The start of a part, whose packets count. x264 looks 40 frames ahead for what will be shown again, and
 /// spends less on a part's last frames, which nothing follows.
 priv const COUNTED_MS: u64 = 2_500
@@ -36,11 +43,16 @@ priv const COUNTED_MS: u64 = 2_500
 /// No other round is made once the standard error of the share is this small.
 priv const SETTLED: f64 = 0.02
 
+/// Parts that leave the share this uncertain, or a video that takes so many times more bytes than the
+/// largest of them, tell too little: they missed what most of its bytes are for.
+priv const UNSURE: f64 = 0.04
+priv const BEYOND_PARTS: f64 = 1.1
+
 /// The frames between two key frames where no cut asks for one: x264's default.
 priv const KEY_FRAME_EVERY: f64 = 250.0
 
 /// A share within this of the whole, beyond the parts' own error, is given as no saving. It is what a
-/// saving must come to for Tidy to call it one elsewhere (`MINIMUM_SAVING`). With it, none of 53
+/// saving must come to for Tidy to call it one elsewhere (`MINIMUM_SAVING`). With it, none of 63
 /// videos of many kinds, each also encoded whole, was given a saving that it did not have.
 priv const TOO_CLOSE: f64 = 0.05
 
@@ -77,13 +89,18 @@ priv fn parts_ratio(core: EngineCore, record: FileRecord, job: TranscodeJob, sou
     let parts: Vec<PartBytes> = []
     let run_up = 0.0f64
     let found = PartsShare { share: 1.0, error: 0.0 }
+    let most = 0.0f64
     for round in 0..PLACES.len() {
         let taken_ms = ((round + 1) * ROUND * PART_MS).to_f64()
-        if round >= USUAL_ROUNDS && (!found.is_open() || taken_ms > length / SMALL_SHARE) { break }
+        if round >= USUAL_ROUNDS && ((!found.is_open() && found.error <= UNSURE) || taken_ms > length / SMALL_SHARE) { break }
         // The last part first: a video that was cut off shows at once.
         for back in 1..=ROUND {
-            let middle = length * ((ROUND - back).to_f64() + PLACES[round]) / ROUND.to_f64()
-            let from_ms = middle.to_u64() - PART_MS / 2
+            let stretch = (ROUND - back).to_f64()
+            let place = PLACES[round] + stretch * STAGGER
+            let middle = length * (stretch + place - std.f64.floor(place)) / ROUND.to_f64()
+            // Half a part in from the ends at least, and the stretches are four parts long or more.
+            let half = PART_MS.to_f64() / 2.0
+            let from_ms = (std.num.clamp(middle, half, length - half - END_MS) - half).to_u64()
             let .Some(part) = part_bytes(ffmpeg, job, source, list, VideoPart { from_ms, length_ms: PART_MS }) else { return .None }
             parts.push(part)
             run_up += part.run_up_ms
@@ -91,8 +108,10 @@ priv fn parts_ratio(core: EngineCore, record: FileRecord, job: TranscodeJob, sou
             if run_up * ROUND.to_f64() / parts.len().to_f64() > MOST_RUN_UP * length { return .None }
         }
         found = share_of_parts(parts, in_counted)
-        if found.error <= SETTLED { break }
+        most = [part.source for part in parts].fold(0.0f64) { most, source => std.f64.max(most, source) }
+        if found.error <= SETTLED && in_counted <= most * BEYOND_PARTS { break }
     }
+    if in_counted > most * BEYOND_PARTS || (found.error > UNSURE && found.share - 2.0 * found.error < 1.0) { return .None }
     if !found.is_open() { return .Some(found.share) }
     if found.share < WORTH_KNOWING { .None } else { .Some(1.0) }
 }
@@ -124,7 +143,8 @@ priv fn part_bytes(ffmpeg: str, job: TranscodeJob, source: str, list: str, part:
     let beside = 0.0f64
     for line in std.text.from_utf8_lossy(bytes).lines() {
         let .Some(packet) = written.packet(line) else { continue }
-        if packet.at >= counted { continue }
+        // Sound that is copied is there from the key frame on, before the part.
+        if packet.at < 0.0 || packet.at >= counted { continue }
         beside += PACKET_ENTRY_BYTES
         if packet.track != PICTURE {
             beside += packet.bytes
@@ -166,6 +186,7 @@ priv fn share_of_parts(parts: [PartBytes], in_counted: f64) -> PartsShare {
     PartsShare {
         // The line can leave the parts behind, even fall below nothing, where a video is unlike them all.
         share: std.f64.max(made + slope * (in_counted - source), least) / in_counted
-        error: (missed / (count - 2.0) / count).sqrt() / in_counted
+        // The further from the parts' middle the line is followed, the less it tells.
+        error: (missed / (count - 2.0) * (1.0 / count + if spread > 0.0 { (in_counted - source) * (in_counted - source) / spread } else { 0.0 })).sqrt() / in_counted
     }
 }
