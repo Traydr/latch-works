@@ -30,6 +30,7 @@ Package {
             "CM*",
             "CV*",
             "VT*",
+            "IOSurface*",
             "open",
             "lseek",
             "pread",
@@ -41,7 +42,7 @@ Package {
             "oriel_media_*",
         ]
         macos: Link {
-            frameworks: ["CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "VideoToolbox"]
+            frameworks: ["CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "IOSurface", "VideoToolbox"]
         }
         windows: Link { c_sources: ["win/media_win.c"], c_flags: ["-std=c23"] }
     }

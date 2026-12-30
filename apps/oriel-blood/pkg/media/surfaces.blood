@@ -1,0 +1,25 @@
+/// What a player draws a large video into on a Mac: IOSurfaces, memory the graphics card reads where it
+/// lies, so a frame is neither copied nor uploaded.
+namespace oriel.media
+
+/// `kCVPixelFormatType_32BGRA`.
+priv const BGRA_PIXELS: i64 = 0x42475241
+/// The window's two places for a picture hold one each, its last three draws may still read one each, one waits
+/// for the window and one is drawn into. Most often four are enough, and no more are made.
+priv const MOST_SURFACES: u64 = 8
+
+@derive(Copy)
+priv struct Surface { at: u64, w: u32, h: u32 }
+
+priv fn make_surface(w: u32, h: u32) -> u64 needs { Native } fails { Error } {
+    let (key_calls, value_calls) = (symbol(EVERY_IMAGE, "kCFTypeDictionaryKeyCallBacks")?, symbol(EVERY_IMAGE, "kCFTypeDictionaryValueCallBacks")?)
+    let keys: [u64; 4] = [constant("kIOSurfaceWidth")?, constant("kIOSurfaceHeight")?, constant("kIOSurfaceBytesPerElement")?, constant("kIOSurfacePixelFormat")?]
+    let sizes: [i64; 4] = [w.to_i64(), h.to_i64(), 4, BGRA_PIXELS]
+    let values: [u64; 4] = [0; 4]
+    for i in 0..4 { let one: [i64; 1] = [sizes[i]]; values[i] = Native.cf_number(0, CF_INT64, one) }
+    let wanted = Native.cf_dictionary(0, keys, values, 4, key_calls, value_calls)
+    for i in 0..4 { Native.cf_release(values[i]) }
+    let made = Native.surface_create(wanted)
+    Native.cf_release(wanted)
+    made
+}

@@ -85,6 +85,9 @@ Written on Blood 0.0.22, macOS arm64; since moved to 0.0.25. Disk: 489.8 GiB fre
 - `v.last_id()` is the last child; `v.scope_id().child(key)` names a node reliably.
 - Translucent colours blend in linear light: use `Color.over_srgb`.
 - A window has 256 image slots and 64 for external textures, so a gallery has to recycle them.
+- An IOSurface given to `bind_external` counts as in use (`IOSurfaceIsInUse`) until its place shows another and the
+  graphics card is done with it. View's player goes by that to draw into one again: check it (`UiExternalOwner` in
+  `metal_mac.m`) when moving to a newer `ui`.
 - `image_styled` ignores `radius`: clip with a rounded parent. There are no scroll bars.
 - A focused text field takes ↑, ↓ and its editing keys before `v.key` does (since 0.0.23): bind them on
   the field with `v.on_key`, straight after it.

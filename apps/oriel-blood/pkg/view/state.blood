@@ -104,6 +104,8 @@ pub struct State {
     fade: Fade = Fade {}
     /// Whether the window fills the screen, as the app last found it.
     full: bool = false
+    /// The pixels in a point of the window's display, as the app last found it.
+    scale: f32 = 2.0
     volume: f64 = 1.0
     muted: bool = false
 

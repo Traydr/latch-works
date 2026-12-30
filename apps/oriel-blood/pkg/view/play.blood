@@ -28,6 +28,9 @@ pub struct PlayOptions {
     rate: f64 = 1.0
     /// The longest side to draw frames at, in pixels.
     max_side: u32 = 0
+    /// The room it is shown in, in pixels of the display, where the window can show frames from surfaces.
+    stage_w: u32 = 0
+    stage_h: u32 = 0
 }
 
 pub fn Link.open() -> u64 { std.hot.box_new_shared<Link>(Link {}) }
@@ -57,6 +60,22 @@ pub fn steer(link: u64, command: oriel.media.VideoCommand) {
 /// The newest frame, if the window has not had it.
 pub fn take_frame(link: u64) -> Option<oriel.media.VideoFrame> {
     with_link<Option<oriel.media.VideoFrame>>(link) { mut l => std.mem.take(mut l.latest) } ?? .None
+}
+
+/// What became of the newest frame: it lies in a surface, which the window could show or not, or it is in
+/// memory and the caller's now.
+pub enum Newest { Nothing, Surface { shown: bool }, Memory(oriel.media.VideoFrame) }
+
+/// Shows the newest frame in the window's texture place `to` if it lies in a surface, or hands it over. The
+/// link is held meanwhile, so the player can't close and let the surface go before the window keeps it by
+/// itself, nor put another frame in its place.
+pub fn show_or_take(link: u64, to: ui.ExternalSlot, mut sh: ui.Window) -> Newest needs { ui.WindowHost, ui.MacUnsafeHost } {
+    with_link<Newest>(link) { mut l =>
+        match std.mem.take(mut l.latest) {
+            .None => Newest.Nothing
+            .Some(frame) => if frame.surface == 0 { Newest.Memory(move frame) } else { Newest.Surface { shown: sh.bind_external(to, .Surface, frame.surface, false) } }
+        }
+    } ?? .Nothing
 }
 
 /// Gives an uploaded frame's buffer back to be drawn into again.
@@ -98,9 +117,11 @@ priv fn play_loop(
     if has_close(link) { return }
     let player = oriel.media.Player.open(mpv, path, oriel.media.VideoOptions {
         sound: options.sound, autoplay: options.autoplay, looping: options.looping, muted: options.muted
-        volume: options.volume, rate: options.rate, max_side: options.max_side
+        volume: options.volume, rate: options.rate, max_side: options.max_side, stage_w: options.stage_w, stage_h: options.stage_h
     }, wake)?
     let run = try { drive(mut player, link, post, cancel)? }
+    // Its surface goes with the player.
+    let _ = with_link<()>(link) { mut l => l.latest = .None }
     player.close()
     if run is .Err(e) { fail e }
 }
@@ -109,9 +130,15 @@ priv fn has_close(link: u64) -> bool {
     with_link<bool>(link) { mut l => l.commands.contains(.Close) } ?? true
 }
 
+/// How long after a picture the next is waited for with a new position. A slower video, and sound alone,
+/// has its positions told as they come.
+priv const PICTURE_WAIT_NS: u64 = 100_000_000
+
 priv fn drive(
     mut player: oriel.media.Player, link: u64, post: oriel.kit.Post<Event>, cancel: oriel.runtime.CancelToken
 ) needs { oriel.media.Native, oriel.runtime.Sys, oriel.kit.Waker } fails { oriel.media.Error } {
+    let told = player.state.clone()
+    let (owed, shown_ns) = (false, 0u64)
     loop {
         let commands = with_link<Vec<oriel.media.VideoCommand>>(link) { mut l => std.mem.take(mut l.commands) } ?? [oriel.media.VideoCommand.Close]
         for each in commands {
@@ -119,11 +146,20 @@ priv fn drive(
             player.send(each)?
         }
         if cancel.is_cancelled() { return }
-        if player.update()? { let _ = post.send(.Playing { link, state: player.state.clone() }) }
+        if player.update()? {
+            // Each picture moves the position too. Told apart, the two would have the window drawn twice.
+            told.position = player.state.position
+            owed = told == player.state && told.playing && !told.seeking && oriel.runtime.uptime_ns() < shown_ns + PICTURE_WAIT_NS
+            if !owed { told = player.state.clone(); let _ = post.send(.Playing { link, state: told.clone() }) }
+        }
         if player.frame_due() {
             let spare = with_link<Option<oriel.media.VideoFrame>>(link) { mut l => l.spare.try_pop() } ?? .None
             let frame = spare ?? oriel.media.VideoFrame { width: 0, height: 0, bgra: [] }
-            if player.render(mut frame)? && show(link, move frame) { let _ = post.send(.Frame { link }) }
+            if player.render(mut frame)? {
+                shown_ns = oriel.runtime.uptime_ns()
+                if owed { owed = false; let _ = post.send(.Playing { link, state: told.clone() }) }
+                if show(link, move frame) { let _ = post.send(.Frame { link }) }
+            }
         }
         player.wait()
     }

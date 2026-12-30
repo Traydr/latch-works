@@ -73,6 +73,12 @@ pub linear struct Player {
     /// The buffer mpv draws into, in C memory, and its size.
     priv pixels: u64,
     priv pixels_size: u64,
+    /// The room the window has for a frame, in pixels, and whether it may come in a surface; the surfaces made
+    /// so far, and the one the newest frame is in.
+    priv stage: (u32, u32),
+    priv in_surfaces: bool,
+    priv surfaces: Vec<Surface>,
+    priv newest: u64,
     pub state: VideoState,
     priv max_side: u32,
     /// mpv's own word on the pause, beside `state.playing`, which is what the player means.
@@ -93,6 +99,9 @@ pub linear struct Player {
     priv seek_at: i64,
     priv time_pos: f64,
     priv display: (i64, i64),
+    /// The size of the pictures as mpv draws from them, and whether it can do so quickly without scaling.
+    priv stored: (i64, i64),
+    priv converts_fast: bool,
     /// Whether mpv has a frame waiting, and when to draw it.
     priv pending: bool,
     priv draw_at: i64,
@@ -123,7 +132,7 @@ pub fn Player.open(mpv: Libmpv, path: str, options: VideoOptions, wake: Wake) ->
     put_u32(block + AT_ONE, 1)
     let p = Player {
         mpv, handle, context, wake, block,
-        pixels: 0, pixels_size: 0,
+        pixels: 0, pixels_size: 0, stage: (options.stage_w, options.stage_h), in_surfaces: options.stage_w > 0, surfaces: [], newest: 0,
         state: VideoState {
             status: .Loading, playing: options.autoplay, ended: false, seeking: false, position: 0.0, duration: .None,
             width: 0, height: 0, volume: options.volume, muted: options.muted || !options.sound, rate: options.rate,
@@ -133,7 +142,7 @@ pub fn Player.open(mpv: Libmpv, path: str, options: VideoOptions, wake: Wake) ->
         paused: !options.autoplay, eof: false, started: false, pause_sent: .None,
         seek_sent: LOADFILE_REPLY, seek_queued: LOADFILE_REPLY, seek_under_way: LOADFILE_REPLY, seek_landed: LOADFILE_REPLY,
         early_seek: .None,
-        seek_at: 0, time_pos: 0.0, display: (0, 0),
+        seek_at: 0, time_pos: 0.0, display: (0, 0), stored: (0, 0), converts_fast: false,
         pending: false, draw_at: 0, current: false, drawn: (0, 0), draw_time: 4_000_000.0,
         ready_at: 0, pictured: false, errors: [], changed: true,
     }
@@ -193,10 +202,11 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
     if hooked < 0 { fail Error { message: "mpv could not start: ${mpv_describe(mpv, hooked)?}" } }
 
     let observe = symbol(mpv.library, "mpv_observe_property")?
-    let observed: [(str, i32); 11] = [
+    let observed: [(str, i32); 14] = [
         ("duration", MPV_DOUBLE), ("time-pos", MPV_DOUBLE), ("pause", MPV_FLAG), ("eof-reached", MPV_FLAG),
         ("volume", MPV_DOUBLE), ("mute", MPV_FLAG), ("dwidth", MPV_INT64), ("dheight", MPV_INT64),
         ("speed", MPV_DOUBLE), ("hwdec-current", MPV_STRING), ("track-list", MPV_NODE),
+        ("video-out-params/w", MPV_INT64), ("video-out-params/h", MPV_INT64), ("video-out-params/pixelformat", MPV_STRING),
     ]
     for i in 0..observed.len() {
         let _ = Native.i_p_u_text_int(observe, handle, i + 1, c_bytes(observed[i].0)?, observed[i].1)
@@ -220,7 +230,7 @@ priv fn start(mpv: Libmpv, handle: u64, options: VideoOptions, wake: Wake) -> u6
 /// an audio device is open.
 pub fn Player.close(move p: Player) needs { Native } {
     p.stop()
-    let Player { mpv, handle, context, block, pixels, .. } = move p
+    let Player { mpv, handle, context, block, pixels, surfaces, .. } = move p
     // The symbols were all found when the player opened, or there would be no player.
     let _ = try {
         Native.v_3(symbol(mpv.library, "mpv_render_context_set_update_callback")?, context, 0, 0)
@@ -230,6 +240,8 @@ pub fn Player.close(move p: Player) needs { Native } {
     }
     Native.free(block)
     free_picture(pixels)
+    // A window that shows one keeps it by itself.
+    if std.os.target() is .MacOs { for each in surfaces { Native.cf_release(each.at) } }
 }
 
 /// Ends the file, taking the frames mpv still hands over as drawn. While one waits, so does mpv's video
@@ -311,6 +323,14 @@ pub fn Player.send(mut p: Player, command: VideoCommand) needs { Native } fails 
         .SubtitleTrack(id) => mpv_command(mpv, handle, 0, ["set", "sid", if id > 0 { "$id" } else { "no" }])?,
         .MaxSide(side) => {
             p.max_side = side
+            p.wake.signal()
+        },
+        .Stage { w, h } => {
+            p.stage = (w, h)
+            p.wake.signal()
+        },
+        .NoSurfaces => {
+            p.in_surfaces = false
             p.wake.signal()
         },
         .Close => {},
@@ -420,6 +440,14 @@ priv fn Player.on_property(mut p: Player, id: u64, format: i32, data: u64) needs
         9 => { if known { p.state.rate = read_f64(data) } },
         10 => p.state.hardware = if known { .Some(read_text(read_u64(data)) != "no") } else { .None },
         11 => { if known { p.state.tracks = read_tracks(data) } },
+        12 => p.stored = (if known { read_u64(data).to_i64() } else { 0 }, p.stored.1),
+        13 => p.stored = (p.stored.0, if known { read_u64(data).to_i64() } else { 0 }),
+        // 8 bits a sample with the colour at half the size, which nearly every video is. mpv's scaler turns
+        // others into BGRA no faster at their own size than smaller.
+        14 => {
+            let pixels = if known { read_text(read_u64(data)) } else { "" }
+            p.converts_fast = pixels == "nv12" || pixels == "yuv420p"
+        },
         _ => return,
     }
     p.changed = true
@@ -544,12 +572,22 @@ priv fn Player.render_params(p: Player, params: [(u32, u64)]) needs { Native } {
 priv fn Player.draw_size(p: Player) -> (u32, u32) {
     let (width, height) = (p.state.width, p.state.height)
     let longer = std.num.max(width, height)
-    if p.max_side == 0 || longer <= p.max_side { return (width, height) }
+    if p.max_side == 0 || longer <= p.max_side || p.in_surface() { return (width, height) }
     let scale = p.max_side.to_f64() / longer.to_f64()
     (even(width.to_f64() * scale), even(height.to_f64() * scale))
 }
 
 priv fn even(side: f64) -> u32 { std.num.max((side / 2.0).to_u32() * 2, 2) }
+
+/// Whether to draw a video larger than allowed at its own size into a surface, for the graphics card to shrink:
+/// mpv would do that on the processor, on one thread, too slowly for 4K at 60 frames a second. The card mixes
+/// the four pixels nearest a point, so it would skip some at less than half the size. A video that mpv has to
+/// stretch as well is left to it.
+priv fn Player.in_surface(p: Player) -> bool {
+    let (width, height) = (p.state.width, p.state.height)
+    p.in_surfaces && std.num.max(width, height) > p.max_side && p.max_side > 0 && p.converts_fast
+        && p.stored == (width.to_i64(), height.to_i64()) && p.stage.0 * 2 >= width && p.stage.1 * 2 >= height
+}
 
 /// Whether a frame is due now, for [[Player.render]] to draw.
 pub fn Player.frame_due(p: Player) -> bool needs { Native } { p.pending && p.now() >= p.draw_at }
@@ -559,6 +597,14 @@ pub fn Player.render(mut p: Player, mut frame: VideoFrame) -> bool needs { Nativ
     if !p.frame_due() { return false }
     p.pending = false
     let started = p.now()
+    if std.os.target() is .MacOs {
+        if p.in_surface() {
+            if p.render_surface(mut frame)? { p.has_drawn(frame, started); return true }
+            // There is no surface to be had, so this video goes on without.
+            p.in_surfaces = false
+        }
+        p.drop_surfaces()
+    }
     let (width, height) = p.draw_size()
     let row = width.to_u64() * 4
     let stride = (row + FRAME_ALIGN - 1) / FRAME_ALIGN * FRAME_ALIGN
@@ -569,19 +615,10 @@ pub fn Player.render(mut p: Player, mut frame: VideoFrame) -> bool needs { Nativ
         p.pixels_size = if p.pixels == 0 { 0 } else { size }
         if p.pixels == 0 { fail Error { message: "out of memory" } }
     }
-    put_u32(p.block + AT_SIZE, width)
-    put_u32(p.block + AT_SIZE + 4, height)
-    put_u64(p.block + AT_STRIDE, stride)
-    // FFmpeg's `bgra` writes the fourth byte opaque, where mpv's `bgr0` leaves it undefined.
-    p.render_params([
-        (RENDER_SW_SIZE, p.block + AT_SIZE), (RENDER_SW_FORMAT, addr(c"bgra")), (RENDER_SW_STRIDE, p.block + AT_STRIDE),
-        (RENDER_SW_POINTER, p.pixels), (RENDER_BLOCK_FOR_TARGET_TIME, p.block + AT_ZERO),
-    ])
-    let status = Native.i_2(p.mpv.render_render, p.context, p.block + AT_PARAMS)
-    if status < 0 { fail Error { message: "mpv could not draw a frame: ${mpv_describe(p.mpv, status)?}" } }
-
+    p.draw_into(p.pixels, width, height, stride)?
     frame.width = width
     frame.height = height
+    frame.surface = 0
     frame.bgra.resize_u8(row * height.to_u64(), 0)
     if stride == row {
         let _ = Native.read_memory(mut frame.bgra.view_of_mut(), p.pixels, std.ffi.CSize.from_u64(size))
@@ -590,10 +627,66 @@ pub fn Player.render(mut p: Player, mut frame: VideoFrame) -> bool needs { Nativ
             let _ = Native.read_memory(mut frame.bgra.slice_mut(y * row, (y + 1) * row), p.pixels + y * stride, std.ffi.CSize.from_u64(row))
         }
     }
-    p.drawn = (width, height)
+    p.has_drawn(frame, started)
+    true
+}
+
+/// Has mpv draw its frame into the memory at `to`.
+priv fn Player.draw_into(p: Player, to: u64, width: u32, height: u32, stride: u64) needs { Native } fails { Error } {
+    put_u32(p.block + AT_SIZE, width)
+    put_u32(p.block + AT_SIZE + 4, height)
+    put_u64(p.block + AT_STRIDE, stride)
+    // FFmpeg's `bgra` writes the fourth byte opaque, where mpv's `bgr0` leaves it undefined.
+    p.render_params([
+        (RENDER_SW_SIZE, p.block + AT_SIZE), (RENDER_SW_FORMAT, addr(c"bgra")), (RENDER_SW_STRIDE, p.block + AT_STRIDE),
+        (RENDER_SW_POINTER, to), (RENDER_BLOCK_FOR_TARGET_TIME, p.block + AT_ZERO),
+    ])
+    let status = Native.i_2(p.mpv.render_render, p.context, p.block + AT_PARAMS)
+    if status < 0 { fail Error { message: "mpv could not draw a frame: ${mpv_describe(p.mpv, status)?}" } }
+}
+
+priv fn Player.has_drawn(mut p: Player, frame: VideoFrame, started: i64) needs { Native } {
+    p.drawn = (frame.width, frame.height)
     p.pictured = true
     p.draw_time += ((p.now() - started).to_f64() - p.draw_time) * DRAW_WEIGHT
+}
+
+/// Draws the frame into a surface. False when there is none for it, with nothing drawn.
+priv fn Player.render_surface(mut p: Player, mut frame: VideoFrame) -> bool needs { Native } fails { Error } {
+    let (width, height) = (p.state.width, p.state.height)
+    let at = p.free_surface(width, height)
+    if at == 0 || Native.surface_lock(at, 0, 0) != 0 { return false }
+    let drawn = try p.draw_into(Native.surface_address(at), width, height, Native.surface_stride(at))
+    let _ = Native.surface_unlock(at, 0, 0)
+    if drawn is .Err(e) { fail e }
+    p.newest = at
+    frame.width = width
+    frame.height = height
+    frame.surface = at
     true
+}
+
+/// A surface of this size that nothing shows, or 0. The window counts one it shows as in use until the
+/// graphics card is done with it. The newest is left alone as well, since the window may be about to show
+/// it; any other that is not in use was replaced before the window had it.
+priv fn Player.free_surface(mut p: Player, width: u32, height: u32) -> u64 needs { Native } {
+    for each in p.surfaces {
+        if each.w == width && each.h == height && each.at != p.newest && Native.surface_in_use(each.at) == 0 { return each.at }
+    }
+    if p.surfaces.len() == MOST_SURFACES { return 0 }
+    let at = make_surface(width, height) catch { Error { .. } => 0 }
+    if at != 0 { p.surfaces.push(Surface { at, w: width, h: height }) }
+    at
+}
+
+/// Lets the surfaces go for a frame that comes in memory, but not the newest: the window may be about to show
+/// it. That goes with the frame after, when this one has taken its place. One on screen the window keeps.
+priv fn Player.drop_surfaces(mut p: Player) needs { Native } {
+    if p.surfaces.is_empty() { return }
+    let left: Vec<Surface> = []
+    for each in p.surfaces { if each.at == p.newest { left.push(each) } else { Native.cf_release(each.at) } }
+    p.surfaces = left
+    p.newest = 0
 }
 
 /// Plays `path` until `commands` closes or brings `Close`, calling `on` on this thread with every
