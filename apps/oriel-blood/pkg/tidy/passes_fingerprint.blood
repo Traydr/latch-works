@@ -46,12 +46,20 @@ priv fn fingerprint_pending(catalog: Catalog, media: Media, root_id: Option<i64>
         let small: u64 = 0
         for index in 0..pictures { if pending[index].for_reader { small += 1 } }
         let readers = Readers.open(media.reader, small)
+        let readings: Readings<Printed> = Readings.new()
         let made = try run_concurrently(pictures, per_core(), 1, { index, _ => try {
-            fingerprint_picture(catalog, vips, readers, pending[index], printed)?
+            let print = fingerprint_picture(catalog, vips, readers, pending[index])?
+            if print is .Some(reading) {
+                let due = readings.add(reading.clone())
+                if !due.is_empty() { record_prints(catalog, due, printed)? }
+            }
             Progress.done(finished.fetch_add(1, .AcqRel) + 1)
         } })
         Readers.end(move readers)
+        let rest = Readings.rest(move readings)
+        let kept = try record_prints(catalog, rest, printed)
         made?
+        kept?
     } else {
         // They wait for a later analysis.
         Progress.done(finished.fetch_add(pictures, .AcqRel) + pictures)
@@ -93,9 +101,9 @@ priv fn wants_print(catalog: Catalog, file: SelectedFile) -> bool needs { std.sy
     catalog.ask { mut db => try still_wants(mut db, file, "fingerprint_version", FINGERPRINT_VERSION) }?
 }
 
-/// Prints a still or an animation.
-priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, readers: Readers, pending: Unprinted, printed: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
-    if !wants_print(catalog, pending.file)? { return }
+/// Prints a still or an animation, or gives none when the catalog no longer wants it.
+priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, readers: Readers, pending: Unprinted) -> Option<Printed> needs { std.sys.Fs, std.sys.Process, Progress, oriel.runtime.Sys, oriel.media.Native } fails { TidyError } {
+    if !wants_print(catalog, pending.file)? { return .None }
     let before = seen_at(pending.path)
     // A pause lets a libvips decode finish, here or in a reader. A stop ends only a reader's.
     Progress.runs_through_pause(true)
@@ -103,7 +111,7 @@ priv fn fingerprint_picture(catalog: Catalog, vips: oriel.media.Vips, readers: R
         else if pending.frames > 1 { try print_of_animation(vips, pending.path) }
         else { try fingerprint_still(vips, pending.path) }
     Progress.runs_through_pause(false)
-    record_print(catalog, pending.file, found_after(pending.path, before), made, printed)?
+    printed_as(pending.file, made, found_after(pending.path, before))?
 }
 
 priv fn print_of_animation(vips: oriel.media.Vips, path: str) -> Fingerprint needs { oriel.media.Native } fails { FingerprintError } {
@@ -153,7 +161,8 @@ priv fn fingerprint_videos(catalog: Catalog, media: Media, videos: [Unprinted], 
         let last = decode_run(ffmpeg, video.path, entry, frames, cancel)?
         if last is .Some(state) {
             let made = try print_of_frames(state, video.duration_ms ?? 0.0)
-            record_print(catalog, video.file, found_after(video.path, entry.before), made, printed)?
+            // A video takes long enough to be written alone.
+            if printed_as(video.file, made, found_after(video.path, entry.before))? is .Some(reading) { record_prints(catalog, [reading.clone()], printed)? }
             Progress.done(finished.fetch_add(1, .AcqRel) + 1)
         }
     } })
@@ -206,20 +215,33 @@ priv fn print_of_frames(state: VideoFrames, duration_ms: f64) -> Fingerprint fai
     .Motion { duration_ms, frames: hashes }
 }
 
-/// Records a file's print, or why there is none, on the row the pass selected, when what it was made
-/// of (`found`) is that row's file.
-priv fn record_print(catalog: Catalog, file: SelectedFile, found: Option<oriel.runtime.Facts>, made: Result<Fingerprint, FingerprintError>, printed: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { TidyError } {
-    let print: Option<str> = .None
-    let error: Option<str> = .None
+/// A file's print, or why there is none, and what was read at its path.
+priv struct Printed { file: SelectedFile, print: Option<str>, error: Option<str>, found: Option<oriel.runtime.Facts> }
+
+/// What to record of a file, if anything.
+priv fn printed_as(file: SelectedFile, made: Result<Fingerprint, FingerprintError>, found: Option<oriel.runtime.Facts>) -> Option<Printed> fails { TidyError } {
     match made {
-        .Ok(fingerprint) => { print = .Some(fingerprint.to_text()) }
+        .Ok(fingerprint) => .Some(Printed { file: file.clone(), print: .Some(fingerprint.to_text()), error: .None, found })
         .Err(.Cancelled) => fail TidyError.Cancelled
         // Its tool was stopped from outside the app; the file waits for a later analysis.
-        .Err(.Interrupted) => return
-        .Err(why) => { error = .Some("$why") }
+        .Err(.Interrupted) => .None
+        .Err(why) => .Some(Printed { file: file.clone(), print: .None, error: .Some("$why"), found })
     }
+}
+
+/// Records prints on the rows the pass selected.
+priv fn record_prints(catalog: Catalog, made: [Printed], printed: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { TidyError } {
+    if made.is_empty() { return }
     let written = catalog.ask { mut db => try {
-        is_its_file(mut db, file.id, found)? && record_fingerprint(mut db, file, FINGERPRINT_VERSION, print, error)?
+        db.transaction_immediate { mut db =>
+            let any = false
+            for reading in made {
+                if is_its_file(mut db, reading.file.id, reading.found)? {
+                    if record_fingerprint(mut db, reading.file, FINGERPRINT_VERSION, reading.print, reading.error)? { any = true }
+                }
+            }
+            any
+        }?
     } }?
     if written { printed.store(true, .Release) }
 }

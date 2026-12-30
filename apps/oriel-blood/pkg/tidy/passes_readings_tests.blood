@@ -1,0 +1,47 @@
+/// Readings that are written together are each written once.
+namespace oriel.tidy
+
+test "every reading is written once, few at a time, also when the work is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, oriel.runtime.Sys } {
+        for stop_at in [1000u64, 300] {
+            let cancel = oriel.runtime.CancelToken.new()
+            provide { Progress.Quiet(oriel.runtime.PauseToken.new(cancel)) } {
+                let readings: Readings<u64> = Readings.new()
+                let written: std.sync.Mutex<Vec<Vec<u64>>> = std.sync.Mutex.new([])
+                let taken: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+                let end = try run_concurrently(1000, 8, 1, { index, _ =>
+                    let _ = taken.fetch_add(1, .AcqRel)
+                    if index == stop_at { cancel.cancel() }
+                    let due = readings.add(index)
+                    if !due.is_empty() { written.with { mut all => all.push(due.clone()) } }
+                    .Ok(())
+                })
+                let batches = std.sync.Mutex.into_inner(move written)
+                batches.push(Readings.rest(move readings))
+                let seen: Vec<u64> = []
+                for batch in batches {
+                    assert batch.len() <= READINGS_TOGETHER
+                    seen.append_copy(batch)
+                }
+                seen.sort()
+                assert seen == [index for index in 0..taken.load(.Acquire)]
+                assert end.is_err() == (stop_at < 1000)
+            }
+        }
+    }
+}
+
+test "a reading made by a tool, or long after the last write, is written at once" {
+    provide { std.sys.Host, oriel.runtime.Sys } {
+        let cancel = oriel.runtime.CancelToken.new()
+        provide { Progress.Quiet(oriel.runtime.PauseToken.new(cancel)) } {
+            let readings: Readings<u64> = Readings.new()
+            assert readings.add(1) == [1]
+            assert readings.add(2) == []
+            assert readings.add(3, true) == [2, 3]
+            let _ = cancel.sleep(WRITE_EVERY_NS)
+            assert readings.add(4) == [4]
+            assert Readings.rest(move readings) == []
+        }
+    }
+}
