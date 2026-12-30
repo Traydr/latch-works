@@ -16,9 +16,9 @@ namespace oriel.tidy
 /// A video no longer than this is encoded whole.
 priv const WHOLE_VIDEO_MS: f64 = 240_000.0
 
-/// The run-ups of one round may come to this many times the video's length. Where key frames are so far
+/// The run-ups of one round may come to this share of the video's length. Where key frames are so far
 /// apart that they come to more, decoding would take the time the parts save.
-priv const MOST_RUN_UP: f64 = 2.0
+priv const MOST_RUN_UP: f64 = 0.5
 
 priv const ROUND: u64 = 20
 
@@ -47,6 +47,10 @@ priv const SETTLED: f64 = 0.02
 /// largest of them, tell too little: they missed what most of its bytes are for.
 priv const UNSURE: f64 = 0.04
 priv const BEYOND_PARTS: f64 = 1.1
+
+/// Where no part takes this many times what the video does, as at a set bit rate, its bytes don't tell of busy
+/// stretches the parts missed, so one round is never enough.
+priv const TELLING: f64 = 1.15
 
 /// The frames between two key frames where no cut asks for one: x264's default.
 priv const KEY_FRAME_EVERY: f64 = 250.0
@@ -109,7 +113,8 @@ priv fn parts_ratio(core: EngineCore, record: FileRecord, job: TranscodeJob, sou
         }
         found = share_of_parts(parts, in_counted)
         most = [part.source for part in parts].fold(0.0f64) { most, source => std.f64.max(most, source) }
-        if found.error <= SETTLED && in_counted <= most * BEYOND_PARTS { break }
+        let enough = round + 1 >= USUAL_ROUNDS || most >= in_counted * TELLING
+        if found.error <= SETTLED && enough && in_counted <= most * BEYOND_PARTS { break }
     }
     if in_counted > most * BEYOND_PARTS || (found.error > UNSURE && found.share - 2.0 * found.error < 1.0) { return .None }
     if !found.is_open() { return .Some(found.share) }
