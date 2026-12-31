@@ -34,8 +34,17 @@ interface PendingEncode {
   removeAbortListener(): void;
 }
 
+/**
+ * The encoder's wasm heap grows to fit the largest image it has seen, about 28 MB per megapixel,
+ * and wasm memory never shrinks. Only ending the worker gives it back, and the offscreen document
+ * that owns the worker can stay open for as long as Chrome runs. The wait keeps one worker across
+ * the pauses between a run's downloads.
+ */
+const IDLE_WORKER_MS = 10_000;
+
 class AvifEncoderClient {
   private worker: EncoderWorker | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private nextRequestId = 1;
   private readonly pending = new Map<number, PendingEncode>();
 
@@ -44,6 +53,7 @@ class AvifEncoderClient {
     const id = this.nextRequestId;
     this.nextRequestId += 1;
     const worker = this.getWorker();
+    clearTimeout(this.idleTimer);
 
     return new Promise<ArrayBuffer>((resolve, reject) => {
       const abort = () => this.stop(new DOMException("The operation was aborted.", "AbortError"));
@@ -85,6 +95,7 @@ class AvifEncoderClient {
 
     this.pending.delete(response.id);
     request.removeAbortListener();
+    this.releaseWorkerWhenIdle();
 
     if (response.ok) {
       request.resolve(response.buffer);
@@ -111,6 +122,20 @@ class AvifEncoderClient {
     this.pending.delete(id);
     request.removeAbortListener();
     request.reject(error);
+    this.releaseWorkerWhenIdle();
+  }
+
+  private releaseWorkerWhenIdle(): void {
+    clearTimeout(this.idleTimer);
+
+    if (!this.worker || this.pending.size > 0) {
+      return;
+    }
+
+    this.idleTimer = setTimeout(() => {
+      this.worker?.terminate();
+      this.worker = null;
+    }, IDLE_WORKER_MS);
   }
 
   private stop(error: Error): void {
