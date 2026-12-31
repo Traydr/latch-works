@@ -38,9 +38,9 @@ interface PendingEncode {
  * The encoder's wasm heap grows to fit the largest image it has seen, about 28 MB per megapixel,
  * and wasm memory never shrinks. Only ending the worker gives it back, and the offscreen document
  * that owns the worker can stay open for as long as Chrome runs. The wait keeps one worker across
- * the pauses between a run's downloads.
+ * the pauses between a run's downloads, and between pages gathered one after another.
  */
-const IDLE_WORKER_MS = 10_000;
+const IDLE_WORKER_MS = 60_000;
 
 class AvifEncoderClient {
   private worker: EncoderWorker | null = null;
